@@ -7,11 +7,17 @@ let package = Package(
     platforms: [.iOS(.v15), .macOS(.v14)],
     products: [
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
+        .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
     ],
     targets: [
         .binaryTarget(
             name: "LibSwipterm",
             path: "Frameworks/LibSwipterm.xcframework"
+        ),
+        .target(
+            name: "SwiptermKernel",
+            path: "VMM/include/SwiptermKernel",
+            publicHeadersPath: "."
         ),
         .target(
             name: "CSwiptermKit",
@@ -25,7 +31,7 @@ let package = Package(
         ),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm"]
+            dependencies: ["CSwiptermKit", "LibSwipterm", "SwiptermKernel"]
         ),
     ]
 )

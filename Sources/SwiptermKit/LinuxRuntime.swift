@@ -1,6 +1,7 @@
 import CSwiptermKit
 import Foundation
 import LibSwipterm
+import SwiptermKernel
 
 public final class LinuxRuntime: @unchecked Sendable {
     public struct Configuration: Sendable {
@@ -12,6 +13,7 @@ public final class LinuxRuntime: @unchecked Sendable {
         public enum Kernel: Hashable, Sendable {
             case installed
             case release(String)
+            case native(LinuxNativeKernel)
         }
 
         let root: URL
@@ -258,13 +260,20 @@ public final class LinuxRuntime: @unchecked Sendable {
     ) throws -> UnsafeSendable<OpaquePointer> {
         let selection: swipterm_kernel_selection
         let release: String?
+        let nativeKernel: UnsafePointer<swipterm_kernel>?
         switch configuration.kernel {
         case .installed:
             selection = SWIPTERM_KERNEL_INSTALLED
             release = nil
+            nativeKernel = nil
         case let .release(name):
             selection = SWIPTERM_KERNEL_RELEASE
             release = name
+            nativeKernel = nil
+        case let .native(kernel):
+            selection = SWIPTERM_KERNEL_NATIVE
+            release = nil
+            nativeKernel = kernel.pointer
         }
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
@@ -277,6 +286,7 @@ public final class LinuxRuntime: @unchecked Sendable {
                         callbacks: callbacks.makeTable(),
                         kernel: selection,
                         kernel_release: release,
+                        native_kernel: nativeKernel,
                         network: OpaquePointer(bitPattern: Int(network.handle()))
                     )
                     return swipterm_boot(&options, &handle, &message)
