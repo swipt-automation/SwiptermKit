@@ -23,7 +23,7 @@ func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination neti
 	}
 	tcp := network == uint8(header.TCPProtocolNumber)
 	accept := tun.FlowVerdict{Action: tun.ActionAccept}
-	if s.blockDevicePairing && tcp {
+	if s.blockDevicePairing && tcp && destination.Port() >= devicePairingMinPort {
 		accept.NewInspector = newDevicePairingInspector
 	}
 	if !virtual {

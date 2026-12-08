@@ -13,6 +13,11 @@ var (
 
 const lockdownLengthSize = 4
 
+// remotepairingd listens on a port iOS assigns from 49152 upward (siboot
+// 585b32a, minis/README.md:220-225), and lockdownd on 62078 (libimobiledevice
+// 0d84d1c, src/lockdown.c:621).
+const devicePairingMinPort = 49152
+
 type streamSignature struct {
 	offset     int
 	signatures []string
