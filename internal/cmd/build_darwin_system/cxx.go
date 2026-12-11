@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,21 +14,22 @@ import (
 
 // libc++, built whole from upstream sources of the release whose headers the SDK has, configured as Apple configures
 // it: the SDK's __config_site and __assertion_handler, and libc++abi as its ABI library, which it re-exports as macOS's
-// does. Its state (the standard streams, the global locale, the clocks, threads and files it reaches) is the guest's;
-// libc++abi stays the host's, so exceptions, type information and operator new and delete are those of host libraries
-// too, and objects of the standard library cross between them.
+// does. Its state (the standard streams, the global locale, the clocks, threads and files it reaches) is the guest's, and
+// so are operator new and delete, which allocate from the guest's malloc, so that what C++ programs leave allocated ends
+// with their process; libc++abi stays the host's, so exceptions and type information are those of host libraries too,
+// and objects of the standard library cross between them.
 
 var libcxxSource = gitSource("llvm-project-22.1.6", "https://github.com/llvm/llvm-project.git", "llvmorg-22.1.6",
 	"libcxx/include", "libcxx/lib", "libcxx/src", "libcxxabi/include", "libc/shared", "libc/hdr",
 	"libc/include/llvm-libc-macros", "libc/include/llvm-libc-types", "libc/src/__support")
 
 // The sources of the shared library in libcxx/src/CMakeLists.txt, with threads, the random device, localization and
-// the filesystem library enabled, and operator new and delete left to libc++abi.
+// the filesystem library and the definitions of operator new and delete enabled.
 var libcxxSources = []string{
 	"algorithm.cpp", "any.cpp", "bind.cpp", "call_once.cpp", "charconv.cpp", "chrono.cpp", "error_category.cpp",
 	"exception.cpp", "expected.cpp", "filesystem/filesystem_clock.cpp", "filesystem/filesystem_error.cpp",
-	"filesystem/path.cpp", "functional.cpp", "hash.cpp", "memory.cpp", "memory_resource.cpp", "new_handler.cpp",
-	"new_helpers.cpp", "optional.cpp", "print.cpp", "random_shuffle.cpp", "ryu/d2fixed.cpp", "ryu/d2s.cpp",
+	"filesystem/path.cpp", "functional.cpp", "hash.cpp", "memory.cpp", "memory_resource.cpp", "new.cpp",
+	"new_handler.cpp", "new_helpers.cpp", "optional.cpp", "print.cpp", "random_shuffle.cpp", "ryu/d2fixed.cpp", "ryu/d2s.cpp",
 	"ryu/f2s.cpp", "stdexcept.cpp", "string.cpp", "system_error.cpp", "typeinfo.cpp", "valarray.cpp", "variant.cpp",
 	"vector.cpp", "verbose_abort.cpp",
 	"atomic.cpp", "barrier.cpp", "condition_variable_destructor.cpp", "condition_variable.cpp", "future.cpp",
@@ -42,6 +44,13 @@ var libcxxSources = []string{
 //
 //go:embed source/libc++/hardening.cc
 var libcxxHardeningSource []byte
+
+// Apple's operators new and delete with a type descriptor, which macOS's libc++ re-exports from libc++abi.
+//
+//go:embed source/libc++/typed_new.cc
+var libcxxTypedNewSource []byte
+
+var operatorNewDelete = regexp.MustCompile(`^__Z(nw|na|dl|da)`)
 
 func (b *builder) buildLibcxx(directory string, root string) error {
 	const installName = "/usr/lib/libc++.1.dylib"
@@ -71,6 +80,10 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 	if err == nil {
 		err = os.WriteFile(hardening, libcxxHardeningSource, 0o644)
 	}
+	typedNew := filepath.Join(directory, "typed_new.cc")
+	if err == nil {
+		err = os.WriteFile(typedNew, libcxxTypedNewSource, 0o644)
+	}
 	if err != nil {
 		return err
 	}
@@ -82,7 +95,7 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 		"-fsized-deallocation", "-D_LIBCPP_BUILDING_LIBRARY", "-D_LIBCPP_AVAILABILITY_MINIMUM_HEADER_VERSION=2",
 		"-D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES", "-DLIBCXX_BUILDING_LIBCXXABI",
 	})
-	inputs := []string{hardening}
+	inputs := []string{hardening, typedNew}
 	for _, name := range libcxxSources {
 		inputs = append(inputs, filepath.Join(sources, name))
 	}
@@ -103,13 +116,21 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 	if err != nil {
 		return err
 	}
+	own := tbdSymbols(stub, platformGuest, "exports")
+	abiExports := tbdSymbols(stub, platformGuest, "reexports")
+	for name := range abiExports {
+		if operatorNewDelete.MatchString(name) {
+			own[name] = true
+			delete(abiExports, name)
+		}
+	}
 	exports := filepath.Join(directory, "libc++.exp")
-	err = exportList(tbdSymbols(stub, platformGuest, "exports"), nil, exports)
+	err = exportList(own, nil, exports)
 	if err != nil {
 		return err
 	}
 	reexports := filepath.Join(directory, "libc++abi.exp")
-	err = exportList(tbdSymbols(stub, platformGuest, "reexports"), nil, reexports)
+	err = exportList(abiExports, nil, reexports)
 	if err != nil {
 		return err
 	}
