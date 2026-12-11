@@ -13,17 +13,14 @@ var sysmonHeader []byte
 //go:embed source/libsysmon/sysmon.c
 var sysmonSource []byte
 
-// The process table interface of macOS's libsysmon, which the process tools of adv_cmds read the process table
-// through, implemented over the container's process interfaces. The exports it lacks are left out.
+// macOS's libsysmon, through which the process tools of adv_cmds read the process table, implemented over the
+// container's process interfaces. Left out are the library's internal allocators, its reply merging and its
+// Objective-C classes.
 var sysmonAbsent = []string{
-	"_SYSMON_XPC_KEY_ATTRIBUTES", "_SYSMON_XPC_KEY_FLAGS", "_SYSMON_XPC_KEY_TYPE", "_SYSMON_XPC_REPLY_KEY_HEADER",
-	"_SYSMON_XPC_REPLY_KEY_TABLE", "_SYSMON_XPC_REPLY_KEY_TIMESTAMP", "_SYSMON_XPC_SERVICE_NAME",
-	"__sysmon_build_reply_with_diff", "_sysmon_request_add_attributes", "_sysmon_request_alloc",
-	"_sysmon_request_cancel", "_sysmon_request_create", "_sysmon_request_set_flags", "_sysmon_request_set_interval",
-	"_sysmon_row_alloc", "_sysmon_row_apply", "_sysmon_table_alloc", "_sysmon_table_apply", "_sysmon_table_copy_row",
-	"_sysmon_table_get_timestamp", "_OBJC_CLASS_$_OS_sysmon_object", "_OBJC_CLASS_$_OS_sysmon_request",
-	"_OBJC_CLASS_$_OS_sysmon_row", "_OBJC_CLASS_$_OS_sysmon_table", "_OBJC_METACLASS_$_OS_sysmon_object",
-	"_OBJC_METACLASS_$_OS_sysmon_request", "_OBJC_METACLASS_$_OS_sysmon_row", "_OBJC_METACLASS_$_OS_sysmon_table",
+	"__sysmon_build_reply_with_diff", "_sysmon_request_alloc", "_sysmon_row_alloc", "_sysmon_table_alloc",
+	"_OBJC_CLASS_$_OS_sysmon_object", "_OBJC_CLASS_$_OS_sysmon_request", "_OBJC_CLASS_$_OS_sysmon_row",
+	"_OBJC_CLASS_$_OS_sysmon_table", "_OBJC_METACLASS_$_OS_sysmon_object", "_OBJC_METACLASS_$_OS_sysmon_request",
+	"_OBJC_METACLASS_$_OS_sysmon_row", "_OBJC_METACLASS_$_OS_sysmon_table",
 }
 
 func (b *builder) buildSysmon(directory string, root string) error {
