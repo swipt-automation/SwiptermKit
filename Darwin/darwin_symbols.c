@@ -665,6 +665,7 @@ void darwin_symbols_global_init(void) {
     shared_libc.progname = "";
     shared_libc.optind = 1;
     shared_libc.opterr = 1;
+    shared_libc.log_mask = 0xff;
     for (int index = 0; index < 3; ++index) {
         (&shared_libc.stdin_file)[index] = darwin_stdio_shared_file(index);
     }

@@ -5,6 +5,7 @@
 
 #include <bsm/audit.h>
 #include <grp.h>
+#include <os/lock.h>
 #include <pwd.h>
 
 typedef struct {
@@ -104,6 +105,11 @@ struct darwin_libc {
     void (*quick_exits[32])(void);
     size_t quick_exit_count;
     int iopolicies[16];
+    os_unfair_lock log_lock;
+    // The identity that openlog(3) set, or empty for the program's name.
+    char log_identity[256];
+    int log_options;
+    int log_mask;
 };
 
 static inline darwin_libc *darwin_libc_current(void) {

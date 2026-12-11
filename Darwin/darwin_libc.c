@@ -464,6 +464,7 @@ void darwin_libc_init(darwin_domain *domain, const char *path, int argc, char **
     libc->optind = 1;
     libc->opterr = 1;
     libc->optopt = '?';
+    libc->log_mask = 0xff;
     libc->rand_state = 1;
     strcpy(libc->locale, "C");
     libc->vars = (darwin_program_vars){

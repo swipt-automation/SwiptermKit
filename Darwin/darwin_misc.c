@@ -9,42 +9,145 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <syslog.h>
 #include <unistd.h>
 #include <utmpx.h>
 
 // MARK: - Logging
 
+// syslog(3) as macOS's libsystem_asl implements it: a message goes to the default log of the unified log, where the
+// process's os_log messages go, and with LOG_PERROR also to its standard error in the format of macOS.
+
+static const char *const log_levels[] = {"Emergency", "Alert", "Critical", "Error", "Warning", "Notice", "Info", "Debug"};
+
 void shim_openlog(const char *identity, int options, int facility) {
-    (void)identity;
-    (void)options;
     (void)facility;
+    darwin_libc *libc = darwin_libc_current();
+    os_unfair_lock_lock(&libc->log_lock);
+    strlcpy(libc->log_identity, identity == nullptr ? "" : identity, sizeof(libc->log_identity));
+    libc->log_options = options;
+    libc->log_mask = 0xff;
+    os_unfair_lock_unlock(&libc->log_lock);
 }
 DARWIN_SHIM(openlog)
 
 void shim_closelog(void) {
+    darwin_libc *libc = darwin_libc_current();
+    os_unfair_lock_lock(&libc->log_lock);
+    libc->log_identity[0] = '\0';
+    libc->log_options = 0;
+    os_unfair_lock_unlock(&libc->log_lock);
 }
 DARWIN_SHIM(closelog)
 
+int shim_setlogmask(int mask) {
+    darwin_libc *libc = darwin_libc_current();
+    os_unfair_lock_lock(&libc->log_lock);
+    int previous = libc->log_mask;
+    if (mask != 0) {
+        libc->log_mask = mask;
+    }
+    os_unfair_lock_unlock(&libc->log_lock);
+    return previous;
+}
+DARWIN_SHIM(setlogmask)
+
+ssize_t shim_write(int fd, const void *buffer, size_t size);
+pid_t shim_getpid(void);
+
 void shim_vsyslog(int priority, const char *format, va_list arguments) {
-    (void)priority;
-    (void)format;
-    (void)arguments;
+    int error = errno;
+    int level = LOG_PRI(priority);
+    darwin_libc *libc = darwin_libc_current();
+    os_unfair_lock_lock(&libc->log_lock);
+    bool shown = (LOG_MASK(level) & libc->log_mask) != 0;
+    bool to_error = (libc->log_options & LOG_PERROR) != 0;
+    char identity[sizeof(libc->log_identity)];
+    strlcpy(identity, libc->log_identity[0] != '\0' ? libc->log_identity : libc->progname, sizeof(identity));
+    os_unfair_lock_unlock(&libc->log_lock);
+    if (!shown) {
+        return;
+    }
+    // %m is the message of errno as the call found it.
+    const char *description = strerror(error);
+    size_t capacity = strlen(format) + 1;
+    for (const char *cursor = format; *cursor != '\0'; ++cursor) {
+        capacity += cursor[0] == '%' && cursor[1] == 'm' ? 2 * strlen(description) : 0;
+    }
+    char *expanded = malloc(capacity), *end = expanded;
+    for (const char *cursor = format; *cursor != '\0'; ++cursor) {
+        if (cursor[0] == '%' && cursor[1] == '%') {
+            *end++ = *cursor++;
+            *end++ = *cursor;
+        } else if (cursor[0] == '%' && cursor[1] == 'm') {
+            for (const char *character = description; *character != '\0'; ++character) {
+                if (*character == '%') {
+                    *end++ = '%';
+                }
+                *end++ = *character;
+            }
+            ++cursor;
+        } else {
+            *end++ = *cursor;
+        }
+    }
+    *end = '\0';
+    char *message = nullptr;
+    int length = vasprintf(&message, expanded, arguments);
+    free(expanded);
+    if (length < 0) {
+        return;
+    }
+    while (length > 0 && message[length - 1] == '\n') {
+        message[--length] = '\0';
+    }
+    static const os_log_type_t types[] = {OS_LOG_TYPE_DEFAULT, OS_LOG_TYPE_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                          OS_LOG_TYPE_DEFAULT, OS_LOG_TYPE_DEFAULT, OS_LOG_TYPE_DEFAULT,
+                                          OS_LOG_TYPE_INFO,    OS_LOG_TYPE_DEBUG};
+    os_log_with_type(OS_LOG_DEFAULT, types[level], "%{public}s", message);
+    if (to_error) {
+        char stamp[32];
+        time_t now = time(nullptr);
+        struct tm local;
+        strftime(stamp, sizeof(stamp), "%b %e %H:%M:%S", localtime_r(&now, &local));
+        char *line = nullptr;
+        // Line breaks continue the message on lines that start with a tab.
+        size_t breaks = 0;
+        for (const char *character = message; *character != '\0'; ++character) {
+            breaks += *character == '\n' || *character == '\r';
+        }
+        char *body = malloc((size_t)length + breaks + 1), *cursor = body;
+        for (const char *character = message; *character != '\0'; ++character) {
+            if (*character == '\n' || *character == '\r') {
+                *cursor++ = '\n';
+                *cursor++ = '\t';
+            } else {
+                *cursor++ = *character;
+            }
+        }
+        *cursor = '\0';
+        int size = asprintf(&line, "%s  %s[%d] <%s>: %s\n", stamp, identity, shim_getpid(), log_levels[level], body);
+        free(body);
+        if (size > 0) {
+            shim_write(STDERR_FILENO, line, (size_t)size);
+        }
+        free(line);
+    }
+    free(message);
+    errno = error;
 }
 DARWIN_SHIM(vsyslog)
 
 void shim_syslog(int priority, const char *format, ...) {
-    (void)priority;
-    (void)format;
+    va_list arguments;
+    va_start(arguments, format);
+    shim_vsyslog(priority, format, arguments);
+    va_end(arguments);
 }
 DARWIN_SHIM(syslog)
 // The variant that macOS headers select, which iOS lacks.
 DARWIN_SHIM_AS(syslog$DARWIN_EXTSN, shim_syslog)
-
-int shim_setlogmask(int mask) {
-    return mask;
-}
-DARWIN_SHIM(setlogmask)
 
 // MARK: - Login records
 
