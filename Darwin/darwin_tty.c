@@ -650,6 +650,10 @@ pid_t darwin_tty_foreground_locked(struct darwin_tty *tty) {
     return tty->pgrp;
 }
 
+dev_t darwin_tty_device(struct darwin_tty *tty) {
+    return makedev(TTY_MAJOR, tty->index);
+}
+
 // MARK: - Device file
 
 static const darwin_file_ops tty_ops;

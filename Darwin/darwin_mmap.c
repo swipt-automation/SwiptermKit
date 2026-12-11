@@ -109,6 +109,15 @@ void darwin_mappings_leave_locked(darwin_domain *domain, darwin_process *process
     mappings_drop_locked(domain, process, 0, UINTPTR_MAX);
 }
 
+void darwin_mappings_visit_locked(darwin_domain *domain, darwin_process *process,
+                                  void (*visit)(void *context, uintptr_t base, size_t size), void *context) {
+    for (darwin_mapping *mapping = domain->mappings; mapping != nullptr; mapping = mapping->next) {
+        if (mapping_has(mapping, process)) {
+            visit(context, mapping->base, mapping->size);
+        }
+    }
+}
+
 typedef enum {
     RANGE_NONE,
     RANGE_PRIVATE,

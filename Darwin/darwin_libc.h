@@ -64,6 +64,10 @@ struct darwin_libc {
     char **argv;
     const char *progname;
     char *executable_path;
+    int exec_argc;
+    char **exec_argv;
+    char **exec_envp;
+    uint64_t exec_serial;
     darwin_program_vars vars;
     FILE std_files[3];
     darwin_file_extra std_extra[3];

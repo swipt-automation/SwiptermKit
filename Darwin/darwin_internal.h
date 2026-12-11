@@ -229,6 +229,8 @@ void darwin_domain_discard(darwin_domain *domain);
 // Called with the domain lock held.
 void darwin_mappings_fork_locked(darwin_domain *domain, darwin_process *parent, darwin_process *child);
 void darwin_mappings_leave_locked(darwin_domain *domain, darwin_process *process);
+void darwin_mappings_visit_locked(darwin_domain *domain, darwin_process *process,
+                                  void (*visit)(void *context, uintptr_t base, size_t size), void *context);
 
 // MARK: - Domain heap
 
@@ -1272,6 +1274,8 @@ void darwin_commands_free(darwin_container *container);
 // Prepares running the command registered at the canonical guest path, or returns nullptr when there is none.
 darwin_invocation *darwin_invocation_create(darwin_container *container, const char *guest, char *const argv[],
                                             char *const envp[]);
+void darwin_invocation_arguments(darwin_invocation *invocation, const char **path, char *const **argv,
+                                 char *const **envp);
 // Drops an invocation that was never started.
 void darwin_invocation_discard(darwin_invocation *invocation);
 // Runs the command as `process`, which has no domain and no threads left.
@@ -1315,6 +1319,7 @@ int darwin_tty_stat(darwin_container *container, const char *path, struct stat *
 const char *darwin_tty_name(struct darwin_tty *tty);
 // The foreground process group, or 0. Called with the container lock held.
 pid_t darwin_tty_foreground_locked(struct darwin_tty *tty);
+dev_t darwin_tty_device(struct darwin_tty *tty);
 // Whether no member of the group has a parent in another group of the same session. Called with the container lock
 // held.
 bool darwin_pgrp_orphaned_locked(darwin_container *container, pid_t pgid);

@@ -121,6 +121,7 @@ struct swipterm_darwin_invocation {
     swipterm_darwin_callbacks callbacks;
     void *command_context;
     _Atomic uint32_t refs;
+    char *path;
     size_t argc;
     char **argv;
     char **envp;
@@ -184,13 +185,22 @@ darwin_invocation *darwin_invocation_create(darwin_container *container, const c
     }
     pthread_mutex_unlock(&container->lock);
     if (invocation != nullptr) {
+        invocation->path = strdup(guest);
         invocation->argv = strings_copy(argv, &invocation->argc);
         invocation->envp = strings_copy(envp, nullptr);
     }
     return invocation;
 }
 
+void darwin_invocation_arguments(darwin_invocation *invocation, const char **path, char *const **argv,
+                                 char *const **envp) {
+    *path = invocation->path;
+    *argv = invocation->argv;
+    *envp = invocation->envp;
+}
+
 void darwin_invocation_discard(darwin_invocation *invocation) {
+    free(invocation->path);
     strings_free(invocation->argv);
     strings_free(invocation->envp);
     free(invocation);
@@ -372,6 +382,9 @@ static void invocation_release(darwin_invocation *invocation) {
     close(invocation->wake[1]);
     pthread_mutex_destroy(&invocation->lock);
     pthread_mutex_destroy(&invocation->stdio_lock);
+    free(invocation->path);
+    strings_free(invocation->argv);
+    strings_free(invocation->envp);
     free(invocation);
 }
 
@@ -421,9 +434,6 @@ static void *invocation_main(void *argument) {
         invocation->command_context, invocation, invocation->argc - skipped,
         (const char *const *)invocation->argv + skipped, (const char *const *)invocation->envp, invocation->cwd, invocation->host_fds[0], invocation->host_fds[1],
         invocation->host_fds[2]);
-    strings_free(invocation->argv);
-    strings_free(invocation->envp);
-    invocation->argv = invocation->envp = nullptr;
     pthread_mutex_lock(&invocation->lock);
     invocation->host_context = context;
     pthread_mutex_unlock(&invocation->lock);

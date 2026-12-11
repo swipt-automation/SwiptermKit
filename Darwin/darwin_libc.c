@@ -459,6 +459,10 @@ void darwin_libc_init(darwin_domain *domain, const char *path, int argc, char **
     size_t length = strlen(path) + 1;
     libc->executable_path = darwin_heap_alloc(domain, length, 1);
     memcpy(libc->executable_path, path, length);
+    libc->exec_argc = argc;
+    libc->exec_argv = argv;
+    libc->exec_envp = envp;
+    libc->exec_serial = domain->owner->serial;
     const char *name = argc > 0 && argv[0] != nullptr ? argv[0] : path;
     const char *slash = strrchr(name, '/');
     libc->progname = slash == nullptr ? name : slash + 1;
