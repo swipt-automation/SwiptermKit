@@ -67,7 +67,7 @@ struct darwin_libc {
     int exec_argc;
     char **exec_argv;
     char **exec_envp;
-    uint64_t exec_serial;
+    pid_t exec_pid;
     darwin_program_vars vars;
     FILE std_files[3];
     darwin_file_extra std_extra[3];
