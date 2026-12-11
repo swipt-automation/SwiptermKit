@@ -1268,10 +1268,10 @@ const darwin_manifest *darwin_manifest_load(const void *data, size_t size);
 
 typedef struct swipterm_darwin_invocation darwin_invocation;
 
-// The file at the path of a command: commands run in the runtime or the host, never from their file.
+// The file at the path of a command: commands run in the host, never from their file.
 extern const char darwin_command_stub[];
 
-// Registers the built-in commands. Returns 0 or an errno value.
+// Starts the container with no registered commands. Returns 0 or an errno value.
 int darwin_commands_init(darwin_container *container);
 void darwin_commands_free(darwin_container *container);
 // Prepares running the command registered at the canonical guest path, or returns nullptr when there is none.
@@ -1576,39 +1576,6 @@ void darwin_foundation_process_exit(darwin_process *process);
 // Translates a host path to the guest path the current process sees it at; paths the container does not show stay as
 // they are.
 void darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
-
-// MARK: - Built-in commands
-
-// A run of a command the runtime implements itself (darwin_command.c). It runs on a host thread with the arguments,
-// environment and descriptors of the process it stands for, and computes its output synchronously, which the
-// runtime then delivers to the process.
-typedef struct darwin_builtin_run darwin_builtin_run;
-
-typedef struct {
-    // Absolute guest path the command shows at, or "*" and a suffix that matches the paths ending in it, such as
-    // "*/usr/bin/actool" for the tool of any Xcode. Paths inside the system image must also be listed in
-    // darwin_builtins.def, which the image builder reads; others, such as a tool inside a mounted Xcode, need not.
-    const char *path;
-    // Returns the exit status; argv[0] is the last component of `path`.
-    int (*main)(darwin_builtin_run *run, int argc, char **argv);
-} darwin_builtin;
-
-// Registers `function` as a built-in command at `path` in every container, from any translation unit.
-#define DARWIN_BUILTIN(path, function)                                                                                 \
-    __attribute__((used, section("__DATA_CONST,__darwin_builtin"))) static const darwin_builtin                        \
-        darwin_builtin_##function = {path, function};
-
-FILE *darwin_builtin_stdout(darwin_builtin_run *run);
-FILE *darwin_builtin_stderr(darwin_builtin_run *run);
-// The process's standard input; the run owns it.
-int darwin_builtin_stdin(darwin_builtin_run *run);
-const char *darwin_builtin_getenv(darwin_builtin_run *run, const char *name);
-// The guest working directory of the process.
-const char *darwin_builtin_directory(darwin_builtin_run *run);
-darwin_container *darwin_builtin_container(darwin_builtin_run *run);
-// The host path of the file at the guest `path` (relative paths start at the working directory), following symbolic
-// links, which need not exist. Returns false with errno set.
-bool darwin_builtin_host_path(darwin_builtin_run *run, const char *path, char host[PATH_MAX]);
 
 // MARK: - Utility
 

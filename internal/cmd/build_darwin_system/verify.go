@@ -121,11 +121,6 @@ func (s *system) verify() error {
 			problems = append(problems, name+": the runtime provides the system version")
 		}
 	}
-	for _, name := range s.builtin {
-		if s.entries[name] != nil {
-			problems = append(problems, name+": a built-in command of the runtime")
-		}
-	}
 	for name := range s.entries {
 		for _, firmlink := range firmlinks {
 			if strings.HasPrefix(name, firmlink+"/") {

@@ -2,7 +2,6 @@ package main
 
 import (
 	"archive/tar"
-	"bufio"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -31,7 +30,6 @@ var templateFiles embed.FS
 const (
 	templateRoot      = "System/Library/Templates/Data"
 	firmlinksPath     = "usr/share/firmlinks"
-	builtinsPath      = "Darwin/darwin_builtins.def"
 	systemVersionPath = "System/Library/CoreServices/SystemVersion.plist"
 )
 
@@ -94,7 +92,6 @@ type system struct {
 	entries map[string]*entry
 	links   map[[2]uint64]string
 	images  map[string]*image
-	builtin []string
 	hostSDK string
 	oldest  map[string]map[string]bool
 }
@@ -108,10 +105,6 @@ func (b *builder) writeSystem() error {
 	}
 	var err error
 	s.oldest, err = oldestHostExports()
-	if err != nil {
-		return err
-	}
-	s.builtin, err = readBuiltins()
 	if err != nil {
 		return err
 	}
@@ -203,28 +196,6 @@ func (s *system) orderLinks() {
 			e.node = content
 		}
 	}
-}
-
-func readBuiltins() ([]string, error) {
-	file, err := os.Open(builtinsPath)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	var paths []string
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(line, "BUILTIN(\"") {
-			continue
-		}
-		name, _, found := strings.Cut(strings.TrimPrefix(line, "BUILTIN(\"/"), "\"")
-		if !found {
-			return nil, E.New(builtinsPath, ": malformed line ", line)
-		}
-		paths = append(paths, name)
-	}
-	return paths, scanner.Err()
 }
 
 func (s *system) add(name string, e *entry) error {

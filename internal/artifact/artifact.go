@@ -26,7 +26,7 @@ var (
 		":(exclude)internal/cmd/release",
 	}}
 	DarwinSystem = Artifact{"darwin-system", []string{
-		"internal/cmd/build_darwin_system", "internal/tool", "Darwin/darwin_builtins.def",
+		"internal/cmd/build_darwin_system", "internal/tool",
 	}}
 )
 

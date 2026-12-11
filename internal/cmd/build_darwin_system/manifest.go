@@ -8,25 +8,23 @@ import (
 )
 
 // The manifest gives the runtime the owner, group and full mode of every node of the system, which its extracted copy
-// on the host cannot keep, and the paths of built-in commands. Layout, little-endian:
+// on the host cannot keep. Layout, little-endian:
 //
 //	header  { char magic[4] = "SWDM"; uint32 version = 1; uint32 count; uint32 strings_size }
-//	entries { uint32 path; uint32 uid; uint32 gid; uint32 mode; uint32 flags }[count], sorted by path bytes
+//	entries { uint32 path; uint32 uid; uint32 gid; uint32 mode; uint32 flags = 0 }[count], sorted by path bytes
 //	strings  NUL-terminated paths relative to the system root ("" is the root); path is an offset here
 const (
-	manifestVersion     = 1
-	manifestFlagCommand = 1
-	modeDirectory       = 0o040000
-	modeRegular         = 0o100000
-	modeSymlink         = 0o120000
+	manifestVersion = 1
+	modeDirectory   = 0o040000
+	modeRegular     = 0o100000
+	modeSymlink     = 0o120000
 )
 
 type manifestEntry struct {
-	path  string
-	uid   uint32
-	gid   uint32
-	mode  uint32
-	flags uint32
+	path string
+	uid  uint32
+	gid  uint32
+	mode uint32
 }
 
 func (s *system) manifest() []byte {
@@ -50,9 +48,6 @@ func (s *system) manifest() []byte {
 			mode: kind | uint32(header.Mode),
 		})
 	}
-	for _, name := range s.builtin {
-		entries = append(entries, manifestEntry{path: name, mode: modeRegular | 0o755, flags: manifestFlagCommand})
-	}
 	slices.SortFunc(entries, func(a manifestEntry, b manifestEntry) int {
 		return strings.Compare(a.path, b.path)
 	})
@@ -63,7 +58,7 @@ func (s *system) manifest() []byte {
 		table = binary.LittleEndian.AppendUint32(table, e.uid)
 		table = binary.LittleEndian.AppendUint32(table, e.gid)
 		table = binary.LittleEndian.AppendUint32(table, e.mode)
-		table = binary.LittleEndian.AppendUint32(table, e.flags)
+		table = binary.LittleEndian.AppendUint32(table, 0)
 		pool = append(append(pool, e.path...), 0)
 	}
 	output := []byte("SWDM")

@@ -1,15 +1,12 @@
 #include "darwin_internal.h"
 
-#include <dlfcn.h>
 #include <errno.h>
-#include <mach-o/getsect.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -17,12 +14,8 @@
 
 const char darwin_command_stub[] = "#!/bin/sh\necho \"$0: command provided by the host\" >&2\nexit 126\n";
 
-typedef darwin_builtin builtin;
-
 struct darwin_command {
     char *path;
-    // Runs in the runtime instead of through the host callbacks.
-    const builtin *builtin;
     void *context;
     darwin_command *next;
 };
@@ -45,7 +38,8 @@ static darwin_command *command_find_locked(darwin_container *container, const ch
 }
 
 // Returns 0 or an errno value.
-static int command_register(darwin_container *container, const char *path, const builtin *entry, void *context) {
+int swipterm_darwin_register_command(swipterm_darwin_container *handle, const char *path, void *context) {
+    darwin_container *container = (darwin_container *)handle;
     char guest[DARWIN_PATH_MAX];
     if (path[0] == '\0') {
         return EINVAL;
@@ -62,21 +56,12 @@ static int command_register(darwin_container *container, const char *path, const
         }
     }
     pthread_mutex_lock(&container->lock);
-    darwin_command *existing = command_find_locked(container, guest, false);
-    if (existing != nullptr) {
-        int error = 0;
-        if (existing->builtin == nullptr) {
-            error = EEXIST;
-        } else {
-            existing->builtin = entry;
-            existing->context = context;
-        }
+    if (command_find_locked(container, guest, false) != nullptr) {
         pthread_mutex_unlock(&container->lock);
-        return error;
+        return EEXIST;
     }
     darwin_command *command = calloc(1, sizeof(*command));
     command->path = strdup(guest);
-    command->builtin = entry;
     command->context = context;
     command->next = container->commands;
     container->commands = command;
@@ -84,8 +69,9 @@ static int command_register(darwin_container *container, const char *path, const
     return 0;
 }
 
-int swipterm_darwin_register_command(swipterm_darwin_container *handle, const char *path, void *context) {
-    return command_register((darwin_container *)handle, path, nullptr, context);
+int darwin_commands_init(darwin_container *container) {
+    container->commands = nullptr;
+    return 0;
 }
 
 void darwin_commands_free(darwin_container *container) {
@@ -166,8 +152,6 @@ static void strings_free(char **strings) {
     free(strings);
 }
 
-static const swipterm_darwin_callbacks builtin_callbacks;
-
 darwin_invocation *darwin_invocation_create(darwin_container *container, const char *guest, char *const argv[],
                                             char *const envp[]) {
     pthread_mutex_lock(&container->lock);
@@ -175,8 +159,8 @@ darwin_invocation *darwin_invocation_create(darwin_container *container, const c
     darwin_invocation *invocation = nullptr;
     if (command != nullptr) {
         invocation = calloc(1, sizeof(*invocation));
-        invocation->callbacks = command->builtin != nullptr ? builtin_callbacks : container->callbacks;
-        invocation->command_context = command->builtin != nullptr ? (void *)command->builtin : command->context;
+        invocation->callbacks = container->callbacks;
+        invocation->command_context = command->context;
     }
     pthread_mutex_unlock(&container->lock);
     if (invocation != nullptr) {
@@ -568,392 +552,4 @@ void darwin_process_set_command_line(darwin_process *process, const char *path, 
     snprintf(process->name, sizeof(process->name), "%s", slash == nullptr ? path : slash + 1);
     pthread_mutex_unlock(&container->lock);
     free(previous);
-}
-
-// MARK: - Built-in commands
-
-typedef struct darwin_builtin_run {
-    darwin_invocation *invocation;
-    const char *name;
-    char **envp;
-    const char *directory;
-    FILE *out;
-    FILE *err;
-    char *out_data;
-    size_t out_size;
-    char *err_data;
-    size_t err_size;
-    int fds[3];
-    int status;
-} builtin_run;
-
-FILE *darwin_builtin_stdout(darwin_builtin_run *run) {
-    return run->out;
-}
-
-FILE *darwin_builtin_stderr(darwin_builtin_run *run) {
-    return run->err;
-}
-
-int darwin_builtin_stdin(darwin_builtin_run *run) {
-    return run->fds[0];
-}
-
-const char *darwin_builtin_directory(darwin_builtin_run *run) {
-    return run->directory;
-}
-
-darwin_container *darwin_builtin_container(darwin_builtin_run *run) {
-    return run->invocation->container;
-}
-
-bool darwin_builtin_host_path(darwin_builtin_run *run, const char *path, char host[PATH_MAX]) {
-    char guest[DARWIN_PATH_MAX];
-    int length = path[0] == '/' ? snprintf(guest, sizeof(guest), "%s", path)
-                                : snprintf(guest, sizeof(guest), "%s/%s", run->directory, path);
-    if (length >= (int)sizeof(guest)) {
-        errno = ENAMETOOLONG;
-        return false;
-    }
-    darwin_node node;
-    if (!darwin_namespace_resolve(run->invocation->container, guest, true, &node)) {
-        return false;
-    }
-    if (node.kind != DARWIN_NODE_HOST) {
-        errno = EINVAL;
-        return false;
-    }
-    return darwin_node_host_path(&node, host) == 0;
-}
-
-// getopt(3) without global state, since built-ins run concurrently on host threads.
-typedef struct {
-    int index;
-    int offset;
-    char option;
-    char *argument;
-} options;
-
-static int option_next(options *state, int argc, char **argv, const char *spec) {
-    if (state->index == 0) {
-        state->index = 1;
-    }
-    if (state->offset == 0) {
-        if (state->index >= argc || argv[state->index][0] != '-' || argv[state->index][1] == '\0') {
-            return -1;
-        }
-        if (strcmp(argv[state->index], "--") == 0) {
-            state->index++;
-            return -1;
-        }
-        state->offset = 1;
-    }
-    char *word = argv[state->index];
-    char option = word[state->offset++];
-    const char *found = strchr(spec, option);
-    state->option = option;
-    state->argument = nullptr;
-    if (found == nullptr || option == ':') {
-        if (word[state->offset] == '\0') {
-            state->index++;
-            state->offset = 0;
-        }
-        return '?';
-    }
-    if (found[1] == ':') {
-        if (word[state->offset] != '\0') {
-            state->argument = word + state->offset;
-        } else if (state->index + 1 < argc) {
-            state->argument = argv[++state->index];
-        } else {
-            state->index++;
-            state->offset = 0;
-            return '?';
-        }
-        state->index++;
-        state->offset = 0;
-        return option;
-    }
-    if (word[state->offset] == '\0') {
-        state->index++;
-        state->offset = 0;
-    }
-    return option;
-}
-
-static const char *environment_value(char *const *envp, const char *name) {
-    size_t length = strlen(name);
-    for (size_t index = 0; envp != nullptr && envp[index] != nullptr; ++index) {
-        if (strncmp(envp[index], name, length) == 0 && envp[index][length] == '=') {
-            return envp[index] + length + 1;
-        }
-    }
-    return nullptr;
-}
-
-const char *darwin_builtin_getenv(darwin_builtin_run *run, const char *name) {
-    return environment_value(run->envp, name);
-}
-
-// MARK: security
-
-// The guest has no keychains. The system roots keychain holds the certificates of /etc/ssl/cert.pem, other keychains
-// hold none, and certificates verify as trusted, which is what Homebrew's ca-certificates needs from
-// `security find-certificate -a -p <keychain>` and `security verify-cert`.
-static const char *const roots_keychain = "/System/Library/Keychains/SystemRootCertificates.keychain";
-
-static int security_find_certificate(builtin_run *run, int argc, char **argv) {
-    options state = {.index = 2};
-    bool all = false;
-    bool pem = false;
-    int option;
-    while ((option = option_next(&state, argc, argv, "ap")) != -1) {
-        if (option == 'a') {
-            all = true;
-        } else if (option == 'p') {
-            pem = true;
-        } else {
-            fprintf(run->err, "usage: security find-certificate [-a] [-p] [keychain...]\n");
-            return 2;
-        }
-    }
-    bool roots = state.index == argc;
-    for (int index = state.index; index < argc; ++index) {
-        roots |= strcmp(argv[index], roots_keychain) == 0;
-    }
-    if (!roots) {
-        return 0;
-    }
-    int bundle_fd = darwin_namespace_open(run->invocation->container, "/etc/ssl/cert.pem", O_RDONLY);
-    FILE *bundle = bundle_fd < 0 ? nullptr : fdopen(bundle_fd, "r");
-    if (bundle == nullptr) {
-        fprintf(run->err, "security: /etc/ssl/cert.pem: %s\n", strerror(errno));
-        return 44;
-    }
-    char *line = nullptr;
-    size_t capacity = 0;
-    bool inside = false;
-    while (getline(&line, &capacity, bundle) > 0) {
-        if (strncmp(line, "-----BEGIN CERTIFICATE-----", 27) == 0) {
-            inside = true;
-        }
-        if (inside && pem) {
-            fputs(line, run->out);
-        }
-        if (inside && strncmp(line, "-----END CERTIFICATE-----", 25) == 0) {
-            inside = false;
-            if (!all) {
-                break;
-            }
-        }
-    }
-    free(line);
-    fclose(bundle);
-    return 0;
-}
-
-static int security_main(builtin_run *run, int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "find-certificate") == 0) {
-        return security_find_certificate(run, argc, argv);
-    }
-    if (argc >= 2 && strcmp(argv[1], "verify-cert") == 0) {
-        return 0;
-    }
-    fprintf(run->err, "usage: security find-certificate|verify-cert [options...]\n");
-    return 2;
-}
-
-// MARK: codesign
-
-// Containers cannot sign code, so nothing in them is signed: verifying or displaying a signature reports so, as
-// codesign does for unsigned files, and signing fails.
-static int codesign_usage(builtin_run *run) {
-    fputs("Usage: codesign -s identity [-fv*] [-o flags] [-r reqs] [-i ident] path ... # sign\n"
-          "       codesign -v [-v*] [-R=<req string>|-R <req file path>] path|[+]pid ... # verify\n"
-          "       codesign -d [options] path ... # display contents\n"
-          "       codesign -h pid ... # display hosting paths\n",
-          run->err);
-    return 2;
-}
-
-static int codesign_main(builtin_run *run, int argc, char **argv) {
-    static const char *const valued[] = {
-        "sign", "requirements", "test-requirement", "identifier", "architecture", "options", "prefix", "entitlements", "keychain", "detached", "file-list", "preserve-metadata",
-        "digest-algorithm", "team-identifier", "bundle-version", "launch-constraint-self",
-        "launch-constraint-parent", "launch-constraint-responsible", "library-constraint", "remove-signature",
-    };
-    bool sign = false, verify = false, display = false;
-    int index = 1;
-    for (; index < argc && argv[index][0] == '-' && argv[index][1] != '\0'; ++index) {
-        const char *option = argv[index] + 1;
-        if (strcmp(option, "-") == 0) {
-            index++;
-            break;
-        }
-        bool long_option = option[0] == '-';
-        option += long_option;
-        size_t length = strcspn(option, "=");
-        bool takes_value = false;
-        for (size_t entry = 0; long_option && entry < sizeof(valued) / sizeof(valued[0]); ++entry) {
-            if (strlen(valued[entry]) == length && strncmp(option, valued[entry], length) == 0) {
-                takes_value = true;
-            }
-        }
-        if (strncmp(option, "sign", length) == 0 && length == 4) {
-            sign = true;
-        } else if ((length == 6 && strncmp(option, "verify", 6) == 0) ||
-                   (length == 7 && strncmp(option, "display", 7) == 0)) {
-            verify |= option[0] == 'v';
-            display |= option[0] == 'd';
-        } else if (!long_option) {
-            // Clustered short options such as -dvvv; a value option ends the cluster and takes the rest or the next
-            // argument.
-            for (const char *letter = option; *letter != '\0'; ++letter) {
-                if (*letter == 's' || *letter == 'r' || *letter == 'R' || *letter == 'i' || *letter == 'a' ||
-                    *letter == 'o' || *letter == 'P') {
-                    sign |= *letter == 's';
-                    takes_value = letter[1] == '\0';
-                    break;
-                }
-                verify |= *letter == 'v';
-                display |= *letter == 'd';
-                if (*letter == 'h') {
-                    return codesign_usage(run);
-                }
-            }
-        }
-        if (takes_value && (!long_option || option[length] != '=')) {
-            if (++index == argc) {
-                return codesign_usage(run);
-            }
-        }
-    }
-    if (index == argc || (!sign && !verify && !display)) {
-        return codesign_usage(run);
-    }
-    if (sign) {
-        for (; index < argc; ++index) {
-            fprintf(run->err, "%s: signing is unavailable: this system cannot sign code\n", argv[index]);
-        }
-        return 1;
-    }
-    for (; index < argc; ++index) {
-        char host[PATH_MAX];
-        struct stat info;
-        if (!darwin_builtin_host_path(run, argv[index], host) || stat(host, &info) != 0) {
-            fprintf(run->err, "%s: No such file or directory\n", argv[index]);
-        } else {
-            fprintf(run->err, "%s: code object is not signed at all\n", argv[index]);
-        }
-    }
-    return 1;
-}
-
-// MARK: Running built-ins
-
-static const builtin builtins[] = {
-#define BUILTIN(path, main) {path, main},
-#include "darwin_builtins.def"
-#undef BUILTIN
-};
-
-// Built-ins of other translation units, registered with DARWIN_BUILTIN.
-static const builtin *registered_builtins(size_t *count) {
-    Dl_info info;
-    dladdr((const void *)registered_builtins, &info);
-    unsigned long size = 0;
-    const uint8_t *section = getsectiondata(info.dli_fbase, "__DATA_CONST", "__darwin_builtin", &size);
-    *count = size / sizeof(builtin);
-    return (const builtin *)section;
-}
-
-static void write_all(int fd, const char *data, size_t size) {
-    while (size > 0) {
-        ssize_t count = write(fd, data, size);
-        if (count > 0) {
-            data += count;
-            size -= (size_t)count;
-        } else if (count < 0 && errno == EAGAIN) {
-            struct pollfd descriptor = {.fd = fd, .events = POLLOUT};
-            poll(&descriptor, 1, -1);
-        } else if (count < 0 && errno != EINTR) {
-            return;
-        }
-    }
-}
-
-static void *builtin_output_main(void *argument) {
-    builtin_run *run = argument;
-    write_all(run->fds[1], run->out_data, run->out_size);
-    write_all(run->fds[2], run->err_data, run->err_size);
-    close(run->fds[1]);
-    close(run->fds[2]);
-    swipterm_darwin_invocation_finish(run->invocation, run->status);
-    swipterm_darwin_invocation_release(run->invocation);
-    return nullptr;
-}
-
-// Built-ins compute their output synchronously, while the process and container are certainly alive, and leave only
-// the writes to their own thread.
-static void *builtin_start(void *command_context, swipterm_darwin_invocation *invocation, size_t argc,
-                           const char *const *argv, const char *const *envp, const char *working_directory,
-                           int input_fd, int output_fd, int error_fd) {
-    const builtin *entry = command_context;
-    builtin_run *run = calloc(1, sizeof(*run));
-    run->invocation = invocation;
-    run->name = strrchr(entry->path, '/') + 1;
-    run->envp = (char **)envp;
-    run->directory = working_directory;
-    run->fds[0] = input_fd;
-    run->fds[1] = output_fd;
-    run->fds[2] = error_fd;
-    run->out = open_memstream(&run->out_data, &run->out_size);
-    run->err = open_memstream(&run->err_data, &run->err_size);
-    char **arguments = calloc(argc + 2, sizeof(char *));
-    arguments[0] = strdup(run->name);
-    for (size_t index = 0; index < argc; ++index) {
-        arguments[index + 1] = strdup(argv[index]);
-    }
-    run->status = entry->main(run, (int)argc + 1, arguments);
-    strings_free(arguments);
-    fclose(run->out);
-    fclose(run->err);
-    close(input_fd);
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_t thread;
-    pthread_create(&thread, &attributes, builtin_output_main, run);
-    pthread_attr_destroy(&attributes);
-    return run;
-}
-
-static void builtin_release(void *context) {
-    builtin_run *run = context;
-    free(run->out_data);
-    free(run->err_data);
-    free(run);
-}
-
-static const swipterm_darwin_callbacks builtin_callbacks = {
-    .command_start = builtin_start,
-    .command_release = builtin_release,
-};
-
-int darwin_commands_init(darwin_container *container) {
-    for (size_t index = 0; index < sizeof(builtins) / sizeof(builtins[0]); ++index) {
-        int error = command_register(container, builtins[index].path, &builtins[index], nullptr);
-        if (error != 0) {
-            return error;
-        }
-    }
-    size_t count = 0;
-    const builtin *registered = registered_builtins(&count);
-    for (size_t index = 0; index < count; ++index) {
-        int error = command_register(container, registered[index].path, &registered[index], nullptr);
-        if (error != 0) {
-            return error;
-        }
-    }
-    return 0;
 }
