@@ -482,9 +482,11 @@ struct darwin_thread {
     // The registers of guest code that darwin_async_deliver delivers signals to, which handlers see as their context.
     struct darwin_async_frame *async_frame;
     // A host thread (a dispatch worker, a thread of a host library) that runs as a thread of the process for the
-    // duration of darwin_context_run; exiting it returns there.
+    // duration of darwin_context_run.
     bool borrowed;
-    void *borrow_exit;
+    // The innermost darwin_context_run running guest code that host code called on this thread, which exiting the
+    // thread returns to so that the host frames below it unwind.
+    void *exit_point;
     // Join state, guarded by the container lock.
     bool joinable;
     bool exited;

@@ -580,23 +580,29 @@ static void thread_detach_host(darwin_thread *thread) {
 void darwin_thread_retire(darwin_thread *thread) {
     if (thread->borrowed) {
         thread->process = nullptr;
-        if (thread->borrow_exit == nullptr) {
+        if (thread->exit_point == nullptr) {
             borrow_park(thread);
         }
-        longjmp(*(jmp_buf *)thread->borrow_exit, 1);
+        longjmp(*(jmp_buf *)thread->exit_point, 1);
     }
+    bool nested = thread->exit_point != nullptr;
     thread_detach_host(thread);
     darwin_thread_free(thread);
+    // Host frames below guest code of the finished process, as dispatch_sync, cannot unwind into it, and libdispatch
+    // traps when a thread exits while it runs a queue.
+    while (nested) {
+        pause();
+    }
     pthread_exit(nullptr);
 }
 
 [[noreturn]] static void thread_exit_on_host_stack(darwin_thread *thread) {
     darwin_thread_drop_held(thread);
+    if (thread->exit_point != nullptr) {
+        longjmp(*(jmp_buf *)thread->exit_point, 1);
+    }
     if (thread->borrowed) {
-        if (thread->borrow_exit == nullptr) {
-            borrow_park(thread);
-        }
-        longjmp(*(jmp_buf *)thread->borrow_exit, 1);
+        borrow_park(thread);
     }
     darwin_process *process = thread->process;
     darwin_domain *domain = process->domain;
@@ -808,7 +814,7 @@ static void borrow_end(darwin_thread *thread) {
         pthread_mutex_unlock(&container->lock);
     }
     thread_unregister(thread);
-    thread->borrow_exit = nullptr;
+    thread->exit_point = nullptr;
     pthread_setspecific(thread_key, nullptr);
     borrow_state *state = pthread_getspecific(borrow_key);
     if ((state->outer_altstack.ss_flags & SS_DISABLE) != 0) {
@@ -822,7 +828,13 @@ static void borrow_end(darwin_thread *thread) {
 bool darwin_context_run(darwin_process_ref context, void (*function)(void *), void *argument) {
     darwin_thread *outer = darwin_thread_current();
     if (outer != nullptr && outer->process->serial == context.serial) {
-        function(argument);
+        void *enclosing = outer->exit_point;
+        jmp_buf exit_buffer;
+        outer->exit_point = &exit_buffer;
+        if (setjmp(exit_buffer) == 0) {
+            function(argument);
+        }
+        outer->exit_point = enclosing;
         return true;
     }
     if (outer != nullptr) {
@@ -834,7 +846,7 @@ bool darwin_context_run(darwin_process_ref context, void (*function)(void *), vo
     bool ran = thread != nullptr;
     if (ran) {
         jmp_buf exit_buffer;
-        thread->borrow_exit = &exit_buffer;
+        thread->exit_point = &exit_buffer;
         if (setjmp(exit_buffer) == 0) {
             function(argument);
             darwin_libc_thread_cleanup();
