@@ -254,11 +254,12 @@ int shim_backtrace(void **buffer, int size) {
         if (!record && ((uintptr_t)frame < low || (uintptr_t)frame + 2 * sizeof(uintptr_t) > thread->stack_top)) {
             break;
         }
-        if (frame[1] == 0) {
+        uintptr_t address = darwin_strip_code(frame[1]);
+        if (address == 0) {
             break;
         }
-        if (!darwin_interp_return_address(frame[1])) {
-            buffer[count++] = (void *)frame[1];
+        if (!darwin_interp_return_address(address)) {
+            buffer[count++] = (void *)address;
         }
         const uintptr_t *next = (const uintptr_t *)frame[0];
         if (next <= frame && !record && !darwin_interp_shadow_frame((uintptr_t)next)) {

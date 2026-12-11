@@ -143,9 +143,10 @@ static void log_frames(uintptr_t fp) {
             KERN_SUCCESS) {
             break;
         }
-        if (!darwin_interp_return_address(frame[1])) {
+        uintptr_t address = darwin_strip_code(frame[1]);
+        if (!darwin_interp_return_address(address)) {
             char at[384];
-            code_location(frame[1], at, sizeof(at));
+            code_location(address, at, sizeof(at));
             darwin_log("  %zu %s\n", index, at);
         }
         // Frame records of the interpreter's native calls lie outside the stack and lead back into it.

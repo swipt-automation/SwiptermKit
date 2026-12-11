@@ -159,6 +159,11 @@ bool darwin_interp_thread_state(darwin_thread *thread, const struct __darwin_arm
 // callee returns to.
 bool darwin_interp_shadow_frame(uintptr_t frame);
 bool darwin_interp_return_address(uintptr_t address);
+// Return addresses that arm64e code saves in frame records are signed on hosts whose IB key is enabled.
+static inline uintptr_t darwin_strip_code(uintptr_t address) {
+    __asm__(".arch_extension pauth\n\txpaci %0" : "+r"(address));
+    return address;
+}
 void darwin_interp_thread_exit(darwin_thread *thread);
 void darwin_interp_global_init(void);
 [[noreturn]] void darwin_guest_fault(int signal, uintptr_t address, uintptr_t pc, uintptr_t lr, uintptr_t fp);
