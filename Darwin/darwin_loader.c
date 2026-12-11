@@ -119,8 +119,6 @@ static int64_t read_sleb(const uint8_t **cursor, const uint8_t *end) {
     return result;
 }
 
-// arm64e code runs in this arm64 process with pointer authentication keys disabled, so its signing and authenticating
-// instructions leave pointers unchanged and its fixups store plain pointers.
 static bool select_slice(darwin_image *image, char **error_message) {
     const uint8_t *file = image->file;
     uint32_t magic = *(const uint32_t *)file;
@@ -1412,6 +1410,23 @@ typedef struct {
     bool selective;
 } fixup_pass;
 
+// Signs as dyld does, on the keys of this process, which arm64e code authenticates with whether it runs in place or
+// interpreted.
+static uint64_t sign_fixup(uint64_t value, const struct dyld_chained_ptr_arm64e_auth_rebase *auth, uint64_t location) {
+    if (value == 0) {
+        return 0;
+    }
+    uint64_t discriminator = auth->addrDiv != 0 ? (location & 0x0000FFFFFFFFFFFF) | ((uint64_t)auth->diversity << 48)
+                                                : auth->diversity;
+    switch (auth->key) {
+    case 0: __asm__(".arch_extension pauth\n\tpacia %0, %1" : "+r"(value) : "r"(discriminator)); break;
+    case 1: __asm__(".arch_extension pauth\n\tpacib %0, %1" : "+r"(value) : "r"(discriminator)); break;
+    case 2: __asm__(".arch_extension pauth\n\tpacda %0, %1" : "+r"(value) : "r"(discriminator)); break;
+    case 3: __asm__(".arch_extension pauth\n\tpacdb %0, %1" : "+r"(value) : "r"(discriminator)); break;
+    }
+    return value;
+}
+
 static uint64_t *fixup_location(const fixup_pass *pass, uint64_t offset) {
     darwin_image *image = pass->image;
     return image->committed ? (uint64_t *)(image->base + offset) : (uint64_t *)(image->staging + offset);
@@ -1525,9 +1540,13 @@ static bool apply_chained_fixups(const fixup_pass *pass, char **error_message) {
                 int64_t addend = 0;
                 uint64_t rebase_target = 0, high8 = 0;
                 bool vmaddr_target = false;
+                const struct dyld_chained_ptr_arm64e_auth_rebase *signing = nullptr;
                 if (arm64e) {
                     const struct dyld_chained_ptr_arm64e_rebase *rebase = (const void *)&raw;
                     bool auth = rebase->auth != 0;
+                    if (auth) {
+                        signing = (const void *)&raw;
+                    }
                     next = rebase->next;
                     if (rebase->bind != 0) {
                         if (format == DYLD_CHAINED_PTR_ARM64E_USERLAND24) {
@@ -1566,14 +1585,17 @@ static bool apply_chained_fixups(const fixup_pass *pass, char **error_message) {
                     }
                     if (selected[ordinal]) {
                         uintptr_t target = targets[ordinal];
+                        uint64_t value = target == 0 ? 0 : target + (uint64_t)addends[ordinal] + (uint64_t)addend;
                         *fixup_location(pass, offset) =
-                            target == 0 ? 0 : target + (uint64_t)addends[ordinal] + (uint64_t)addend;
+                            signing != nullptr ? sign_fixup(value, signing, image->base + offset) : value;
                     }
                 } else if (!pass->selective) {
                     if (vmaddr_target) {
                         rebase_target -= image->vm_base;
                     }
-                    *fixup_location(pass, offset) = (image->base + rebase_target) | (high8 << 56);
+                    uint64_t value = (image->base + rebase_target) | (high8 << 56);
+                    *fixup_location(pass, offset) =
+                        signing != nullptr ? sign_fixup(value, signing, image->base + offset) : value;
                 }
                 if (next == 0) {
                     break;
