@@ -18,9 +18,6 @@ const argumentParserInstallName = "/System/Library/PrivateFrameworks/ArgumentPar
 //go:embed source/argument-parser/Compat.swift
 var argumentParserCompat []byte
 
-//go:embed source/argument-parser/AvailabilityShim.c
-var argumentParserAvailability []byte
-
 var toolInfoImport = regexp.MustCompile(`(?m)^(@_implementationOnly |internal )?import ArgumentParserToolInfo$`)
 
 func (b *builder) buildArgumentParserInternal(directory string, root string) error {
@@ -49,16 +46,6 @@ func (b *builder) buildArgumentParserInternal(directory string, root string) err
 	if err != nil {
 		return err
 	}
-	shim := filepath.Join(directory, "AvailabilityShim.c")
-	err = os.WriteFile(shim, argumentParserAvailability, 0o644)
-	if err != nil {
-		return err
-	}
-	shimObject := filepath.Join(directory, "AvailabilityShim.o")
-	err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{"-Wall", "-Wextra", "-Werror", "-c", shim, "-o", shimObject})...)
-	if err != nil {
-		return err
-	}
 	output := filepath.Join(root, argumentParserInstallName)
 	err = os.MkdirAll(filepath.Dir(output), 0o755)
 	if err != nil {
@@ -79,7 +66,7 @@ func (b *builder) buildArgumentParserInternal(directory string, root string) err
 		"-Xlinker", "-install_name", "-Xlinker", argumentParserInstallName,
 		"-Xlinker", "-compatibility_version", "-Xlinker", "1.0", "-Xlinker", "-current_version", "-Xlinker", "1.0",
 		"-o", output,
-	}, sources, []string{shimObject})...)
+	}, sources)...)
 	if err != nil {
 		return err
 	}

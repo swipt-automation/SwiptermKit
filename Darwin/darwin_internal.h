@@ -1423,7 +1423,6 @@ typedef struct {
 #define DARWIN_FOUNDATION "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 #define DARWIN_CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 #define DARWIN_LIBOBJC "/usr/lib/libobjc.A.dylib"
-#define DARWIN_LIBSWIFT_CORE "/usr/lib/swift/libswiftCore.dylib"
 
 // Makes guest imports of `name` that resolve in the host library `library` (its macOS install name) bind to `function`
 // instead of the library's export: the guest side of interfaces whose host implementation must not see guest state

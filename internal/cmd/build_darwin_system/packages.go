@@ -504,6 +504,7 @@ var packages = []pkg{
 	// The library itself comes from the host.
 	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", ldflags: []string{"-nostdlib++"}}),
 	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
+	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
 	wrapperPackage("libxml2",
 		wrapper{installName: "/usr/lib/libxml2.2.dylib", source: "libxml2", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
 		wrapper{installName: "/usr/lib/libxslt.1.dylib", source: "libxslt", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
@@ -517,6 +518,22 @@ var packages = []pkg{
 		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
 }
+
+// The CommandLine accessors of source/wrappers/libswiftCore/process.swift, under the names of the standard library's.
+var commandLineAliases = func() []string {
+	flags := []string{"-unexported_symbol", "_$ss11CommandLineO9swiftCoreE*"}
+	alias := func(own string, standard string, types string, kinds ...string) {
+		for _, kind := range kinds {
+			flags = append(flags, "-alias", "_$ss11CommandLineO9swiftCoreE"+own+types+kind+"Z", "_$ss11CommandLineO"+standard+types+kind+"Z")
+		}
+	}
+	alias("11processArgc", "4argc", "s5Int32V", "vg")
+	alias("11processArgc", "5_argc", "s5Int32V", "vg", "vs", "vM")
+	alias("17processUnsafeArgv", "10unsafeArgv", "SpySpys4Int8VGSgG", "vg")
+	alias("17processUnsafeArgv", "11_unsafeArgv", "SpySpys4Int8VGSgG", "vg", "vs", "vM")
+	alias("16processArguments", "9arguments", "SaySSG", "vg", "vs", "vM")
+	return flags
+}()
 
 const quarantineStub = `#pragma once
 typedef struct _qtn_file_s *qtn_file_t;

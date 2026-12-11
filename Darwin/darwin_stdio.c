@@ -1776,37 +1776,3 @@ FILE *shim_fmemopen(void *buffer, size_t size, const char *mode) {
     return file;
 }
 DARWIN_SHIM(fmemopen)
-
-// MARK: - Swift
-
-void darwin_stdout_write(const void *bytes, size_t count) {
-    shim_fwrite(bytes, 1, count, darwin_libc_current()->stdout_file);
-}
-
-// Reads a line of the standard input with its newline into a host buffer that the caller frees.
-ssize_t darwin_stdin_read_line(char **line) {
-    FILE *file = darwin_libc_current()->stdin_file;
-    char *buffer = nullptr;
-    size_t length = 0;
-    size_t capacity = 0;
-    for (int character; (character = get_char(file)) != EOF;) {
-        if (length == capacity) {
-            capacity = capacity < 128 ? 128 : capacity * 2;
-            buffer = realloc(buffer, capacity);
-        }
-        buffer[length++] = (char)character;
-        if (character == '\n') {
-            break;
-        }
-    }
-    *line = buffer;
-    return (ssize_t)length;
-}
-
-extern char darwin_swift_print[];
-extern char darwin_swift_debug_print[];
-extern char darwin_swift_read_line[];
-DARWIN_OVERRIDE("/usr/lib/swift/libswiftCore.dylib", "_$ss5print_9separator10terminatoryypd_S2StF", darwin_swift_print)
-DARWIN_OVERRIDE("/usr/lib/swift/libswiftCore.dylib", "_$ss10debugPrint_9separator10terminatoryypd_S2StF",
-                darwin_swift_debug_print)
-DARWIN_OVERRIDE("/usr/lib/swift/libswiftCore.dylib", "_$ss8readLine16strippingNewlineSSSgSb_tF", darwin_swift_read_line)

@@ -354,25 +354,13 @@ static CFURLRef cf_copy_home_directory_url_for_user(CFStringRef name) {
 }
 DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFCopyHomeDirectoryURLForUser", cf_copy_home_directory_url_for_user)
 
-// MARK: - Availability
+// MARK: - Process info
 
-// Swift availability checks compare against the release whose interfaces the host libraries provide.
-static bool swift_os_version_at_least(intptr_t major, intptr_t minor, intptr_t patch) {
+// Availability checks compare against the release whose interfaces the host libraries provide.
+static bool os_version_at_least(intptr_t major, intptr_t minor, intptr_t patch) {
     uint32_t version = darwin_identity_current()->abi_version;
     return version >= ((uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch);
 }
-DARWIN_OVERRIDE(DARWIN_LIBSWIFT_CORE, "_$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF", swift_os_version_at_least)
-
-static bool swift_os_or_variant_version_at_least(intptr_t major, intptr_t minor, intptr_t patch,
-                                                 intptr_t variant_major, intptr_t variant_minor,
-                                                 intptr_t variant_patch) {
-    (void)variant_major, (void)variant_minor, (void)variant_patch;
-    return swift_os_version_at_least(major, minor, patch);
-}
-DARWIN_OVERRIDE(DARWIN_LIBSWIFT_CORE, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF",
-                swift_os_or_variant_version_at_least)
-
-// MARK: - Process info
 
 static NSOperatingSystemVersion abi_version(void) {
     uint32_t version = darwin_identity_current()->abi_version;
@@ -471,7 +459,7 @@ static void process_info_init(void) {
                 return ((BOOL(*)(id, SEL, NSOperatingSystemVersion))original)(
                     self, @selector(isOperatingSystemAtLeastVersion:), version);
             }
-            return swift_os_version_at_least(version.majorVersion, version.minorVersion, version.patchVersion);
+            return os_version_at_least(version.majorVersion, version.minorVersion, version.patchVersion);
         };
     });
     for (NSString *name in @[ @"isMacCatalystApp", @"isiOSAppOnMac" ]) {

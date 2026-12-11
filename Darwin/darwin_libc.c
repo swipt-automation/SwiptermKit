@@ -413,19 +413,6 @@ char ***shim__NSGetArgv(void) {
 }
 DARWIN_SHIM(_NSGetArgv)
 
-// The CommandLine accessors of darwin_commandline.swift, for those of libswiftCore.
-#define SWIFT_CORE "/usr/lib/swift/libswiftCore.dylib"
-#define COMMAND_LINE "_$ss11CommandLineO"
-#define COMMAND_LINE_OVERRIDE(name, accessor, type)                                                                    \
-    extern char command_line_##name[] __asm__(COMMAND_LINE "21SwiptermDarwinRuntimeE" accessor);                      \
-    DARWIN_OVERRIDE(SWIFT_CORE, COMMAND_LINE type, command_line_##name)
-
-COMMAND_LINE_OVERRIDE(argc, "10darwinArgcs5Int32VvgZ", "4argcs5Int32VvgZ")
-COMMAND_LINE_OVERRIDE(unsafe_argv, "16darwinUnsafeArgvSpySpys4Int8VGSgGvgZ", "10unsafeArgvSpySpys4Int8VGSgGvgZ")
-COMMAND_LINE_OVERRIDE(arguments_get, "15darwinArgumentsSaySSGvgZ", "9argumentsSaySSGvgZ")
-COMMAND_LINE_OVERRIDE(arguments_set, "15darwinArgumentsSaySSGvsZ", "9argumentsSaySSGvsZ")
-COMMAND_LINE_OVERRIDE(arguments_modify, "15darwinArgumentsSaySSGvMZ", "9argumentsSaySSGvMZ")
-
 char **shim__NSGetProgname(void) {
     return (char **)&darwin_libc_current()->progname;
 }
