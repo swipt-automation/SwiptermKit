@@ -400,7 +400,7 @@ bool darwin_libsystem_resolve(darwin_domain *domain, const char *name, uintptr_t
 // Whether the libSystem import `name` refers to per-process state.
 bool darwin_libsystem_is_state(const char *name);
 void darwin_symbols_global_init(void);
-uintptr_t darwin_missing_symbol(const char *library, const char *name);
+uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version);
 const char *darwin_missing_symbol_name(uintptr_t address);
 bool darwin_missing_symbol_range(uintptr_t address);
 
@@ -660,8 +660,7 @@ typedef struct {
     char ios_support_version[32];
     // product_version packed as major << 16 | minor << 8 | patch.
     uint32_t version;
-    // The release whose interfaces the host libraries provide, which availability checks and the minimum releases of
-    // images compare against.
+    // The release whose interfaces the host libraries provide, which availability checks compare against.
     uint32_t abi_version;
     char kernel_release[32];
     char kernel_version[256];

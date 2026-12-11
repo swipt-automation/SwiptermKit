@@ -46,12 +46,13 @@ enum : size_t {
 
 static uintptr_t missing_base;
 static char **missing_names;
+static uint32_t *missing_versions;
 static size_t missing_count;
 static pthread_mutex_t missing_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Each unresolved import binds to a distinct address in a reserved inaccessible range so calls and loads fault
-// with an address that identifies the symbol.
-uintptr_t darwin_missing_symbol(const char *library, const char *name) {
+// with an address that identifies the symbol. `minimum_version` is the macOS release the importing image requires.
+uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version) {
     pthread_mutex_lock(&missing_lock);
     size_t index = 0;
     for (; index < missing_count; ++index) {
@@ -67,6 +68,9 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name) {
         memcpy(entry, library, library_length + 1);
         memcpy(entry + library_length + 1, name, name_length + 1);
         missing_names[missing_count++] = entry;
+    }
+    if (index < missing_count && minimum_version > missing_versions[index]) {
+        missing_versions[index] = minimum_version;
     }
     pthread_mutex_unlock(&missing_lock);
     return missing_base + index * MISSING_SLOT_SIZE;
@@ -90,6 +94,14 @@ static const char *missing_symbol_library(uintptr_t address) {
     const char *entry = index < missing_count ? missing_names[index] : nullptr;
     pthread_mutex_unlock(&missing_lock);
     return entry == nullptr ? "?" : entry;
+}
+
+static uint32_t missing_symbol_version(uintptr_t address) {
+    size_t index = (address - missing_base) / MISSING_SLOT_SIZE;
+    pthread_mutex_lock(&missing_lock);
+    uint32_t version = index < missing_count ? missing_versions[index] : 0;
+    pthread_mutex_unlock(&missing_lock);
+    return version;
 }
 
 // MARK: - Faults
@@ -147,8 +159,15 @@ static void log_frames(uintptr_t fp) {
 [[noreturn]] void darwin_guest_fault(int signal, uintptr_t address, uintptr_t pc, uintptr_t lr, uintptr_t fp) {
     char message[1024];
     if (darwin_missing_symbol_range(address)) {
-        snprintf(message, sizeof(message), "dyld: symbol not provided: %s (from %s), used at %p",
-                 darwin_missing_symbol_name(address), missing_symbol_library(address), (void *)pc);
+        int length = snprintf(message, sizeof(message), "dyld: symbol not provided: %s (from %s), used at %p",
+                              darwin_missing_symbol_name(address), missing_symbol_library(address), (void *)pc);
+        uint32_t required = missing_symbol_version(address);
+        uint32_t provided = darwin_identity_current()->abi_version;
+        if (required > provided && length > 0 && (size_t)length < sizeof(message)) {
+            snprintf(message + length, sizeof(message) - (size_t)length,
+                     " (imported by an image built for macOS %u.%u, which is newer than the container's macOS %u.%u)",
+                     required >> 16, required >> 8 & 0xFF, provided >> 16, provided >> 8 & 0xFF);
+        }
     } else {
         char at[384], caller[384];
         code_location(pc, at, sizeof(at));
@@ -651,6 +670,7 @@ void darwin_symbols_global_init(void) {
     void *range = mmap(nullptr, MISSING_SLOTS * MISSING_SLOT_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     missing_base = (uintptr_t)range;
     missing_names = calloc(MISSING_SLOTS, sizeof(char *));
+    missing_versions = calloc(MISSING_SLOTS, sizeof(uint32_t));
     struct sigaction action = {.sa_sigaction = fault_handler, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigemptyset(&action.sa_mask);
     sigaction(SIGSEGV, &action, &previous_segv);
