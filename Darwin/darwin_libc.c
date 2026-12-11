@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 #include <locale.h>
+#include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -1473,6 +1474,38 @@ const char *shim__dyld_get_image_name(uint32_t index) {
     return index < domain->image_count ? domain->images[index]->path : nullptr;
 }
 DARWIN_SHIM(_dyld_get_image_name)
+
+// dyld's checks of the macOS release that the program requires or was built with, for a release of one platform. The
+// sets of releases across platforms that Apple's SDK also defines stand for releases that Apple does not publish, so
+// they meet no program.
+typedef struct {
+    uint32_t platform;
+    uint32_t version;
+} dyld_build_version_t;
+
+static bool program_at_least(dyld_build_version_t version, bool sdk) {
+    const darwin_image *program = darwin_domain_current()->main_image;
+    if (program == nullptr || version.platform != PLATFORM_MACOS) {
+        return false;
+    }
+    return (sdk ? program->sdk_version : program->minimum_version) >= version.version;
+}
+
+bool shim_dyld_program_minos_at_least(dyld_build_version_t version) {
+    return program_at_least(version, false);
+}
+DARWIN_SHIM(dyld_program_minos_at_least)
+
+bool shim_dyld_program_sdk_at_least(dyld_build_version_t version) {
+    return program_at_least(version, true);
+}
+DARWIN_SHIM(dyld_program_sdk_at_least)
+
+uint32_t shim_dyld_get_program_sdk_version(void) {
+    const darwin_image *program = darwin_domain_current()->main_image;
+    return program == nullptr ? 0 : program->sdk_version;
+}
+DARWIN_SHIM(dyld_get_program_sdk_version)
 
 intptr_t shim__dyld_get_image_vmaddr_slide(uint32_t index) {
     darwin_domain *domain = darwin_domain_current();
