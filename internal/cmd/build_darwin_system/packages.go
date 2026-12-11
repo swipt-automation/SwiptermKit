@@ -528,6 +528,10 @@ var packages = []pkg{
 			reexports:   []string{"System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"},
 		},
 	),
+	wrapperPackage("CoreServices", wrapper{
+		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
+		source:      "CoreServices",
+	}),
 	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
 	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
 	wrapperPackage("libxml2",

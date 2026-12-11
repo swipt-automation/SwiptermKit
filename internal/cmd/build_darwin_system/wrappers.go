@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"embed"
 	"io/fs"
 	"os"
@@ -232,10 +233,17 @@ func (b *builder) hostStub(directory string, installName string, name string) (s
 	return stub, tbdVersions(content), os.WriteFile(stub, content, 0o644)
 }
 
+// tbdLibrary returns the document of a text stub that declares the library itself, before those of the libraries it
+// re-exports.
+func tbdLibrary(content []byte) []byte {
+	documents := bytes.SplitAfterN(content, []byte("\n--- !tapi-tbd"), 2)
+	return documents[0]
+}
+
 // tbdVersions returns the linker arguments for the versions of the library a text stub declares.
 func tbdVersions(content []byte) []string {
 	versions := []string{"-current_version", "1", "-compatibility_version", "1"}
-	for _, match := range tbdVersion.FindAllSubmatch(content, -1) {
+	for _, match := range tbdVersion.FindAllSubmatch(tbdLibrary(content), -1) {
 		if string(match[1]) == "current" {
 			versions[1] = string(match[2])
 		} else {

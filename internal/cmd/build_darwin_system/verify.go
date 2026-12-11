@@ -325,7 +325,7 @@ func (s *system) hostImage(installName string) (*image, error) {
 	}
 	// Text stubs leave out the compatibility version when it is 1.0.
 	loaded = &image{compatibility: 1 << 16, exports: tbdExports(content)}
-	for _, match := range tbdVersion.FindAllSubmatch(content, -1) {
+	for _, match := range tbdVersion.FindAllSubmatch(tbdLibrary(content), -1) {
 		if string(match[1]) == "compatibility" {
 			loaded.compatibility = packedVersion(string(match[2]))
 		}
