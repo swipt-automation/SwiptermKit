@@ -1,11 +1,7 @@
-#import "darwin_foundation.h"
+#import "foundation.h"
 
 #import <objc/runtime.h>
-#include <pwd.h>
-
-char *shim_getcwd(char *buffer, size_t size);
-int shim_chdir(const char *path);
-struct passwd *shim_getpwnam(const char *name);
+#include <unistd.h>
 
 // MARK: - Results
 
@@ -23,7 +19,7 @@ static void guest_error(void *slot) {
     if (![path isKindOfClass:NSString.class]) {
         return;
     }
-    NSString *guest = darwin_guest_path(path);
+    NSString *guest = guest_path(path);
     if (guest == path) {
         return;
     }
@@ -114,24 +110,25 @@ static const path_hook path_hooks[] = {
     {"NSArray", "writeToFile:atomically:", false, 1, 0, NO_ERR},
 };
 
-static id path_forwarder(IMP original, SEL selector, path_hook hook) {
+// Host code reaches the original, which takes host paths.
+static id path_forwarder(IMP original, SEL selector, path_hook hook, bool guest) {
+    if (!guest) {
+        return nil;
+    }
     forward call = (forward)original;
     return ^void *(void *self, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5) {
-        if (!DARWIN_GUEST_CALLER()) {
-            return call(self, selector, a0, a1, a2, a3, a4, a5);
-        }
         void *arguments[6] = {a0, a1, a2, a3, a4, a5};
         NSString *holders[6];
         for (int index = 0; index < 6; ++index) {
             uint8_t bit = (uint8_t)(1U << index);
             if (((hook.follow | hook.nofollow) & bit) != 0) {
-                holders[index] = darwin_host_path((__bridge NSString *)arguments[index], (hook.follow & bit) != 0);
+                holders[index] = host_path((__bridge NSString *)arguments[index], (hook.follow & bit) != 0);
                 arguments[index] = (__bridge void *)holders[index];
             }
         }
         NSString *host_self = nil;
         if (hook.self_path && [(__bridge NSString *)self isAbsolutePath]) {
-            host_self = darwin_host_path((__bridge NSString *)self, true);
+            host_self = host_path((__bridge NSString *)self, true);
             self = (__bridge void *)host_self;
         }
         void *result = call(self, selector, arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
@@ -140,7 +137,7 @@ static id path_forwarder(IMP original, SEL selector, path_hook hook) {
             guest_error(arguments[hook.error]);
         }
         if (hook.result_path && result != nullptr && host_self != nil) {
-            NSString *guest = darwin_guest_path((__bridge NSString *)result);
+            NSString *guest = guest_path((__bridge NSString *)result);
             if (guest != (__bridge NSString *)result) {
                 result = autoreleased(guest);
             }
@@ -151,16 +148,16 @@ static id path_forwarder(IMP original, SEL selector, path_hook hook) {
 
 static NSArray<Class> *hook_classes(Class cls) {
     if (cls == NSString.class) {
-        return darwin_cluster(NSString.class, NSMutableString.class);
+        return cluster_classes(NSString.class, NSMutableString.class);
     }
     if (cls == NSData.class) {
-        return darwin_cluster(NSData.class, NSMutableData.class);
+        return cluster_classes(NSData.class, NSMutableData.class);
     }
     if (cls == NSDictionary.class) {
-        return darwin_cluster(NSDictionary.class, NSMutableDictionary.class);
+        return cluster_classes(NSDictionary.class, NSMutableDictionary.class);
     }
     if (cls == NSArray.class) {
-        return darwin_cluster(NSArray.class, NSMutableArray.class);
+        return cluster_classes(NSArray.class, NSMutableArray.class);
     }
     return @[ cls ];
 }
@@ -169,47 +166,29 @@ static void table_init(void) {
     for (size_t index = 0; index < sizeof(path_hooks) / sizeof(path_hooks[0]); ++index) {
         path_hook hook = path_hooks[index];
         SEL selector = sel_registerName(hook.selector);
-        darwin_hook_cluster(hook_classes(objc_getClass(hook.cls)), selector, hook.class_method, ^id(IMP original) {
-            return path_forwarder(original, selector, hook);
+        hook_cluster(hook_classes(objc_getClass(hook.cls)), selector, hook.class_method, ^id(IMP original, bool guest) {
+            return path_forwarder(original, selector, hook, guest);
         });
     }
 }
 
 // MARK: - Strings
 
-static NSString *expand_tilde(NSString *path) {
-    if (![path hasPrefix:@"~"]) {
-        return path;
-    }
-    NSRange slash = [path rangeOfString:@"/"];
-    NSUInteger end = slash.location == NSNotFound ? path.length : slash.location;
-    NSString *user = [path substringWithRange:NSMakeRange(1, end - 1)];
-    NSString *home = darwin_guest_home();
-    if (user.length > 0 && ![user isEqualToString:darwin_guest_user_name()]) {
-        struct passwd *entry = shim_getpwnam(user.UTF8String);
-        if (entry == nullptr || entry->pw_dir == nullptr) {
-            return path;
-        }
-        home = @(entry->pw_dir);
-    }
-    return [home stringByAppendingString:[path substringFromIndex:end]];
-}
+// The implementation of stringByStandardizingPath that host code reaches, which takes the path as it is.
+static IMP standardize_path;
 
 static void strings_init(void) {
-    NSArray<Class> *strings = darwin_cluster(NSString.class, NSMutableString.class);
-    darwin_hook_cluster(strings, @selector(stringByExpandingTildeInPath), false, ^id(IMP original) {
+    standardize_path = [NSString instanceMethodForSelector:@selector(stringByStandardizingPath)];
+    NSArray<Class> *strings = cluster_classes(NSString.class, NSMutableString.class);
+    hook_cluster(strings, @selector(stringByExpandingTildeInPath), false, ^id(IMP original, bool guest) {
         return ^NSString *(id self) {
-            return DARWIN_GUEST_THREAD() ? expand_tilde(self)
-                                         : ((NSString * (*)(id, SEL)) original)(self, @selector(stringByExpandingTildeInPath));
+            return expand_tilde(self);
         };
     });
-    darwin_hook_cluster(strings, @selector(stringByAbbreviatingWithTildeInPath), false, ^id(IMP original) {
+    hook_cluster(strings, @selector(stringByAbbreviatingWithTildeInPath), false, ^id(IMP original, bool guest) {
         return ^NSString *(id self) {
-            if (!DARWIN_GUEST_THREAD()) {
-                return ((NSString * (*)(id, SEL)) original)(self, @selector(stringByAbbreviatingWithTildeInPath));
-            }
-            NSString *home = darwin_guest_home();
-            NSString *standard = [self stringByStandardizingPath];
+            NSString *home = guest_home();
+            NSString *standard = ((NSString * (*)(id, SEL)) standardize_path)(self, @selector(stringByStandardizingPath));
             if ([standard isEqualToString:home]) {
                 return @"~";
             }
@@ -225,77 +204,68 @@ static void strings_init(void) {
 
 static void file_manager_init(void) {
     Class manager = NSFileManager.class;
-    darwin_hook(manager, @selector(currentDirectoryPath), false, ^id(IMP original) {
+    hook(manager, @selector(currentDirectoryPath), false, ^id(IMP original, bool guest) {
         return ^NSString *(id self) {
-            if (!DARWIN_GUEST_CALLER()) {
+            if (!guest) {
                 return ((NSString * (*)(id, SEL)) original)(self, @selector(currentDirectoryPath));
             }
-            char path[DARWIN_PATH_MAX];
-            return shim_getcwd(path, sizeof(path)) == nullptr ? nil : @(path);
+            char path[PATH_MAX];
+            return getcwd(path, sizeof(path)) == nullptr ? nil : @(path);
         };
     });
-    darwin_hook(manager, @selector(changeCurrentDirectoryPath:), false, ^id(IMP original) {
+    hook(manager, @selector(changeCurrentDirectoryPath:), false, ^id(IMP original, bool guest) {
         return ^BOOL(id self, NSString *path) {
-            if (!DARWIN_GUEST_CALLER()) {
+            if (!guest) {
                 return ((BOOL(*)(id, SEL, NSString *))original)(self, @selector(changeCurrentDirectoryPath:), path);
             }
-            return shim_chdir(path.fileSystemRepresentation) == 0;
+            return chdir(path.fileSystemRepresentation) == 0;
         };
     });
-    darwin_hook(manager, @selector(URLsForDirectory:inDomains:), false, ^id(IMP original) {
+    hook(manager, @selector(URLsForDirectory:inDomains:), false, ^id(IMP original, bool guest) {
         return ^NSArray *(id self, NSSearchPathDirectory directory, NSSearchPathDomainMask domains) {
-            if (!DARWIN_GUEST_THREAD()) {
-                return ((NSArray * (*)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask)) original)(
-                    self, @selector(URLsForDirectory:inDomains:), directory, domains);
-            }
             NSMutableArray<NSURL *> *urls = [NSMutableArray array];
-            for (NSString *path in darwin_guest_search_paths(directory, domains, YES)) {
-                [urls addObject:darwin_host_url(path, YES)];
+            for (NSString *path in guest_search_paths(directory, domains, YES)) {
+                [urls addObject:host_url(path, YES)];
             }
             return urls;
         };
     });
-    darwin_hook(manager, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:), false, ^id(IMP original) {
+    hook(manager, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:), false, ^id(IMP original, bool guest) {
         typedef NSURL *(*method)(id, SEL, NSSearchPathDirectory, NSSearchPathDomainMask, NSURL *, BOOL, NSError **);
         return ^NSURL *(id self, NSSearchPathDirectory directory, NSSearchPathDomainMask domain, NSURL *near,
                         BOOL create, NSError **error) {
-            if (!DARWIN_GUEST_THREAD() || directory == NSItemReplacementDirectory) {
+            if (directory == NSItemReplacementDirectory) {
                 return ((method)original)(self, @selector(URLForDirectory:inDomain:appropriateForURL:create:error:),
                                           directory, domain, near, create, error);
             }
-            NSString *path = darwin_guest_search_paths(directory, domain, YES).firstObject;
+            NSString *path = guest_search_paths(directory, domain, YES).firstObject;
             if (path == nil) {
                 if (error != nullptr) {
                     *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
                 }
                 return nil;
             }
-            NSURL *url = darwin_host_url(path, YES);
+            NSURL *url = host_url(path, YES);
             if (create && ![self createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:error]) {
                 return nil;
             }
             return url;
         };
     });
-    darwin_hook(manager, @selector(homeDirectoryForCurrentUser), false, ^id(IMP original) {
+    hook(manager, @selector(homeDirectoryForCurrentUser), false, ^id(IMP original, bool guest) {
         return ^NSURL *(id self) {
-            return DARWIN_GUEST_THREAD() ? darwin_host_url(darwin_guest_home(), YES)
-                                         : ((NSURL * (*)(id, SEL)) original)(self, @selector(homeDirectoryForCurrentUser));
+            return host_url(guest_home(), YES);
         };
     });
-    darwin_hook(manager, @selector(temporaryDirectory), false, ^id(IMP original) {
+    hook(manager, @selector(temporaryDirectory), false, ^id(IMP original, bool guest) {
         return ^NSURL *(id self) {
-            return DARWIN_GUEST_THREAD() ? darwin_host_url(darwin_guest_temporary_directory(), YES)
-                                         : ((NSURL * (*)(id, SEL)) original)(self, @selector(temporaryDirectory));
+            return host_url(guest_temporary_directory(), YES);
         };
     });
-    darwin_hook(manager, @selector(homeDirectoryForUser:), false, ^id(IMP original) {
+    hook(manager, @selector(homeDirectoryForUser:), false, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, NSString *user) {
-            if (!DARWIN_GUEST_THREAD()) {
-                return ((NSURL * (*)(id, SEL, NSString *)) original)(self, @selector(homeDirectoryForUser:), user);
-            }
             NSString *home = expand_tilde([@"~" stringByAppendingString:user]);
-            return [home hasPrefix:@"~"] ? nil : darwin_host_url(home, YES);
+            return [home hasPrefix:@"~"] ? nil : host_url(home, YES);
         };
     });
 }
@@ -305,7 +275,7 @@ static void file_manager_init(void) {
 // The guest path of a file URL, which holds a host path.
 static NSString *url_guest_path(NSURL *url, IMP path) {
     NSString *host = ((NSString * (*)(id, SEL)) path)(url, @selector(path));
-    return darwin_guest_path(host);
+    return guest_path(host);
 }
 
 static NSString *url_guest_string(NSURL *url, NSString *guest) {
@@ -316,83 +286,83 @@ static NSString *url_guest_string(NSURL *url, NSString *guest) {
 
 // Paths relative to a base URL stay relative to it; others name files of the process.
 static NSString *url_host_path(NSString *path, bool based) {
-    return based && ![path isAbsolutePath] ? path : darwin_host_path(path, true);
+    return based && ![path isAbsolutePath] ? path : host_path(path, true);
 }
 
 static void urls_file_init(Class url) {
-    darwin_hook(url, @selector(fileURLWithPath:), true, ^id(IMP original) {
+    hook(url, @selector(fileURLWithPath:), true, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, NSString *path) {
-            NSString *host = DARWIN_GUEST_CALLER() ? darwin_host_path(path, true) : path;
+            NSString *host = guest ? host_path(path, true) : path;
             return ((NSURL * (*)(id, SEL, NSString *)) original)(self, @selector(fileURLWithPath:), host);
         };
     });
-    darwin_hook(url, @selector(fileURLWithPath:isDirectory:), true, ^id(IMP original) {
+    hook(url, @selector(fileURLWithPath:isDirectory:), true, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, NSString *path, BOOL directory) {
-            NSString *host = DARWIN_GUEST_CALLER() ? darwin_host_path(path, true) : path;
+            NSString *host = guest ? host_path(path, true) : path;
             return ((NSURL * (*)(id, SEL, NSString *, BOOL)) original)(self, @selector(fileURLWithPath:isDirectory:),
                                                                       host, directory);
         };
     });
-    darwin_hook(url, @selector(fileURLWithPath:relativeToURL:), true, ^id(IMP original) {
+    hook(url, @selector(fileURLWithPath:relativeToURL:), true, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, NSString *path, NSURL *base) {
-            NSString *host = DARWIN_GUEST_CALLER() ? url_host_path(path, base != nil) : path;
+            NSString *host = guest ? url_host_path(path, base != nil) : path;
             return ((NSURL * (*)(id, SEL, NSString *, NSURL *)) original)(self, @selector(fileURLWithPath:relativeToURL:),
                                                                          host, base);
         };
     });
-    darwin_hook(url, @selector(fileURLWithPath:isDirectory:relativeToURL:), true, ^id(IMP original) {
+    hook(url, @selector(fileURLWithPath:isDirectory:relativeToURL:), true, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, NSString *path, BOOL directory, NSURL *base) {
-            NSString *host = DARWIN_GUEST_CALLER() ? url_host_path(path, base != nil) : path;
+            NSString *host = guest ? url_host_path(path, base != nil) : path;
             return ((NSURL * (*)(id, SEL, NSString *, BOOL, NSURL *)) original)(
                 self, @selector(fileURLWithPath:isDirectory:relativeToURL:), host, directory, base);
         };
     });
-    darwin_hook(url, @selector(fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), true, ^id(IMP original) {
+    hook(url, @selector(fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), true, ^id(IMP original, bool guest) {
         return ^NSURL *(id self, const char *path, BOOL directory, NSURL *base) {
             char host[PATH_MAX];
             const char *translated = path;
-            if (DARWIN_GUEST_CALLER() && (base == nil || path[0] == '/')) {
-                translated = darwin_host_cpath(path, true, host);
+            if (guest && (base == nil || path[0] == '/')) {
+                translated = host_cpath(path, true, host);
             }
             return ((NSURL * (*)(id, SEL, const char *, BOOL, NSURL *)) original)(
                 self, @selector(fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), translated, directory,
                 base);
         };
     });
-    darwin_hook(url, @selector(initFileURLWithPath:), false, ^id(IMP original) {
+    hook(url, @selector(initFileURLWithPath:), false, ^id(IMP original, bool guest) {
         return ^void *(void *self, NSString *path) {
-            NSString *host = DARWIN_GUEST_CALLER() ? darwin_host_path(path, true) : path;
+            NSString *host = guest ? host_path(path, true) : path;
             return ((void *(*)(void *, SEL, NSString *))original)(self, @selector(initFileURLWithPath:), host);
         };
     });
-    darwin_hook(url, @selector(initFileURLWithPath:isDirectory:), false, ^id(IMP original) {
+    hook(url, @selector(initFileURLWithPath:isDirectory:), false, ^id(IMP original, bool guest) {
         return ^void *(void *self, NSString *path, BOOL directory) {
-            NSString *host = DARWIN_GUEST_CALLER() ? darwin_host_path(path, true) : path;
+            NSString *host = guest ? host_path(path, true) : path;
             return ((void *(*)(void *, SEL, NSString *, BOOL))original)(self, @selector(initFileURLWithPath:isDirectory:),
                                                                        host, directory);
         };
     });
-    darwin_hook(url, @selector(initFileURLWithPath:relativeToURL:), false, ^id(IMP original) {
+    hook(url, @selector(initFileURLWithPath:relativeToURL:), false, ^id(IMP original, bool guest) {
         return ^void *(void *self, NSString *path, NSURL *base) {
-            NSString *host = DARWIN_GUEST_CALLER() ? url_host_path(path, base != nil) : path;
+            NSString *host = guest ? url_host_path(path, base != nil) : path;
             return ((void *(*)(void *, SEL, NSString *, NSURL *))original)(
                 self, @selector(initFileURLWithPath:relativeToURL:), host, base);
         };
     });
-    darwin_hook(url, @selector(initFileURLWithPath:isDirectory:relativeToURL:), false, ^id(IMP original) {
+    hook(url, @selector(initFileURLWithPath:isDirectory:relativeToURL:), false, ^id(IMP original, bool guest) {
         return ^void *(void *self, NSString *path, BOOL directory, NSURL *base) {
-            NSString *host = DARWIN_GUEST_CALLER() ? url_host_path(path, base != nil) : path;
+            NSString *host = guest ? url_host_path(path, base != nil) : path;
             return ((void *(*)(void *, SEL, NSString *, BOOL, NSURL *))original)(
                 self, @selector(initFileURLWithPath:isDirectory:relativeToURL:), host, directory, base);
         };
     });
-    darwin_hook(url, @selector(initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), false,
-                ^id(IMP original) {
+    hook(url, @selector(initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), false,
+                ^id(IMP original, bool guest) {
                     return ^void *(void *self, const char *path, BOOL directory, NSURL *base) {
                         char host[PATH_MAX];
                         const char *translated = path;
-                        if (DARWIN_GUEST_CALLER() && (base == nil || path[0] == '/')) {
-                            translated = darwin_host_cpath(path, true, host);
+                        if (guest && (base == nil || path[0] == '/')) {
+                            translated = host_cpath(path, true, host);
                         }
                         return ((void *(*)(void *, SEL, const char *, BOOL, NSURL *))original)(
                             self, @selector(initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:),
@@ -400,18 +370,18 @@ static void urls_file_init(Class url) {
                     };
                 });
     // file: URLs a guest writes out name guest paths.
-    darwin_hook(url, @selector(initWithString:relativeToURL:), false, ^id(IMP original) {
+    hook(url, @selector(initWithString:relativeToURL:), false, ^id(IMP original, bool guest) {
         return ^void *(void *self, NSString *string, NSURL *base) {
             void *result = ((void *(*)(void *, SEL, NSString *, NSURL *))original)(
                 self, @selector(initWithString:relativeToURL:), string, base);
-            if (result == nullptr || !DARWIN_GUEST_CALLER()) {
+            if (result == nullptr || !guest) {
                 return result;
             }
             NSURL *parsed = (__bridge NSURL *)result;
             if (!parsed.isFileURL || parsed.path.length == 0) {
                 return result;
             }
-            NSString *host = darwin_host_path(parsed.path, true);
+            NSString *host = host_path(parsed.path, true);
             if ([host isEqualToString:parsed.path]) {
                 return result;
             }
@@ -431,29 +401,29 @@ static void urls_init(void) {
     Class url = NSURL.class;
     urls_file_init(url);
     IMP path = method_getImplementation(class_getInstanceMethod(url, @selector(path)));
-    darwin_hook(url, @selector(path), false, ^id(IMP original) {
+    hook(url, @selector(path), false, ^id(IMP original, bool guest) {
         return ^NSString *(NSURL *self) {
             NSString *result = ((NSString * (*)(id, SEL)) original)(self, @selector(path));
-            return DARWIN_GUEST_CALLER() && self.isFileURL ? darwin_guest_path(result) : result;
+            return guest && self.isFileURL ? guest_path(result) : result;
         };
     });
-    darwin_hook(url, @selector(relativePath), false, ^id(IMP original) {
+    hook(url, @selector(relativePath), false, ^id(IMP original, bool guest) {
         return ^NSString *(NSURL *self) {
             NSString *result = ((NSString * (*)(id, SEL)) original)(self, @selector(relativePath));
-            return DARWIN_GUEST_CALLER() && self.isFileURL ? darwin_guest_path(result) : result;
+            return guest && self.isFileURL ? guest_path(result) : result;
         };
     });
-    darwin_hook(url, @selector(pathComponents), false, ^id(IMP original) {
+    hook(url, @selector(pathComponents), false, ^id(IMP original, bool guest) {
         return ^NSArray *(NSURL *self) {
-            if (!DARWIN_GUEST_CALLER() || !self.isFileURL || self.baseURL != nil) {
+            if (!guest || !self.isFileURL || self.baseURL != nil) {
                 return ((NSArray * (*)(id, SEL)) original)(self, @selector(pathComponents));
             }
             return url_guest_path(self, path).pathComponents;
         };
     });
-    darwin_hook(url, @selector(lastPathComponent), false, ^id(IMP original) {
+    hook(url, @selector(lastPathComponent), false, ^id(IMP original, bool guest) {
         return ^NSString *(NSURL *self) {
-            if (!DARWIN_GUEST_CALLER() || !self.isFileURL) {
+            if (!guest || !self.isFileURL) {
                 return ((NSString * (*)(id, SEL)) original)(self, @selector(lastPathComponent));
             }
             return url_guest_path(self, path).lastPathComponent;
@@ -461,32 +431,32 @@ static void urls_init(void) {
     });
     for (NSString *name in @[ @"absoluteString", @"description" ]) {
         SEL selector = NSSelectorFromString(name);
-        darwin_hook(url, selector, false, ^id(IMP original) {
+        hook(url, selector, false, ^id(IMP original, bool guest) {
             return ^NSString *(NSURL *self) {
                 NSString *result = ((NSString * (*)(id, SEL)) original)(self, selector);
-                if (!DARWIN_GUEST_CALLER() || !self.isFileURL) {
+                if (!guest || !self.isFileURL) {
                     return result;
                 }
                 NSString *host = ((NSString * (*)(id, SEL)) path)(self, @selector(path));
-                NSString *guest = darwin_guest_path(host);
+                NSString *guest = guest_path(host);
                 return guest == host ? result : url_guest_string(self, guest);
             };
         });
     }
-    darwin_hook(url, @selector(fileSystemRepresentation), false, ^id(IMP original) {
+    hook(url, @selector(fileSystemRepresentation), false, ^id(IMP original, bool guest) {
         return ^const char *(NSURL *self) {
             const char *result = ((const char *(*)(id, SEL))original)(self, @selector(fileSystemRepresentation));
-            if (result == nullptr || result[0] != '/' || !DARWIN_GUEST_CALLER()) {
+            if (result == nullptr || result[0] != '/' || !guest) {
                 return result;
             }
-            char guest[DARWIN_PATH_MAX];
-            darwin_path_to_guest(result, guest);
+            char guest[PATH_MAX];
+            swipterm_path_to_guest(result, guest);
             return strcmp(guest, result) == 0 ? result : @(guest).fileSystemRepresentation;
         };
     });
-    darwin_hook(url, @selector(getFileSystemRepresentation:maxLength:), false, ^id(IMP original) {
+    hook(url, @selector(getFileSystemRepresentation:maxLength:), false, ^id(IMP original, bool guest) {
         return ^BOOL(NSURL *self, char *buffer, NSUInteger length) {
-            if (!DARWIN_GUEST_CALLER()) {
+            if (!guest) {
                 return ((BOOL(*)(id, SEL, char *, NSUInteger))original)(
                     self, @selector(getFileSystemRepresentation:maxLength:), buffer, length);
             }
@@ -495,9 +465,9 @@ static void urls_init(void) {
                                                                   host, sizeof(host))) {
                 return NO;
             }
-            char guest[DARWIN_PATH_MAX];
+            char guest[PATH_MAX];
             if (host[0] == '/') {
-                darwin_path_to_guest(host, guest);
+                swipterm_path_to_guest(host, guest);
             } else {
                 strlcpy(guest, host, sizeof(guest));
             }
@@ -506,129 +476,11 @@ static void urls_init(void) {
     });
 }
 
-// MARK: - CFURL
-
-static bool guest_import(void) {
-    return DARWIN_GUEST_THREAD();
-}
-
-static CFURLRef cf_url_create_with_file_system_path(CFAllocatorRef allocator, CFStringRef path,
-                                                    CFURLPathStyle style, Boolean directory) {
-    NSString *host = guest_import() && style == kCFURLPOSIXPathStyle ? darwin_host_path((__bridge NSString *)path, true)
-                                                                     : (__bridge NSString *)path;
-    return CFURLCreateWithFileSystemPath(allocator, (__bridge CFStringRef)host, style, directory);
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithFileSystemPath", cf_url_create_with_file_system_path)
-
-static CFURLRef cf_url_create_with_file_system_path_relative_to_base(CFAllocatorRef allocator, CFStringRef path,
-                                                                     CFURLPathStyle style, Boolean directory,
-                                                                     CFURLRef base) {
-    NSString *host = (__bridge NSString *)path;
-    if (guest_import() && style == kCFURLPOSIXPathStyle) {
-        host = url_host_path(host, base != nullptr);
-    }
-    return CFURLCreateWithFileSystemPathRelativeToBase(allocator, (__bridge CFStringRef)host, style, directory, base);
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithFileSystemPathRelativeToBase",
-                cf_url_create_with_file_system_path_relative_to_base)
-
-static const UInt8 *host_representation(const UInt8 *buffer, CFIndex length, bool based, char host[PATH_MAX],
-                                        CFIndex *host_length) {
-    *host_length = length;
-    if (!guest_import() || length <= 0 || length >= PATH_MAX || (based && buffer[0] != '/')) {
-        return buffer;
-    }
-    char path[PATH_MAX];
-    memcpy(path, buffer, (size_t)length);
-    path[length] = '\0';
-    if (!darwin_path_to_host(path, host)) {
-        return buffer;
-    }
-    *host_length = (CFIndex)strlen(host);
-    return (const UInt8 *)host;
-}
-
-static CFURLRef cf_url_create_from_file_system_representation(CFAllocatorRef allocator, const UInt8 *buffer,
-                                                              CFIndex length, Boolean directory) {
-    char host[PATH_MAX];
-    CFIndex host_length;
-    const UInt8 *translated = host_representation(buffer, length, false, host, &host_length);
-    return CFURLCreateFromFileSystemRepresentation(allocator, translated, host_length, directory);
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateFromFileSystemRepresentation", cf_url_create_from_file_system_representation)
-
-static CFURLRef cf_url_create_from_file_system_representation_relative_to_base(CFAllocatorRef allocator,
-                                                                               const UInt8 *buffer, CFIndex length,
-                                                                               Boolean directory, CFURLRef base) {
-    char host[PATH_MAX];
-    CFIndex host_length;
-    const UInt8 *translated = host_representation(buffer, length, base != nullptr, host, &host_length);
-    return CFURLCreateFromFileSystemRepresentationRelativeToBase(allocator, translated, host_length, directory, base);
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateFromFileSystemRepresentationRelativeToBase",
-                cf_url_create_from_file_system_representation_relative_to_base)
-
-static CFStringRef cf_url_copy_file_system_path(CFURLRef url, CFURLPathStyle style) {
-    CFStringRef host = CFURLCopyFileSystemPath(url, style);
-    if (host == nullptr || !guest_import() || style != kCFURLPOSIXPathStyle) {
-        return host;
-    }
-    NSString *guest = darwin_guest_path((__bridge NSString *)host);
-    if (guest == (__bridge NSString *)host) {
-        return host;
-    }
-    CFRelease(host);
-    return (__bridge_retained CFStringRef)guest;
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCopyFileSystemPath", cf_url_copy_file_system_path)
-
-static Boolean cf_url_get_file_system_representation(CFURLRef url, Boolean resolve, UInt8 *buffer, CFIndex length) {
-    if (!guest_import()) {
-        return CFURLGetFileSystemRepresentation(url, resolve, buffer, length);
-    }
-    char host[PATH_MAX];
-    if (!CFURLGetFileSystemRepresentation(url, resolve, (UInt8 *)host, sizeof(host))) {
-        return false;
-    }
-    char guest[DARWIN_PATH_MAX];
-    if (host[0] == '/') {
-        darwin_path_to_guest(host, guest);
-    } else {
-        strlcpy(guest, host, sizeof(guest));
-    }
-    return length > 0 && strlcpy((char *)buffer, guest, (size_t)length) < (size_t)length;
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLGetFileSystemRepresentation", cf_url_get_file_system_representation)
-
-static CFURLRef cf_url_create_with_string(CFAllocatorRef allocator, CFStringRef string, CFURLRef base) {
-    CFURLRef url = CFURLCreateWithString(allocator, string, base);
-    if (url == nullptr || !guest_import()) {
-        return url;
-    }
-    NSURL *parsed = (__bridge NSURL *)url;
-    if (!parsed.isFileURL || parsed.path.length == 0) {
-        return url;
-    }
-    NSString *host = darwin_host_path(parsed.path, true);
-    if ([host isEqualToString:parsed.path]) {
-        return url;
-    }
-    NSURLComponents *components = [NSURLComponents componentsWithURL:parsed resolvingAgainstBaseURL:YES];
-    components.path = host;
-    NSURL *translated = components.URL;
-    if (translated == nil) {
-        return url;
-    }
-    CFRelease(url);
-    return (__bridge_retained CFURLRef)translated;
-}
-DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithString", cf_url_create_with_string)
-
 // MARK: - Init
 
-void darwin_foundation_paths_init(void) {
-    table_init();
+void paths_init(void) {
     strings_init();
+    table_init();
     file_manager_init();
     urls_init();
 }

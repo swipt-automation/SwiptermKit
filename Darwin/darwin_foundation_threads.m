@@ -1,7 +1,63 @@
-#import "darwin_foundation.h"
+// The threads, run loops and operation queues of guest processes, which Foundation keeps for the host process.
+#import <Foundation/Foundation.h>
+
+#include "darwin_internal.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
+
+#define GUEST_THREAD() (darwin_thread_current() != nullptr)
+
+// Replaces the implementation of `selector` that `cls` itself defines (not one it inherits) with the block that
+// `factory` makes from the current implementation.
+static void hook(Class cls, SEL selector, bool class_method, id (^factory)(IMP original)) {
+    Class target = class_method ? object_getClass(cls) : cls;
+    Method method = target == Nil ? nullptr : class_getInstanceMethod(target, selector);
+    Class superclass = class_getSuperclass(target);
+    if (method == nullptr || (superclass != Nil && class_getInstanceMethod(superclass, selector) == method)) {
+        return;
+    }
+    method_setImplementation(method, imp_implementationWithBlock(factory(method_getImplementation(method))));
+}
+
+// MARK: - Process state
+
+@interface DarwinThreadState : NSObject
+@property(nonatomic, strong) NSThread *mainThread;
+@property(nonatomic, strong) NSRunLoop *mainRunLoop;
+@property(nonatomic, strong) NSOperationQueue *mainOperationQueue;
+@end
+
+@implementation DarwinThreadState
+@end
+
+static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The state of the current process, created on first use; nil on threads of no process.
+static DarwinThreadState *thread_state(void) {
+    darwin_process *process = darwin_process_current();
+    if (process == nullptr) {
+        return nil;
+    }
+    pthread_mutex_lock(&state_lock);
+    DarwinThreadState *state = (__bridge DarwinThreadState *)(void *)process->foundation;
+    if (state == nil) {
+        state = [DarwinThreadState new];
+        process->foundation = (__bridge_retained void *)state;
+    }
+    pthread_mutex_unlock(&state_lock);
+    return state;
+}
+
+void darwin_foundation_process_exit(darwin_process *process) {
+    pthread_mutex_lock(&state_lock);
+    void *state = process->foundation;
+    process->foundation = nullptr;
+    pthread_mutex_unlock(&state_lock);
+    if (state != nullptr) {
+        CFBridgingRelease(state);
+    }
+}
 
 // MARK: - Context
 
@@ -31,10 +87,10 @@ static void bind_method(Class cls, SEL selector) {
             }
             [bound_methods addObject:key];
         }
-        darwin_hook(current, selector, false, ^id(IMP original) {
+        hook(current, selector, false, ^id(IMP original) {
             return ^(void *self) {
                 NSValue *value = objc_getAssociatedObject((__bridge id)self, &context_key);
-                if (value == nil || DARWIN_GUEST_THREAD()) {
+                if (value == nil || GUEST_THREAD()) {
                     ((void (*)(void *, SEL))original)(self, selector);
                     return;
                 }
@@ -49,7 +105,7 @@ static void bind_method(Class cls, SEL selector) {
 
 // Makes `selector` of `object` run in the process of the current guest thread, whichever thread calls it.
 static void bind_object(id object, SEL selector) {
-    if (!DARWIN_GUEST_THREAD() || object == nil) {
+    if (!GUEST_THREAD() || object == nil) {
         return;
     }
     darwin_process_ref process = darwin_context_current();
@@ -59,7 +115,7 @@ static void bind_object(id object, SEL selector) {
 }
 
 static id wrap_block(id block) {
-    if (!DARWIN_GUEST_THREAD() || block == nil) {
+    if (!GUEST_THREAD() || block == nil) {
         return block;
     }
     return (__bridge_transfer id)darwin_context_wrap_block((__bridge const void *)block);
@@ -67,7 +123,7 @@ static id wrap_block(id block) {
 
 // MARK: - Main thread
 
-static NSThread *main_thread(DarwinProcessState *state) {
+static NSThread *main_thread(DarwinThreadState *state) {
     if (state.mainThread == nil && darwin_dispatch_is_main_thread()) {
         state.mainThread = NSThread.currentThread;
         state.mainRunLoop = NSRunLoop.currentRunLoop;
@@ -75,7 +131,7 @@ static NSThread *main_thread(DarwinProcessState *state) {
     return state.mainThread;
 }
 
-static NSOperationQueue *main_operation_queue(DarwinProcessState *state) {
+static NSOperationQueue *main_operation_queue(DarwinThreadState *state) {
     @synchronized(state) {
         if (state.mainOperationQueue == nil) {
             NSOperationQueue *queue = [[NSOperationQueue alloc] init];
@@ -117,7 +173,7 @@ static void operation_start_run(void *argument) {
 
 static void main_thread_init(void) {
     // Foundation starts the operations of the main operation queue on threads of its underlying queue, the main queue.
-    darwin_hook(NSOperation.class, @selector(start), false, ^id(IMP original) {
+    hook(NSOperation.class, @selector(start), false, ^id(IMP original) {
         return ^(void *self) {
             operation_start call = {original, self};
             if (!darwin_dispatch_main_hop(operation_start_run, &call)) {
@@ -126,45 +182,45 @@ static void main_thread_init(void) {
         };
     });
     Class thread = NSThread.class;
-    darwin_hook(thread, @selector(isMainThread), true, ^id(IMP original) {
+    hook(thread, @selector(isMainThread), true, ^id(IMP original) {
         return ^BOOL(id self) {
-            return DARWIN_GUEST_THREAD() ? darwin_dispatch_is_main_thread()
+            return GUEST_THREAD() ? darwin_dispatch_is_main_thread()
                                          : ((BOOL(*)(id, SEL))original)(self, @selector(isMainThread));
         };
     });
-    darwin_hook(thread, @selector(isMainThread), false, ^id(IMP original) {
+    hook(thread, @selector(isMainThread), false, ^id(IMP original) {
         return ^BOOL(id self) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             return state != nil ? self == main_thread(state)
                                 : ((BOOL(*)(id, SEL))original)(self, @selector(isMainThread));
         };
     });
-    darwin_hook(thread, @selector(mainThread), true, ^id(IMP original) {
+    hook(thread, @selector(mainThread), true, ^id(IMP original) {
         return ^NSThread *(id self) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             NSThread *result = state == nil ? nil : main_thread(state);
             return result ?: ((NSThread * (*)(id, SEL)) original)(self, @selector(mainThread));
         };
     });
-    darwin_hook(NSRunLoop.class, @selector(mainRunLoop), true, ^id(IMP original) {
+    hook(NSRunLoop.class, @selector(mainRunLoop), true, ^id(IMP original) {
         return ^NSRunLoop *(id self) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             NSRunLoop *result = state == nil || main_thread(state) == nil ? nil : state.mainRunLoop;
             return result ?: ((NSRunLoop * (*)(id, SEL)) original)(self, @selector(mainRunLoop));
         };
     });
-    darwin_hook(NSOperationQueue.class, @selector(mainQueue), true, ^id(IMP original) {
+    hook(NSOperationQueue.class, @selector(mainQueue), true, ^id(IMP original) {
         return ^NSOperationQueue *(id self) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             return state != nil ? main_operation_queue(state)
                                 : ((NSOperationQueue * (*)(id, SEL)) original)(self, @selector(mainQueue));
         };
     });
     // Outside operations, the main thread's current queue is the main queue.
-    darwin_hook(NSOperationQueue.class, @selector(currentQueue), true, ^id(IMP original) {
+    hook(NSOperationQueue.class, @selector(currentQueue), true, ^id(IMP original) {
         return ^NSOperationQueue *(id self) {
             NSOperationQueue *result = ((NSOperationQueue * (*)(id, SEL)) original)(self, @selector(currentQueue));
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             if (state != nil && result == nil && darwin_dispatch_is_main_thread()) {
                 return main_operation_queue(state);
             }
@@ -172,9 +228,9 @@ static void main_thread_init(void) {
         };
     });
     Class object = NSObject.class;
-    darwin_hook(object, @selector(performSelectorOnMainThread:withObject:waitUntilDone:), false, ^id(IMP original) {
+    hook(object, @selector(performSelectorOnMainThread:withObject:waitUntilDone:), false, ^id(IMP original) {
         return ^(id self, SEL selector, id argument, BOOL wait) {
-            if (!DARWIN_GUEST_THREAD()) {
+            if (!GUEST_THREAD()) {
                 ((void (*)(id, SEL, SEL, id, BOOL))original)(
                     self, @selector(performSelectorOnMainThread:withObject:waitUntilDone:), selector, argument, wait);
                 return;
@@ -182,10 +238,10 @@ static void main_thread_init(void) {
             perform_on_main(self, selector, argument, wait);
         };
     });
-    darwin_hook(object, @selector(performSelectorOnMainThread:withObject:waitUntilDone:modes:), false,
+    hook(object, @selector(performSelectorOnMainThread:withObject:waitUntilDone:modes:), false,
                 ^id(IMP original) {
                     return ^(id self, SEL selector, id argument, BOOL wait, NSArray *modes) {
-                        if (!DARWIN_GUEST_THREAD()) {
+                        if (!GUEST_THREAD()) {
                             ((void (*)(id, SEL, SEL, id, BOOL, NSArray *))original)(
                                 self, @selector(performSelectorOnMainThread:withObject:waitUntilDone:modes:), selector,
                                 argument, wait, modes);
@@ -194,9 +250,9 @@ static void main_thread_init(void) {
                         perform_on_main(self, selector, argument, wait);
                     };
                 });
-    darwin_hook(object, @selector(performSelector:onThread:withObject:waitUntilDone:modes:), false, ^id(IMP original) {
+    hook(object, @selector(performSelector:onThread:withObject:waitUntilDone:modes:), false, ^id(IMP original) {
         return ^(id self, SEL selector, NSThread *target, id argument, BOOL wait, NSArray *modes) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             if (state != nil && target == main_thread(state)) {
                 perform_on_main(self, selector, argument, wait);
                 return;
@@ -206,9 +262,9 @@ static void main_thread_init(void) {
                 wait, modes);
         };
     });
-    darwin_hook(object, @selector(performSelector:onThread:withObject:waitUntilDone:), false, ^id(IMP original) {
+    hook(object, @selector(performSelector:onThread:withObject:waitUntilDone:), false, ^id(IMP original) {
         return ^(id self, SEL selector, NSThread *target, id argument, BOOL wait) {
-            DarwinProcessState *state = DARWIN_GUEST_THREAD() ? darwin_objc_state() : nil;
+            DarwinThreadState *state = GUEST_THREAD() ? thread_state() : nil;
             if (state != nil && target == main_thread(state)) {
                 perform_on_main(self, selector, argument, wait);
                 return;
@@ -222,20 +278,20 @@ static void main_thread_init(void) {
 // MARK: - Threads and operations
 
 static void workers_init(void) {
-    darwin_hook(NSThread.class, @selector(start), false, ^id(IMP original) {
+    hook(NSThread.class, @selector(start), false, ^id(IMP original) {
         return ^(id self) {
             bind_object(self, @selector(main));
             ((void (*)(id, SEL))original)(self, @selector(start));
         };
     });
     Class queue = NSOperationQueue.class;
-    darwin_hook(queue, @selector(addOperation:), false, ^id(IMP original) {
+    hook(queue, @selector(addOperation:), false, ^id(IMP original) {
         return ^(id self, NSOperation *operation) {
             bind_object(operation, @selector(start));
             ((void (*)(id, SEL, NSOperation *))original)(self, @selector(addOperation:), operation);
         };
     });
-    darwin_hook(queue, @selector(addOperations:waitUntilFinished:), false, ^id(IMP original) {
+    hook(queue, @selector(addOperations:waitUntilFinished:), false, ^id(IMP original) {
         return ^(id self, NSArray<NSOperation *> *operations, BOOL wait) {
             for (NSOperation *operation in operations) {
                 bind_object(operation, @selector(start));
@@ -244,35 +300,43 @@ static void workers_init(void) {
                                                            operations, wait);
         };
     });
-    darwin_hook(queue, @selector(addOperationWithBlock:), false, ^id(IMP original) {
+    hook(queue, @selector(addOperationWithBlock:), false, ^id(IMP original) {
         return ^(id self, id block) {
             ((void (*)(id, SEL, id))original)(self, @selector(addOperationWithBlock:), wrap_block(block));
         };
     });
-    darwin_hook(queue, @selector(addBarrierBlock:), false, ^id(IMP original) {
+    hook(queue, @selector(addBarrierBlock:), false, ^id(IMP original) {
         return ^(id self, id block) {
             ((void (*)(id, SEL, id))original)(self, @selector(addBarrierBlock:), wrap_block(block));
         };
     });
     // Operations a guest starts itself, outside a queue.
-    darwin_hook(NSBlockOperation.class, @selector(blockOperationWithBlock:), true, ^id(IMP original) {
+    hook(NSBlockOperation.class, @selector(blockOperationWithBlock:), true, ^id(IMP original) {
         return ^id(id self, id block) {
             return ((id(*)(id, SEL, id))original)(self, @selector(blockOperationWithBlock:), wrap_block(block));
         };
     });
-    darwin_hook(NSBlockOperation.class, @selector(addExecutionBlock:), false, ^id(IMP original) {
+    hook(NSBlockOperation.class, @selector(addExecutionBlock:), false, ^id(IMP original) {
         return ^(id self, id block) {
             ((void (*)(id, SEL, id))original)(self, @selector(addExecutionBlock:), wrap_block(block));
         };
     });
-    darwin_hook(NSOperation.class, @selector(setCompletionBlock:), false, ^id(IMP original) {
+    hook(NSOperation.class, @selector(setCompletionBlock:), false, ^id(IMP original) {
         return ^(id self, id block) {
             ((void (*)(id, SEL, id))original)(self, @selector(setCompletionBlock:), wrap_block(block));
         };
     });
 }
 
-void darwin_foundation_threads_init(void) {
+// The main thread of a process is the one that loads its images first.
+void darwin_foundation_images_loaded(darwin_domain *domain, darwin_image *const *images, size_t count) {
+    (void)domain, (void)images, (void)count;
+    if (GUEST_THREAD() && darwin_dispatch_is_main_thread()) {
+        main_thread(thread_state());
+    }
+}
+
+void darwin_foundation_global_init(void) {
     bound_methods = [NSMutableSet set];
     main_thread_init();
     workers_init();

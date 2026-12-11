@@ -190,14 +190,6 @@ static bool path_to_host(const char *path, bool follow, char host[PATH_MAX]) {
     return to_host(process, guest, follow, host, 0);
 }
 
-bool darwin_path_to_host(const char *path, char host[PATH_MAX]) {
-    return path_to_host(path, true, host);
-}
-
-bool darwin_path_to_host_nofollow(const char *path, char host[PATH_MAX]) {
-    return path_to_host(path, false, host);
-}
-
 void darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     darwin_process *process = darwin_process_current();
     if (process == nullptr || host[0] != '/' || !guest_of_host(process->container, host, guest)) {

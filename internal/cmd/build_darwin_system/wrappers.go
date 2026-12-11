@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -26,6 +27,8 @@ type wrapper struct {
 	// Wrappers of the same package that it re-exports ahead of the host library, as an umbrella framework re-exports
 	// its subframeworks.
 	reexports []string
+	// Host libraries that it re-exports after the one it stands for, which have what that one has on some hosts.
+	hosts []string
 }
 
 //go:embed source/wrappers
@@ -39,7 +42,7 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/system/libsystem_swipterm.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_process_objects ]
+    symbols: [ _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_process_object ]
 ...
 `
 
@@ -60,7 +63,11 @@ func wrapperPackage(name string, wrappers ...wrapper) pkg {
 		name: name,
 		build: func(b *builder, directory string, root string) error {
 			for _, w := range wrappers {
-				err := b.buildWrapper(filepath.Join(directory, w.source), root, w)
+				source := w.source
+				if source == "" {
+					source = path.Base(w.installName)
+				}
+				err := b.buildWrapper(filepath.Join(directory, source), root, w)
 				if err != nil {
 					return E.Cause(err, w.installName)
 				}
@@ -81,9 +88,13 @@ func frameworkDirectory(installName string) string {
 }
 
 func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
-	sources, err := fs.Sub(wrapperSources, "source/wrappers/"+w.source)
-	if err == nil {
-		err = os.CopyFS(directory, sources)
+	err := os.MkdirAll(directory, 0o755)
+	if err == nil && w.source != "" {
+		var sources fs.FS
+		sources, err = fs.Sub(wrapperSources, "source/wrappers/"+w.source)
+		if err == nil {
+			err = os.CopyFS(directory, sources)
+		}
 	}
 	if err != nil {
 		return err
@@ -99,9 +110,18 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	host, versions, err := b.hostStub(directory, w.installName)
+	host, versions, err := b.hostStub(directory, w.installName, "host.tbd")
 	if err != nil {
 		return err
+	}
+	var hosts []string
+	for index, installName := range w.hosts {
+		var stub string
+		stub, _, err = b.hostStub(directory, installName, "host"+strconv.Itoa(index+1)+".tbd")
+		if err != nil {
+			return err
+		}
+		hosts = append(hosts, stub)
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -145,7 +165,11 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	for _, reexport := range w.reexports {
 		link = append(link, "-reexport_library", filepath.Join(root, reexport))
 	}
-	link = append(link, "-reexport_library", host, filepath.Join(directory, "libsystem_swipterm.tbd"))
+	link = append(link, "-reexport_library", host)
+	for _, stub := range hosts {
+		link = append(link, "-reexport_library", stub)
+	}
+	link = append(link, filepath.Join(directory, "libsystem_swipterm.tbd"))
 	if len(swift) > 0 {
 		err = b.swiftc(directory, slices.Concat([]string{
 			"-module-name", strings.TrimSuffix(strings.TrimPrefix(path.Base(w.installName), "lib"), ".dylib"),
@@ -194,7 +218,7 @@ func sdkStub(sdk string, installName string) string {
 
 // hostStub writes the SDK's stub of the host library at `installName` under its "@host" name, and returns it with
 // the linker arguments for the versions guests link against.
-func (b *builder) hostStub(directory string, installName string) (string, []string, error) {
+func (b *builder) hostStub(directory string, installName string, name string) (string, []string, error) {
 	source := sdkStub(b.sdk, installName)
 	content, err := os.ReadFile(source)
 	if err != nil {
@@ -204,7 +228,7 @@ func (b *builder) hostStub(directory string, installName string) (string, []stri
 		return "", nil, E.New("no install name in ", source)
 	}
 	content = tbdInstallName.ReplaceAll(content, []byte("install-name: '@host$1'"))
-	stub := filepath.Join(directory, "host.tbd")
+	stub := filepath.Join(directory, name)
 	return stub, tbdVersions(content), os.WriteFile(stub, content, 0o644)
 }
 

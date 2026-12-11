@@ -503,6 +503,31 @@ var packages = []pkg{
 	},
 	// The library itself comes from the host.
 	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", ldflags: []string{"-nostdlib++"}}),
+	wrapperPackage("Foundation",
+		wrapper{
+			installName: "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
+			source:      "CoreFoundation",
+		},
+		wrapper{
+			installName: "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+			source:      "Foundation",
+			cflags:      []string{"-Wno-unused-parameter"},
+			ldflags: []string{
+				"-framework", "CoreFoundation", "-lobjc",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermTask,_OBJC_CLASS_$_NSTask",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermTask,_OBJC_METACLASS_$_NSTask",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermDistributedNotificationCenter,_OBJC_CLASS_$_NSDistributedNotificationCenter",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermDistributedNotificationCenter,_OBJC_METACLASS_$_NSDistributedNotificationCenter",
+			},
+			// Hosts before the Swift overlay of Foundation moved into Foundation.framework have it here.
+			hosts: []string{"/usr/lib/swift/libswiftFoundation.dylib"},
+		},
+		// Guests that import the Swift overlay from its own library reach the Foundation of the container through it.
+		wrapper{
+			installName: "/usr/lib/swift/libswiftFoundation.dylib",
+			reexports:   []string{"System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"},
+		},
+	),
 	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
 	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
 	wrapperPackage("libxml2",

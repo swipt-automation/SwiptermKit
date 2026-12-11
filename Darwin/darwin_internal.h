@@ -650,7 +650,7 @@ struct darwin_process {
     uint64_t serial;
     // Dispatch queues of the process (darwin_dispatch.c), created on first use.
     struct darwin_dispatch *dispatch;
-    // Foundation state of the process (darwin_foundation.m), created on first use.
+    // Foundation state of the process (darwin_foundation_threads.m), created on first use.
     struct darwin_foundation *foundation;
     // The objects that container libraries keep for the process (darwin_objc.m), created on first use.
     struct __CFDictionary *objects;
@@ -1420,7 +1420,6 @@ typedef struct {
     darwin_override_flags flags;
 } darwin_override;
 
-#define DARWIN_FOUNDATION "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 #define DARWIN_CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 #define DARWIN_LIBOBJC "/usr/lib/libobjc.A.dylib"
 
@@ -1453,28 +1452,20 @@ bool darwin_override_resolve(darwin_domain *domain, const char *library, const c
 
 // MARK: - Objective-C
 
-// Whether `address`, the return address of a call, is in guest code.
-bool darwin_objc_guest_code(const void *address);
 // Releases the objects that container libraries keep for a process that exits.
 void darwin_objc_process_exit(darwin_process *process);
 
 // MARK: - Foundation
 
-// Foundation and CoreFoundation for guests (darwin_foundation.m): path translation at the boundary between guest and
-// host paths, and per-process identity.
+// The threads, run loops and operation queues of guest processes in Foundation (darwin_foundation_threads.m).
 void darwin_foundation_global_init(void);
 // Images of `domain` that were just bound and committed, before their initializers run.
 void darwin_foundation_images_loaded(darwin_domain *domain, darwin_image *const *images, size_t count);
 // Releases the Foundation state of a process that exits.
 void darwin_foundation_process_exit(darwin_process *process);
-// Translates the guest path `path` of the current process (relative paths start at its working directory) to the host
-// path of the file it names, as far as it exists; host paths stay as they are. Returns false with errno set.
-bool darwin_path_to_host(const char *path, char host[PATH_MAX]);
 // Translates a host path to the guest path the current process sees it at; paths the container does not show stay as
 // they are.
 void darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
-// darwin_path_to_host that leaves a symbolic link in the last component as it is, for operations on the link itself.
-bool darwin_path_to_host_nofollow(const char *path, char host[PATH_MAX]);
 
 // MARK: - Built-in commands
 

@@ -32,7 +32,7 @@ static route routes[ROUTES];
 static size_t route_count;
 static pthread_mutex_t route_lock = PTHREAD_MUTEX_INITIALIZER;
 
-bool darwin_objc_guest_code(const void *address) {
+static bool guest_code(const void *address) {
     uintptr_t value = (uintptr_t)address;
     return darwin_exec_contains(value) || darwin_interp_return_address(value);
 }
@@ -43,7 +43,7 @@ IMP darwin_route_target(size_t index, uintptr_t caller) {
     route *entry = &routes[index];
     IMP guest_caller = atomic_load_explicit(&entry->guest_caller, memory_order_acquire);
     IMP guest_thread = atomic_load_explicit(&entry->guest_thread, memory_order_acquire);
-    if (guest_caller != nullptr && darwin_objc_guest_code((const void *)caller)) {
+    if (guest_caller != nullptr && guest_code((const void *)caller)) {
         return guest_caller;
     }
     return guest_thread != nullptr ? guest_thread : (IMP)darwin_route_originals[index];
@@ -87,14 +87,14 @@ DARWIN_SHIM_AS(swipterm_objc_route, shim_swipterm_objc_route)
 
 // MARK: - Process objects
 
-// swipterm_process_objects(): a dictionary of the current process for the objects that container libraries keep per
-// process, which goes away when the process ends.
+// swipterm_process_object(key, candidate): the object that container libraries keep under `key` for the current
+// process, which keeps `candidate` there when it has none, until the process ends.
 
 static pthread_mutex_t objects_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static CFMutableDictionaryRef shim_swipterm_process_objects(void) {
+static CFTypeRef shim_swipterm_process_object(CFStringRef key, CFTypeRef candidate) {
     darwin_process *process = darwin_process_current();
-    if (process == nullptr) {
+    if (process == nullptr || key == nullptr) {
         return nullptr;
     }
     pthread_mutex_lock(&objects_lock);
@@ -102,11 +102,15 @@ static CFMutableDictionaryRef shim_swipterm_process_objects(void) {
         process->objects =
             CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
-    CFMutableDictionaryRef objects = process->objects;
+    CFTypeRef object = CFDictionaryGetValue(process->objects, key);
+    if (object == nullptr && candidate != nullptr) {
+        CFDictionarySetValue(process->objects, key, candidate);
+        object = candidate;
+    }
     pthread_mutex_unlock(&objects_lock);
-    return objects;
+    return object;
 }
-DARWIN_SHIM_AS(swipterm_process_objects, shim_swipterm_process_objects)
+DARWIN_SHIM_AS(swipterm_process_object, shim_swipterm_process_object)
 
 void darwin_objc_process_exit(darwin_process *process) {
     pthread_mutex_lock(&objects_lock);

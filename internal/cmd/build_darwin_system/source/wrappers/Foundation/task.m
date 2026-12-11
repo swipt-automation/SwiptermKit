@@ -1,11 +1,10 @@
-#import "darwin_foundation.h"
-
-#include "darwin_libc.h"
+#import "foundation.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -17,31 +16,8 @@ typedef NS_ENUM(NSInteger, NSTaskTerminationReason) {
 };
 #endif
 
-int shim_open(const char *path, int flags, ...);
-int shim_close(int fd);
-int shim_pipe(int fds[2]);
-ssize_t shim_read(int fd, void *buffer, size_t size);
-ssize_t shim_write(int fd, const void *buffer, size_t size);
-off_t shim_lseek(int fd, off_t offset, int whence);
-int shim_poll(struct pollfd *descriptors, nfds_t count, int timeout);
-int shim_fsync(int fd);
-int shim_ftruncate(int fd, off_t length);
-int shim_fstat(int fd, struct stat *info);
-int shim_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
-                     const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]);
-int shim_posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions);
-int shim_posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions);
-int shim_posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, int fd, int other);
-int shim_posix_spawn_file_actions_addinherit_np(posix_spawn_file_actions_t *actions, int fd);
-int shim_posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t *actions, const char *path);
-int shim_posix_spawnattr_init(posix_spawnattr_t *attributes);
-int shim_posix_spawnattr_destroy(posix_spawnattr_t *attributes);
-int shim_posix_spawnattr_setflags(posix_spawnattr_t *attributes, short flags);
-int shim_posix_spawnattr_setsigdefault(posix_spawnattr_t *attributes, const sigset_t *mask);
-pid_t shim_waitpid(pid_t pid, int *status, int options);
-int shim_kill(pid_t pid, int signal);
 
-// Runs `block` on a new host thread as a thread of the current process.
+// Runs `block` on a new thread of the process.
 static void *detached_main(void *argument) {
     void (^block)(void) = (__bridge_transfer void (^)(void))argument;
     block();
@@ -49,7 +25,7 @@ static void *detached_main(void *argument) {
 }
 
 static void run_detached(void (^block)(void)) {
-    void *wrapped = darwin_context_wrap_block((__bridge const void *)block);
+    void *wrapped = (__bridge_retained void *)[block copy];
     pthread_attr_t attributes;
     pthread_attr_init(&attributes);
     pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
@@ -69,16 +45,10 @@ static NSError *posix_error(int code, NSString *path) {
 // MARK: - File handles
 
 // A file handle over a descriptor of the guest process.
-@interface DarwinFileHandle : NSFileHandle
+@interface SwiptermFileHandle : NSFileHandle
 @end
 
-static void close_descriptor(void *fd) {
-    shim_close(*(int *)fd);
-}
-
-@implementation DarwinFileHandle {
-    // The process whose descriptor the handle is.
-    darwin_process_ref _process;
+@implementation SwiptermFileHandle {
     int _fd;
     BOOL _close_on_dealloc;
     BOOL _closed;
@@ -88,7 +58,6 @@ static void close_descriptor(void *fd) {
 }
 
 - (instancetype)initWithFileDescriptor:(int)fd closeOnDealloc:(BOOL)close {
-    _process = darwin_context_current();
     _fd = fd;
     _close_on_dealloc = close;
     return self;
@@ -103,22 +72,22 @@ static void close_descriptor(void *fd) {
     return nil;
 }
 
-// The last reference can go on any thread.
+// The descriptor stays open when the last reference goes on a thread of no process, until the process ends.
 - (void)dealloc {
     if (_close_on_dealloc && !_closed) {
-        darwin_context_run(_process, close_descriptor, &_fd);
+        close(_fd);
     }
 }
 
 + (instancetype)handleOpening:(NSString *)path flags:(int)flags error:(NSError **)error {
-    int fd = shim_open(path.fileSystemRepresentation, flags | O_CLOEXEC, 0666);
+    int fd = open(path.fileSystemRepresentation, flags | O_CLOEXEC, 0666);
     if (fd < 0) {
         if (error != nullptr) {
             *error = posix_error(errno, path);
         }
         return nil;
     }
-    return [[DarwinFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
+    return [[SwiptermFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
 }
 
 + (instancetype)fileHandleForReadingAtPath:(NSString *)path {
@@ -134,27 +103,27 @@ static void close_descriptor(void *fd) {
 }
 
 + (instancetype)fileHandleForReadingFromURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:darwin_guest_path(url.path) flags:O_RDONLY error:error];
+    return [self handleOpening:guest_path(url.path) flags:O_RDONLY error:error];
 }
 
 + (instancetype)fileHandleForWritingToURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:darwin_guest_path(url.path) flags:O_WRONLY error:error];
+    return [self handleOpening:guest_path(url.path) flags:O_WRONLY error:error];
 }
 
 + (instancetype)fileHandleForUpdatingURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:darwin_guest_path(url.path) flags:O_RDWR error:error];
+    return [self handleOpening:guest_path(url.path) flags:O_RDWR error:error];
 }
 
 + (NSFileHandle *)fileHandleWithStandardInput {
-    return [[DarwinFileHandle alloc] initWithFileDescriptor:STDIN_FILENO closeOnDealloc:NO];
+    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDIN_FILENO closeOnDealloc:NO];
 }
 
 + (NSFileHandle *)fileHandleWithStandardOutput {
-    return [[DarwinFileHandle alloc] initWithFileDescriptor:STDOUT_FILENO closeOnDealloc:NO];
+    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDOUT_FILENO closeOnDealloc:NO];
 }
 
 + (NSFileHandle *)fileHandleWithStandardError {
-    return [[DarwinFileHandle alloc] initWithFileDescriptor:STDERR_FILENO closeOnDealloc:NO];
+    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDERR_FILENO closeOnDealloc:NO];
 }
 
 + (NSFileHandle *)fileHandleWithNullDevice {
@@ -174,7 +143,7 @@ static void close_descriptor(void *fd) {
     while (data.length < limit) {
         size_t chunk = MIN((size_t)(limit - data.length), (size_t)65536);
         uint8_t buffer[65536];
-        ssize_t count = shim_read(_fd, buffer, chunk);
+        ssize_t count = read(_fd, buffer, chunk);
         if (count < 0 && errno == EINTR) {
             continue;
         }
@@ -229,7 +198,7 @@ static void close_descriptor(void *fd) {
     const uint8_t *bytes = data.bytes;
     NSUInteger offset = 0;
     while (offset < data.length) {
-        ssize_t count = shim_write(_fd, bytes + offset, data.length - offset);
+        ssize_t count = write(_fd, bytes + offset, data.length - offset);
         if (count < 0 && errno == EINTR) {
             continue;
         }
@@ -252,7 +221,7 @@ static void close_descriptor(void *fd) {
 }
 
 - (BOOL)seek:(off_t)offset whence:(int)whence result:(unsigned long long *)result error:(NSError **)error {
-    off_t position = shim_lseek(_fd, offset, whence);
+    off_t position = lseek(_fd, offset, whence);
     if (position < 0) {
         if (error != nullptr) {
             *error = posix_error(errno, nil);
@@ -303,7 +272,7 @@ static void close_descriptor(void *fd) {
 }
 
 - (BOOL)truncateAtOffset:(unsigned long long)offset error:(NSError **)error {
-    if (shim_ftruncate(_fd, (off_t)offset) != 0 || shim_lseek(_fd, (off_t)offset, SEEK_SET) < 0) {
+    if (ftruncate(_fd, (off_t)offset) != 0 || lseek(_fd, (off_t)offset, SEEK_SET) < 0) {
         if (error != nullptr) {
             *error = posix_error(errno, nil);
         }
@@ -320,7 +289,7 @@ static void close_descriptor(void *fd) {
 }
 
 - (BOOL)synchronizeAndReturnError:(NSError **)error {
-    if (shim_fsync(_fd) != 0) {
+    if (fsync(_fd) != 0) {
         if (error != nullptr) {
             *error = posix_error(errno, nil);
         }
@@ -343,7 +312,7 @@ static void close_descriptor(void *fd) {
         _writeability = nil;
         ++_readability_generation;
     }
-    if (shim_close(_fd) != 0) {
+    if (close(_fd) != 0) {
         if (error != nullptr) {
             *error = posix_error(errno, nil);
         }
@@ -358,13 +327,13 @@ static void close_descriptor(void *fd) {
 
 // Calls the handler of `self` while it stays set and the descriptor becomes ready for `events`.
 - (void)watch:(short)events generation:(uint64_t)generation readable:(BOOL)readable {
-    __weak DarwinFileHandle *weak = self;
+    __weak SwiptermFileHandle *weak = self;
     int fd = _fd;
     run_detached(^{
         for (;;) {
             struct pollfd descriptor = {.fd = fd, .events = events};
-            int ready = shim_poll(&descriptor, 1, 100);
-            DarwinFileHandle *handle = weak;
+            int ready = poll(&descriptor, 1, 100);
+            SwiptermFileHandle *handle = weak;
             if (handle == nil) {
                 return;
             }
@@ -421,12 +390,9 @@ static void close_descriptor(void *fd) {
 
 // Background reads notify on the main queue of the process, which its main run loop drains.
 - (void)notify:(NSString *)name info:(NSDictionary *)info {
-    darwin_process *process = darwin_process_current();
-    dispatch_queue_t queue = (__bridge dispatch_queue_t)darwin_dispatch_main_queue(process);
-    void (^post)(void) = ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         [NSNotificationCenter.defaultCenter postNotificationName:name object:self userInfo:info];
-    };
-    dispatch_async(queue, (__bridge_transfer id)darwin_dispatch_wrap((__bridge const void *)post));
+    });
 }
 
 - (void)readInBackgroundAndNotify:(BOOL)until_end name:(NSString *)name {
@@ -469,7 +435,7 @@ static void close_descriptor(void *fd) {
     int fd = _fd;
     run_detached(^{
         struct pollfd descriptor = {.fd = fd, .events = POLLIN};
-        while (shim_poll(&descriptor, 1, -1) < 0 && errno == EINTR) {
+        while (poll(&descriptor, 1, -1) < 0 && errno == EINTR) {
         }
         [self notify:NSFileHandleDataAvailableNotification info:nil];
     });
@@ -479,25 +445,25 @@ static void close_descriptor(void *fd) {
 
 // MARK: - Pipes
 
-@interface DarwinPipe : NSPipe
+@interface SwiptermPipe : NSPipe
 @end
 
-@implementation DarwinPipe {
-    DarwinFileHandle *_reading;
-    DarwinFileHandle *_writing;
+@implementation SwiptermPipe {
+    SwiptermFileHandle *_reading;
+    SwiptermFileHandle *_writing;
 }
 
 + (NSPipe *)pipe {
-    return [[DarwinPipe alloc] init];
+    return [[SwiptermPipe alloc] init];
 }
 
 - (instancetype)init {
     int fds[2];
-    if (shim_pipe(fds) != 0) {
+    if (pipe(fds) != 0) {
         return nil;
     }
-    _reading = [[DarwinFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:YES];
-    _writing = [[DarwinFileHandle alloc] initWithFileDescriptor:fds[1] closeOnDealloc:YES];
+    _reading = [[SwiptermFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:YES];
+    _writing = [[SwiptermFileHandle alloc] initWithFileDescriptor:fds[1] closeOnDealloc:YES];
     return self;
 }
 
@@ -513,18 +479,14 @@ static void close_descriptor(void *fd) {
 
 // MARK: - Tasks
 
-// The NSTask of guests, which bind the class and its notification name here: the system NSTask is no interface of iOS.
-@interface DarwinTask : NSObject
+// The NSTask of guests, which bind the class (the linker exports it as NSTask) and its notification name here: the
+// system NSTask is no interface of iOS.
+@interface SwiptermTask : NSObject
 @end
 
-static NSNotificationName const task_did_terminate[] = {@"NSTaskDidTerminateNotification"};
-extern char darwin_task_class[] __asm__("_OBJC_CLASS_$_DarwinTask");
-extern char darwin_task_metaclass[] __asm__("_OBJC_METACLASS_$_DarwinTask");
-DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_CLASS_$_NSTask", darwin_task_class)
-DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_METACLASS_$_NSTask", darwin_task_metaclass)
-DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_did_terminate)
+SWIPTERM_EXPORT NSNotificationName const NSTaskDidTerminateNotification = @"NSTaskDidTerminateNotification";
 
-@implementation DarwinTask {
+@implementation SwiptermTask {
     NSURL *_executable;
     NSArray<NSString *> *_arguments;
     NSDictionary<NSString *, NSString *> *_environment;
@@ -537,7 +499,7 @@ DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_
     NSTaskTerminationReason _reason;
     NSInteger _suspensions;
     NSQualityOfService _qos;
-    void (^_termination)(DarwinTask *);
+    void (^_termination)(SwiptermTask *);
     dispatch_group_t _exited;
 }
 
@@ -547,19 +509,19 @@ DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_
     return self;
 }
 
-+ (DarwinTask *)launchedTaskWithLaunchPath:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
-    DarwinTask *task = [[DarwinTask alloc] init];
++ (SwiptermTask *)launchedTaskWithLaunchPath:(NSString *)path arguments:(NSArray<NSString *> *)arguments {
+    SwiptermTask *task = [[SwiptermTask alloc] init];
     task.launchPath = path;
     task.arguments = arguments;
     [task launch];
     return task;
 }
 
-+ (DarwinTask *)launchedTaskWithExecutableURL:(NSURL *)url
++ (SwiptermTask *)launchedTaskWithExecutableURL:(NSURL *)url
                                     arguments:(NSArray<NSString *> *)arguments
                                         error:(NSError **)error
-                           terminationHandler:(void (^)(DarwinTask *))handler {
-    DarwinTask *task = [[DarwinTask alloc] init];
+                           terminationHandler:(void (^)(SwiptermTask *))handler {
+    SwiptermTask *task = [[SwiptermTask alloc] init];
     task.executableURL = url;
     task.arguments = arguments;
     task.terminationHandler = handler;
@@ -575,11 +537,11 @@ DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_
 }
 
 - (NSString *)launchPath {
-    return _executable == nil ? nil : darwin_guest_path(_executable.path);
+    return _executable == nil ? nil : guest_path(_executable.path);
 }
 
 - (void)setLaunchPath:(NSString *)path {
-    _executable = path == nil ? nil : darwin_host_url(path, NO);
+    _executable = path == nil ? nil : host_url(path, NO);
 }
 
 - (NSArray<NSString *> *)arguments {
@@ -608,13 +570,13 @@ DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_
 
 - (NSString *)currentDirectoryPath {
     if (_directory != nil) {
-        return darwin_guest_path(_directory.path);
+        return guest_path(_directory.path);
     }
     return NSFileManager.defaultManager.currentDirectoryPath;
 }
 
 - (void)setCurrentDirectoryPath:(NSString *)path {
-    _directory = path == nil ? nil : darwin_host_url(path, YES);
+    _directory = path == nil ? nil : host_url(path, YES);
 }
 
 - (id)standardInput {
@@ -649,13 +611,13 @@ DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_
     _qos = qos;
 }
 
-- (void (^)(DarwinTask *))terminationHandler {
+- (void (^)(SwiptermTask *))terminationHandler {
     @synchronized(self) {
         return _termination;
     }
 }
 
-- (void)setTerminationHandler:(void (^)(DarwinTask *))handler {
+- (void)setTerminationHandler:(void (^)(SwiptermTask *))handler {
     @synchronized(self) {
         _termination = [handler copy];
     }
@@ -721,7 +683,7 @@ static int standard_descriptor(id value, int stream) {
     if (_executable == nil) {
         [NSException raise:NSInvalidArgumentException format:@"must provide launch path"];
     }
-    NSString *path = darwin_guest_path(_executable.path);
+    NSString *path = guest_path(_executable.path);
     NSMutableArray<NSString *> *argument_list = [NSMutableArray arrayWithObject:path];
     [argument_list addObjectsFromArray:_arguments ?: @[]];
     char **argv = calloc(argument_list.count + 1, sizeof(char *));
@@ -731,28 +693,28 @@ static int standard_descriptor(id value, int stream) {
     char **envp = [self environmentBlock];
 
     posix_spawn_file_actions_t actions;
-    shim_posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_init(&actions);
     for (int stream = 0; stream < 3; ++stream) {
         int fd = standard_descriptor(_standard[stream], stream);
         if (fd == stream) {
-            shim_posix_spawn_file_actions_addinherit_np(&actions, stream);
+            posix_spawn_file_actions_addinherit_np(&actions, stream);
         } else {
-            shim_posix_spawn_file_actions_adddup2(&actions, fd, stream);
+            posix_spawn_file_actions_adddup2(&actions, fd, stream);
         }
     }
     if (_directory != nil) {
-        shim_posix_spawn_file_actions_addchdir_np(&actions, darwin_guest_path(_directory.path).fileSystemRepresentation);
+        posix_spawn_file_actions_addchdir_np(&actions, guest_path(_directory.path).fileSystemRepresentation);
     }
     posix_spawnattr_t attributes;
-    shim_posix_spawnattr_init(&attributes);
+    posix_spawnattr_init(&attributes);
     sigset_t all;
     sigfillset(&all);
-    shim_posix_spawnattr_setsigdefault(&attributes, &all);
-    shim_posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF);
+    posix_spawnattr_setsigdefault(&attributes, &all);
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF);
     pid_t pid = 0;
-    int result = shim_posix_spawn(&pid, path.fileSystemRepresentation, &actions, &attributes, argv, envp);
-    shim_posix_spawnattr_destroy(&attributes);
-    shim_posix_spawn_file_actions_destroy(&actions);
+    int result = posix_spawn(&pid, path.fileSystemRepresentation, &actions, &attributes, argv, envp);
+    posix_spawnattr_destroy(&attributes);
+    posix_spawn_file_actions_destroy(&actions);
     for (char **cursor = argv; *cursor != nullptr; ++cursor) {
         free(*cursor);
     }
@@ -787,9 +749,9 @@ static int standard_descriptor(id value, int stream) {
     dispatch_group_enter(_exited);
     run_detached(^{
         int status = 0;
-        while (shim_waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
-        void (^handler)(DarwinTask *);
+        void (^handler)(SwiptermTask *);
         @synchronized(self) {
             self->_running = NO;
             if (WIFSIGNALED(status)) {
@@ -805,7 +767,7 @@ static int standard_descriptor(id value, int stream) {
         if (handler != nil) {
             handler(self);
         }
-        [NSNotificationCenter.defaultCenter postNotificationName:task_did_terminate[0] object:self];
+        [NSNotificationCenter.defaultCenter postNotificationName:NSTaskDidTerminateNotification object:self];
         dispatch_group_leave(self->_exited);
     });
     return YES;
@@ -829,7 +791,7 @@ static int standard_descriptor(id value, int stream) {
         [NSException raise:NSInvalidArgumentException format:@"task not launched"];
     }
     if (self.isRunning) {
-        shim_kill(_pid, signal);
+        kill(_pid, signal);
     }
 }
 
@@ -844,7 +806,7 @@ static int standard_descriptor(id value, int stream) {
 - (BOOL)suspend {
     @synchronized(self) {
         if (_suspensions++ == 0) {
-            shim_kill(_pid, SIGSTOP);
+            kill(_pid, SIGSTOP);
         }
     }
     return YES;
@@ -853,7 +815,7 @@ static int standard_descriptor(id value, int stream) {
 - (BOOL)resume {
     @synchronized(self) {
         if (_suspensions > 0 && --_suspensions == 0) {
-            shim_kill(_pid, SIGCONT);
+            kill(_pid, SIGCONT);
         }
     }
     return YES;
@@ -865,29 +827,11 @@ static int standard_descriptor(id value, int stream) {
 
 // MARK: - Init
 
-// Sends class messages a guest thread sends to `cls` itself to `replacement` instead.
-static void redirect_class_methods(Class cls, Class replacement, NSArray<NSString *> *names) {
-    for (NSString *name in names) {
-        SEL selector = NSSelectorFromString(name);
-        IMP target = class_getMethodImplementation(object_getClass(replacement), selector);
-        darwin_hook(cls, selector, true, ^id(IMP original) {
-            return ^void *(Class self, void *a0, void *a1, void *a2, void *a3) {
-                if (self == cls && DARWIN_GUEST_THREAD()) {
-                    return ((void *(*)(Class, SEL, void *, void *, void *, void *))target)(replacement, selector, a0,
-                                                                                         a1, a2, a3);
-                }
-                return ((void *(*)(Class, SEL, void *, void *, void *, void *))original)(self, selector, a0, a1, a2,
-                                                                                       a3);
-            };
-        });
-    }
-}
-
-void darwin_foundation_task_init(void) {
-    darwin_hook_alloc(NSPipe.class, DarwinPipe.class);
-    darwin_hook_alloc(NSFileHandle.class, DarwinFileHandle.class);
-    redirect_class_methods(NSPipe.class, DarwinPipe.class, @[ @"pipe" ]);
-    redirect_class_methods(NSFileHandle.class, DarwinFileHandle.class, @[
+void task_init(void) {
+    hook_alloc(NSPipe.class, SwiptermPipe.class);
+    hook_alloc(NSFileHandle.class, SwiptermFileHandle.class);
+    redirect_class_methods(NSPipe.class, SwiptermPipe.class, @[ @"pipe" ]);
+    redirect_class_methods(NSFileHandle.class, SwiptermFileHandle.class, @[
         @"fileHandleForReadingAtPath:", @"fileHandleForWritingAtPath:", @"fileHandleForUpdatingAtPath:",
         @"fileHandleForReadingFromURL:error:", @"fileHandleForWritingToURL:error:", @"fileHandleForUpdatingURL:error:",
         @"fileHandleWithStandardInput", @"fileHandleWithStandardOutput", @"fileHandleWithStandardError",

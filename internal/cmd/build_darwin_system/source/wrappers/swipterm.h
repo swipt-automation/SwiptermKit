@@ -31,9 +31,10 @@ void swipterm_path_to_guest(const char *host, char guest[PATH_MAX]);
 // Routing the same method again replaces the guest implementations and returns the same implementation.
 IMP swipterm_objc_route(Class cls, SEL selector, IMP guest_caller, IMP guest_thread);
 
-// A mutable CFDictionary of the current process for objects a library keeps per process, which the runtime releases
-// when the process ends. Users synchronize their access themselves.
-struct __CFDictionary *swipterm_process_objects(void);
+// The object that a library keeps under `key` for the current process, which keeps `candidate` there when it has none
+// (retaining it), so that of threads racing to make the object, all get the one that came first. Returns NULL on threads
+// of no process, and when the process has none and `candidate` is NULL. The process releases its objects when it ends.
+const void *swipterm_process_object(const void *key, const void *candidate);
 
 #ifdef __cplusplus
 }
