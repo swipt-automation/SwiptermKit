@@ -231,7 +231,7 @@ void darwin_procdesc_fill_locked(darwin_process *process, darwin_procdesc *desc)
         }
         free(args);
     }
-    if (!zombie && process->reducer != nullptr) {
+    if (zombie || process->reducer != nullptr) {
         desc->flags |= P_WEXIT;
     }
     desc->tdev = NODEV;
