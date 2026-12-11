@@ -63,11 +63,16 @@ func (b *builder) buildSQLite(directory string, root string) error {
 	if err != nil {
 		return err
 	}
+	exports := filepath.Join(directory, "sqlite3.exp")
+	err = exportList(stub, sqliteAbsent, exports)
+	if err != nil {
+		return err
+	}
 	err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), sqliteOptions, []string{
-		"-dynamiclib", "-install_name", installName, "-o", library, "sqlite3.c",
+		"-dynamiclib", "-install_name", installName, "-Wl,-exported_symbols_list," + exports, "-o", library, "sqlite3.c",
 	})...)
 	if err != nil {
 		return err
 	}
-	return checkCompleteExports(library, stub, sqliteAbsent)
+	return checkExports(library, stub, sqliteAbsent)
 }

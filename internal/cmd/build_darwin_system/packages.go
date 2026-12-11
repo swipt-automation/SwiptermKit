@@ -280,15 +280,21 @@ var packages = []pkg{
 			if err != nil {
 				return err
 			}
+			exports := filepath.Join(directory, "libsbuf.exp")
+			err = exportList(stub, nil, exports)
+			if err != nil {
+				return err
+			}
 			err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
-				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-I" + include, "-D__FBSDID(id)=",
+				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-Wl,-exported_symbols_list," + exports,
+				"-I" + include, "-D__FBSDID(id)=",
 				"-D__predict_false(e)=__builtin_expect((e), 0)", "-Droundup2(x, y)=(((x) + ((y) - 1)) & ~((y) - 1))",
 				"-o", library, "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c",
 			})...)
 			if err != nil {
 				return err
 			}
-			return checkCompleteExports(library, stub, nil)
+			return checkExports(library, stub, nil)
 		},
 		ship: []string{"usr/lib/libsbuf.dylib"},
 	},
@@ -584,7 +590,7 @@ var packages = []pkg{
 	{
 		name:   "libxml2",
 		source: libxml2Source,
-		extra:  []source{libxsltSource},
+		extra:  []source{libxsltSource, dyldSource, icuSource},
 		build: func(b *builder, directory string, root string) error {
 			return b.buildXML(directory, root)
 		},

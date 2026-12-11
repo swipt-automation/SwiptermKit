@@ -151,7 +151,7 @@ func (b *builder) buildOverlay(directory string, root string, installName string
 	if err != nil {
 		return err
 	}
-	err = checkCompleteExports(output, stub, absent)
+	err = checkExports(output, stub, absent)
 	if err != nil {
 		return E.Cause(err, installName)
 	}

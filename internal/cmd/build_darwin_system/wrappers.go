@@ -319,22 +319,45 @@ func tbdTargets(targets string, platform string) bool {
 	return false
 }
 
-// checkCompleteExports makes sure a library built from upstream sources exports everything that the macOS library
-// it stands for does, which guests may import, but for `absent`: what no upstream release has.
-func checkCompleteExports(library string, stub []byte, absent []string) error {
+// exportList writes the exports of the macOS library that `stub` declares, but for `absent`, as a list for the linker:
+// what a library built from sources has beyond them stays its own, and what it lacks fails the link.
+func exportList(stub []byte, absent []string, file string) error {
+	var names []string
+	for name := range tbdExports(stub, platformGuest) {
+		if !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return os.WriteFile(file, []byte(strings.Join(names, "\n")+"\n"), 0o644)
+}
+
+// checkExports makes sure a library built from sources exports what the macOS library it stands for does, which guests
+// may import, but for `absent`: what no source release has; and nothing else.
+func checkExports(library string, stub []byte, absent []string) error {
 	exports, err := libraryExports(library)
 	if err != nil {
 		return err
 	}
-	var missing []string
-	for name := range tbdExports(stub, platformGuest) {
+	known := tbdExports(stub, platformGuest)
+	var missing, unknown []string
+	for name := range known {
 		if !exports[name] && !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
 			missing = append(missing, name)
+		}
+	}
+	for name := range exports {
+		if !known[name] {
+			unknown = append(unknown, name)
 		}
 	}
 	if len(missing) > 0 {
 		slices.Sort(missing)
 		return E.New("missing exports of the macOS library:\n", strings.Join(missing, "\n"))
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return E.New("exports beyond the macOS library:\n", strings.Join(unknown, "\n"))
 	}
 	return nil
 }
