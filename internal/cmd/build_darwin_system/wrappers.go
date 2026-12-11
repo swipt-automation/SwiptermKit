@@ -30,6 +30,8 @@ type wrapper struct {
 	reexports []string
 	// Host libraries that it re-exports after the one it stands for, which have what that one has on some hosts.
 	hosts []string
+	// Objects built from upstream sources that it links in.
+	objects []string
 }
 
 //go:embed source/wrappers
@@ -128,7 +130,8 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	var objects, swift []string
+	objects := slices.Clone(w.objects)
+	var swift []string
 	for _, entry := range entries {
 		source := filepath.Join(directory, entry.Name())
 		var language []string

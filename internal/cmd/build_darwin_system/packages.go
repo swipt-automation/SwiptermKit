@@ -537,8 +537,12 @@ var packages = []pkg{
 		},
 		ship: []string{"usr/bin/sandbox-exec"},
 	},
-	// The library itself comes from the host.
-	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", ldflags: []string{"-nostdlib++"}}),
+	{
+		name:   "libc++",
+		source: libcxxSource,
+		build:  (*builder).buildLibcxx,
+		ship:   []string{"usr/lib/libc++.1.dylib"},
+	},
 	wrapperPackage("Foundation",
 		wrapper{
 			installName: "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
