@@ -309,6 +309,22 @@ ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
 }
 DARWIN_SHIM(writev)
 
+static ssize_t file_positioned_read(darwin_file *file, const struct iovec *vectors, int count, off_t offset) {
+    ssize_t total = 0;
+    for (int index = 0; index < count; ++index) {
+        ssize_t result = file->ops->pread(file, vectors[index].iov_base, vectors[index].iov_len, offset + total);
+        if (result < 0) {
+            total = total > 0 ? total : -1;
+            break;
+        }
+        total += result;
+        if ((size_t)result < vectors[index].iov_len) {
+            break;
+        }
+    }
+    return total;
+}
+
 static ssize_t positioned_io(int fd, const struct iovec *vectors, int count, off_t offset, bool writing) {
     ssize_t result;
     do {
@@ -321,6 +337,8 @@ static ssize_t positioned_io(int fd, const struct iovec *vectors, int count, off
         } else if (file->stream) {
             errno = ESPIPE;
             result = -1;
+        } else if (!writing && file->ops->pread != nullptr) {
+            result = file_positioned_read(file, vectors, count, offset);
         } else {
             result = file_vector_io(file, vectors, count, writing);
         }
@@ -359,8 +377,11 @@ off_t shim_lseek(int fd, off_t offset, int whence) {
     off_t result;
     if (file->fd >= 0) {
         result = file->fifo ? (errno = ESPIPE, -1) : lseek(file->fd, offset, whence);
+    } else if (file->stream) {
+        errno = ESPIPE;
+        result = -1;
     } else {
-        result = file->stream ? (errno = ESPIPE, -1) : 0;
+        result = file->ops->seek != nullptr ? file->ops->seek(file, offset, whence) : 0;
     }
     darwin_file_put(file);
     return result;
