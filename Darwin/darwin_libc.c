@@ -755,9 +755,9 @@ static void run_atexits(void *dso) {
         darwin_atexit current = *entry;
         entry->function = nullptr;
         if (current.cxa) {
-            current.function(current.argument);
+            darwin_guest_call_function(current.function, current.argument);
         } else {
-            ((void (*)(void))current.function)();
+            DARWIN_GUEST_CALL(void (*)(void (*)(void *)))(current.function);
         }
         index = index > libc->atexit_count ? libc->atexit_count + 1 : index;
     }
@@ -769,7 +769,7 @@ void shim___cxa_finalize(void *dso) {
 DARWIN_SHIM(__cxa_finalize)
 
 static void run_exit_block(void *block) {
-    ((void (^)(void))block)();
+    darwin_guest_call_block(block);
 }
 
 int shim_atexit_b(void (^block)(void)) {
@@ -1472,7 +1472,7 @@ void shim_dispatch_once_f(long *predicate, void *context, void (*function)(void 
     }
     long expected = 0;
     if (atomic_compare_exchange_strong_explicit(state, &expected, 1, memory_order_acquire, memory_order_acquire)) {
-        function(context);
+        darwin_guest_call_function(function, context);
         atomic_store_explicit(state, dispatch_once_done, memory_order_release);
         darwin_futex_wake((_Atomic uint32_t *)state, UINT32_MAX);
         return;

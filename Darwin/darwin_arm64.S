@@ -95,6 +95,182 @@ _darwin_call_switched:
     ldp x29, x30, [sp], #16
     ret
 
+// darwin_host_call and darwin_guest_call: the return addresses of their calls are what the runtime signal handler finds
+// in the frames of a host system call to know that the thread waits there for guest code.
+.p2align 2
+.globl _darwin_host_call
+_darwin_host_call:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    .cfi_def_cfa w29, 16
+    .cfi_offset w30, -8
+    .cfi_offset w29, -16
+    mov x16, x0
+    mov x0, x1
+    blr x16
+    .cfi_endproc
+// A separate unwind entry, as no global label can be inside one; the frame is the same.
+.globl _darwin_host_call_return
+_darwin_host_call_return:
+    .cfi_startproc
+    .cfi_def_cfa w29, 16
+    .cfi_offset w30, -8
+    .cfi_offset w29, -16
+    ldp x29, x30, [sp], #16
+    ret
+    .cfi_endproc
+
+// Calls the function in x0 with the arguments in x1 to x7 moved down by one register.
+.p2align 2
+.globl _darwin_guest_call
+_darwin_guest_call:
+    .cfi_startproc
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    .cfi_def_cfa w29, 16
+    .cfi_offset w30, -8
+    .cfi_offset w29, -16
+    mov x16, x0
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    mov x4, x5
+    mov x5, x6
+    mov x6, x7
+    blr x16
+    .cfi_endproc
+.globl _darwin_guest_call_return
+_darwin_guest_call_return:
+    .cfi_startproc
+    .cfi_def_cfa w29, 16
+    .cfi_offset w30, -8
+    .cfi_offset w29, -16
+    ldp x29, x30, [sp], #16
+    ret
+    .cfi_endproc
+
+// Where threads that the runtime hooked return from the system call they waited in (attend_locked in
+// darwin_thread.c): one entry per hook slot, which a call that the kernel restarts enters one instruction early. The
+// entry saves every register, as the call left them, to a darwin_async_frame below the red zone of the code that made
+// the call, and darwin_wait_returned resumes that code with all of them (or ends the thread).
+.set WAIT_FRAME_SIZE, 800
+.set WAIT_FRAME_SPAN, 128 + WAIT_FRAME_SIZE
+
+// Each entry calls the common code, whose return address tells darwin_wait_returned the slot and the way in.
+.p2align 6
+.globl _darwin_wait_hooks
+_darwin_wait_hooks:
+.rept 512
+    .balign 64
+    b 1f
+    sub sp, sp, #WAIT_FRAME_SPAN
+    stp x0, x1, [sp, #0]
+    str x30, [sp, #240]
+    bl Lwait_hooked
+1:
+    sub sp, sp, #WAIT_FRAME_SPAN
+    stp x0, x1, [sp, #0]
+    str x30, [sp, #240]
+    bl Lwait_hooked
+.endr
+
+Lwait_hooked:
+    mov x0, x30
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    add x9, sp, #WAIT_FRAME_SPAN
+    str x9, [sp, #248]
+    mrs x9, nzcv
+    str w9, [sp, #264]
+    str wzr, [sp, #268]
+    stp q0, q1, [sp, #272]
+    stp q2, q3, [sp, #304]
+    stp q4, q5, [sp, #336]
+    stp q6, q7, [sp, #368]
+    stp q8, q9, [sp, #400]
+    stp q10, q11, [sp, #432]
+    stp q12, q13, [sp, #464]
+    stp q14, q15, [sp, #496]
+    stp q16, q17, [sp, #528]
+    stp q18, q19, [sp, #560]
+    stp q20, q21, [sp, #592]
+    stp q22, q23, [sp, #624]
+    stp q24, q25, [sp, #656]
+    stp q26, q27, [sp, #688]
+    stp q28, q29, [sp, #720]
+    stp q30, q31, [sp, #752]
+    mrs x9, fpsr
+    str w9, [sp, #784]
+    mrs x9, fpcr
+    str w9, [sp, #788]
+    mov x1, sp
+    add x29, sp, #232
+    bl _darwin_wait_returned
+    brk #1
+
+// Resumes the code a darwin_async_frame (x0) holds, with every register but x17, which the jump takes. Only for
+// threads that cannot take the runtime signal.
+.p2align 2
+.globl _darwin_wait_resume
+_darwin_wait_resume:
+    mov x17, x0
+    ldp q0, q1, [x17, #272]
+    ldp q2, q3, [x17, #304]
+    ldp q4, q5, [x17, #336]
+    ldp q6, q7, [x17, #368]
+    ldp q8, q9, [x17, #400]
+    ldp q10, q11, [x17, #432]
+    ldp q12, q13, [x17, #464]
+    ldp q14, q15, [x17, #496]
+    ldp q16, q17, [x17, #528]
+    ldp q18, q19, [x17, #560]
+    ldp q20, q21, [x17, #592]
+    ldp q22, q23, [x17, #624]
+    ldp q24, q25, [x17, #656]
+    ldp q26, q27, [x17, #688]
+    ldp q28, q29, [x17, #720]
+    ldp q30, q31, [x17, #752]
+    ldr w16, [x17, #784]
+    msr fpsr, x16
+    ldr w16, [x17, #788]
+    msr fpcr, x16
+    ldr w16, [x17, #264]
+    msr nzcv, x16
+    ldp x0, x1, [x17, #0]
+    ldp x2, x3, [x17, #16]
+    ldp x4, x5, [x17, #32]
+    ldp x6, x7, [x17, #48]
+    ldp x8, x9, [x17, #64]
+    ldp x10, x11, [x17, #80]
+    ldp x12, x13, [x17, #96]
+    ldp x14, x15, [x17, #112]
+    ldp x18, x19, [x17, #144]
+    ldp x20, x21, [x17, #160]
+    ldp x22, x23, [x17, #176]
+    ldp x24, x25, [x17, #192]
+    ldp x26, x27, [x17, #208]
+    ldp x28, x29, [x17, #224]
+    ldr x30, [x17, #240]
+    ldr x16, [x17, #248]
+    mov sp, x16
+    ldr x16, [x17, #128]
+    ldr x17, [x17, #256]
+    br x17
+
 // Thread-local variable accessor installed in TLV descriptors. Returns the variable address in x0 and preserves
 // every other register, as compiled TLV accesses expect.
 .p2align 2

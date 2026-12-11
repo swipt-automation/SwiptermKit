@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <os/lock.h>
 #include <setjmp.h>
@@ -12,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/ucontext.h>
 #include <time.h>
@@ -21,7 +23,10 @@
 enum : uint64_t {
     // How long a member waits for a busy owner before asking it to park.
     DOMAIN_QUANTUM_NS = 20 * 1000 * 1000,
+    // Retries for a thread that runs host code, which acts on a request once it returns to guest code or waits: doubling
+    // from the first to the last.
     TICKER_RETRY_NS = 1000 * 1000,
+    TICKER_RETRY_MAX_NS = 64 * 1000 * 1000,
     THREAD_REGISTRY_SIZE = 1024,
 };
 
@@ -125,17 +130,25 @@ darwin_domain *darwin_domain_current(void) {
 
 // MARK: - Thread records
 
-static darwin_thread *thread_record_create(darwin_process *process) {
+static darwin_thread *thread_record_alloc(darwin_process *process) {
     darwin_thread *thread = calloc(1, sizeof(*thread));
+    if (thread == nullptr) {
+        return nullptr;
+    }
     thread->process = process;
     thread->wake[0] = thread->wake[1] = -1;
-    if (pipe(thread->wake) == 0) {
+    pthread_cond_init(&thread->sync_cond, nullptr);
+    return thread;
+}
+
+static darwin_thread *thread_record_create(darwin_process *process) {
+    darwin_thread *thread = thread_record_alloc(process);
+    if (thread != nullptr && pipe(thread->wake) == 0) {
         for (int index = 0; index < 2; ++index) {
             fcntl(thread->wake[index], F_SETFL, O_NONBLOCK);
             fcntl(thread->wake[index], F_SETFD, FD_CLOEXEC);
         }
     }
-    pthread_cond_init(&thread->sync_cond, nullptr);
     return thread;
 }
 
@@ -149,6 +162,11 @@ static void thread_bind(darwin_thread *thread) {
     sigaltstack(&stack, nullptr);
     pthread_setspecific(thread_key, thread);
     thread_register(thread);
+}
+
+// The reaper runs no guest code, so nothing wakes it from guest waits.
+darwin_thread *darwin_thread_reaper_create(darwin_process *process) {
+    return thread_record_alloc(process);
 }
 
 darwin_thread *darwin_thread_create_locked(darwin_process *process) {
@@ -185,8 +203,11 @@ darwin_thread *darwin_thread_fork_locked(darwin_thread *thread, darwin_process *
 }
 
 void darwin_thread_free(darwin_thread *thread) {
-    close(thread->wake[0]);
-    close(thread->wake[1]);
+    for (int index = 0; index < 2; ++index) {
+        if (thread->wake[index] >= 0) {
+            close(thread->wake[index]);
+        }
+    }
     pthread_cond_destroy(&thread->sync_cond);
     free(thread->specifics);
     free(thread->tlv_exits);
@@ -311,9 +332,12 @@ bool darwin_thread_held_locked(darwin_thread *thread) {
            process->domain->owner != process;
 }
 
+static bool attend_locked(darwin_thread *thread);
+static bool thread_hooked(const darwin_thread *thread);
+
 void darwin_thread_kick(darwin_thread *thread) {
-    if (thread->pthread != nullptr) {
-        pthread_kill(thread->pthread, DARWIN_SIGNAL_RUNTIME);
+    if (attend_locked(thread)) {
+        darwin_ticker_wake(thread->process->container);
     }
 }
 
@@ -356,6 +380,7 @@ bool darwin_run_acquire(darwin_thread *thread) {
     darwin_process *process = thread->process;
     darwin_domain *domain = process->domain;
     pthread_mutex_lock(&domain->lock);
+    atomic_store_explicit(&thread->blocked, true, memory_order_relaxed);
     bool waiting = false;
     bool result;
     for (;;) {
@@ -404,6 +429,7 @@ bool darwin_run_acquire(darwin_thread *thread) {
         domain->owner->preempted = false;
         pthread_cond_broadcast(&domain->cond);
     }
+    atomic_store_explicit(&thread->blocked, false, memory_order_relaxed);
     pthread_mutex_unlock(&domain->lock);
     return result;
 }
@@ -433,26 +459,31 @@ void darwin_process_thaw(darwin_thread *thread) {
     pthread_mutex_unlock(&domain->lock);
 }
 
+// Has the threads of a process that ends, other than `thread`, end. Called with the domain lock held.
+static void reduce_others_locked(darwin_process *process, darwin_thread *thread) {
+    for (darwin_thread *other = process->threads; other != nullptr; other = other->next) {
+        if (other != thread) {
+            darwin_thread_continue_locked(other);
+            if (other->running || !atomic_load_explicit(&other->blocked, memory_order_relaxed)) {
+                darwin_thread_kick(other);
+            }
+            darwin_thread_wake(other);
+        }
+    }
+    pthread_cond_broadcast(&process->domain->cond);
+}
+
 bool darwin_process_reduce(darwin_thread *thread) {
     darwin_process *process = thread->process;
     darwin_domain *domain = process->domain;
     pthread_mutex_lock(&domain->lock);
-    if (process->reducer != nullptr) {
+    if (process->reducer != nullptr && process->reducer != thread) {
         pthread_mutex_unlock(&domain->lock);
         return false;
     }
     process->reducer = thread;
     if (process->thread_count > 1) {
-        for (darwin_thread *other = process->threads; other != nullptr; other = other->next) {
-            if (other != thread) {
-                if (other->running) {
-                    darwin_thread_kick(other);
-                }
-                darwin_thread_wake(other);
-                darwin_dispatch_thread_doom(other);
-            }
-        }
-        pthread_cond_broadcast(&domain->cond);
+        reduce_others_locked(process, thread);
         pthread_mutex_unlock(&domain->lock);
         darwin_container *container = process->container;
         pthread_mutex_lock(&container->lock);
@@ -486,6 +517,97 @@ bool darwin_process_reduce(darwin_thread *thread) {
     return true;
 }
 
+static void *reaper_main(void *argument) {
+    darwin_thread *thread = argument;
+    thread_bind(thread);
+    darwin_process_finish(thread, thread->process->reap_status);
+    return nullptr;
+}
+
+static bool reaper_start(darwin_thread *reaper) {
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_t pthread;
+    bool started = pthread_create(&pthread, &attributes, reaper_main, reaper) == 0;
+    pthread_attr_destroy(&attributes);
+    return started;
+}
+
+// Starts the reaper of `process` if the host could not before. Called with the container and domain locks held.
+static void reaper_retry_locked(darwin_container *container, darwin_process *process) {
+    if (process->reap_pending && reaper_start(process->reducer)) {
+        process->reap_pending = false;
+        container->reaps_pending--;
+    }
+}
+
+void darwin_reapers_retry_locked(darwin_container *container) {
+    for (darwin_process *process = container->processes; process != nullptr && container->reaps_pending != 0;
+         process = process->next) {
+        darwin_domain *domain = process->domain;
+        if (domain != nullptr) {
+            pthread_mutex_lock(&domain->lock);
+            reaper_retry_locked(container, process);
+            pthread_mutex_unlock(&domain->lock);
+        }
+    }
+}
+
+// Makes `thread`, the last thread of its process besides a reaper that the host could not start, end the process in
+// the reaper's place, which nothing else would start any more. Returns the record of the reaper to free, or nullptr
+// when there is no such reaper. Called with the container and domain locks held.
+static darwin_thread *reaper_take_locked(darwin_container *container, darwin_thread *thread) {
+    darwin_process *process = thread->process;
+    if (!process->reap_pending || process->thread_count - process->leaving != 2) {
+        return nullptr;
+    }
+    darwin_thread *reaper = process->reducer;
+    darwin_thread_unlink_locked(reaper);
+    process->reducer = thread;
+    process->reap_pending = false;
+    container->reaps_pending--;
+    return reaper;
+}
+
+// The thread that ends the process has the record that the process was created with. If the host cannot start it, the
+// other threads end meanwhile; whenever a thread of the container leaves its process or a process is freed, what
+// starting it takes may be free again, and it is tried again then (darwin_reapers_retry_locked). The last other
+// thread of the process to leave ends the process itself instead (reaper_take_locked).
+bool darwin_process_reduce_elsewhere(darwin_thread *thread, int status) {
+    darwin_process *process = thread->process;
+    darwin_container *container = process->container;
+    darwin_domain *domain = process->domain;
+    pthread_mutex_lock(&container->lock);
+    pthread_mutex_lock(&domain->lock);
+    if (process->reducer != nullptr || process->thread_count == 1 || process->reaper == nullptr) {
+        pthread_mutex_unlock(&domain->lock);
+        pthread_mutex_unlock(&container->lock);
+        return process->reducer != nullptr && process->reducer != thread;
+    }
+    // The new thread is the process's from here on, and ends it once the others are gone, this one too.
+    darwin_thread *reaper = process->reaper;
+    process->reaper = nullptr;
+    reaper->next = process->threads;
+    process->threads = reaper;
+    process->thread_count++;
+    process->reducer = reaper;
+    process->reap_status = status;
+    pthread_mutex_unlock(&domain->lock);
+    pthread_mutex_unlock(&container->lock);
+    if (!reaper_start(reaper)) {
+        pthread_mutex_lock(&container->lock);
+        pthread_mutex_lock(&domain->lock);
+        process->reap_pending = true;
+        container->reaps_pending++;
+        reduce_others_locked(process, reaper);
+        pthread_mutex_unlock(&domain->lock);
+        darwin_ticker_notify_locked(container);
+        pthread_mutex_unlock(&container->lock);
+    }
+    return true;
+}
+
 // MARK: - Blocking
 
 typedef struct {
@@ -506,6 +628,7 @@ static void block_on_host_stack(void *argument) {
     block_request request = *(block_request *)argument;
     alignas(16) uint8_t copy[BLOCK_ARGUMENT_LIMIT];
     memcpy(copy, request.argument, request.size);
+    atomic_store_explicit(&request.thread->blocked, true, memory_order_relaxed);
     darwin_run_release(request.thread);
     bool done = request.wait(copy);
     if (!darwin_run_acquire(request.thread)) {
@@ -577,7 +700,15 @@ static void thread_detach_host(darwin_thread *thread) {
     pthread_setspecific(thread_key, nullptr);
 }
 
+// A thread that the runtime ends leaves its frames, and the pthread cleanup handlers on them, which host code such as
+// pthread_cond_wait pushes while it waits: those do not run when a process ends, and pthread_exit would run them on
+// stacks that are gone. Where an exit point resumes host code, the handlers that code pushed stay.
+static void cleanup_abandon(darwin_thread *thread) {
+    pthread_self()->__cleanup_stack = thread->exit_point != nullptr ? thread->exit_cleanup : nullptr;
+}
+
 void darwin_thread_retire(darwin_thread *thread) {
+    cleanup_abandon(thread);
     if (thread->borrowed) {
         thread->process = nullptr;
         if (thread->exit_point == nullptr) {
@@ -598,7 +729,12 @@ void darwin_thread_retire(darwin_thread *thread) {
 
 [[noreturn]] static void thread_exit_on_host_stack(darwin_thread *thread) {
     darwin_thread_drop_held(thread);
+    cleanup_abandon(thread);
     if (thread->exit_point != nullptr) {
+        // Back in host code, the thread ends where it next may (see attend_locked), which the ticker sees to.
+        if (!thread->borrowed) {
+            darwin_ticker_notify(thread->process->container);
+        }
         longjmp(*(jmp_buf *)thread->exit_point, 1);
     }
     if (thread->borrowed) {
@@ -607,9 +743,20 @@ void darwin_thread_retire(darwin_thread *thread) {
     darwin_process *process = thread->process;
     darwin_domain *domain = process->domain;
     darwin_container *container = process->container;
+    pthread_mutex_lock(&container->lock);
     pthread_mutex_lock(&domain->lock);
     bool last = process->thread_count == 1 && !darwin_thread_doomed_locked(thread);
+    darwin_thread *reaper = reaper_take_locked(container, thread);
+    // Once it has looked, the thread is no longer one that reaper_take_locked waits for.
+    if (!last && reaper == nullptr) {
+        process->leaving++;
+    }
     pthread_mutex_unlock(&domain->lock);
+    pthread_mutex_unlock(&container->lock);
+    if (reaper != nullptr) {
+        darwin_thread_free(reaper);
+        darwin_process_finish(thread, process->reap_status);
+    }
     if (last) {
         darwin_process_finish(thread, 0);
     }
@@ -628,6 +775,7 @@ void darwin_thread_retire(darwin_thread *thread) {
     }
     darwin_thread_charge_locked(thread);
     process->thread_count--;
+    process->leaving--;
     if (joinable) {
         thread->exited = true;
     } else {
@@ -635,6 +783,7 @@ void darwin_thread_retire(darwin_thread *thread) {
     }
     pthread_cond_broadcast(&domain->cond);
     pthread_mutex_unlock(&domain->lock);
+    darwin_reapers_retry_locked(container);
     pthread_cond_broadcast(&container->cond);
     pthread_mutex_unlock(&container->lock);
     if (!joinable) {
@@ -684,6 +833,8 @@ typedef struct {
     uintptr_t returns[BORROW_DEPTH];
     uint32_t depth;
     stack_t outer_altstack;
+    // Borrowings of the host thread under way, which allow pthread_kill on a workqueue thread.
+    uint32_t killable;
 } borrow_state;
 
 static void borrow_state_free(void *raw) {
@@ -721,6 +872,22 @@ darwin_process_ref darwin_context_current(void) {
     }
     darwin_process *process = thread->process;
     return (darwin_process_ref){.container = process->container, .pid = process->pid, .serial = process->serial};
+}
+
+// Lets the current workqueue thread receive pthread_kill, which libpthread refuses for those threads (ENOTSUP) unless
+// they allow it; other threads ignore the call. libpthread exports it only privately. Without it, a borrowed workqueue
+// thread does not get the runtime signal, so it stops, takes signals and ends only where it looks for requests itself,
+// once back from guest code, or in a wait that the runtime hooks or suspends (see attend_locked).
+typedef int (*workqueue_setkill)(int enable);
+static workqueue_setkill setkill;
+
+static void borrow_killable(borrow_state *state, bool enable) {
+    if (setkill == nullptr) {
+        return;
+    }
+    if (enable ? state->killable++ == 0 : state->killable > 0 && --state->killable == 0) {
+        setkill(enable);
+    }
 }
 
 // Links the record of the current host thread for the process `ref` names into it and makes it the current thread.
@@ -779,6 +946,8 @@ static darwin_thread *borrow_begin(darwin_process_ref ref) {
     pthread_mutex_unlock(&domain->lock);
     pthread_mutex_unlock(&container->lock);
     thread->pthread = pthread_self();
+    // The runtime signal must reach the thread while it runs guest code.
+    borrow_killable(state, true);
     darwin_dispatch_thread_start(thread);
     thread->host_stack_low = (uintptr_t)state->host_stack;
     thread->host_stack_top = (uintptr_t)state->host_stack + BORROW_HOST_STACK_SIZE;
@@ -795,6 +964,22 @@ static darwin_thread *borrow_begin(darwin_process_ref ref) {
     return thread;
 }
 
+// Ends the process of the borrowed `thread` in place of `reaper` (see reaper_take_locked). Retiring the record of a
+// borrowed thread leaves through its exit point, which is here, so the host thread goes on as if it left the process.
+static void borrow_reap(darwin_thread *thread, darwin_thread *reaper) {
+    darwin_thread_free(reaper);
+    void *exit_point = thread->exit_point;
+    struct __darwin_pthread_handler_rec *exit_cleanup = thread->exit_cleanup;
+    jmp_buf finished;
+    thread->exit_point = &finished;
+    thread->exit_cleanup = pthread_self()->__cleanup_stack;
+    if (setjmp(finished) == 0) {
+        darwin_process_finish(thread, thread->process->reap_status);
+    }
+    thread->exit_point = exit_point;
+    thread->exit_cleanup = exit_cleanup;
+}
+
 // Unlinks the borrowed record of the current host thread from its process, unless the process already did when it
 // retired the thread.
 static void borrow_end(darwin_thread *thread) {
@@ -806,17 +991,27 @@ static void borrow_end(darwin_thread *thread) {
         darwin_container *container = process->container;
         pthread_mutex_lock(&container->lock);
         pthread_mutex_lock(&domain->lock);
-        darwin_thread_charge_locked(thread);
-        darwin_thread_unlink_locked(thread);
-        pthread_cond_broadcast(&domain->cond);
+        darwin_thread *reaper = reaper_take_locked(container, thread);
+        if (reaper == nullptr) {
+            darwin_thread_charge_locked(thread);
+            darwin_thread_unlink_locked(thread);
+            pthread_cond_broadcast(&domain->cond);
+        }
         pthread_mutex_unlock(&domain->lock);
-        pthread_cond_broadcast(&container->cond);
+        if (reaper == nullptr) {
+            darwin_reapers_retry_locked(container);
+            pthread_cond_broadcast(&container->cond);
+        }
         pthread_mutex_unlock(&container->lock);
+        if (reaper != nullptr) {
+            borrow_reap(thread, reaper);
+        }
     }
     thread_unregister(thread);
     thread->exit_point = nullptr;
     pthread_setspecific(thread_key, nullptr);
     borrow_state *state = pthread_getspecific(borrow_key);
+    borrow_killable(state, false);
     if ((state->outer_altstack.ss_flags & SS_DISABLE) != 0) {
         stack_t disabled = {.ss_flags = SS_DISABLE};
         sigaltstack(&disabled, nullptr);
@@ -825,16 +1020,44 @@ static void borrow_end(darwin_thread *thread) {
     }
 }
 
+void darwin_thread_exit_if_doomed(void) {
+    darwin_thread *thread = darwin_thread_current();
+    darwin_domain *domain = thread->process->domain;
+    pthread_mutex_lock(&domain->lock);
+    bool doomed = darwin_thread_doomed_locked(thread);
+    pthread_mutex_unlock(&domain->lock);
+    if (doomed) {
+        darwin_thread_exit();
+    }
+}
+
 bool darwin_context_run(darwin_process_ref context, void (*function)(void *), void *argument) {
     darwin_thread *outer = darwin_thread_current();
     if (outer != nullptr && outer->process->serial == context.serial) {
+        // A thread of a process that ends runs no more of its code, such as the work of a synchronous dispatch that it
+        // waited for in host code; it ends once back in its own code. Otherwise it stops or takes signals before it
+        // enters guest code, as it would on its way back to it.
+        darwin_domain *domain = outer->process->domain;
+        pthread_mutex_lock(&domain->lock);
+        bool doomed = darwin_thread_doomed_locked(outer);
+        bool pending = darwin_thread_held_locked(outer) || darwin_signals_deliverable(outer) != 0;
+        pthread_mutex_unlock(&domain->lock);
+        if (doomed) {
+            return false;
+        }
+        if (pending) {
+            darwin_signals_deliver();
+        }
         void *enclosing = outer->exit_point;
+        struct __darwin_pthread_handler_rec *enclosing_cleanup = outer->exit_cleanup;
         jmp_buf exit_buffer;
         outer->exit_point = &exit_buffer;
+        outer->exit_cleanup = pthread_self()->__cleanup_stack;
         if (setjmp(exit_buffer) == 0) {
             function(argument);
         }
         outer->exit_point = enclosing;
+        outer->exit_cleanup = enclosing_cleanup;
         return true;
     }
     if (outer != nullptr) {
@@ -847,6 +1070,7 @@ bool darwin_context_run(darwin_process_ref context, void (*function)(void *), vo
     if (ran) {
         jmp_buf exit_buffer;
         thread->exit_point = &exit_buffer;
+        thread->exit_cleanup = pthread_self()->__cleanup_stack;
         if (setjmp(exit_buffer) == 0) {
             function(argument);
             darwin_libc_thread_cleanup();
@@ -1023,7 +1247,7 @@ typedef struct {
 } wrapped_block;
 
 static void wrapped_block_invoke(void *argument) {
-    ((wrapped_block *)argument)->block();
+    darwin_guest_call_block(((wrapped_block *)argument)->block);
 }
 
 void *darwin_context_wrap_block(const void *raw) {
@@ -1051,7 +1275,8 @@ static void *ticker_main(void *argument) {
     while (!container->ticker_stopping) {
         uint64_t now = darwin_monotonic_ns();
         uint64_t next = darwin_alarms_fire_locked(container, now);
-        bool outstanding = false;
+        // The earliest time a thread is to be looked at again.
+        uint64_t outstanding = 0;
         for (darwin_process *process = container->processes; process != nullptr; process = process->next) {
             darwin_domain *domain = process->domain;
             if (process->state != DARWIN_PROCESS_RUNNING || domain == nullptr) {
@@ -1059,24 +1284,44 @@ static void *ticker_main(void *argument) {
             }
             pthread_mutex_lock(&domain->lock);
             for (darwin_thread *thread = process->threads; thread != nullptr; thread = thread->next) {
-                if (thread->running && (darwin_thread_held_locked(thread) || darwin_thread_doomed_locked(thread) ||
-                                        darwin_signals_deliverable(thread) != 0)) {
-                    darwin_thread_kick(thread);
-                    outstanding = true;
+                bool doomed = darwin_thread_doomed_locked(thread);
+                bool pending =
+                    doomed || darwin_thread_held_locked(thread) || darwin_signals_deliverable(thread) != 0;
+                // Threads that wait in the runtime are woken there, and suspended or hooked ones are looked at
+                // again when the process continues or their wait returns.
+                if (!pending || thread->suspended || thread_hooked(thread) ||
+                    (!thread->running && (!doomed || atomic_load_explicit(&thread->blocked, memory_order_relaxed)))) {
+                    thread->attend_at = 0;
+                    thread->attend_delay = 0;
+                    continue;
                 }
+                if (thread->attend_at <= now) {
+                    if (!attend_locked(thread)) {
+                        continue;
+                    }
+                    thread->attend_delay = thread->attend_delay == 0 ? TICKER_RETRY_NS
+                                           : thread->attend_delay >= TICKER_RETRY_MAX_NS / 2
+                                               ? TICKER_RETRY_MAX_NS
+                                               : thread->attend_delay * 2;
+                    thread->attend_at = now + thread->attend_delay;
+                }
+                outstanding = outstanding == 0 || thread->attend_at < outstanding ? thread->attend_at : outstanding;
             }
             pthread_mutex_unlock(&domain->lock);
         }
-        if (outstanding) {
-            next = next == 0 || next > now + TICKER_RETRY_NS ? now + TICKER_RETRY_NS : next;
+        if (outstanding != 0) {
+            next = next == 0 || next > outstanding ? outstanding : next;
         }
+        pthread_mutex_unlock(&container->lock);
         if (next == 0) {
-            pthread_cond_wait(&container->ticker_cond, &container->lock);
+            semaphore_wait(container->ticker_semaphore);
         } else {
             uint64_t delay = next > now ? next - now : 0;
-            struct timespec deadline = realtime_after(delay);
-            pthread_cond_timedwait(&container->ticker_cond, &container->lock, &deadline);
+            semaphore_timedwait(container->ticker_semaphore,
+                                (mach_timespec_t){.tv_sec = (unsigned int)(delay / 1000000000),
+                                                  .tv_nsec = (clock_res_t)(delay % 1000000000)});
         }
+        pthread_mutex_lock(&container->lock);
     }
     pthread_mutex_unlock(&container->lock);
     return nullptr;
@@ -1090,7 +1335,11 @@ void darwin_ticker_notify_locked(darwin_container *container) {
         pthread_create(&container->ticker, &attributes, ticker_main, container);
         pthread_attr_destroy(&attributes);
     }
-    pthread_cond_signal(&container->ticker_cond);
+    semaphore_signal(container->ticker_semaphore);
+}
+
+void darwin_ticker_wake(darwin_container *container) {
+    semaphore_signal(container->ticker_semaphore);
 }
 
 void darwin_ticker_notify(darwin_container *container) {
@@ -1103,7 +1352,7 @@ void darwin_ticker_stop(darwin_container *container) {
     pthread_mutex_lock(&container->lock);
     bool started = container->ticker_started;
     container->ticker_stopping = true;
-    pthread_cond_signal(&container->ticker_cond);
+    semaphore_signal(container->ticker_semaphore);
     pthread_mutex_unlock(&container->lock);
     if (started) {
         pthread_join(container->ticker, nullptr);
@@ -1119,6 +1368,51 @@ static void redirect_to_host(ucontext_t *context, darwin_thread *thread, void (*
     context->uc_mcontext->__ss.__pc = (uint64_t)(uintptr_t)function;
 }
 
+// The bounds of the stack of the thread that `address` is in, its guest stack or its host stack.
+static bool stack_bounds(const darwin_thread *thread, uintptr_t address, uintptr_t *low, uintptr_t *top) {
+    uintptr_t guest_low = thread->stack_top - thread->stack_size;
+    if (address >= guest_low && address < thread->stack_top) {
+        *low = guest_low;
+        *top = thread->stack_top;
+        return true;
+    }
+    if (address >= thread->host_stack_low && address < thread->host_stack_top) {
+        *low = thread->host_stack_low;
+        *top = thread->host_stack_top;
+        return true;
+    }
+    return false;
+}
+
+// The handlers are those of live frames, newest first, which may lie on either stack of the thread: host code that
+// waits on the host stack may run a signal handler on the guest stack, say. The newest handler on the target stack at
+// or above `sp` is of a frame that stays, as are those older than it. Of the newer ones, those on the target stack are
+// below `sp`, so of frames that the jump leaves, and those on the other stack are taken to be: frames there that stay
+// would be between the target and that handler, and would have called back to the target stack to set it, which host
+// code that pushes handlers does not do. Dropping the handler of a frame that stays loses only that handler, which a
+// pop there restores past.
+void darwin_cleanup_leave(darwin_thread *thread, uintptr_t sp) {
+    uintptr_t low;
+    uintptr_t top;
+    if (!stack_bounds(thread, sp, &low, &top)) {
+        return;
+    }
+    struct __darwin_pthread_handler_rec **link = &pthread_self()->__cleanup_stack;
+    while (*link != nullptr) {
+        uintptr_t record = (uintptr_t)*link;
+        uintptr_t record_low;
+        uintptr_t record_top;
+        if (record >= sp && record < top) {
+            break;
+        }
+        if ((record >= low && record < sp) || stack_bounds(thread, record, &record_low, &record_top)) {
+            *link = (*link)->__next;
+        } else {
+            link = &(*link)->__next;
+        }
+    }
+}
+
 static void redirect_to_delivery(ucontext_t *context, darwin_thread *thread) {
     struct __darwin_arm_thread_state64 *state = &context->uc_mcontext->__ss;
     uintptr_t frame_address = (state->__sp - DARWIN_RED_ZONE - sizeof(darwin_async_frame)) & ~(uintptr_t)15;
@@ -1132,6 +1426,499 @@ static void redirect_to_delivery(ucontext_t *context, darwin_thread *thread) {
     state->__pc = (uint64_t)(uintptr_t)darwin_async_entry;
 }
 
+// MARK: - Waits in host system calls
+
+// Guest code waits in host system calls when it calls host libraries, which the runtime signal cannot interrupt as it
+// does guest code: those libraries are shared by every process and by the app, and outlive the process, so the thread
+// may be stopped, ended or made to run handlers in them only where they hold nothing. A real kernel ends a process
+// with its whole address space and needs no such care. Which waits qualify follows from the kernel interface:
+//
+// - Event waits, which wait for something to happen and hold nothing that is handed to them meanwhile: condition
+//   variables, Mach semaphores, sleeps, descriptors (read, recv, accept, connect, select, poll, kevent), wait4,
+//   sigsuspend, and mach_msg that only receives, on a port set, as run loops do. These qualify whatever host code
+//   called them.
+// - Lock and reply waits: ulock, psynch mutexes and rwlocks, mach_msg that sends or receives on a single port. Host
+//   code holds locks, dispatch_once and queue ownership across these, and leaves records of the waiter on its stack,
+//   so they qualify only when guest code waits there itself, through the kernel interface libraries alone.
+// - Other system calls do not qualify: host code may make them holding anything.
+//
+// A system call qualifies while it waits: right after its instruction with the result of an interruption, or at its
+// instruction if the kernel restarts it there (see kernel_restarts). One that completed has handed its result to host
+// code. A thread that ends after its psynch_cvwait was interrupted skips the accounting libpthread does for the
+// condition variable on the way back, which then counts a waiter that is gone: later signals of it may wake nobody,
+// and broadcasts make a system call they need not.
+
+enum : uint32_t {
+    INSTRUCTION_SVC_SYSCALL = 0xD4001001,
+    HOST_FRAME_LIMIT = 256,
+    CARRY_FLAG = 1u << 29,
+    NZCV_MASK = 0xFu << 28,
+};
+
+enum : int64_t {
+    TRAP_MACH_MSG = -31,
+    TRAP_MACH_MSG_OVERWRITE = -32,
+    TRAP_SEMAPHORE_WAIT = -36,
+    TRAP_SEMAPHORE_WAIT_SIGNAL = -37,
+    TRAP_SEMAPHORE_TIMEDWAIT = -38,
+    TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL = -39,
+    TRAP_MACH_MSG2 = -47,
+    // mach_msg2 options.
+    MSG2_SEND = 1,
+    MSG2_RECEIVE = 2,
+};
+
+typedef enum {
+    WAIT_NONE,
+    WAIT_EVENT,
+    WAIT_LOCK,
+} wait_kind;
+
+extern const uint32_t darwin_host_call_return[];
+extern const uint32_t darwin_guest_call_return[];
+
+typedef struct {
+    uintptr_t start;
+    size_t size;
+} code_range;
+
+// The code of the runtime itself, which may hold runtime locks wherever it runs, and of the kernel interface libraries.
+static code_range runtime_text;
+static code_range kernel_interface_text[3];
+
+static bool range_contains(code_range range, uintptr_t address) {
+    return address - range.start < range.size;
+}
+
+static bool kernel_interface_code(uintptr_t address) {
+    for (size_t index = 0; index < sizeof(kernel_interface_text) / sizeof(kernel_interface_text[0]); ++index) {
+        if (range_contains(kernel_interface_text[index], address)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static code_range image_text(const void *symbol) {
+    Dl_info info;
+    unsigned long size = 0;
+    if (dladdr(symbol, &info) == 0) {
+        return (code_range){0};
+    }
+    uintptr_t start = (uintptr_t)getsegmentdata(info.dli_fbase, "__TEXT", &size);
+    return (code_range){start, size};
+}
+
+static wait_kind bsd_wait_kind(int64_t number) {
+    switch (number) {
+    case SYS_write:
+    case SYS_write_nocancel:
+    case SYS_writev:
+    case SYS_writev_nocancel:
+    case SYS_pwrite:
+    case SYS_pwrite_nocancel:
+    case SYS_pwritev:
+    case SYS_pwritev_nocancel:
+    case SYS_sendto:
+    case SYS_sendto_nocancel:
+    case SYS_sendmsg:
+    case SYS_sendmsg_nocancel:
+    case SYS_read:
+    case SYS_read_nocancel:
+    case SYS_readv:
+    case SYS_readv_nocancel:
+    case SYS_pread:
+    case SYS_pread_nocancel:
+    case SYS_preadv:
+    case SYS_preadv_nocancel:
+    case SYS_recvfrom:
+    case SYS_recvfrom_nocancel:
+    case SYS_recvmsg:
+    case SYS_recvmsg_nocancel:
+    case SYS_accept:
+    case SYS_accept_nocancel:
+    case SYS_connect:
+    case SYS_connect_nocancel:
+    case SYS_select:
+    case SYS_select_nocancel:
+    case SYS_pselect:
+    case SYS_pselect_nocancel:
+    case SYS_poll:
+    case SYS_poll_nocancel:
+    case SYS_kevent:
+    case SYS_kevent64:
+    case SYS_kevent_qos:
+    case SYS_kevent_id:
+    case SYS_wait4:
+    case SYS_wait4_nocancel:
+    case SYS_waitid:
+    case SYS_waitid_nocancel:
+    case SYS_sigsuspend:
+    case SYS_sigsuspend_nocancel:
+    case SYS___sigwait:
+    case SYS___sigwait_nocancel:
+    case SYS___semwait_signal:
+    case SYS___semwait_signal_nocancel:
+    case SYS_psynch_cvwait:
+        return WAIT_EVENT;
+    case SYS_ulock_wait:
+    case SYS_ulock_wait2:
+    case SYS_psynch_mutexwait:
+    case SYS_psynch_rw_rdlock:
+    case SYS_psynch_rw_wrlock:
+        return WAIT_LOCK;
+    default:
+        return WAIT_NONE;
+    }
+}
+
+// Whether the kernel restarts the call after a signal whose handler asks for it, as the runtime signal's does: reads
+// and writes, of descriptors and sockets, accept and waits for children. At its instruction, such a call is the same
+// wait whether the thread is yet to enter it or to enter it again. The kernel ends the others with an interruption
+// instead, and a thread at their instruction has not entered the wait, which may do more than wait as it enters:
+// psynch_cvwait releases the mutex of the condition variable there, which its other waiters wait for, and kevent
+// applies its changes.
+static bool kernel_restarts(int64_t number) {
+    switch (number) {
+    case SYS_read:
+    case SYS_read_nocancel:
+    case SYS_readv:
+    case SYS_readv_nocancel:
+    case SYS_pread:
+    case SYS_pread_nocancel:
+    case SYS_preadv:
+    case SYS_preadv_nocancel:
+    case SYS_write:
+    case SYS_write_nocancel:
+    case SYS_writev:
+    case SYS_writev_nocancel:
+    case SYS_pwrite:
+    case SYS_pwrite_nocancel:
+    case SYS_pwritev:
+    case SYS_pwritev_nocancel:
+    case SYS_recvfrom:
+    case SYS_recvfrom_nocancel:
+    case SYS_recvmsg:
+    case SYS_recvmsg_nocancel:
+    case SYS_sendto:
+    case SYS_sendto_nocancel:
+    case SYS_sendmsg:
+    case SYS_sendmsg_nocancel:
+    case SYS_accept:
+    case SYS_accept_nocancel:
+    case SYS_wait4:
+    case SYS_wait4_nocancel:
+    case SYS_waitid:
+    case SYS_waitid_nocancel:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// The trap rather than mach_port_type, which may fall back to a MIG request: the runtime signal handler asks this of
+// a thread that may have been waiting for a reply on its MIG reply port, whose reply a request of the handler's would
+// take.
+static bool port_set(mach_port_name_t name) {
+    mach_port_type_t type = 0;
+    return _kernelrpc_mach_port_type_trap(mach_task_self(), name, &type) == KERN_SUCCESS &&
+           (type & MACH_PORT_TYPE_PORT_SET) != 0;
+}
+
+static wait_kind system_call_wait_kind(const struct __darwin_arm_thread_state64 *state, bool completed) {
+    int64_t number = (int64_t)state->__x[16];
+    uint64_t result = state->__x[0];
+    if (number > 0) {
+        wait_kind kind = bsd_wait_kind(number);
+        if (kind == WAIT_NONE || !completed) {
+            return kind;
+        }
+        // ulock reports errors as other calls do, or as negative results with ULF_NO_ERRNO.
+        bool carry = (state->__cpsr & CARRY_FLAG) != 0;
+        if (number == SYS_ulock_wait || number == SYS_ulock_wait2) {
+            return (carry ? result == EINTR : (int64_t)result == -EINTR) ? kind : WAIT_NONE;
+        }
+        // psynch reports flags above the error number.
+        return carry && (result & 0xff) == EINTR ? kind : WAIT_NONE;
+    }
+    switch (number) {
+    case TRAP_SEMAPHORE_WAIT:
+    case TRAP_SEMAPHORE_WAIT_SIGNAL:
+    case TRAP_SEMAPHORE_TIMEDWAIT:
+    case TRAP_SEMAPHORE_TIMEDWAIT_SIGNAL:
+        return !completed || result == KERN_ABORTED ? WAIT_EVENT : WAIT_NONE;
+    case TRAP_MACH_MSG:
+    case TRAP_MACH_MSG_OVERWRITE:
+    case TRAP_MACH_MSG2: {
+        if (completed && result != MACH_RCV_INTERRUPTED && result != MACH_SEND_INTERRUPTED) {
+            return WAIT_NONE;
+        }
+        uint64_t options = state->__x[1];
+        mach_port_name_t receive = number == TRAP_MACH_MSG2 ? (mach_port_name_t)(state->__x[5] >> 32)
+                                                            : (mach_port_name_t)state->__x[4];
+        bool receive_only = (options & MSG2_SEND) == 0 && (options & MSG2_RECEIVE) != 0;
+        return receive_only && port_set(receive) ? WAIT_EVENT : WAIT_LOCK;
+    }
+    default:
+        return WAIT_NONE;
+    }
+}
+
+static bool frame_readable(const darwin_thread *thread, uintptr_t frame) {
+    uintptr_t low;
+    uintptr_t top;
+    bool shadow = thread == darwin_thread_current() ? darwin_interp_shadow_frame(frame)
+                                                    : darwin_interp_thread_shadow_frame(thread, frame);
+    return (frame & 7) == 0 && ((stack_bounds(thread, frame, &low, &top) && frame + 16 <= top) || shadow);
+}
+
+typedef enum {
+    // Not in a system call that host code made for guest code.
+    HOST_WAIT_NONE,
+    // In one that does not qualify.
+    HOST_WAIT_OTHER,
+    HOST_WAIT_QUALIFIES,
+} host_wait;
+
+// Where the thread is in a system call made for guest code: the frames from it lead to guest code (or to runtime code
+// that called guest code, or to darwin_host_call) through host code. It qualifies as a wait if host code alone is in
+// between, which for a lock or reply wait is the kernel interface libraries; runtime code in between may hold runtime
+// locks, except the code that darwin_host_call runs.
+//
+// `blocked` is for the state of a suspended thread, which may still wait in the kernel after its instruction.
+static host_wait host_wait_of(darwin_thread *thread, const struct __darwin_arm_thread_state64 *state, bool blocked) {
+    uintptr_t pc = darwin_strip_code((uintptr_t)state->__pc);
+    if (range_contains(runtime_text, pc) || darwin_exec_code(pc)) {
+        return HOST_WAIT_NONE;
+    }
+    bool at = *(const uint32_t *)pc == INSTRUCTION_SVC_SYSCALL;
+    if (at ? !kernel_restarts((int64_t)state->__x[16])
+           : (pc & (DARWIN_PAGE_SIZE - 1)) == 0 || *(const uint32_t *)(pc - 4) != INSTRUCTION_SVC_SYSCALL) {
+        return HOST_WAIT_NONE;
+    }
+    wait_kind kind = system_call_wait_kind(state, !at && !blocked);
+    // System call stubs are leaf functions, so the link register leads to their caller.
+    uintptr_t address = darwin_strip_code((uintptr_t)state->__lr);
+    uintptr_t frame = (uintptr_t)state->__fp;
+    bool runtime = false;
+    bool mixed = false;
+    bool kernel_interface = true;
+    for (uint32_t depth = 0; depth < HOST_FRAME_LIMIT; ++depth) {
+        if (address == (uintptr_t)darwin_host_call_return) {
+            return !mixed && (kind == WAIT_EVENT || (kind == WAIT_LOCK && kernel_interface)) ? HOST_WAIT_QUALIFIES
+                                                                                          : HOST_WAIT_OTHER;
+        }
+        if (darwin_exec_contains(address) || darwin_interp_return_address(address) ||
+            address == (uintptr_t)darwin_guest_call_return) {
+            return !runtime && (kind == WAIT_EVENT || (kind == WAIT_LOCK && kernel_interface)) ? HOST_WAIT_QUALIFIES
+                                                                                            : HOST_WAIT_OTHER;
+        }
+        if (range_contains(runtime_text, address)) {
+            runtime = true;
+        } else if (runtime) {
+            mixed = true;
+        } else if (!kernel_interface_code(address)) {
+            kernel_interface = false;
+        }
+        if (!frame_readable(thread, frame)) {
+            return HOST_WAIT_NONE;
+        }
+        const uintptr_t *record = (const uintptr_t *)frame;
+        address = darwin_strip_code(record[1]);
+        frame = record[0];
+    }
+    return HOST_WAIT_NONE;
+}
+
+// MARK: - Attention
+
+// A thread that is to stop, end or take a signal learns it from the runtime signal, which acts where the thread holds
+// nothing (see runtime_handler). Sent blindly, the signal would interrupt waits in host system calls that should go
+// on: a stopped thread's, which a real kernel leaves alone, and waits that do not qualify, which host code retries
+// after every interruption while the runtime asks again and again. The runtime looks at the thread first, suspended:
+//
+// - Waiting where it qualifies, a thread of a process that job control stops stays suspended and stops running, so
+//   that its wait goes on as in a real kernel, unless another member of its domain may need the domain: the wait may
+//   write to memory that switching the domain replaces. Otherwise the signal acts there.
+// - Waiting in another system call, the thread returns from it through a hook (darwin_wait_hooks) instead, which has
+//   the runtime look at it again and then resumes the code that made the call as the call left it; nothing interrupts
+//   the wait, which ends before the thread runs guest code.
+// - Elsewhere the thread gets the signal, which acts in guest code; in host or runtime code it does not, and the
+//   ticker repeats it, backing off: such a thread soon returns to guest code or waits.
+//
+// Calls that enter guest code from host code (darwin_context_run) and host calls that return to it (the shims of
+// synchronous dispatch) look for requests themselves.
+//
+// Hooking sets the pc of a thread of the own task with thread_set_state. XNU allows that to ordinary apps, whose task
+// has IPC_SPACE_POLICY_DEFAULT (xnu-12377.121.6 osfmk/kern/thread_act.c:110-205, thread_set_state_allowed). Tasks
+// whose policy is IPC_POLICY_ENHANCED_V1 or above (osfmk/ipc/ipc_policy.c:131-137), which the hardened-process and
+// platform-restrictions entitlements give from xnu-10002 and xnu-11215 on, take a kGUARD_EXC_THREAD_SET_STATE guard
+// exception for any change of pc or lr instead, so the host app must not carry those entitlements. The pc is unsigned,
+// which only an arm64 process takes: an arm64e kernel authenticates it and poisons it when that fails, and the thread
+// faults once resumed. Read from the XNU source; not tried on a device.
+
+extern const uint8_t darwin_wait_hooks[];
+[[noreturn]] void darwin_wait_resume(darwin_async_frame *frame);
+
+enum : size_t {
+    HOOK_SLOTS = 512,
+    // The layout of darwin_wait_hooks: an entry per slot, where the thread returns `HOOK_RETURN` bytes in, or one
+    // instruction earlier when the kernel restarts the call; and where the entry calls the common code from.
+    HOOK_ENTRY_SIZE = 64,
+    HOOK_RETURN = 4,
+    HOOK_CALLED_ON_RETURN = 20,
+    HOOK_CALLED_ON_RESTART = 36,
+};
+
+// A slot names its thread while the thread is hooked. Only the thread itself, back from its call, clears it, and
+// touches nothing else of the thread's: its record is the process's.
+typedef struct {
+    _Atomic(darwin_thread *) thread;
+    uintptr_t pc;
+    darwin_container *container;
+} hook_slot;
+
+static hook_slot hook_slots[HOOK_SLOTS];
+
+static uint32_t hook_claim(darwin_thread *thread) {
+    for (uint32_t index = 0; index < HOOK_SLOTS; ++index) {
+        darwin_thread *expected = nullptr;
+        if (atomic_compare_exchange_strong_explicit(&hook_slots[index].thread, &expected, thread, memory_order_acquire,
+                                                    memory_order_relaxed)) {
+            return index + 1;
+        }
+    }
+    return 0;
+}
+
+// Called with the domain lock held.
+static bool thread_hooked(const darwin_thread *thread) {
+    return thread->hook != 0 &&
+           atomic_load_explicit(&hook_slots[thread->hook - 1].thread, memory_order_acquire) == thread;
+}
+
+static bool after_system_call(uintptr_t pc) {
+    return (pc & (DARWIN_PAGE_SIZE - 1)) != 0 && *(const uint32_t *)(pc - 4) == INSTRUCTION_SVC_SYSCALL;
+}
+
+// Returns whether the thread got the runtime signal, which may not act where the thread is. Called with the domain
+// lock held.
+static bool attend_locked(darwin_thread *thread) {
+    if (thread->pthread == nullptr || thread->suspended || thread_hooked(thread)) {
+        return false;
+    }
+    if (pthread_equal(thread->pthread, pthread_self())) {
+        pthread_kill(thread->pthread, DARWIN_SIGNAL_RUNTIME);
+        return true;
+    }
+    // Looking at the thread takes MIG requests, which the ticker makes instead.
+    darwin_thread *current = darwin_thread_current();
+    if (current != nullptr && current->handling) {
+        return true;
+    }
+    // Nothing here may allocate or lock: the suspended thread may hold the lock.
+    mach_port_t port = pthread_mach_thread_np(thread->pthread);
+    if (thread_suspend(port) == KERN_SUCCESS) {
+        struct __darwin_arm_thread_state64 state;
+        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&state, &count) == KERN_SUCCESS) {
+            uintptr_t pc = darwin_strip_code((uintptr_t)state.__pc);
+            host_wait wait = !darwin_exec_contains(pc) && after_system_call(pc) ? host_wait_of(thread, &state, true)
+                                                                                : HOST_WAIT_NONE;
+            darwin_process *process = thread->process;
+            // A workqueue thread that cannot take the runtime signal cannot be resumed through it either.
+            if (wait == HOST_WAIT_OTHER && (setkill != nullptr || !thread->borrowed)) {
+                uint32_t hook = hook_claim(thread);
+                if (hook != 0) {
+                    hook_slot *slot = &hook_slots[hook - 1];
+                    slot->pc = (uintptr_t)state.__pc;
+                    slot->container = process->container;
+                    state.__pc = (uint64_t)(uintptr_t)(darwin_wait_hooks + (hook - 1) * HOOK_ENTRY_SIZE + HOOK_RETURN);
+                    if (thread_set_state(port, ARM_THREAD_STATE64, (thread_state_t)&state, count) == KERN_SUCCESS) {
+                        thread->hook = hook;
+                        thread_resume(port);
+                        return false;
+                    }
+                    atomic_store_explicit(&slot->thread, nullptr, memory_order_release);
+                }
+            } else if (wait == HOST_WAIT_QUALIFIES) {
+                if (process->stopped && !darwin_thread_doomed_locked(thread) && process->domain->members == 1) {
+                    thread->suspended = true;
+                    if (thread->running) {
+                        thread->running = false;
+                        process->running--;
+                    }
+                    pthread_cond_broadcast(&process->domain->cond);
+                    return false;
+                }
+            }
+        }
+        thread_resume(port);
+    }
+    pthread_kill(thread->pthread, DARWIN_SIGNAL_RUNTIME);
+    return true;
+}
+
+void darwin_thread_continue_locked(darwin_thread *thread) {
+    if (thread->suspended) {
+        thread->suspended = false;
+        thread->running = true;
+        thread->process->running++;
+        thread_resume(pthread_mach_thread_np(thread->pthread));
+    }
+}
+
+// A thread back from a hooked call resumes through the runtime signal, whose return restores every register from the
+// frame; the request rides in a thread-specific value, which the handler reads before anything else.
+typedef struct {
+    darwin_async_frame *frame;
+    sigset_t mask;
+} resume_request;
+
+static pthread_key_t resume_key;
+
+[[noreturn]] static void wait_resume(darwin_async_frame *frame) {
+    resume_request request = {.frame = frame};
+    sigset_t runtime;
+    sigemptyset(&runtime);
+    sigaddset(&runtime, DARWIN_SIGNAL_RUNTIME);
+    pthread_sigmask(SIG_UNBLOCK, &runtime, &request.mask);
+    pthread_setspecific(resume_key, &request);
+    pthread_kill(pthread_self(), DARWIN_SIGNAL_RUNTIME);
+    // Hooks leave alone threads that cannot take the signal (see attend_locked), so this is not reached; were it,
+    // the thread would resume with all but one scratch register.
+    pthread_setspecific(resume_key, nullptr);
+    pthread_sigmask(SIG_SETMASK, &request.mask, nullptr);
+    darwin_wait_resume(frame);
+}
+
+static void wait_restore(ucontext_t *context, const resume_request *request) {
+    struct __darwin_arm_thread_state64 *state = &context->uc_mcontext->__ss;
+    uint32_t cpsr = state->__cpsr;
+    uint32_t pad = state->__pad;
+    *state = request->frame->thread_state;
+    state->__cpsr = (cpsr & ~NZCV_MASK) | (request->frame->thread_state.__cpsr & NZCV_MASK);
+    state->__pad = pad;
+    context->uc_mcontext->__ns = request->frame->neon_state;
+    context->uc_sigmask = request->mask;
+}
+
+// Called by darwin_wait_hooks on the thread back from its system call, from the hook entry at `called` and with the
+// registers the call left in `frame`. The thread may hold host locks here, so this takes none.
+[[noreturn]] void darwin_wait_returned(uintptr_t called, darwin_async_frame *frame);
+void darwin_wait_returned(uintptr_t called, darwin_async_frame *frame) {
+    int saved_errno = errno;
+    size_t offset = called - (uintptr_t)darwin_wait_hooks;
+    hook_slot *slot = &hook_slots[offset / HOOK_ENTRY_SIZE];
+    // The kernel restarts a call at its instruction, which the hook entry is one before.
+    frame->thread_state.__pc = offset % HOOK_ENTRY_SIZE == HOOK_CALLED_ON_RESTART ? slot->pc - 4 : slot->pc;
+    darwin_container *container = slot->container;
+    atomic_store_explicit(&slot->thread, nullptr, memory_order_release);
+    darwin_ticker_wake(container);
+    errno = saved_errno;
+    wait_resume(frame);
+}
+
 void darwin_async_deliver(darwin_async_frame *frame) {
     darwin_thread *thread = darwin_thread_current();
     thread->async_frame = frame;
@@ -1142,14 +1929,28 @@ void darwin_async_deliver(darwin_async_frame *frame) {
     abort();
 }
 
+static void runtime_handle(darwin_thread *thread, ucontext_t *context);
+
 static void runtime_handler(int signal, siginfo_t *info, void *raw_context) {
     (void)signal;
     (void)info;
+    ucontext_t *context = raw_context;
+    resume_request *resume = pthread_getspecific(resume_key);
+    if (resume != nullptr) {
+        pthread_setspecific(resume_key, nullptr);
+        wait_restore(context, resume);
+        return;
+    }
     darwin_thread *thread = darwin_thread_current();
     if (thread == nullptr) {
         return;
     }
-    ucontext_t *context = raw_context;
+    thread->handling = true;
+    runtime_handle(thread, context);
+    thread->handling = false;
+}
+
+static void runtime_handle(darwin_thread *thread, ucontext_t *context) {
     if (thread->restore_frame != nullptr) {
         darwin_async_frame *frame = thread->restore_frame;
         thread->restore_frame = nullptr;
@@ -1166,8 +1967,11 @@ static void runtime_handler(int signal, siginfo_t *info, void *raw_context) {
     if (darwin_interp_interrupt(thread)) {
         return;
     }
-    // Only guest code is known not to hold runtime or host locks.
-    if (!darwin_exec_contains((uintptr_t)context->uc_mcontext->__ss.__pc)) {
+    // Only guest code, and waits of guest code in host system calls that qualify (see host_wait_of), are known not to
+    // hold runtime or host locks.
+    struct __darwin_arm_thread_state64 *state = &context->uc_mcontext->__ss;
+    uintptr_t pc = darwin_strip_code((uintptr_t)state->__pc);
+    if (!darwin_exec_contains(pc) && host_wait_of(thread, state, false) != HOST_WAIT_QUALIFIES) {
         return;
     }
     darwin_domain *domain = thread->process->domain;
@@ -1202,6 +2006,12 @@ void darwin_threads_global_init(void) {
     pthread_key_create(&thread_key, nullptr);
     darwin_thread_key_slot = thread_key;
     pthread_key_create(&borrow_key, borrow_state_free);
+    pthread_key_create(&resume_key, nullptr);
+    setkill = (workqueue_setkill)dlsym(RTLD_DEFAULT, "__pthread_workqueue_setkill");
+    runtime_text = image_text((const void *)darwin_host_call);
+    kernel_interface_text[0] = image_text((const void *)mach_msg);
+    kernel_interface_text[1] = image_text((const void *)pthread_mutex_lock);
+    kernel_interface_text[2] = image_text((const void *)os_unfair_lock_lock);
     struct sigaction action = {.sa_sigaction = runtime_handler_entry, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART};
     sigemptyset(&action.sa_mask);
     sigaction(DARWIN_SIGNAL_RUNTIME, &action, nullptr);
@@ -1270,6 +2080,40 @@ darwin_futex_result darwin_futex_wait(_Atomic uint32_t *address, uint32_t expect
     darwin_futex_result result = thread->sync_woken ? DARWIN_FUTEX_WOKEN : request.result;
     pthread_mutex_unlock(&process->sync_lock);
     return result;
+}
+
+typedef struct {
+    darwin_thread *thread;
+    _Atomic bool *done;
+    bool interrupted;
+} flag_request;
+
+static bool flag_wait_released(void *argument) {
+    flag_request *request = argument;
+    darwin_thread *thread = request->thread;
+    darwin_process *process = thread->process;
+    pthread_mutex_lock(&process->sync_lock);
+    while (!atomic_load_explicit(request->done, memory_order_acquire)) {
+        if (darwin_signal_interrupts(thread)) {
+            request->interrupted = true;
+            break;
+        }
+        pthread_cond_wait(&thread->sync_cond, &process->sync_lock);
+    }
+    pthread_mutex_unlock(&process->sync_lock);
+    return true;
+}
+
+void darwin_wait_flag(_Atomic bool *done) {
+    flag_request request = {.thread = darwin_thread_current(), .done = done};
+    for (;;) {
+        request.interrupted = false;
+        darwin_block(flag_wait_released, &request, sizeof(request));
+        if (!request.interrupted) {
+            return;
+        }
+        darwin_signals_deliver();
+    }
 }
 
 void darwin_futex_wake(_Atomic uint32_t *address, uint32_t count) {
@@ -1728,10 +2572,16 @@ kern_return_t shim_semaphore_wait(semaphore_t name) {
     if (semaphore == nullptr) {
         return KERN_INVALID_NAME;
     }
+    darwin_thread *thread = darwin_thread_current();
     for (;;) {
         uint32_t value = atomic_load_explicit(&semaphore->value, memory_order_acquire);
         if (value == 0) {
+            // A signal handler ends the wait, as it aborts the kernel's.
+            uint64_t handlers_run = thread->handlers_run;
             futex_wait_delivering(&semaphore->value, 0, nullptr);
+            if (thread->handlers_run != handlers_run) {
+                return KERN_ABORTED;
+            }
         } else if (atomic_compare_exchange_weak_explicit(&semaphore->value, &value, value - 1, memory_order_acquire,
                                                          memory_order_relaxed)) {
             return KERN_SUCCESS;
@@ -1876,7 +2726,7 @@ void darwin_libc_thread_cleanup(void) {
     for (size_t index = thread->tlv_exit_count; index > 0; --index) {
         darwin_tlv_exit entry = thread->tlv_exits[index - 1];
         thread->tlv_exit_count = index - 1;
-        entry.function(entry.argument);
+        darwin_guest_call_function(entry.function, entry.argument);
     }
     for (int round = 0; round < 4; ++round) {
         bool again = false;
@@ -1885,7 +2735,7 @@ void darwin_libc_thread_cleanup(void) {
             void (*destructor)(void *) = libc->key_destructors[key];
             if (value != nullptr && destructor != nullptr) {
                 thread->specifics[key] = nullptr;
-                destructor(value);
+                darwin_guest_call_function(destructor, value);
                 again = true;
             }
         }
@@ -1914,8 +2764,7 @@ typedef struct {
 [[noreturn]] void shim_pthread_exit(void *value);
 
 static void guest_thread_start(void *(*function)(void *), void *argument) {
-    function = darwin_guest_function((const void *)function);
-    shim_pthread_exit(function(argument));
+    shim_pthread_exit(DARWIN_GUEST_CALL(void *(*)(void *, void *))(darwin_guest_function((const void *)function), argument));
 }
 
 static void guest_thread_entry(darwin_thread *thread, void *argument) {
@@ -1981,6 +2830,13 @@ int shim_pthread_create(pthread_t *out, const pthread_attr_t *attributes, void *
 DARWIN_SHIM(pthread_create)
 
 void shim_pthread_exit(void *value) {
+    // The cleanup handlers that guest code pushed run first, as pthread_exit runs them.
+    pthread_t self = pthread_self();
+    while (self->__cleanup_stack != nullptr) {
+        struct __darwin_pthread_handler_rec *record = self->__cleanup_stack;
+        self->__cleanup_stack = record->__next;
+        darwin_guest_call_function(record->__routine, record->__arg);
+    }
     darwin_libc_thread_cleanup();
     darwin_thread *thread = darwin_thread_current();
     thread->exit_value = value;
@@ -2002,6 +2858,7 @@ typedef struct {
     darwin_container *container;
     darwin_thread *target;
     darwin_thread *self;
+    bool interrupted;
 } join_request;
 
 static bool join_wait(void *argument) {
@@ -2013,6 +2870,11 @@ static bool join_wait(void *argument) {
         bool doomed = darwin_thread_doomed_locked(request->self);
         pthread_mutex_unlock(&domain->lock);
         if (request->target->exited || doomed) {
+            break;
+        }
+        // Signals posted under the container lock wake its waiters; handlers run, then the join goes on.
+        if (darwin_signal_interrupts(request->self)) {
+            request->interrupted = true;
             break;
         }
         pthread_cond_wait(&request->container->cond, &request->container->lock);
@@ -2038,7 +2900,14 @@ int shim_pthread_join(pthread_t pthread, void **value) {
         return EINVAL;
     }
     join_request request = {.container = process->container, .target = target, .self = self};
-    darwin_block(join_wait, &request, sizeof(request));
+    for (;;) {
+        request.interrupted = false;
+        darwin_block(join_wait, &request, sizeof(request));
+        if (!request.interrupted) {
+            break;
+        }
+        darwin_signals_deliver();
+    }
     pthread_join(pthread, nullptr);
     if (value != nullptr) {
         *value = target->exit_value;

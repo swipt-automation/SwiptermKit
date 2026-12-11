@@ -472,6 +472,10 @@ static void shadow_unwind(darwin_interp *interp, uintptr_t sp) {
     }
 }
 
+bool darwin_interp_thread_shadow_frame(const darwin_thread *thread, uintptr_t frame) {
+    return darwin_interpreting && shadow_holds(&thread->shadow, frame);
+}
+
 bool darwin_interp_shadow_frame(uintptr_t frame) {
     if (!darwin_interpreting) {
         return false;

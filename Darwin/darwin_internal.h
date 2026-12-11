@@ -6,6 +6,7 @@
 
 #include <limits.h>
 #include <mach-o/loader.h>
+#include <mach/mach_types.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -158,6 +159,8 @@ bool darwin_interp_thread_state(darwin_thread *thread, const struct __darwin_arm
 // For frame walkers: whether `frame` is a frame record of a native call of interpreted code, and the address its
 // callee returns to.
 bool darwin_interp_shadow_frame(uintptr_t frame);
+// The same for the shadow stack of `thread`, which may be another, suspended, thread.
+bool darwin_interp_thread_shadow_frame(const darwin_thread *thread, uintptr_t frame);
 bool darwin_interp_return_address(uintptr_t address);
 // Return addresses that arm64e code saves in frame records are signed on hosts whose IB key is enabled.
 static inline uintptr_t darwin_strip_code(uintptr_t address) {
@@ -441,6 +444,18 @@ struct darwin_thread {
     // Guarded by the domain lock of the process.
     darwin_thread *next;
     bool running;
+    // Suspended where it waits while job control stops the process, without running (see attend_locked in
+    // darwin_thread.c).
+    bool suspended;
+    // When the runtime next looks at the thread again for a request it has not acted on, and how long it waited
+    // before.
+    uint64_t attend_at;
+    uint64_t attend_delay;
+    // The hook slot, counted from 1, that the thread last returned from a system call through (see attend_locked);
+    // the slot names its thread while the hook lasts. Guarded by the domain lock.
+    uint32_t hook;
+    // Waits in the runtime for an event or its run, where waking it or the domain condition reaches it.
+    _Atomic bool blocked;
     pthread_t pthread;
     uintptr_t host_stack_top;
     uintptr_t host_stack_low;
@@ -477,6 +492,11 @@ struct darwin_thread {
     uint32_t held_capacity;
     // A wait settled an interruption that darwin_call_restarts may restart.
     bool interrupted_restartable;
+    // Counts the signal handlers the thread ran, so that a wait learns whether one interrupted it.
+    uint64_t handlers_run;
+    // Runs the runtime signal handler, which may have interrupted a MIG request of the thread: requests of its own
+    // would take the reply.
+    bool handling;
     // Message dlerror returns next, owned by the thread and freed with it.
     char *dl_error;
     // Frame records of native calls the interpreter made for the thread, and the interpreter state of its host thread.
@@ -492,6 +512,9 @@ struct darwin_thread {
     // The innermost darwin_context_run running guest code that host code called on this thread, which exiting the
     // thread returns to so that the host frames below it unwind.
     void *exit_point;
+    // The pthread cleanup handlers of the host thread when the exit point was set, those of the frames that stay. Kept
+    // here rather than at the exit point, which may be on a stack that is gone when the process ends.
+    struct __darwin_pthread_handler_rec *exit_cleanup;
     // Join state, guarded by the container lock.
     bool joinable;
     bool exited;
@@ -503,6 +526,8 @@ darwin_process *darwin_process_current(void);
 darwin_domain *darwin_domain_current(void);
 // Creates and links the record of a new thread of `process`. Called with the domain lock held.
 darwin_thread *darwin_thread_create_locked(darwin_process *process);
+// The record of the thread that may end `process` for another (see darwin_process_reduce_elsewhere).
+darwin_thread *darwin_thread_reaper_create(darwin_process *process);
 // Creates the only thread of the fork `child` as a copy of `thread`. Called with the domain lock held.
 darwin_thread *darwin_thread_fork_locked(darwin_thread *thread, darwin_process *child);
 void darwin_thread_unlink_locked(darwin_thread *thread);
@@ -534,8 +559,22 @@ void darwin_process_thaw(darwin_thread *thread);
 // Makes every other thread of the process exit and waits until they did. Returns false when another thread is already
 // doing so; the caller must then exit.
 bool darwin_process_reduce(darwin_thread *thread);
-// Sends DARWIN_SIGNAL_RUNTIME to `thread` so that it notices a new request.
+// Ends the process with `status` from a new runtime thread that becomes its reducer, for a thread that runs inside host
+// code (an exit point) and so must not wait for the others: host code there may hold what they wait for in host lock
+// waits, which the runtime signal leaves alone (see host_wait_of). Returns whether the process ends elsewhere, by the
+// new thread or another that ends it already, so that the caller only exits; false when the caller is its last thread.
+bool darwin_process_reduce_elsewhere(darwin_thread *thread, int status);
+// Starts the reapers that the host could not start before, once something that starting them takes may be free again:
+// a thread left a process of the container, or a process was freed. Called with the container lock held.
+void darwin_reapers_retry_locked(darwin_container *container);
+// Ends the current thread if its process ends, for a thread back from a wait in host code that the runtime signal left
+// alone.
+void darwin_thread_exit_if_doomed(void);
+// Makes `thread` notice a new request: stopping, ending, or a signal to deliver (see attend_locked in
+// darwin_thread.c). Called with the domain lock held.
 void darwin_thread_kick(darwin_thread *thread);
+// Resumes a thread that job control suspended where it waits. Called with the domain lock held.
+void darwin_thread_continue_locked(darwin_thread *thread);
 // Wakes the thread from interruptible waits.
 void darwin_thread_wake(darwin_thread *thread);
 // Exits the current thread on its host stack; the process exits with status 0 if it was the last thread.
@@ -544,6 +583,8 @@ void darwin_thread_free(darwin_thread *thread);
 // Container ticker that retries requests for threads that were in runtime code when first asked.
 void darwin_ticker_notify(darwin_container *container);
 void darwin_ticker_notify_locked(darwin_container *container);
+// Wakes the ticker once it started, taking no lock.
+void darwin_ticker_wake(darwin_container *container);
 void darwin_ticker_stop(darwin_container *container);
 
 // Runs `function(argument)` on the host stack of the current thread.
@@ -552,6 +593,34 @@ void darwin_call_on_host_stack(void (*function)(void *), void *argument);
 typedef bool (*darwin_wait_function)(void *argument);
 // `argument` points to `size` bytes (at most 256) that `wait` may read and update.
 bool darwin_block(darwin_wait_function wait, void *argument, size_t size);
+// Runs `function(argument)`, runtime code that waits in host library code for guest code, as guest code calling that
+// library would: the runtime signal handles the thread waiting there as it does in guest code where the wait
+// qualifies (see host_wait_of in darwin_thread.c). The caller and `function` hold nothing.
+void darwin_host_call(void (*function)(void *), void *argument);
+// Calls guest code: the function that is its first argument, with the arguments that follow. Runtime code calls guest
+// code through it, so that a host wait that guest code tail-calls, leaving no frame of its own, still returns to a call
+// of guest code that the runtime signal recognizes. Cast to the function type of the call with DARWIN_GUEST_CALL; guest
+// code takes at most seven arguments in registers this way.
+void darwin_guest_call(void);
+#define DARWIN_GUEST_CALL(type) ((type)(uintptr_t)darwin_guest_call)
+
+static inline void darwin_guest_call_function(void (*function)(void *), void *argument) {
+    DARWIN_GUEST_CALL(void (*)(void (*)(void *), void *))(function, argument);
+}
+
+// The function that runs the block `block`, with the block as its first argument.
+static inline const void *darwin_block_function(const void *block) {
+    return ((const void *const *)block)[2];
+}
+
+// Runs a guest block that takes no arguments.
+static inline void darwin_guest_call_block(const void *block) {
+    DARWIN_GUEST_CALL(void (*)(const void *, const void *))(darwin_block_function(block), block);
+}
+
+// Drops the pthread cleanup handlers of the current host thread that lie on the frames that a jump to `sp`, on one of
+// the stacks of `thread`, leaves.
+void darwin_cleanup_leave(darwin_thread *thread, uintptr_t sp);
 
 // A signal or exit can abandon a call's frames while it blocks or runs handlers, so host resources that live for one
 // call are recorded on the thread, which releases the ones still held when it exits.
@@ -574,6 +643,10 @@ void darwin_semaphores_free(darwin_process *process);
 
 darwin_futex_result darwin_futex_wait(_Atomic uint32_t *address, uint32_t expected, const struct timespec *deadline);
 void darwin_futex_wake(_Atomic uint32_t *address, uint32_t count);
+
+// Waits with the current thread released until host code elsewhere sets `*done` and then wakes the thread with
+// darwin_thread_wake. Signal handlers run meanwhile, and the end of the process ends the wait with the thread.
+void darwin_wait_flag(_Atomic bool *done);
 
 // MARK: - Process
 
@@ -603,6 +676,16 @@ struct darwin_process {
     // A thread that holds the other threads parked (fork) or makes them exit (exit, exec).
     darwin_thread *freezer;
     darwin_thread *reducer;
+    // The record of the thread that ends the process for a thread that may not wait for the others (see
+    // darwin_process_reduce_elsewhere), allocated with the process so that ending it needs no allocation; the status
+    // it ends the process with; and whether the host could not start it yet. Changed with the container and domain
+    // locks held.
+    darwin_thread *reaper;
+    bool reap_pending;
+    int reap_status;
+    // Threads that are ending and past their last look at the process, but still counted (see
+    // thread_exit_on_host_stack).
+    uint32_t leaving;
     // Another member waits for the domain; threads park so that it can switch.
     bool preempted;
     // Stopped by job control until SIGCONT.
@@ -706,7 +789,10 @@ struct darwin_container {
     pthread_t ticker;
     bool ticker_started;
     bool ticker_stopping;
-    pthread_cond_t ticker_cond;
+    // Wakes the ticker; signaled without locks.
+    semaphore_t ticker_semaphore;
+    // Processes whose reaper the host could not start yet (see darwin_reapers_retry_locked).
+    uint32_t reaps_pending;
     // Drops TCP connections that carry the device pairing protocols of lockdownd and remotepairingd.
     bool blocks_device_pairing;
 };
@@ -1396,8 +1482,6 @@ void *darwin_dispatch_current_main_queue(void);
 // Fires the DISPATCH_PROC_EXIT sources that watch `process`, once it is a zombie that wait reaps. Called with the
 // container lock held.
 void darwin_dispatch_exit_locked(darwin_process *process);
-// Makes `thread`, which its process no longer lets run, leave the run loop it waits in.
-void darwin_dispatch_thread_doom(darwin_thread *thread);
 // Swift Concurrency hooks (the global and main executors of guest tasks).
 void darwin_concurrency_global_init(void);
 // The queue that `queue`, as guest code of the current process names it, is: its root queue for none or a global

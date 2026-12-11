@@ -2314,14 +2314,16 @@ static void run_own_initializers(darwin_image *image, const init_arguments *argu
         case S_MOD_INIT_FUNC_POINTERS:
             for (uint64_t offset = 0; offset + 8 <= section->size; offset += 8) {
                 initializer function = darwin_guest_function(*(const void **)(address + offset));
-                function(argc, argv, envp, apple, vars);
+                DARWIN_GUEST_CALL(void (*)(initializer, int, char **, char **, char **, const void *))(function, argc, argv,
+                                                                                                    envp, apple, vars);
             }
             break;
         case S_INIT_FUNC_OFFSETS:
             for (uint64_t offset = 0; offset + 4 <= section->size; offset += 4) {
                 initializer function =
                     darwin_guest_function((const void *)(image->base + *(const uint32_t *)(address + offset)));
-                function(argc, argv, envp, apple, vars);
+                DARWIN_GUEST_CALL(void (*)(initializer, int, char **, char **, char **, const void *))(function, argc, argv,
+                                                                                                    envp, apple, vars);
             }
             break;
         default:

@@ -359,6 +359,9 @@ struct reply {
     void *handler;
     xpc_connection_t keep;
     bool done;
+    // A synchronous reply: done, for its waiting thread, which it wakes.
+    _Atomic bool finished;
+    darwin_thread *waiter;
     xpc_object_t result;
     reply *next;
 };
@@ -950,7 +953,7 @@ typedef struct {
 
 static void finalize_in(void *raw) {
     finalize_item *item = raw;
-    ((xpc_finalizer_t)darwin_guest_function((const void *)item->finalizer))(item->context);
+    darwin_guest_call_function(darwin_guest_function((const void *)item->finalizer), item->context);
 }
 
 static void finalize_run(void *raw) {
@@ -1123,10 +1126,11 @@ static void event_invoke(void *raw) {
     }
     pthread_mutex_unlock(&xpc_lock);
     if (function != nullptr) {
-        ((connection_handler)darwin_guest_function((const void *)function))(e->object);
+        DARWIN_GUEST_CALL(void (*)(void *, xpc_object_t))(darwin_guest_function((const void *)function), e->object);
         e->handled = true;
     } else if (block != nullptr) {
-        ((event_handler)block)(e->object);
+        DARWIN_GUEST_CALL(void (*)(const void *, const void *, xpc_object_t))(darwin_block_function(block), block,
+                                                                              e->object);
         Block_release(block);
         e->handled = true;
     }
@@ -1199,7 +1203,8 @@ static void reply_release(void *raw) {
 
 static void reply_invoke(void *raw) {
     reply *r = raw;
-    ((event_handler)r->handler)(r->result);
+    DARWIN_GUEST_CALL(void (*)(const void *, const void *, xpc_object_t))(darwin_block_function(r->handler), r->handler,
+                                                                          r->result);
     Block_release(r->handler);
     r->handler = nullptr;
 }
@@ -1228,7 +1233,10 @@ static void reply_complete_locked(reply *r, xpc_object_t result) {
         }
     }
     if (r->queue == nullptr) {
-        pthread_cond_broadcast(&xpc_cond);
+        atomic_store_explicit(&r->finished, true, memory_order_release);
+        if (r->waiter != nullptr) {
+            darwin_thread_wake(r->waiter);
+        }
     } else {
         r->refs++;
         dispatch_async_f(r->queue, r, reply_run);
@@ -1821,22 +1829,13 @@ void shim_xpc_connection_send_message_with_reply(xpc_connection_t connection, xp
 }
 DARWIN_SHIM(xpc_connection_send_message_with_reply)
 
-static bool reply_wait(void *argument) {
-    reply *r = *(reply **)argument;
+// A thread that exits while it waits leaves its reply behind.
+static void reply_abandon(void *raw) {
+    reply *r = raw;
     pthread_mutex_lock(&xpc_lock);
-    if (!r->done) {
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_nsec += 100 * NSEC_PER_MSEC;
-        if (deadline.tv_nsec >= (long)NSEC_PER_SEC) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= NSEC_PER_SEC;
-        }
-        pthread_cond_timedwait(&xpc_cond, &xpc_lock, &deadline);
-    }
-    bool done = r->done;
+    r->waiter = nullptr;
+    reply_release_locked(r);
     pthread_mutex_unlock(&xpc_lock);
-    return done;
 }
 
 xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connection_t connection, xpc_object_t message) {
@@ -1844,12 +1843,13 @@ xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connection_t c
     reply *r = calloc(1, sizeof(*r));
     r->refs = 2;
     r->owner = darwin_context_current();
+    r->waiter = darwin_thread_current();
     send_message(c, message, r);
-    darwin_call_hold(r, reply_release);
-    while (!darwin_block(reply_wait, &r, sizeof(r))) {
-    }
+    darwin_call_hold(r, reply_abandon);
+    darwin_wait_flag(&r->finished);
     darwin_call_unhold(r);
     pthread_mutex_lock(&xpc_lock);
+    r->waiter = nullptr;
     xpc_object_t result = r->result;
     r->result = nullptr;
     reply_release_locked(r);

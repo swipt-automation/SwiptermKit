@@ -62,11 +62,11 @@ static void set_stopped_locked(darwin_process *process, bool stopped) {
     }
     pthread_mutex_lock(&domain->lock);
     process->stopped = stopped;
-    if (stopped) {
-        for (darwin_thread *thread = process->threads; thread != nullptr; thread = thread->next) {
-            if (thread->running) {
-                darwin_thread_kick(thread);
-            }
+    for (darwin_thread *thread = process->threads; thread != nullptr; thread = thread->next) {
+        if (!stopped) {
+            darwin_thread_continue_locked(thread);
+        } else if (thread->running) {
+            darwin_thread_kick(thread);
         }
     }
     pthread_cond_broadcast(&domain->cond);
@@ -103,6 +103,32 @@ static bool signal_held_locked(darwin_process *process, darwin_thread *target, i
     return held;
 }
 
+// Whether every thread that may take the signal blocks it.
+static bool signal_blocked_locked(darwin_process *process, darwin_thread *target, int signal) {
+    darwin_domain *domain = process->domain;
+    if (domain == nullptr) {
+        return false;
+    }
+    bool blocked = true;
+    pthread_mutex_lock(&domain->lock);
+    for (darwin_thread *thread = process->threads; thread != nullptr && blocked; thread = thread->next) {
+        blocked = thread->exited || (target != nullptr && thread != target) || sigismember(&thread->mask, signal);
+    }
+    pthread_mutex_unlock(&domain->lock);
+    return blocked;
+}
+
+static void stop_locked(darwin_process *process, int signal) {
+    if (process->stopped) {
+        return;
+    }
+    set_stopped_locked(process, true);
+    process->stop_signal = signal;
+    process->stop_reported = false;
+    process->continued = false;
+    darwin_process_report_stop_locked(process);
+}
+
 void darwin_signal_post_locked(darwin_process *process, darwin_thread *target, int signal) {
     if (process->state != DARWIN_PROCESS_RUNNING) {
         return;
@@ -129,13 +155,18 @@ void darwin_signal_post_locked(darwin_process *process, darwin_thread *target, i
     if (process->invocation != nullptr) {
         if (!signal_default_stops(signal)) {
             darwin_invocation_terminate_locked(process->invocation, signal);
-        } else if (!process->stopped) {
-            set_stopped_locked(process, true);
-            process->stop_signal = signal;
-            process->stop_reported = false;
-            process->continued = false;
-            darwin_process_report_stop_locked(process);
+        } else {
+            stop_locked(process, signal);
         }
+        return;
+    }
+    // A stop signal with its default action stops the process as it is posted, as in a real kernel, rather than once a
+    // thread takes it, so that waits go on through the stop instead of ending to take it. Blocked, it stays pending.
+    if (signal_default_stops(signal) &&
+        (signal == SIGSTOP || process->signals.actions[signal].sa_handler == SIG_DFL) &&
+        (signal == SIGSTOP || !signal_blocked_locked(process, target, signal))) {
+        stop_locked(process, signal);
+        darwin_ticker_notify_locked(process->container);
         return;
     }
     if (target != nullptr) {
@@ -158,7 +189,8 @@ void darwin_signal_post_locked(darwin_process *process, darwin_thread *target, i
         if (!unblockable && sigismember(&thread->mask, signal)) {
             continue;
         }
-        if (thread->running) {
+        // A thread suspended while stopped takes the signal once the process continues (SIGKILL continued it).
+        if (thread->running && !thread->suspended) {
             darwin_thread_kick(thread);
         }
     }
@@ -268,11 +300,7 @@ static void process_stop(darwin_thread *thread, int signal) {
     darwin_process *process = thread->process;
     darwin_container *container = process->container;
     pthread_mutex_lock(&container->lock);
-    set_stopped_locked(process, true);
-    process->stop_signal = signal;
-    process->stop_reported = false;
-    process->continued = false;
-    darwin_process_report_stop_locked(process);
+    stop_locked(process, signal);
     darwin_ticker_notify_locked(container);
     pthread_mutex_unlock(&container->lock);
     darwin_call_on_host_stack(park_on_host_stack, thread);
@@ -292,18 +320,18 @@ static void handler_run(void *argument) {
         darwin_thread *thread = darwin_thread_current();
         darwin_async_frame *frame = thread->async_frame;
         if (frame == nullptr) {
-            ((void (*)(int, siginfo_t *, void *))handler)(call->signal, &info, nullptr);
+            DARWIN_GUEST_CALL(void (*)(void *, int, siginfo_t *, void *))(handler, call->signal, &info, nullptr);
             return;
         }
         struct __darwin_mcontext64 mcontext = {.__ss = frame->thread_state, .__ns = frame->neon_state};
         ucontext_t context = {.uc_mcsize = sizeof(mcontext), .uc_mcontext = &mcontext};
         thread->async_frame = nullptr;
-        ((void (*)(int, siginfo_t *, void *))handler)(call->signal, &info, &context);
+        DARWIN_GUEST_CALL(void (*)(void *, int, siginfo_t *, void *))(handler, call->signal, &info, &context);
         thread->async_frame = frame;
         frame->thread_state = mcontext.__ss;
         frame->neon_state = mcontext.__ns;
     } else {
-        ((void (*)(int))handler)(call->signal);
+        DARWIN_GUEST_CALL(void (*)(void *, int))(handler, call->signal);
     }
 }
 
@@ -385,6 +413,7 @@ static bool deliver(darwin_thread *thread, bool handlers) {
         if ((action.sa_flags & SA_NODEFER) == 0) {
             sigaddset(&thread->mask, signal);
         }
+        thread->handlers_run++;
         handler_invoke(thread, &action, signal);
         thread->mask = saved;
     }
@@ -908,6 +937,7 @@ DARWIN_SHIM(usleep)
 // MARK: - setjmp
 
 enum : size_t {
+    JMP_SP_OFFSET = 96,
     JMP_MASK_OFFSET = 168,
     JMP_SAVED_OFFSET = 172,
 };
@@ -923,6 +953,9 @@ int darwin_jmp_save(void *env, int save) {
 
 void darwin_jmp_restore(void *env) {
     uint8_t *buffer = env;
+    uintptr_t sp;
+    memcpy(&sp, buffer + JMP_SP_OFFSET, sizeof(sp));
+    darwin_cleanup_leave(darwin_thread_current(), sp);
     uint32_t saved;
     memcpy(&saved, buffer + JMP_SAVED_OFFSET, sizeof(saved));
     if (saved != 0) {

@@ -2,6 +2,7 @@
 #include "darwin_libc.h"
 
 #include <mach/mach_init.h>
+#include <mach/mach.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -28,6 +29,7 @@ static darwin_process *process_create(darwin_container *container, darwin_proces
     pthread_mutex_init(&process->sync_lock, nullptr);
     pthread_mutex_init(&process->fd_lock, nullptr);
     darwin_fs_process_init(process, parent, cred);
+    process->reaper = darwin_thread_reaper_create(process);
     if (parent != nullptr) {
         process->signals = parent->signals;
     } else {
@@ -64,6 +66,9 @@ static void process_free_locked(darwin_container *container, darwin_process *pro
             break;
         }
     }
+    if (process->reaper != nullptr) {
+        darwin_thread_free(process->reaper);
+    }
     darwin_semaphores_free(process);
     darwin_ports_free(process);
     darwin_fs_process_free(process);
@@ -73,6 +78,7 @@ static void process_free_locked(darwin_container *container, darwin_process *pro
     free(process->fd_flags);
     free(process->command_line);
     free(process);
+    darwin_reapers_retry_locked(container);
 }
 
 darwin_process *darwin_process_find_locked(darwin_container *container, pid_t pid) {
@@ -146,6 +152,9 @@ static void process_release_program(darwin_process *process, bool exiting) {
 }
 
 void darwin_process_finish(darwin_thread *thread, int status) {
+    if (thread->exit_point != nullptr && darwin_process_reduce_elsewhere(thread, status)) {
+        darwin_thread_exit();
+    }
     darwin_thread_drop_held(thread);
     darwin_process *process = thread->process;
     darwin_container *container = process->container;
@@ -507,10 +516,9 @@ typedef struct {
 static void guest_start(int argc, char **argv, char **envp, char **apple) {
     darwin_domain *domain = darwin_domain_current();
     darwin_run_initializers(domain, argc, argv, envp, apple);
-    typedef int (*entry)(int, char **, char **, char **);
-    entry main_function =
+    void *main_function =
         darwin_guest_function((const void *)(domain->main_image->base + domain->main_image->entry_offset));
-    shim_exit(main_function(argc, argv, envp, apple));
+    shim_exit(DARWIN_GUEST_CALL(int (*)(void *, int, char **, char **, char **))(main_function, argc, argv, envp, apple));
 }
 
 static char **copy_strings(darwin_domain *domain, char *const *strings, size_t extra_front, size_t *count_out) {
@@ -1634,7 +1642,7 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darw
     darwin_users_init(container);
     pthread_mutex_init(&container->lock, nullptr);
     pthread_cond_init(&container->cond, nullptr);
-    pthread_cond_init(&container->ticker_cond, nullptr);
+    semaphore_create(mach_task_self(), &container->ticker_semaphore, SYNC_POLICY_FIFO, 0);
     container->next_pid = 2;
     clock_gettime(CLOCK_REALTIME, &container->boot_time);
     error = darwin_system_mount(container, options->system_path, options->data_path, error_message);
@@ -1814,7 +1822,7 @@ void swipterm_darwin_destroy(swipterm_darwin_container *handle) {
     darwin_commands_free(container);
     pthread_mutex_destroy(&container->lock);
     pthread_cond_destroy(&container->cond);
-    pthread_cond_destroy(&container->ticker_cond);
+    semaphore_destroy(mach_task_self(), container->ticker_semaphore);
     darwin_users_free(container);
     free(container->hostname);
     free(container);

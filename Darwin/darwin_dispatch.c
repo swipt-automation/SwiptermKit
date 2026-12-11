@@ -49,6 +49,9 @@ typedef struct main_request {
     void (*function)(void *);
     void *argument;
     request_state state;
+    // The thread that waits for the request, which it wakes once done.
+    darwin_thread *waiter;
+    _Atomic bool done;
 } main_request;
 
 // Only the main thread of a process runs the work of its main queue, which no public interface binds to a thread: the
@@ -164,6 +167,10 @@ static void request_end_locked(main_request *request) {
     }
     request->state = REQUEST_DONE;
     pthread_cond_broadcast(&request->runner->cond);
+    atomic_store_explicit(&request->done, true, memory_order_release);
+    if (request->waiter != nullptr) {
+        darwin_thread_wake(request->waiter);
+    }
 }
 
 static void runner_perform(void *info) {
@@ -231,34 +238,11 @@ static void request_abandon(void *raw) {
     runner_release(runner);
 }
 
-typedef struct {
-    main_request *request;
-    bool done;
-} request_wait;
-
-static bool request_wait_slice(void *raw) {
-    request_wait *wait = raw;
-    main_runner *runner = wait->request->runner;
-    pthread_mutex_lock(&runner->lock);
-    if (wait->request->state != REQUEST_DONE) {
-        struct timespec deadline;
-        clock_gettime(CLOCK_REALTIME, &deadline);
-        deadline.tv_nsec += 100 * 1000 * 1000;
-        if (deadline.tv_nsec >= 1000000000) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&runner->cond, &runner->lock, &deadline);
-    }
-    wait->done = wait->request->state == REQUEST_DONE;
-    pthread_mutex_unlock(&runner->lock);
-    return true;
-}
-
 // Runs `function(argument)` on the main thread of the runner as the process `ref` names, and waits until it ran.
 static void runner_run(main_runner *runner, darwin_process_ref ref, void (*function)(void *), void *argument) {
     main_request *request = malloc(sizeof(*request));
-    *request = (main_request){.runner = runner, .ref = ref, .function = function, .argument = argument};
+    *request = (main_request){
+        .runner = runner, .ref = ref, .function = function, .argument = argument, .waiter = darwin_thread_current()};
     pthread_mutex_lock(&runner->lock);
     if (runner->closed) {
         pthread_mutex_unlock(&runner->lock);
@@ -280,13 +264,7 @@ static void runner_run(main_runner *runner, darwin_process_ref ref, void (*funct
         pthread_mutex_unlock(&runner->lock);
     } else {
         darwin_call_hold(request, request_abandon);
-        for (;;) {
-            request_wait wait = {.request = request};
-            darwin_block(request_wait_slice, &wait, sizeof(wait));
-            if (wait.done) {
-                break;
-            }
-        }
+        darwin_wait_flag(&request->done);
         darwin_call_unhold(request);
     }
     free(request);
@@ -475,54 +453,17 @@ bool darwin_dispatch_is_main_thread(void) {
     return thread != nullptr && thread->process->main_thread == thread;
 }
 
-// Exit ends threads that wait in their run loops, which host code runs beyond the reach of the runtime signal.
-void darwin_dispatch_thread_doom(darwin_thread *thread) {
-    CFRunLoopRef run_loop = thread->run_loop;
-    if (run_loop == nullptr) {
-        return;
-    }
-    CFRunLoopPerformBlock(run_loop, kCFRunLoopCommonModes, ^{
-        darwin_thread *current = darwin_thread_current();
-        if (current == nullptr) {
-            return;
-        }
-        darwin_domain *domain = current->process->domain;
-        pthread_mutex_lock(&domain->lock);
-        bool doomed = darwin_thread_doomed_locked(current);
-        pthread_mutex_unlock(&domain->lock);
-        if (doomed) {
-            darwin_thread_exit();
-        }
-    });
-    CFRunLoopWakeUp(run_loop);
-}
-
-// Signals wake the thread through its wake pipe; the run loop, which host code runs, delivers them from here.
-static void main_thread_woken(CFFileDescriptorRef descriptor, CFOptionFlags flags, void *info) {
-    (void)flags;
-    darwin_thread *thread = info;
-    char drain[64];
-    while (read(thread->wake[0], drain, sizeof(drain)) > 0) {
-    }
-    CFFileDescriptorEnableCallBacks(descriptor, kCFFileDescriptorReadCallBack);
-    if (darwin_signal_interrupts(thread)) {
-        darwin_signals_deliver();
+static void main_run_loop(void *argument) {
+    (void)argument;
+    for (;;) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e10, false);
     }
 }
 
 void darwin_dispatch_main(void) {
-    darwin_process *process = darwin_process_current();
-    darwin_dispatch_main_queue(process);
-    darwin_thread *thread = darwin_thread_current();
-    CFFileDescriptorContext context = {.info = thread};
-    CFFileDescriptorRef descriptor = CFFileDescriptorCreate(nullptr, thread->wake[0], false, main_thread_woken, &context);
-    CFFileDescriptorEnableCallBacks(descriptor, kCFFileDescriptorReadCallBack);
-    CFRunLoopSourceRef source = CFFileDescriptorCreateRunLoopSource(nullptr, descriptor, 0);
-    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
-    CFRelease(source);
-    for (;;) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e10, false);
-    }
+    darwin_dispatch_main_queue(darwin_process_current());
+    darwin_host_call(main_run_loop, nullptr);
+    __builtin_unreachable();
 }
 
 // MARK: - Watchers
@@ -683,7 +624,7 @@ typedef struct {
 
 static void function_item_call(void *raw) {
     function_item *item = raw;
-    item->function(item->context);
+    darwin_guest_call_function(item->function, item->context);
 }
 
 static void function_item_run(void *raw) {
@@ -708,7 +649,7 @@ typedef struct {
 
 static void block_call_run(void *raw) {
     block_call *call = raw;
-    call->block();
+    darwin_guest_call_block(call->block);
     if (call->once) {
         Block_release(call->block);
     }
@@ -830,55 +771,96 @@ void shim_dispatch_group_notify_f(dispatch_group_t group, dispatch_queue_t queue
 DARWIN_SHIM(dispatch_group_notify_f)
 
 // Synchronous submissions run the work on the calling thread, which hands work of the main queue to the main thread.
+// They wait for the queue in host lock waits, which the runtime signal leaves alone (see host_wait_of in
+// darwin_thread.c): when the process ends, the thread that has the queue ends and hands it on, and the waiting thread
+// skips the work (see darwin_context_run) and ends on its way back.
+//
+// libdispatch relies on the caller's reference to the queue meanwhile, which for a queue that stands in for the main
+// or a global queue is the runtime's, released as the process ends while such a thread may still have the queue. They
+// hold an internal reference, which pinning leaves alone, until they are back. libdispatch exports the functions for
+// that only privately; on a system without them, nothing holds the queue, and a thread that waits to run on such a
+// queue as its process ends may find the queue released.
+typedef void *(*object_retain_internal)(void *object);
+typedef void (*object_release_internal)(void *object);
+static object_retain_internal retain_internal;
+static object_release_internal release_internal;
+
+static dispatch_queue_t sync_begin(dispatch_queue_t queue) {
+    queue = queue_for(queue);
+    if (retain_internal != nullptr && release_internal != nullptr) {
+        retain_internal((void *)queue);
+    }
+    return queue;
+}
+
+static void sync_end(dispatch_queue_t queue) {
+    if (retain_internal != nullptr && release_internal != nullptr) {
+        release_internal((void *)queue);
+    }
+    darwin_thread_exit_if_doomed();
+}
+
 void shim_dispatch_sync(dispatch_queue_t queue, dispatch_block_t block) {
-    WRAPPED(block, dispatch_sync(queue_for(queue), wrapped));
+    queue = sync_begin(queue);
+    WRAPPED(block, dispatch_sync(queue, wrapped));
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_sync)
 
 void shim_dispatch_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t function) {
     function_wrap(&context, &function);
-    dispatch_sync_f(queue_for(queue), context, function);
+    queue = sync_begin(queue);
+    dispatch_sync_f(queue, context, function);
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_sync_f)
 
 void shim_dispatch_barrier_sync(dispatch_queue_t queue, dispatch_block_t block) {
-    queue = queue_for(queue);
+    queue = sync_begin(queue);
     WRAPPED(block, darwin_dispatch_is_root(queue) ? dispatch_sync(queue, wrapped)
                                                   : dispatch_barrier_sync(queue, wrapped));
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_barrier_sync)
 
 void shim_dispatch_barrier_sync_f(dispatch_queue_t queue, void *context, dispatch_function_t function) {
     function_wrap(&context, &function);
-    queue = queue_for(queue);
+    queue = sync_begin(queue);
     darwin_dispatch_is_root(queue) ? dispatch_sync_f(queue, context, function)
                                    : dispatch_barrier_sync_f(queue, context, function);
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_barrier_sync_f)
 
 void shim_dispatch_async_and_wait(dispatch_queue_t queue, dispatch_block_t block) {
-    WRAPPED(block, dispatch_async_and_wait(queue_for(queue), wrapped));
+    queue = sync_begin(queue);
+    WRAPPED(block, dispatch_async_and_wait(queue, wrapped));
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_async_and_wait)
 
 void shim_dispatch_async_and_wait_f(dispatch_queue_t queue, void *context, dispatch_function_t function) {
     function_wrap(&context, &function);
-    dispatch_async_and_wait_f(queue_for(queue), context, function);
+    queue = sync_begin(queue);
+    dispatch_async_and_wait_f(queue, context, function);
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_async_and_wait_f)
 
 void shim_dispatch_barrier_async_and_wait(dispatch_queue_t queue, dispatch_block_t block) {
-    queue = queue_for(queue);
+    queue = sync_begin(queue);
     WRAPPED(block, darwin_dispatch_is_root(queue) ? dispatch_async_and_wait(queue, wrapped)
                                                   : dispatch_barrier_async_and_wait(queue, wrapped));
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_barrier_async_and_wait)
 
 void shim_dispatch_barrier_async_and_wait_f(dispatch_queue_t queue, void *context, dispatch_function_t function) {
     function_wrap(&context, &function);
-    queue = queue_for(queue);
+    queue = sync_begin(queue);
     darwin_dispatch_is_root(queue) ? dispatch_async_and_wait_f(queue, context, function)
                                    : dispatch_barrier_async_and_wait_f(queue, context, function);
+    sync_end(queue);
 }
 DARWIN_SHIM(dispatch_barrier_async_and_wait_f)
 
@@ -892,9 +874,11 @@ typedef struct {
 static void apply_item_call(void *raw) {
     apply_item *item = raw;
     if (item->block != nullptr) {
-        item->block(item->index);
+        DARWIN_GUEST_CALL(void (*)(const void *, const void *, size_t))(darwin_block_function(item->block), item->block,
+                                                                       item->index);
     } else {
-        item->function(item->context, item->index);
+        DARWIN_GUEST_CALL(void (*)(void (*)(void *, size_t), void *, size_t))(item->function, item->context,
+                                                                             item->index);
     }
 }
 
@@ -904,6 +888,7 @@ void shim_dispatch_apply(size_t iterations, dispatch_queue_t queue, void (^block
       apply_item item = {.block = block, .index = index};
       darwin_context_run(ref, apply_item_call, &item);
     });
+    darwin_thread_exit_if_doomed();
 }
 DARWIN_SHIM(dispatch_apply)
 
@@ -914,6 +899,7 @@ void shim_dispatch_apply_f(size_t iterations, dispatch_queue_t queue, void *cont
       apply_item item = {.context = context, .function = function, .index = index};
       darwin_context_run(ref, apply_item_call, &item);
     });
+    darwin_thread_exit_if_doomed();
 }
 DARWIN_SHIM(dispatch_apply_f)
 
@@ -1051,83 +1037,179 @@ static uint64_t dispatch_remaining(dispatch_time_t when) {
     return remaining <= 0 ? 0 : (uint64_t)remaining;
 }
 
-enum : uint64_t {
-    WAIT_SLICE_NS = 100 * 1000 * 1000,
-};
+// libdispatch waits for groups and blocks in lock waits, which the runtime signal leaves alone (see host_wait_of in
+// darwin_thread.c), so guest waits for them wait in the runtime for a notification instead: signals interrupt that
+// wait and the end of the process ends it, with no polling. A notification cannot be taken back, so waits that time
+// out or leave early would pile them up on an object that does not finish; the waits for an object share one, until
+// it fires. The entry holds the object meanwhile, so that its address names no other.
+typedef struct notify_entry {
+    struct notify_entry *next;
+    darwin_process_ref ref;
+    const void *object;
+    void (*release)(const void *object);
+    // When the entry was made (see notify_sequence_next).
+    uint64_t sequence;
+    _Atomic uint32_t done;
+    _Atomic uint32_t refs;
+} notify_entry;
 
-typedef struct {
-    intptr_t (*wait)(void *object, dispatch_time_t timeout);
-    void *object;
-    uint64_t deadline;
-    intptr_t result;
-} wait_request;
+static os_unfair_lock notify_lock = OS_UNFAIR_LOCK_INIT;
+static notify_entry *notify_entries;
+// Orders the start of waits and the making of entries, guarded by `notify_lock`.
+static uint64_t notify_sequence;
 
-static bool wait_slice(void *raw) {
-    wait_request *request = raw;
-    uint64_t now = darwin_monotonic_ns();
-    uint64_t slice = request->deadline <= now ? 0 : request->deadline - now;
-    if (slice > WAIT_SLICE_NS) {
-        slice = WAIT_SLICE_NS;
-    }
-    request->result = request->wait(request->object, dispatch_time(DISPATCH_TIME_NOW, (int64_t)slice));
-    return true;
+static uint64_t notify_sequence_next(void) {
+    os_unfair_lock_lock(&notify_lock);
+    uint64_t sequence = ++notify_sequence;
+    os_unfair_lock_unlock(&notify_lock);
+    return sequence;
 }
 
-// Waits on `object` until `timeout` with the thread released, in slices, so that signals and the end of the process
-// reach the waiting thread.
-static intptr_t wait_interruptible(intptr_t (*wait)(void *, dispatch_time_t), void *object, dispatch_time_t timeout) {
-    if (wait(object, DISPATCH_TIME_NOW) == 0) {
-        return 0;
+static void notify_entry_release(void *raw) {
+    notify_entry *entry = raw;
+    if (atomic_fetch_sub_explicit(&entry->refs, 1, memory_order_acq_rel) == 1) {
+        free(entry);
     }
+}
+
+static void notify_entry_wake(void *raw) {
+    darwin_futex_wake(&((notify_entry *)raw)->done, UINT32_MAX);
+}
+
+static void notify_entry_fire(void *raw) {
+    notify_entry *entry = raw;
+    os_unfair_lock_lock(&notify_lock);
+    for (notify_entry **link = &notify_entries; *link != nullptr; link = &(*link)->next) {
+        if (*link == entry) {
+            *link = entry->next;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&notify_lock);
+    atomic_store_explicit(&entry->done, 1, memory_order_release);
+    darwin_context_run(entry->ref, notify_entry_wake, entry);
+    entry->release(entry->object);
+    notify_entry_release(entry);
+}
+
+// Returns the entry of the process for `object`, with a reference for the caller. A new one, whose notification the
+// caller registers, has another for the notification, and holds `object` with `retain` until it fires.
+static notify_entry *notify_entry_take(const void *object, void (*retain)(const void *object),
+                                       void (*release)(const void *object), bool *created) {
+    darwin_process_ref ref = darwin_context_current();
+    os_unfair_lock_lock(&notify_lock);
+    for (notify_entry *entry = notify_entries; entry != nullptr; entry = entry->next) {
+        if (entry->object == object && entry->ref.serial == ref.serial) {
+            atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
+            os_unfair_lock_unlock(&notify_lock);
+            *created = false;
+            return entry;
+        }
+    }
+    notify_entry *entry = calloc(1, sizeof(*entry));
+    if (entry != nullptr) {
+        entry->ref = ref;
+        entry->object = object;
+        entry->release = release;
+        entry->sequence = ++notify_sequence;
+        atomic_init(&entry->refs, 2);
+        entry->next = notify_entries;
+        notify_entries = entry;
+        retain(object);
+    }
+    os_unfair_lock_unlock(&notify_lock);
+    *created = true;
+    return entry;
+}
+
+static intptr_t notify_wait(notify_entry *entry, dispatch_time_t timeout) {
     uint64_t remaining = dispatch_remaining(timeout);
-    if (remaining == 0) {
-        return 1;
+    struct timespec deadline;
+    if (remaining != UINT64_MAX) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        uint64_t total = (uint64_t)deadline.tv_nsec + remaining % 1000000000;
+        deadline.tv_sec += (time_t)(remaining / 1000000000 + total / 1000000000);
+        deadline.tv_nsec = (long)(total % 1000000000);
     }
-    if (darwin_thread_current() == nullptr) {
-        return wait(object, timeout);
-    }
-    uint64_t now = darwin_monotonic_ns();
-    wait_request request = {
-        .wait = wait,
-        .object = object,
-        .deadline = remaining > UINT64_MAX - now ? UINT64_MAX : now + remaining,
-        .result = 1,
-    };
-    for (;;) {
-        darwin_block(wait_slice, &request, sizeof(request));
-        if (request.result == 0) {
-            return 0;
-        }
-        if (darwin_monotonic_ns() >= request.deadline) {
-            return request.result;
+    darwin_call_hold(entry, notify_entry_release);
+    intptr_t result = 0;
+    while (atomic_load_explicit(&entry->done, memory_order_acquire) == 0) {
+        darwin_futex_result wait =
+            darwin_futex_wait(&entry->done, 0, remaining == UINT64_MAX ? nullptr : &deadline);
+        if (wait == DARWIN_FUTEX_INTERRUPTED) {
+            darwin_signals_deliver();
+        } else if (wait == DARWIN_FUTEX_TIMEOUT && atomic_load_explicit(&entry->done, memory_order_acquire) == 0) {
+            result = KERN_OPERATION_TIMED_OUT;
+            break;
         }
     }
+    darwin_call_unhold(entry);
+    notify_entry_release(entry);
+    return result;
 }
 
-static intptr_t semaphore_wait(void *object, dispatch_time_t timeout) {
-    return dispatch_semaphore_wait(object, timeout);
+static void notified_group_retain(const void *object) {
+    dispatch_retain((dispatch_group_t)object);
 }
 
-static intptr_t group_wait(void *object, dispatch_time_t timeout) {
-    return dispatch_group_wait(object, timeout);
+static void notified_group_release(const void *object) {
+    dispatch_release((dispatch_group_t)object);
 }
 
-static intptr_t block_wait(void *object, dispatch_time_t timeout) {
-    return dispatch_block_wait(object, timeout);
+static void notified_block_retain(const void *object) {
+    (void)Block_copy(object);
 }
 
-intptr_t shim_dispatch_semaphore_wait(dispatch_semaphore_t semaphore, dispatch_time_t timeout) {
-    return wait_interruptible(semaphore_wait, (void *)semaphore, timeout);
+static void notified_block_release(const void *object) {
+    Block_release(object);
 }
-DARWIN_SHIM(dispatch_semaphore_wait)
 
+// A group can empty and fill again before the notification for its emptying fires, so the entry of a wait that began
+// after it was made answers for the wait (its notification fires for an emptying after then), and the entry of one
+// that began before may fire for an emptying that the wait did not see. The wait then ends only if the group is still
+// empty, and otherwise waits for an entry made after the old one fired, which answers for it.
 intptr_t shim_dispatch_group_wait(dispatch_group_t group, dispatch_time_t timeout) {
-    return wait_interruptible(group_wait, (void *)group, timeout);
+    uint64_t start = notify_sequence_next();
+    intptr_t now = dispatch_group_wait(group, DISPATCH_TIME_NOW);
+    if (now == 0 || dispatch_remaining(timeout) == 0) {
+        return now;
+    }
+    for (;;) {
+        bool created;
+        notify_entry *entry = notify_entry_take(group, notified_group_retain, notified_group_release, &created);
+        if (entry == nullptr) {
+            return dispatch_group_wait(group, timeout);
+        }
+        if (created) {
+            dispatch_group_notify_f(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), entry, notify_entry_fire);
+        }
+        uint64_t sequence = entry->sequence;
+        intptr_t result = notify_wait(entry, timeout);
+        if (result != 0 || sequence > start || dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0) {
+            return result;
+        }
+        if (dispatch_remaining(timeout) == 0) {
+            return KERN_OPERATION_TIMED_OUT;
+        }
+    }
 }
 DARWIN_SHIM(dispatch_group_wait)
 
 intptr_t shim_dispatch_block_wait(dispatch_block_t block, dispatch_time_t timeout) {
-    return wait_interruptible(block_wait, (void *)block, timeout);
+    if (dispatch_remaining(timeout) == 0) {
+        return dispatch_block_wait(block, timeout);
+    }
+    bool created;
+    notify_entry *entry = notify_entry_take(block, notified_block_retain, notified_block_release, &created);
+    if (entry == nullptr) {
+        return dispatch_block_wait(block, timeout);
+    }
+    if (created) {
+        dispatch_block_notify(block, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+          notify_entry_fire(entry);
+        });
+    }
+    return notify_wait(entry, timeout);
 }
 DARWIN_SHIM(dispatch_block_wait)
 
@@ -1243,14 +1325,14 @@ DARWIN_SHIM(dispatch_source_set_registration_handler)
 // The _f handlers take the context of the source, which is read when they run.
 void shim_dispatch_source_set_event_handler_f(dispatch_source_t source, dispatch_function_t handler) {
     shim_dispatch_source_set_event_handler(source, handler == nullptr ? nullptr : ^{
-      handler(dispatch_get_context(source));
+      darwin_guest_call_function(handler, dispatch_get_context(source));
     });
 }
 DARWIN_SHIM(dispatch_source_set_event_handler_f)
 
 void shim_dispatch_source_set_cancel_handler_f(dispatch_source_t source, dispatch_function_t handler) {
     shim_dispatch_source_set_cancel_handler(source, handler == nullptr ? nullptr : ^{
-      handler(dispatch_get_context(source));
+      darwin_guest_call_function(handler, dispatch_get_context(source));
     });
 }
 DARWIN_SHIM(dispatch_source_set_cancel_handler_f)
@@ -1262,7 +1344,8 @@ DARWIN_SHIM(dispatch_source_set_cancel_handler_f)
 
 static void cleanup_call(void *raw) {
     apply_item *item = raw;
-    item->block(item->index);
+    DARWIN_GUEST_CALL(void (*)(const void *, const void *, size_t))(darwin_block_function(item->block), item->block,
+                                                                   item->index);
     Block_release(item->block);
 }
 
@@ -1293,7 +1376,8 @@ typedef struct {
 
 static void io_item_call(void *raw) {
     io_item *item = raw;
-    item->handler(item->done, item->data, item->error);
+    DARWIN_GUEST_CALL(void (*)(const void *, const void *, bool, dispatch_data_t, int))(
+        darwin_block_function(item->handler), item->handler, item->done, item->data, item->error);
     if (item->done) {
         Block_release(item->handler);
     }
@@ -1334,7 +1418,8 @@ typedef struct {
 
 static void transfer_item_call(void *raw) {
     transfer_item *item = raw;
-    item->handler(item->data, item->error);
+    DARWIN_GUEST_CALL(void (*)(const void *, const void *, dispatch_data_t, int))(darwin_block_function(item->handler),
+                                                                              item->handler, item->data, item->error);
     Block_release(item->handler);
 }
 
@@ -1971,4 +2056,6 @@ void darwin_concurrency_global_init(void) {
 
 void darwin_dispatch_global_init(void) {
     overlay_init();
+    retain_internal = (object_retain_internal)dlsym(RTLD_DEFAULT, "_os_object_retain_internal");
+    release_internal = (object_release_internal)dlsym(RTLD_DEFAULT, "_os_object_release_internal");
 }

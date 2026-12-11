@@ -75,7 +75,7 @@ typedef struct {
 
 static void bound_run(void *argument) {
     bound_call *call = argument;
-    ((void (*)(void *, SEL))call->original)(call->self, call->selector);
+    DARWIN_GUEST_CALL(void (*)(IMP, void *, SEL))(call->original, call->self, call->selector);
 }
 
 static void bind_method(Class cls, SEL selector) {
