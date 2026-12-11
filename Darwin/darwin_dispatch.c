@@ -533,8 +533,11 @@ static void watch_process_exit(darwin_process *process) {
     pthread_mutex_unlock(&watchers_lock);
 }
 
+static void notify_process_exit(uint64_t serial);
+
 void darwin_dispatch_process_exit(darwin_process *process) {
     watch_process_exit(process);
+    notify_process_exit(process->serial);
     darwin_dispatch *state = process->dispatch;
     if (state == nullptr) {
         return;
@@ -1039,37 +1042,73 @@ static uint64_t dispatch_remaining(dispatch_time_t when) {
 
 // libdispatch waits for groups and blocks in lock waits, which the runtime signal leaves alone (see host_wait_of in
 // darwin_thread.c), so guest waits for them wait in the runtime for a notification instead: signals interrupt that
-// wait and the end of the process ends it, with no polling. A notification cannot be taken back, so waits that time
-// out or leave early would pile them up on an object that does not finish; the waits for an object share one, until
-// it fires. The entry holds the object meanwhile, so that its address names no other.
+// wait and the end of the process ends it, with no polling. Notifications run on a serial queue of the runtime and
+// wake the waiter through an entry, which holds the object meanwhile so that its address names no other. Entries are
+// runtime memory, which a notification may reach after the process of its waiters ended.
+//
+// A block finishes once and for good, so the waits for a block share one entry until it fires.
+//
+// A group can empty and fill again any number of times, and a notification fires for the first emptying after it was
+// registered, or at once if the group is empty then; libdispatch orders that against the group's state. So each wait
+// for a group registers a notification of its own, and the wait begins with it. A notification cannot be taken back,
+// so a wait that times out or ends leaves its entry for the later waits of the process on the group, which would pile
+// up otherwise: such an entry stands for a registration made now once the notification queue has run everything
+// queued before (notify_flush), as an emptying since its registration would have fired it by then. One emptying slips
+// through: a thread that leaves the group, emptying it, may be preempted before libdispatch queues the notification,
+// while another enters the group again and a new wait flushes the queue and takes the entry; the notification then
+// fires for an emptying that happened before that wait began.
 typedef struct notify_entry {
     struct notify_entry *next;
+    // The list that holds the entry, if any, guarded by `notify_lock`.
+    struct notify_entry **list;
     darwin_process_ref ref;
     const void *object;
     void (*release)(const void *object);
-    // When the entry was made (see notify_sequence_next).
-    uint64_t sequence;
+    // Set with `notify_lock` held.
     _Atomic uint32_t done;
     _Atomic uint32_t refs;
 } notify_entry;
 
 static os_unfair_lock notify_lock = OS_UNFAIR_LOCK_INIT;
-static notify_entry *notify_entries;
-// Orders the start of waits and the making of entries, guarded by `notify_lock`.
-static uint64_t notify_sequence;
-
-static uint64_t notify_sequence_next(void) {
-    os_unfair_lock_lock(&notify_lock);
-    uint64_t sequence = ++notify_sequence;
-    os_unfair_lock_unlock(&notify_lock);
-    return sequence;
-}
+static dispatch_queue_t notify_queue;
+// Entries that the waits for a block share.
+static notify_entry *block_entries;
+// Entries of groups that no wait waits on, each with a reference of the list.
+static notify_entry *group_leftovers;
 
 static void notify_entry_release(void *raw) {
     notify_entry *entry = raw;
     if (atomic_fetch_sub_explicit(&entry->refs, 1, memory_order_acq_rel) == 1) {
         free(entry);
     }
+}
+
+static void notify_link_locked(notify_entry *entry, notify_entry **list) {
+    entry->list = list;
+    entry->next = *list;
+    *list = entry;
+}
+
+static void notify_unlink_locked(notify_entry *entry) {
+    if (entry->list == nullptr) {
+        return;
+    }
+    for (notify_entry **link = entry->list; *link != nullptr; link = &(*link)->next) {
+        if (*link == entry) {
+            *link = entry->next;
+            break;
+        }
+    }
+    entry->list = nullptr;
+}
+
+static notify_entry *notify_find_locked(notify_entry *list, const void *object, uint64_t serial) {
+    for (notify_entry *entry = list; entry != nullptr; entry = entry->next) {
+        if (entry->object == object && entry->ref.serial == serial) {
+            return entry;
+        }
+    }
+    return nullptr;
 }
 
 static void notify_entry_wake(void *raw) {
@@ -1079,50 +1118,41 @@ static void notify_entry_wake(void *raw) {
 static void notify_entry_fire(void *raw) {
     notify_entry *entry = raw;
     os_unfair_lock_lock(&notify_lock);
-    for (notify_entry **link = &notify_entries; *link != nullptr; link = &(*link)->next) {
-        if (*link == entry) {
-            *link = entry->next;
-            break;
-        }
-    }
-    os_unfair_lock_unlock(&notify_lock);
+    bool leftover = entry->list == &group_leftovers;
+    notify_unlink_locked(entry);
     atomic_store_explicit(&entry->done, 1, memory_order_release);
+    os_unfair_lock_unlock(&notify_lock);
     darwin_context_run(entry->ref, notify_entry_wake, entry);
-    entry->release(entry->object);
+    if (entry->release != nullptr) {
+        entry->release(entry->object);
+    }
+    if (leftover) {
+        notify_entry_release(entry);
+    }
     notify_entry_release(entry);
 }
 
-// Returns the entry of the process for `object`, with a reference for the caller. A new one, whose notification the
-// caller registers, has another for the notification, and holds `object` with `retain` until it fires.
-static notify_entry *notify_entry_take(const void *object, void (*retain)(const void *object),
-                                       void (*release)(const void *object), bool *created) {
-    darwin_process_ref ref = darwin_context_current();
-    os_unfair_lock_lock(&notify_lock);
-    for (notify_entry *entry = notify_entries; entry != nullptr; entry = entry->next) {
-        if (entry->object == object && entry->ref.serial == ref.serial) {
-            atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
-            os_unfair_lock_unlock(&notify_lock);
-            *created = false;
-            return entry;
-        }
-    }
+// A new entry for `object`, with a reference for the notification and one for the caller, which registers the
+// notification. It holds `object` with `retain` until the notification fires.
+static notify_entry *notify_entry_create(darwin_process_ref ref, const void *object, void (*retain)(const void *object),
+                                         void (*release)(const void *object)) {
     notify_entry *entry = calloc(1, sizeof(*entry));
-    if (entry != nullptr) {
-        entry->ref = ref;
-        entry->object = object;
-        entry->release = release;
-        entry->sequence = ++notify_sequence;
-        atomic_init(&entry->refs, 2);
-        entry->next = notify_entries;
-        notify_entries = entry;
+    if (entry == nullptr) {
+        return nullptr;
+    }
+    entry->ref = ref;
+    entry->object = object;
+    entry->release = release;
+    atomic_init(&entry->refs, 2);
+    if (retain != nullptr) {
         retain(object);
     }
-    os_unfair_lock_unlock(&notify_lock);
-    *created = true;
     return entry;
 }
 
-static intptr_t notify_wait(notify_entry *entry, dispatch_time_t timeout) {
+// Waits until `entry` fires or `timeout` passes, and gives up the caller's reference with `leave`, which also runs if
+// the thread ends meanwhile.
+static intptr_t notify_wait(notify_entry *entry, dispatch_time_t timeout, void (*leave)(void *entry)) {
     uint64_t remaining = dispatch_remaining(timeout);
     struct timespec deadline;
     if (remaining != UINT64_MAX) {
@@ -1131,7 +1161,7 @@ static intptr_t notify_wait(notify_entry *entry, dispatch_time_t timeout) {
         deadline.tv_sec += (time_t)(remaining / 1000000000 + total / 1000000000);
         deadline.tv_nsec = (long)(total % 1000000000);
     }
-    darwin_call_hold(entry, notify_entry_release);
+    darwin_call_hold(entry, leave);
     intptr_t result = 0;
     while (atomic_load_explicit(&entry->done, memory_order_acquire) == 0) {
         darwin_futex_result wait =
@@ -1144,8 +1174,18 @@ static intptr_t notify_wait(notify_entry *entry, dispatch_time_t timeout) {
         }
     }
     darwin_call_unhold(entry);
-    notify_entry_release(entry);
+    leave(entry);
     return result;
+}
+
+// Runs what the notification queue holds, by `timeout`. Returns whether it did.
+static bool notify_flush(darwin_process_ref ref, dispatch_time_t timeout) {
+    notify_entry *marker = notify_entry_create(ref, nullptr, nullptr, nullptr);
+    if (marker == nullptr) {
+        return false;
+    }
+    dispatch_async_f(notify_queue, marker, notify_entry_fire);
+    return notify_wait(marker, timeout, notify_entry_release) == 0;
 }
 
 static void notified_group_retain(const void *object) {
@@ -1164,34 +1204,79 @@ static void notified_block_release(const void *object) {
     Block_release(object);
 }
 
-// A group can empty and fill again before the notification for its emptying fires, so the entry of a wait that began
-// after it was made answers for the wait (its notification fires for an emptying after then), and the entry of one
-// that began before may fire for an emptying that the wait did not see. The wait then ends only if the group is still
-// empty, and otherwise waits for an entry made after the old one fired, which answers for it.
+// Gives up a wait's entry for a group, which stays for later waits if it did not fire.
+static void group_entry_leave(void *raw) {
+    notify_entry *entry = raw;
+    os_unfair_lock_lock(&notify_lock);
+    if (atomic_load_explicit(&entry->done, memory_order_relaxed) == 0) {
+        atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
+        notify_link_locked(entry, &group_leftovers);
+    }
+    os_unfair_lock_unlock(&notify_lock);
+    notify_entry_release(entry);
+}
+
+// Takes an entry that an earlier wait of the process left on `group`, with the list's reference, or nullptr.
+static notify_entry *group_leftover_take(dispatch_group_t group, uint64_t serial) {
+    os_unfair_lock_lock(&notify_lock);
+    notify_entry *entry = notify_find_locked(group_leftovers, group, serial);
+    if (entry != nullptr) {
+        notify_unlink_locked(entry);
+    }
+    os_unfair_lock_unlock(&notify_lock);
+    return entry;
+}
+
+static bool group_leftover_exists(dispatch_group_t group, uint64_t serial) {
+    os_unfair_lock_lock(&notify_lock);
+    bool exists = notify_find_locked(group_leftovers, group, serial) != nullptr;
+    os_unfair_lock_unlock(&notify_lock);
+    return exists;
+}
+
+// Forgets the entries that waits of the process left or share; their notifications free them.
+static void notify_process_exit(uint64_t serial) {
+    os_unfair_lock_lock(&notify_lock);
+    notify_entry **lists[] = {&group_leftovers, &block_entries};
+    for (size_t index = 0; index < sizeof(lists) / sizeof(lists[0]); ++index) {
+        for (notify_entry **link = lists[index]; *link != nullptr;) {
+            notify_entry *entry = *link;
+            if (entry->ref.serial == serial) {
+                *link = entry->next;
+                entry->list = nullptr;
+                // The list's reference of a leftover; a block's entry has none of its own.
+                if (lists[index] == &group_leftovers) {
+                    notify_entry_release(entry);
+                }
+            } else {
+                link = &entry->next;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&notify_lock);
+}
+
 intptr_t shim_dispatch_group_wait(dispatch_group_t group, dispatch_time_t timeout) {
-    uint64_t start = notify_sequence_next();
     intptr_t now = dispatch_group_wait(group, DISPATCH_TIME_NOW);
     if (now == 0 || dispatch_remaining(timeout) == 0) {
         return now;
     }
-    for (;;) {
-        bool created;
-        notify_entry *entry = notify_entry_take(group, notified_group_retain, notified_group_release, &created);
+    darwin_process_ref ref = darwin_context_current();
+    notify_entry *entry = nullptr;
+    if (group_leftover_exists(group, ref.serial)) {
+        if (!notify_flush(ref, timeout)) {
+            return dispatch_remaining(timeout) == 0 ? KERN_OPERATION_TIMED_OUT : dispatch_group_wait(group, timeout);
+        }
+        entry = group_leftover_take(group, ref.serial);
+    }
+    if (entry == nullptr) {
+        entry = notify_entry_create(ref, group, notified_group_retain, notified_group_release);
         if (entry == nullptr) {
             return dispatch_group_wait(group, timeout);
         }
-        if (created) {
-            dispatch_group_notify_f(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), entry, notify_entry_fire);
-        }
-        uint64_t sequence = entry->sequence;
-        intptr_t result = notify_wait(entry, timeout);
-        if (result != 0 || sequence > start || dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0) {
-            return result;
-        }
-        if (dispatch_remaining(timeout) == 0) {
-            return KERN_OPERATION_TIMED_OUT;
-        }
+        dispatch_group_notify_f(group, notify_queue, entry, notify_entry_fire);
     }
+    return notify_wait(entry, timeout, group_entry_leave);
 }
 DARWIN_SHIM(dispatch_group_wait)
 
@@ -1199,17 +1284,25 @@ intptr_t shim_dispatch_block_wait(dispatch_block_t block, dispatch_time_t timeou
     if (dispatch_remaining(timeout) == 0) {
         return dispatch_block_wait(block, timeout);
     }
-    bool created;
-    notify_entry *entry = notify_entry_take(block, notified_block_retain, notified_block_release, &created);
+    darwin_process_ref ref = darwin_context_current();
+    os_unfair_lock_lock(&notify_lock);
+    notify_entry *entry = notify_find_locked(block_entries, block, ref.serial);
+    if (entry != nullptr) {
+        atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
+        os_unfair_lock_unlock(&notify_lock);
+        return notify_wait(entry, timeout, notify_entry_release);
+    }
+    entry = notify_entry_create(ref, block, notified_block_retain, notified_block_release);
     if (entry == nullptr) {
+        os_unfair_lock_unlock(&notify_lock);
         return dispatch_block_wait(block, timeout);
     }
-    if (created) {
-        dispatch_block_notify(block, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-          notify_entry_fire(entry);
-        });
-    }
-    return notify_wait(entry, timeout);
+    notify_link_locked(entry, &block_entries);
+    os_unfair_lock_unlock(&notify_lock);
+    dispatch_block_notify(block, notify_queue, ^{
+      notify_entry_fire(entry);
+    });
+    return notify_wait(entry, timeout, notify_entry_release);
 }
 DARWIN_SHIM(dispatch_block_wait)
 
@@ -2058,4 +2151,5 @@ void darwin_dispatch_global_init(void) {
     overlay_init();
     retain_internal = (object_retain_internal)dlsym(RTLD_DEFAULT, "_os_object_retain_internal");
     release_internal = (object_release_internal)dlsym(RTLD_DEFAULT, "_os_object_release_internal");
+    notify_queue = dispatch_queue_create("darwin.notify", DISPATCH_QUEUE_SERIAL);
 }
