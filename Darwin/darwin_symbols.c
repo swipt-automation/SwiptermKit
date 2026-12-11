@@ -620,8 +620,15 @@ bool darwin_libsystem_resolve(darwin_domain *domain, const char *mangled, uintpt
     if (shim_lookup(name, address)) {
         return true;
     }
-    void *symbol = dlsym(RTLD_DEFAULT, name);
-    if (symbol == nullptr || !passthrough_allowed(name, symbol)) {
+    // `$` belongs to the names of some symbols, such as ObjC classes, so the variant is dropped only when the full name
+    // does not exist.
+    const char *exported = mangled + 1;
+    void *symbol = dlsym(RTLD_DEFAULT, exported);
+    if (symbol == nullptr && variant != nullptr) {
+        exported = name;
+        symbol = dlsym(RTLD_DEFAULT, exported);
+    }
+    if (symbol == nullptr || !passthrough_allowed(exported, symbol)) {
         return false;
     }
     *address = (uintptr_t)symbol;
