@@ -13,33 +13,6 @@ uid_t shim_geteuid(void);
 struct passwd *shim_getpwuid(uid_t uid);
 struct passwd *shim_getpwnam(const char *name);
 
-// MARK: - Callers
-
-// The Swift overlay of Foundation on hosts where Foundation itself is not written in Swift.
-static uintptr_t overlay_start, overlay_end;
-
-static void overlay_find(void) {
-    for (uint32_t index = 0; index < _dyld_image_count(); ++index) {
-        const char *name = _dyld_get_image_name(index);
-        const char *leaf = strrchr(name, '/');
-        if (leaf == nullptr || strcmp(leaf + 1, "libswiftFoundation.dylib") != 0) {
-            continue;
-        }
-        unsigned long size = 0;
-        const struct mach_header_64 *header = (const void *)_dyld_get_image_header(index);
-        uint8_t *text = getsegmentdata(header, "__TEXT", &size);
-        overlay_start = (uintptr_t)text;
-        overlay_end = (uintptr_t)text + size;
-        return;
-    }
-}
-
-bool darwin_objc_guest_code(const void *address) {
-    uintptr_t value = (uintptr_t)address;
-    return darwin_exec_contains(value) || (value >= overlay_start && value < overlay_end) ||
-           darwin_interp_return_address(value);
-}
-
 // MARK: - Hooks
 
 void darwin_hook(Class cls, SEL selector, bool class_method, darwin_hook_factory factory) {
@@ -1018,7 +991,6 @@ void darwin_foundation_images_loaded(darwin_domain *domain, darwin_image *const 
 // MARK: - Global
 
 void darwin_foundation_global_init(void) {
-    overlay_find();
     registered_bundles = [NSMutableSet set];
     bundle_objects = [NSMutableArray array];
     process_info_init();

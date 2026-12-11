@@ -9,7 +9,6 @@
 // the identity of the calling process check the thread; calls that take or return paths check the caller, since host
 // code that runs on a guest thread works with host paths. Callers are guest code or the Swift overlay of Foundation,
 // which only forwards calls of guest Swift code.
-bool darwin_objc_guest_code(const void *address);
 #define DARWIN_GUEST_THREAD() (darwin_thread_current() != nullptr)
 #define DARWIN_GUEST_CALLER() (DARWIN_GUEST_THREAD() && darwin_objc_guest_code(__builtin_return_address(0)))
 

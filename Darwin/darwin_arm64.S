@@ -8,6 +8,7 @@
 #define CPU_X(n) ((n) * 8)
 #define DARWIN_ENTRY_STUBS 4096
 #define DARWIN_THUNKS 32768
+#define DARWIN_ROUTES 2048
 
 .text
 
@@ -650,6 +651,60 @@ Lentry_common:
     add x17, x17, _darwin_entry_targets@PAGEOFF
     add x16, x17, x16, lsl #3
     b _darwin_shim_entry
+
+// Routes: libobjc calls routed method i through route stub i, which goes to darwin_route_originals[i] on a thread of no
+// process and otherwise to what darwin_route_target picks for the caller, with the arguments of the message intact.
+.p2align 3
+.globl _darwin_route_stubs
+_darwin_route_stubs:
+.set route_index, 0
+.rept DARWIN_ROUTES
+    movz x16, #route_index
+    b Lroute_common
+.set route_index, route_index + 1
+.endr
+Lroute_common:
+    str x0, [sp, #-16]!
+    mrs x17, tpidrro_el0
+    and x17, x17, #~7
+    adrp x0, _darwin_thread_key_slot@PAGE
+    ldr x0, [x0, _darwin_thread_key_slot@PAGEOFF]
+    ldr x17, [x17, x0, lsl #3]
+    ldr x0, [sp], #16
+    cbnz x17, 1f
+    adrp x17, _darwin_route_originals@PAGE
+    add x17, x17, _darwin_route_originals@PAGEOFF
+    ldr x16, [x17, x16, lsl #3]
+    br x16
+1:
+    sub sp, sp, #224
+    stp x0, x1, [sp, #0]
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    str x8, [sp, #64]
+    stp x29, x30, [sp, #80]
+    stp q0, q1, [sp, #96]
+    stp q2, q3, [sp, #128]
+    stp q4, q5, [sp, #160]
+    stp q6, q7, [sp, #192]
+    add x29, sp, #80
+    mov x0, x16
+    mov x1, x30
+    bl _darwin_route_target
+    mov x16, x0
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldr x8, [sp, #64]
+    ldp x29, x30, [sp, #80]
+    ldp q0, q1, [sp, #96]
+    ldp q2, q3, [sp, #128]
+    ldp q4, q5, [sp, #160]
+    ldp q6, q7, [sp, #192]
+    add sp, sp, #224
+    br x16
 
 .subsections_via_symbols
 

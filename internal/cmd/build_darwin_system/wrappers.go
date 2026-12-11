@@ -1,0 +1,280 @@
+package main
+
+import (
+	"embed"
+	"encoding/binary"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+
+	E "github.com/sagernet/sing/common/exceptions"
+)
+
+// A wrapper is a library of the system at the install name of a host library, which guests load in its place. It
+// implements what the container has of its own (process state, the file namespace, macOS interfaces the host library
+// lacks) and re-exports the host library, named by "@host" and its install name, for everything else.
+type wrapper struct {
+	installName string
+	// The directory of its sources under source/wrappers.
+	source string
+	// Compiler and linker arguments beyond the sources.
+	flags []string
+	// Wrappers of the same package that it re-exports ahead of the host library, as an umbrella framework re-exports
+	// its subframeworks.
+	reexports []string
+}
+
+//go:embed source/wrappers
+var wrapperSources embed.FS
+
+// The private interface of the container's libSystem to the wrappers (source/wrappers/swipterm.h), which the runtime
+// provides as a component of libSystem.
+const wrapperPrivateInterface = `--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: '/usr/lib/system/libsystem_swipterm.dylib'
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_process_objects ]
+...
+`
+
+var tbdInstallName = regexp.MustCompile(`(?m)^install-name:\s*'([^']*)'`)
+var tbdVersion = regexp.MustCompile(`(?m)^(current|compatibility)-version:\s*([0-9.]+)`)
+
+// wrapperPackage builds the wrappers in order and ships them, with the symbolic links of their frameworks.
+func wrapperPackage(name string, wrappers ...wrapper) pkg {
+	var ship []string
+	for _, w := range wrappers {
+		if framework := frameworkDirectory(w.installName); framework != "" {
+			ship = append(ship, strings.TrimPrefix(framework, "/")+"/")
+		} else {
+			ship = append(ship, strings.TrimPrefix(w.installName, "/"))
+		}
+	}
+	return pkg{
+		name: name,
+		build: func(b *builder, directory string, root string) error {
+			for _, w := range wrappers {
+				err := b.buildWrapper(filepath.Join(directory, w.source), root, w)
+				if err != nil {
+					return E.Cause(err, w.installName)
+				}
+			}
+			return nil
+		},
+		ship: ship,
+	}
+}
+
+// The .framework directory of a framework's install name, or "" for a library.
+func frameworkDirectory(installName string) string {
+	index := strings.Index(installName, ".framework/Versions/")
+	if index < 0 {
+		return ""
+	}
+	return installName[:index+len(".framework")]
+}
+
+func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
+	sources, err := fs.Sub(wrapperSources, "source/wrappers/"+w.source)
+	if err == nil {
+		err = os.CopyFS(directory, sources)
+	}
+	if err != nil {
+		return err
+	}
+	header, err := wrapperSources.ReadFile("source/wrappers/swipterm.h")
+	if err != nil {
+		return err
+	}
+	err = os.WriteFile(filepath.Join(directory, "swipterm.h"), header, 0o644)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(directory, "libsystem_swipterm.tbd"), []byte(wrapperPrivateInterface), 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	host, versions, err := b.hostStub(directory, w.installName)
+	if err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	var objects, swift []string
+	for _, entry := range entries {
+		source := filepath.Join(directory, entry.Name())
+		var language []string
+		switch filepath.Ext(entry.Name()) {
+		case ".swift":
+			swift = append(swift, source)
+			continue
+		case ".c":
+			language = []string{"-std=c2x"}
+		case ".cc":
+			language = []string{"-std=c++20"}
+		case ".m":
+			language = []string{"-std=c2x", "-fobjc-arc"}
+		default:
+			continue
+		}
+		object := strings.TrimSuffix(source, filepath.Ext(source)) + ".o"
+		err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, language, []string{
+			"-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-I" + directory, "-c", source, "-o", object,
+		})...)
+		if err != nil {
+			return err
+		}
+		objects = append(objects, object)
+	}
+	output := filepath.Join(root, w.installName)
+	err = os.MkdirAll(filepath.Dir(output), 0o755)
+	if err != nil {
+		return err
+	}
+	// Install names under /usr/lib and /System/Library would otherwise make the linker hold the library to the rules
+	// of the dyld shared cache, which "@host" names break.
+	link := []string{"-install_name", w.installName, "-not_for_dyld_shared_cache"}
+	link = append(link, versions...)
+	for _, reexport := range w.reexports {
+		link = append(link, "-reexport_library", filepath.Join(root, reexport))
+	}
+	link = append(link, "-reexport_library", host, filepath.Join(directory, "libsystem_swipterm.tbd"))
+	if len(swift) > 0 {
+		var linker []string
+		for _, argument := range slices.Concat(link, w.flags) {
+			linker = append(linker, "-Xlinker", argument)
+		}
+		err = b.command(directory, nil, "xcrun", slices.Concat([]string{
+			"--sdk", "macosx", "swiftc", "-module-name", strings.TrimSuffix(strings.TrimPrefix(path.Base(w.installName), "lib"), ".dylib"),
+			"-parse-as-library", "-emit-library", "-target", "arm64-apple-macos" + deploymentTarget, "-O",
+			"-whole-module-optimization", "-no-stdlib-rpath",
+			// The coroutine frame allocator of Swift 6.2 is missing from the Swift 5.9 runtime of iOS 17.
+			"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
+			"-file-compilation-dir", ".", "-debug-prefix-map", directory + "=.",
+			"-I", directory, "-o", output,
+		}, linker, swift, objects)...)
+	} else {
+		var linker []string
+		for _, argument := range link {
+			linker = append(linker, "-Wl,"+argument)
+		}
+		driver := b.cc
+		if slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return filepath.Ext(entry.Name()) == ".cc" }) {
+			driver += "++"
+		}
+		err = b.command(directory, nil, driver, slices.Concat(b.cflags, []string{"-dynamiclib", "-o", output},
+			linker, w.flags, objects)...)
+	}
+	if err != nil {
+		return err
+	}
+	err = checkWrapperExports(output, host)
+	if err == nil {
+		err = b.command(directory, nil, "codesign", "-f", "-s", "-", output)
+	}
+	if err != nil {
+		return err
+	}
+	framework := frameworkDirectory(w.installName)
+	if framework == "" {
+		return nil
+	}
+	// Foo.framework/Foo -> Versions/Current/Foo and Versions/Current -> the version, as macOS lays frameworks out.
+	version := strings.Split(strings.TrimPrefix(w.installName, framework+"/Versions/"), "/")[0]
+	current := filepath.Join(root, framework, "Versions", "Current")
+	err = os.Symlink(version, current)
+	if err == nil {
+		leaf := path.Base(w.installName)
+		err = os.Symlink(filepath.Join("Versions", "Current", leaf), filepath.Join(root, framework, leaf))
+	}
+	return err
+}
+
+// hostStub writes the SDK's stub of the host library at `installName` under its "@host" name, and returns it with
+// the linker arguments for the versions guests link against.
+func (b *builder) hostStub(directory string, installName string) (string, []string, error) {
+	source := filepath.Join(b.sdk, strings.TrimSuffix(installName, ".dylib")+".tbd")
+	content, err := os.ReadFile(source)
+	if err != nil {
+		return "", nil, err
+	}
+	if !tbdInstallName.Match(content) {
+		return "", nil, E.New("no install name in ", source)
+	}
+	content = tbdInstallName.ReplaceAll(content, []byte("install-name: '@host$1'"))
+	versions := []string{"-current_version", "1", "-compatibility_version", "1"}
+	for _, match := range tbdVersion.FindAllSubmatch(content, -1) {
+		if string(match[1]) == "current" {
+			versions[1] = string(match[2])
+		} else {
+			versions[3] = string(match[2])
+		}
+	}
+	stub := filepath.Join(directory, "host.tbd")
+	return stub, versions, os.WriteFile(stub, content, 0o644)
+}
+
+var tbdList = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
+
+// checkWrapperExports makes sure a wrapper exports nothing of its own that the library it stands for does not:
+// everything it defines replaces an export of the host library, under the same name.
+func checkWrapperExports(library string, stub string) error {
+	content, err := os.ReadFile(stub)
+	if err != nil {
+		return err
+	}
+	known := make(map[string]bool)
+	for _, list := range tbdList.FindAllSubmatch(content, -1) {
+		for _, token := range strings.Split(string(list[2]), ",") {
+			name := strings.Trim(strings.TrimSpace(token), "'")
+			switch string(list[1]) {
+			case "symbols", "weak-symbols", "thread-local-symbols":
+				known[name] = true
+			case "objc-classes":
+				known["_OBJC_CLASS_$_"+name] = true
+				known["_OBJC_METACLASS_$_"+name] = true
+			case "objc-eh-types":
+				known["_OBJC_EHTYPE_$_"+name] = true
+			case "objc-ivars":
+				known["_OBJC_IVAR_$_"+name] = true
+			}
+		}
+	}
+	file, f, _, err := openMachO(library)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	var unknown []string
+	for _, load := range f.Loads {
+		raw := load.Raw()
+		if binary.LittleEndian.Uint32(raw) != dyldExportsTrie {
+			continue
+		}
+		trie, err := linkedit(file, raw, 8)
+		if err != nil {
+			return err
+		}
+		exports, err := exportTrie(trie)
+		if err != nil {
+			return err
+		}
+		for name := range exports {
+			if !known[name] {
+				unknown = append(unknown, name)
+			}
+		}
+	}
+	if len(unknown) > 0 {
+		slices.Sort(unknown)
+		return E.New("exports beyond the host library: ", strings.Join(unknown, " "))
+	}
+	return nil
+}

@@ -993,9 +993,14 @@ static darwin_host_library *host_library_create(const struct mach_header_64 *hea
     return library;
 }
 
+const char *darwin_host_library_path(const char *name) {
+    return strncmp(name, "@host/", 6) == 0 ? name + 5 : nullptr;
+}
+
 darwin_host_library *darwin_host_library_open(const char *name) {
+    const char *host = darwin_host_library_path(name);
     char path[DARWIN_PATH_MAX];
-    host_library_path(name, path, sizeof(path));
+    host_library_path(host != nullptr ? host : name, path, sizeof(path));
     void *handle = _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_LOCAL) : nullptr;
     const struct mach_header_64 *header = handle != nullptr ? host_library_header(path, handle) : nullptr;
     if (header == nullptr) {
@@ -1153,6 +1158,11 @@ static bool resolve_dependency(darwin_image *image, darwin_dep *dep, const load_
     darwin_domain *domain = image->domain;
     if (is_libsystem(dep->name)) {
         dep->kind = DARWIN_DEP_LIBSYSTEM;
+        return true;
+    }
+    if (darwin_host_library_path(dep->name) != nullptr) {
+        dep->host = darwin_host_library_open(dep->name);
+        dep->kind = dep->host != nullptr ? DARWIN_DEP_HOST : DARWIN_DEP_MISSING;
         return true;
     }
     // Loaded images are matched by name before any search, so an install name stands for its image wherever it is.

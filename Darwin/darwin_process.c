@@ -142,6 +142,7 @@ static void process_release_program(darwin_process *process, bool exiting) {
     darwin_xpc_program_end(process, exiting);
     darwin_dispatch_process_exit(process);
     darwin_foundation_process_exit(process);
+    darwin_objc_process_exit(process);
 }
 
 void darwin_process_finish(darwin_thread *thread, int status) {

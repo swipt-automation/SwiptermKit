@@ -1562,6 +1562,11 @@ void *shim_dlopen(const char *path, int mode) {
     if (path == nullptr) {
         return RTLD_DEFAULT;
     }
+    if (darwin_host_library_path(path) != nullptr) {
+        void *handle = darwin_host_library_open(path);
+        dl_error_message = handle == nullptr ? "image not found" : nullptr;
+        return handle;
+    }
     darwin_domain *domain = darwin_domain_current();
     if ((mode & RTLD_NOLOAD) != 0) {
         for (size_t index = 0; index < domain->image_count; ++index) {

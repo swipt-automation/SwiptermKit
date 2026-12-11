@@ -64,8 +64,9 @@ var minimumVersion = func() uint32 {
 }()
 
 // hostLibrary reports whether library may be an image of the host's dyld shared cache, which the runtime looks up when
-// the system has no file at that path; the paths are those dyld looks up in its cache.
+// the system has no file at that path or the path follows "@host"; the paths are those dyld looks up in its cache.
 func hostLibrary(library string) bool {
+	library = strings.TrimPrefix(library, "@host")
 	for _, prefix := range []string{"/usr/lib/", "/System/Library/"} {
 		if strings.HasPrefix(library, prefix) {
 			return true
@@ -77,6 +78,8 @@ func hostLibrary(library string) bool {
 type image struct {
 	compatibility uint32
 	exports       map[string]bool
+	// It re-exports a library of the host, whose exports are not known here.
+	host bool
 }
 
 type symbolImport struct {
@@ -229,7 +232,7 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 			continue
 		}
 		d := dependencies[i.ordinal-1]
-		if d.image != nil && !d.weak && !d.image.exports[i.name] {
+		if d.image != nil && !d.weak && !d.image.host && !d.image.exports[i.name] {
 			problems = append(problems, "missing "+i.name+" in "+d.library)
 		}
 	}
@@ -263,11 +266,25 @@ func (s *system) image(library string) (*image, error) {
 		return nil, nil
 	}
 	loaded = &image{}
+	var reexports []*image
 	for _, load := range f.Loads {
 		raw := load.Raw()
 		switch binary.LittleEndian.Uint32(raw) {
 		case identityDylib:
 			loaded.compatibility = binary.LittleEndian.Uint32(raw[20:])
+		case reexportDylib:
+			offset := binary.LittleEndian.Uint32(raw[8:])
+			library, _, _ := bytes.Cut(raw[offset:], []byte{0})
+			reexported, err := s.image(string(library))
+			if err != nil {
+				return nil, err
+			}
+			if reexported == nil {
+				loaded.host = true
+			} else {
+				loaded.host = loaded.host || reexported.host
+				reexports = append(reexports, reexported)
+			}
 		case dyldExportsTrie:
 			trie, err := linkedit(file, raw, 8)
 			if err == nil {
@@ -284,6 +301,14 @@ func (s *system) image(library string) (*image, error) {
 			if err != nil {
 				return nil, err
 			}
+		}
+	}
+	if loaded.exports == nil {
+		loaded.exports = make(map[string]bool)
+	}
+	for _, reexported := range reexports {
+		for name := range reexported.exports {
+			loaded.exports[name] = true
 		}
 	}
 	s.images[e.source] = loaded

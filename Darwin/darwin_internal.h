@@ -373,8 +373,11 @@ darwin_image *darwin_load_library(darwin_domain *domain, const char *path, char 
 darwin_image *darwin_load_library_from(darwin_domain *domain, const char *path, darwin_image *caller,
                                        char **error_message);
 // The image of the host's dyld shared cache that guests name by the macOS path `name`, or nullptr when the cache has
-// none.
+// none. A library of the container names the host library it stands in for as its install name after "@host", which
+// never refers to a file of the container.
 darwin_host_library *darwin_host_library_open(const char *name);
+// The macOS path that `name` gives after "@host", or nullptr when it has no such prefix.
+const char *darwin_host_library_path(const char *name);
 bool darwin_host_library_is(const void *handle);
 void *darwin_host_library_handle(const darwin_host_library *library);
 // Resolves `name` (with its leading underscore) in `library` for an image of `domain` (nullptr for a resident image).
@@ -649,6 +652,8 @@ struct darwin_process {
     struct darwin_dispatch *dispatch;
     // Foundation state of the process (darwin_foundation.m), created on first use.
     struct darwin_foundation *foundation;
+    // The objects that container libraries keep for the process (darwin_objc.m), created on first use.
+    struct __CFDictionary *objects;
     // The sandbox profile that sandbox_init(3) applied to the process or its ancestors, nullptr for none. Replaced
     // only by the process's own threads; a replacement keeps the previous profile alive.
     _Atomic(darwin_sandbox *) sandbox;
@@ -1446,6 +1451,13 @@ typedef struct {
 // Resolves an override of `name` in the host library `library` for an image of `domain` (nullptr for a resident
 // image).
 bool darwin_override_resolve(darwin_domain *domain, const char *library, const char *name, uintptr_t *address);
+
+// MARK: - Objective-C
+
+// Whether `address`, the return address of a call, is in guest code.
+bool darwin_objc_guest_code(const void *address);
+// Releases the objects that container libraries keep for a process that exits.
+void darwin_objc_process_exit(darwin_process *process);
 
 // MARK: - Foundation
 

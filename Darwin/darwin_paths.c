@@ -205,6 +205,15 @@ void darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     }
 }
 
+// The private interface of the container's libraries that hand guest paths to host libraries: the host path of the
+// file that a guest path names (false with errno set when it has none), and the guest path of a host path.
+static bool shim_swipterm_path_to_host(const char *path, char host[PATH_MAX], bool follow) {
+    return path_to_host(path, follow, host);
+}
+DARWIN_SHIM_AS(swipterm_path_to_host, shim_swipterm_path_to_host)
+
+DARWIN_SHIM_AS(swipterm_path_to_guest, darwin_path_to_guest)
+
 // MARK: - confstr
 
 size_t shim_confstr(int name, char *buffer, size_t size) {
