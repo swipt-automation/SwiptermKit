@@ -504,6 +504,10 @@ var packages = []pkg{
 	// The library itself comes from the host.
 	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", ldflags: []string{"-nostdlib++"}}),
 	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
+	wrapperPackage("libxml2",
+		wrapper{installName: "/usr/lib/libxml2.2.dylib", source: "libxml2", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
+		wrapper{installName: "/usr/lib/libxslt.1.dylib", source: "libxslt", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
+	),
 	{
 		name:   "ArgumentParserInternal",
 		source: gitSource("swift-argument-parser-1.5.1", "https://github.com/apple/swift-argument-parser.git", "1.5.1"),
