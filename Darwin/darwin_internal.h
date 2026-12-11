@@ -980,14 +980,13 @@ void darwin_fs_process_free(darwin_process *process);
 typedef enum {
     // A file of a mount, which need not exist.
     DARWIN_NODE_HOST,
-    // A directory that exists only in the namespace: /dev, /dev/fd, or an ancestor of a mount point.
+    // A directory that exists only in the namespace: /dev, /dev/fd, or an ancestor of a mount point whose directory
+    // went away from the host.
     DARWIN_NODE_DIRECTORY,
     DARWIN_NODE_DEVICE,
     // /dev/fd/`descriptor`.
     DARWIN_NODE_DESCRIPTOR,
     DARWIN_NODE_SYMLINK,
-    // A read-only file whose contents the runtime provides: a registered synthetic file or a command.
-    DARWIN_NODE_SYNTHETIC,
     // A missing name inside /dev.
     DARWIN_NODE_MISSING,
 } darwin_node_kind;
@@ -1011,6 +1010,14 @@ typedef struct {
     uid_t owner;
     gid_t group;
     const darwin_manifest *manifest;
+    // The path in the manifest of the mounted system directory, empty for the system's root.
+    const char *manifest_prefix;
+    // The runtime makes mount points in it although guests cannot write to it, as macOS makes the root entries of
+    // synthetic.conf.
+    bool mount_points;
+    // Part of the root file system, as the directories of the macOS system volume are: shares its device and
+    // statistics and is no mount of its own.
+    bool root_volume;
 } darwin_mount_options;
 
 struct darwin_mount {
@@ -1029,13 +1036,17 @@ struct darwin_mount {
     dev_t device;
     fsid_t host_fsid;
     darwin_mount_options options;
+    // The mount whose file system this is: the root mount for parts of the root volume, otherwise this one.
+    darwin_mount *volume;
+    // Host paths of the mount point and the ancestors that the runtime made for it, innermost first.
+    char **made;
+    size_t made_count;
     // The host file system keeps the metadata marker flag, so files without it need no attribute lookup.
     bool marker;
     darwin_mount *next;
 };
 
 typedef struct darwin_device darwin_device;
-typedef struct darwin_synthetic darwin_synthetic;
 
 // A resolved guest path.
 typedef struct {
@@ -1051,7 +1062,6 @@ typedef struct {
     darwin_attr parent;
     int descriptor;
     const darwin_device *device;
-    const darwin_synthetic *synthetic;
     // Canonical guest path with every symbolic link followed, empty for the root.
     char guest[DARWIN_PATH_MAX];
 } darwin_node;
@@ -1125,11 +1135,19 @@ typedef void (*darwin_entry_visitor)(void *context, const char *name, uint8_t ty
 bool darwin_directory_list(darwin_process *process, darwin_file *file, darwin_entry_visitor visit, void *context);
 void darwin_mounts_free(darwin_container *container);
 
-typedef ssize_t (*darwin_synthetic_read)(void *context, void *buffer, size_t size, off_t offset);
-typedef size_t (*darwin_synthetic_size)(void *context);
-// Shows a read-only regular file owned by root at `guest_path` in every container, in place of any file there.
-void darwin_synthetic_file_register(const char *guest_path, darwin_synthetic_read read, darwin_synthetic_size size,
-                                    void *context);
+// The host path that host libraries use for a node of /dev, or of a directory that only the namespace has: the host's
+// device for those that behave as the host's do, otherwise the entry of that name in the root layer.
+bool darwin_node_device_host_path(darwin_container *container, const darwin_node *node, char host[PATH_MAX]);
+// Fills the open directory `directory` with entries named after the devices of /dev, for host libraries, which
+// list /dev of the container there. Returns 0 or an errno value.
+int darwin_devices_populate(int directory);
+// Writes `size` bytes of `content` to the file at `rel` of `directory` unless it already holds them, replacing it
+// atomically. Returns 0 or an errno value.
+int darwin_file_provide(int directory, const char *rel, const void *content, size_t size, mode_t mode);
+// Creates the file at the guest path `guest` with `content`, owned by root with `mode`, unless something is there.
+// Fails with EROFS when it is missing from a layer that the runtime does not write to. Returns 0 or an errno value.
+int darwin_namespace_provide(darwin_container *container, const char *guest, const void *content, size_t size,
+                             mode_t mode);
 
 // MARK: - Metadata
 
@@ -1157,14 +1175,12 @@ const darwin_manifest *darwin_manifest_load(const void *data, size_t size);
 
 typedef struct swipterm_darwin_invocation darwin_invocation;
 
+// The file at the path of a command: commands run in the runtime or the host, never from their file.
+extern const char darwin_command_stub[];
+
 // Registers the built-in commands. Returns 0 or an errno value.
 int darwin_commands_init(darwin_container *container);
 void darwin_commands_free(darwin_container *container);
-// Whether a command is registered at the canonical guest path, which then shows an executable file.
-bool darwin_command_exists(darwin_container *container, const char *guest);
-// Visits the names of the commands registered in the canonical guest directory (empty for the root).
-void darwin_commands_list(darwin_container *container, const char *directory,
-                          void (*visit)(void *context, const char *name), void *context);
 // Prepares running the command registered at the canonical guest path, or returns nullptr when there is none.
 darwin_invocation *darwin_invocation_create(darwin_container *container, const char *guest, char *const argv[],
                                             char *const envp[]);
@@ -1183,8 +1199,9 @@ void darwin_process_zombify(darwin_process *process, int status);
 
 // MARK: - Identity
 
-// Derives the identity and shows it in SystemVersion.plist.
 void darwin_identity_global_init(void);
+// The contents of /System/Library/CoreServices/SystemVersion.plist, or of SystemVersionCompat.plist with `compat`.
+const char *darwin_identity_system_version(bool compat);
 const darwin_identity *darwin_identity_current(void);
 // sysctlbyname(3) against the container's identity and process table.
 int darwin_sysctl_name(darwin_container *container, const char *name, void *old, size_t *old_size,
@@ -1222,8 +1239,10 @@ int darwin_fs_fchdir_into(darwin_process *process, darwin_file *file);
 
 // MARK: - System
 
-// Brings the data layer at `data_path` up to the embedded system's template, then mounts the system installed at
-// `system_path` as the read-only root and the data layer at its firmlinks. Returns 0 or an errno value and a message.
+// Brings the data layer at `data_path` up to the embedded system's template, writes the system's files that the runtime
+// knows, lays out the container's root directory in the data layer and mounts it read-only as the root, the
+// directories of the system installed at `system_path` on it, and the data layer at the system's firmlinks. Returns 0
+// or an errno value and a message.
 int darwin_system_mount(darwin_container *container, const char *system_path, const char *data_path,
                         char **error_message);
 

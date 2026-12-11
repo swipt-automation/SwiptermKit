@@ -96,56 +96,184 @@ static darwin_mounts *mounts_copy_without(const darwin_mounts *mounts, const cha
     return copy;
 }
 
-// Missing ancestors of a mount point become directories of the namespace, so only the part of `guest_path` that exists
-// is resolved and the rest is appended as it is.
-static int mount_point(darwin_container *container, const char *guest_path, char *guest) {
+// Whether the runtime may make files in `mount` for mount points.
+static bool mount_extensible(const darwin_mount *mount) {
+    return mount->options.mount_points || (mount->options.flags & MNT_RDONLY) == 0;
+}
+
+// Makes the missing file that `node` names in its host directory, owned by root with `mode`, and records its host path.
+static int node_make(darwin_node *node, mode_t mode, char ***made, size_t *made_count) {
+    if (node->kind != DARWIN_NODE_HOST || !mount_extensible(node->mount)) {
+        return node->kind == DARWIN_NODE_HOST ? EROFS : ENOENT;
+    }
+    char host[PATH_MAX];
+    if (darwin_node_host_path(node, host) != 0) {
+        return errno;
+    }
+    mode_t host_mode = darwin_meta_host_mode(mode);
+    int fd = -1;
+    if (S_ISDIR(mode) ? mkdirat(node->mount->fd, node->rel, host_mode) != 0
+                      : (fd = openat(node->mount->fd, node->rel, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, host_mode)) < 0) {
+        return errno;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (fstatat(node->mount->fd, node->rel, &node->host, AT_SYMLINK_NOFOLLOW) == 0) {
+        node->exists = true;
+        darwin_attr attr = {.mode = mode};
+        darwin_meta_set(node->mount, -1, node->rel, &node->host, &attr);
+    }
+    *made = realloc(*made, (*made_count + 1) * sizeof(char *));
+    (*made)[(*made_count)++] = strdup(host);
+    return 0;
+}
+
+static bool node_is_directory(const darwin_node *node) {
+    return node->kind == DARWIN_NODE_DIRECTORY ||
+           (node->kind == DARWIN_NODE_HOST && node->exists && S_ISDIR(node->host.st_mode));
+}
+
+// Finds the directory or file at `guest_path`, making it and its missing ancestors where the runtime may write, and
+// records what it made in `made`, outermost first.
+static int path_make(darwin_container *container, const char *guest_path, bool directory, char *guest, char ***made,
+                     size_t *made_count) {
     if (guest_path[0] != '/') {
         return EINVAL;
     }
-    char prefix[DARWIN_PATH_MAX];
-    if (strlcpy(prefix, guest_path, sizeof(prefix)) >= sizeof(prefix)) {
-        return ENAMETOOLONG;
-    }
-    darwin_node node;
-    size_t resolved = strlen(prefix);
-    while (!darwin_namespace_resolve(container, prefix, false, &node)) {
-        if (errno != ENOENT) {
-            return errno;
-        }
-        char *slash = strrchr(prefix, '/');
-        resolved = (size_t)(slash - prefix);
-        slash[slash == prefix ? 1 : 0] = '\0';
-    }
-    strcpy(guest, node.guest);
-    size_t used = strlen(guest);
-    for (const char *cursor = guest_path + resolved; *cursor != '\0';) {
-        cursor += strspn(cursor, "/");
+    guest[0] = '\0';
+    for (const char *cursor = guest_path; *(cursor += strspn(cursor, "/")) != '\0';) {
         size_t length = strcspn(cursor, "/");
-        if (length == 0) {
-            break;
-        }
         if ((length == 1 && cursor[0] == '.') || (length == 2 && cursor[0] == '.' && cursor[1] == '.')) {
             return EINVAL;
         }
-        if (used + 1 + length >= DARWIN_PATH_MAX) {
+        char candidate[DARWIN_PATH_MAX];
+        if (snprintf(candidate, sizeof(candidate), "%s/%.*s", guest, (int)length, cursor) >= (int)sizeof(candidate)) {
             return ENAMETOOLONG;
         }
-        guest[used++] = '/';
-        memcpy(guest + used, cursor, length);
-        used += length;
-        guest[used] = '\0';
         cursor += length;
+        bool last = cursor[strspn(cursor, "/")] == '\0';
+        darwin_node node;
+        if (!darwin_namespace_resolve(container, candidate, !last, &node)) {
+            return errno;
+        }
+        if (in_dev(node.guest)) {
+            return EINVAL;
+        }
+        bool exists = node.kind == DARWIN_NODE_DIRECTORY || (node.kind == DARWIN_NODE_HOST && node.exists);
+        if (!exists) {
+            int error = node_make(&node, !last || directory ? S_IFDIR | 0755 : S_IFREG | 0644, made, made_count);
+            if (error != 0) {
+                return error == EROFS ? ENOENT : error;
+            }
+        } else if (!last || directory ? !node_is_directory(&node) : node_is_directory(&node)) {
+            return !last || directory ? ENOTDIR : EISDIR;
+        }
+        strcpy(guest, node.guest);
     }
-    return in_dev(guest) ? EINVAL : 0;
+    return 0;
+}
+
+static void made_free(char **made, size_t made_count) {
+    for (size_t index = 0; index < made_count; ++index) {
+        free(made[index]);
+    }
+    free(made);
+}
+
+int darwin_file_provide(int directory, const char *rel, const void *content, size_t size, mode_t mode) {
+    int fd = openat(directory, rel, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        struct stat info;
+        bool same = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && (size_t)info.st_size == size &&
+                    (info.st_mode & ALLPERMS) == mode;
+        uint8_t *current = same ? malloc(size + 1) : nullptr;
+        same = same && current != nullptr && read(fd, current, size + 1) == (ssize_t)size &&
+               memcmp(current, content, size) == 0;
+        free(current);
+        close(fd);
+        if (same) {
+            return 0;
+        }
+    }
+    static _Atomic uint64_t counter;
+    char temporary[PATH_MAX];
+    snprintf(temporary, sizeof(temporary), "%s.%d.%llu", rel, getpid(),
+             (unsigned long long)atomic_fetch_add(&counter, 1));
+    fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    if (fd < 0) {
+        return errno;
+    }
+    bool written = fchmod(fd, mode) == 0;
+    for (size_t offset = 0; written && offset < size;) {
+        ssize_t count = write(fd, (const uint8_t *)content + offset, size - offset);
+        written = count > 0 || (count < 0 && errno == EINTR);
+        offset += count > 0 ? (size_t)count : 0;
+    }
+    int error = written ? 0 : errno;
+    close(fd);
+    if (error == 0 && renameat(directory, temporary, directory, rel) != 0) {
+        error = errno;
+    }
+    if (error != 0) {
+        unlinkat(directory, temporary, 0);
+    }
+    return error;
+}
+
+int darwin_namespace_provide(darwin_container *container, const char *guest, const void *content, size_t size,
+                             mode_t mode) {
+    char parent[DARWIN_PATH_MAX];
+    char resolved[DARWIN_PATH_MAX];
+    strlcpy(parent, guest, sizeof(parent));
+    char *slash = strrchr(parent, '/');
+    if (slash == nullptr || slash[1] == '\0') {
+        return EINVAL;
+    }
+    char **made = nullptr;
+    size_t made_count = 0;
+    *slash = '\0';
+    int error = path_make(container, parent[0] == '\0' ? "/" : parent, true, resolved, &made, &made_count);
+    made_free(made, made_count);
+    darwin_node node;
+    if (error != 0 || !darwin_namespace_resolve(container, guest, false, &node)) {
+        return error != 0 ? error : errno;
+    }
+    if (node.kind != DARWIN_NODE_HOST || node.exists) {
+        return 0;
+    }
+    if (!mount_extensible(node.mount)) {
+        return EROFS;
+    }
+    error = darwin_file_provide(node.mount->fd, node.rel, content, size, darwin_meta_host_mode(S_IFREG | mode));
+    if (error == 0 && fstatat(node.mount->fd, node.rel, &node.host, AT_SYMLINK_NOFOLLOW) == 0) {
+        darwin_attr attr = {.mode = S_IFREG | mode};
+        darwin_meta_set(node.mount, -1, node.rel, &node.host, &attr);
+    }
+    return error;
+}
+
+// Removes what the runtime made for a mount point that is no longer one, as far as it is still empty.
+static void mount_point_remove(darwin_mount *mount) {
+    for (size_t index = mount->made_count; index > 0; --index) {
+        const char *host = mount->made[index - 1];
+        struct stat info;
+        if (lstat(host, &info) != 0 ||
+            (S_ISDIR(info.st_mode) ? rmdir(host) : info.st_size == 0 ? unlink(host) : (errno = ENOTEMPTY, -1)) != 0) {
+            break;
+        }
+    }
 }
 
 static void mount_free(darwin_mount *mount) {
     if (mount->fd >= 0) {
         close(mount->fd);
     }
+    made_free(mount->made, mount->made_count);
     free(mount->guest);
     free(mount->host);
     free(mount->leaf);
+    free((char *)mount->options.manifest_prefix);
     free(mount);
 }
 
@@ -172,32 +300,38 @@ static int mount_open(const char *host, bool directory, darwin_mount *mount) {
 
 int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
                      const darwin_mount_options *options) {
-    char guest[DARWIN_PATH_MAX];
-    int error = mount_point(container, guest_path, guest);
-    if (error != 0) {
-        return error;
-    }
     char host[PATH_MAX];
     struct stat info;
     if (realpath(host_path, host) == nullptr || stat(host, &info) != 0) {
         return errno;
     }
     darwin_mount *mount = calloc(1, sizeof(*mount));
-    mount->guest = strdup(guest);
-    mount->guest_length = strlen(guest);
     mount->host = strdup(host);
     mount->host_length = strlen(host);
     mount->directory = S_ISDIR(info.st_mode);
     mount->options = *options;
-    error = mount_open(host, mount->directory, mount);
+    mount->options.manifest_prefix = options->manifest_prefix == nullptr ? nullptr : strdup(options->manifest_prefix);
+    char guest[DARWIN_PATH_MAX];
+    int error = mount_open(host, mount->directory, mount);
+    if (error == 0) {
+        // A mount point must exist, as for mount(2); the runtime makes it where it can.
+        error = path_make(container, guest_path, mount->directory, guest, &mount->made, &mount->made_count);
+        if (error != 0) {
+            mount_point_remove(mount);
+        }
+    }
     if (error != 0) {
         mount_free(mount);
         return error;
     }
+    mount->guest = strdup(guest);
+    mount->guest_length = strlen(guest);
     mount->marker = options->metadata == DARWIN_METADATA_XATTR && mount->directory &&
                     (options->flags & MNT_RDONLY) == 0 && darwin_meta_probe_marker(mount->fd);
     pthread_mutex_lock(&container->lock);
-    mount->device = mount_device_base + container->next_device++;
+    darwin_mount *root = options->root_volume ? mount_covering(container->mounts, "", true) : nullptr;
+    mount->volume = root != nullptr ? root : mount;
+    mount->device = root != nullptr ? root->device : mount_device_base + container->next_device++;
     mount->next = container->mount_list;
     container->mount_list = mount;
     bool found;
@@ -224,20 +358,23 @@ int swipterm_darwin_mount(swipterm_darwin_container *handle, const char *host_pa
 
 int swipterm_darwin_unmount(swipterm_darwin_container *handle, const char *guest_path) {
     darwin_container *container = (darwin_container *)handle;
-    char guest[DARWIN_PATH_MAX];
-    int error = mount_point(container, guest_path, guest);
-    if (error != 0) {
-        return error;
+    darwin_node node;
+    if (!darwin_namespace_resolve(container, guest_path, false, &node)) {
+        return errno;
     }
     pthread_mutex_lock(&container->lock);
     bool found;
-    darwin_mounts *mounts = mounts_copy_without(container->mounts, guest, &found);
+    darwin_mounts *mounts = mounts_copy_without(container->mounts, node.guest, &found);
     darwin_mounts *previous = container->mounts;
+    darwin_mount *mount = found ? mount_covering(previous, node.guest, false) : nullptr;
     if (found) {
         container->mounts = mounts;
     }
     pthread_mutex_unlock(&container->lock);
     mounts_release(found ? previous : mounts);
+    if (mount != nullptr) {
+        mount_point_remove(mount);
+    }
     return found ? 0 : EINVAL;
 }
 
@@ -398,147 +535,15 @@ static uint8_t mode_type(mode_t mode) {
     return (uint8_t)IFTODT(mode);
 }
 
-// MARK: - Synthetic files
-
-struct darwin_synthetic {
-    char *guest;
-    darwin_synthetic_read read;
-    darwin_synthetic_size size;
-    void *context;
-    mode_t mode;
-    struct darwin_synthetic *next;
-};
-
-static _Atomic(darwin_synthetic *) synthetics;
-
-void darwin_synthetic_file_register(const char *guest_path, darwin_synthetic_read read, darwin_synthetic_size size,
-                                    void *context) {
-    darwin_synthetic *synthetic = calloc(1, sizeof(*synthetic));
-    *synthetic = (darwin_synthetic){
-        .guest = strdup(guest_path),
-        .read = read,
-        .size = size,
-        .context = context,
-        .mode = S_IFREG | 0444,
-    };
-    synthetic->next = atomic_load(&synthetics);
-    while (!atomic_compare_exchange_weak(&synthetics, &synthetic->next, synthetic)) {
-    }
-}
-
-static const darwin_synthetic *synthetic_find(const char *guest) {
-    for (darwin_synthetic *synthetic = atomic_load(&synthetics); synthetic != nullptr; synthetic = synthetic->next) {
-        if (strcmp(synthetic->guest, guest) == 0) {
-            return synthetic;
-        }
-    }
-    return nullptr;
-}
-
-// What reading a command shows: commands run in the runtime or the host, never from their file.
-static const char command_content[] = "#!/bin/sh\necho \"$0: command provided by the host\" >&2\nexit 126\n";
-
-static ssize_t command_read(void *context, void *buffer, size_t size, off_t offset) {
-    (void)context;
-    size_t length = sizeof(command_content) - 1;
-    if ((size_t)offset >= length) {
-        return 0;
-    }
-    size_t count = length - (size_t)offset < size ? length - (size_t)offset : size;
-    memcpy(buffer, command_content + offset, count);
-    return (ssize_t)count;
-}
-
-static size_t command_size(void *context) {
-    (void)context;
-    return sizeof(command_content) - 1;
-}
-
-static const darwin_synthetic command_synthetic = {
-    .read = command_read,
-    .size = command_size,
-    .mode = S_IFREG | 0755,
-};
-
-typedef struct {
-    const darwin_synthetic *synthetic;
-    pthread_mutex_t lock;
-    off_t offset;
-} synthetic_state;
-
-static ssize_t synthetic_pread(darwin_file *file, void *buffer, size_t size, off_t offset) {
-    const darwin_synthetic *synthetic = ((synthetic_state *)file->object)->synthetic;
-    return synthetic->read(synthetic->context, buffer, size, offset);
-}
-
-static ssize_t synthetic_read(darwin_file *file, void *buffer, size_t size) {
-    synthetic_state *state = file->object;
-    pthread_mutex_lock(&state->lock);
-    ssize_t result = synthetic_pread(file, buffer, size, state->offset);
-    if (result > 0) {
-        state->offset += result;
-    }
-    pthread_mutex_unlock(&state->lock);
-    return result;
-}
-
-static ssize_t synthetic_write(darwin_file *file, const void *buffer, size_t size) {
-    (void)file;
-    (void)buffer;
-    (void)size;
-    errno = EBADF;
-    return -1;
-}
-
-static off_t synthetic_seek(darwin_file *file, off_t offset, int whence) {
-    synthetic_state *state = file->object;
-    pthread_mutex_lock(&state->lock);
-    off_t base = whence == SEEK_SET   ? 0
-                 : whence == SEEK_CUR ? state->offset
-                 : whence == SEEK_END ? (off_t)state->synthetic->size(state->synthetic->context)
-                                      : -1;
-    off_t result = base < 0 || base + offset < 0 ? (errno = EINVAL, -1) : (state->offset = base + offset);
-    pthread_mutex_unlock(&state->lock);
-    return result;
-}
-
-static void synthetic_stat_of(darwin_container *container, const darwin_synthetic *synthetic, const char *guest,
-                              struct stat *info) {
-    virtual_stat(container, guest, synthetic->mode, 0, (off_t)synthetic->size(synthetic->context), info);
-}
-
-static int synthetic_stat(darwin_file *file, struct stat *info) {
-    synthetic_stat_of(darwin_process_current()->container, ((synthetic_state *)file->object)->synthetic, file->path,
-                      info);
-    return 0;
-}
-
-static void synthetic_release(darwin_file *file) {
-    synthetic_state *state = file->object;
-    pthread_mutex_destroy(&state->lock);
-    free(state);
-}
-
-static const darwin_file_ops synthetic_ops = {
-    .read = synthetic_read,
-    .write = synthetic_write,
-    .poll = device_poll,
-    .release = synthetic_release,
-    .stat = synthetic_stat,
-    .seek = synthetic_seek,
-    .pread = synthetic_pread,
-};
-
 // MARK: - Resolution
 
 // Determines what `node->guest` names. Sets `link` when it is a host symbolic link.
-static bool classify(darwin_container *container, const darwin_mounts *mounts, darwin_node *node, bool *link) {
+static bool classify(const darwin_mounts *mounts, darwin_node *node, bool *link) {
     const char *guest = node->guest;
     node->mount = nullptr;
     node->exists = false;
     node->descriptor = -1;
     node->device = nullptr;
-    node->synthetic = nullptr;
     node->rel[0] = '\0';
     *link = false;
     if (in_dev(guest)) {
@@ -566,15 +571,6 @@ static bool classify(darwin_container *container, const darwin_mounts *mounts, d
         } else {
             node->kind = DARWIN_NODE_DEVICE;
         }
-        return true;
-    }
-    if ((node->synthetic = synthetic_find(guest)) != nullptr) {
-        node->kind = DARWIN_NODE_SYNTHETIC;
-        return true;
-    }
-    if (guest[0] != '\0' && darwin_command_exists(container, guest)) {
-        node->kind = DARWIN_NODE_SYNTHETIC;
-        node->synthetic = &command_synthetic;
         return true;
     }
     darwin_mount *mount = mount_covering(mounts, guest, false);
@@ -626,9 +622,6 @@ void darwin_node_attr(const darwin_node *node, darwin_attr *attr) {
     case DARWIN_NODE_HOST:
         darwin_meta_get(node->mount, -1, node->rel, &node->host, attr);
         return;
-    case DARWIN_NODE_SYNTHETIC:
-        *attr = (darwin_attr){.mode = node->synthetic->mode};
-        return;
     case DARWIN_NODE_DEVICE:
     case DARWIN_NODE_SYMLINK:
         *attr = (darwin_attr){.mode = node->device->mode};
@@ -657,12 +650,12 @@ static bool enter_directory(const darwin_cred *cred, darwin_node *node, darwin_a
     return true;
 }
 
-static bool resolve_with(darwin_container *container, const darwin_mounts *mounts, const darwin_cred *cred,
+static bool resolve_with(const darwin_mounts *mounts, const darwin_cred *cred,
                          char *pending, bool follow, darwin_node *node) {
     node->guest[0] = '\0';
     node->has_parent = false;
     bool link;
-    if (!classify(container, mounts, node, &link)) {
+    if (!classify(mounts, node, &link)) {
         return false;
     }
     int links = 0;
@@ -690,14 +683,14 @@ static bool resolve_with(darwin_container *container, const darwin_mounts *mount
         if (component_length == 2 && cursor[-1] == '.' && cursor[-2] == '.') {
             pop_component(node->guest);
             node->has_parent = false;
-            if (!classify(container, mounts, node, &link)) {
+            if (!classify(mounts, node, &link)) {
                 return false;
             }
             continue;
         }
         bool parent_is_host = node->kind == DARWIN_NODE_HOST;
         if (!append_component(node->guest, cursor - component_length, component_length) ||
-            !classify(container, mounts, node, &link)) {
+            !classify(mounts, node, &link)) {
             return false;
         }
         node->has_parent = parent_is_host;
@@ -737,7 +730,7 @@ static bool resolve_with(darwin_container *container, const darwin_mounts *mount
             pop_component(node->guest);
         }
         node->has_parent = false;
-        if (!classify(container, mounts, node, &link)) {
+        if (!classify(mounts, node, &link)) {
             return false;
         }
         memcpy(pending, next, (size_t)length + 1);
@@ -759,7 +752,7 @@ static bool resolve_from(darwin_container *container, const darwin_cred *cred, c
         return false;
     }
     darwin_mounts *mounts = mounts_retain(container);
-    bool resolved = resolve_with(container, mounts, cred, pending, follow, node);
+    bool resolved = resolve_with(mounts, cred, pending, follow, node);
     mounts_release(mounts);
     return resolved;
 }
@@ -1054,9 +1047,6 @@ int darwin_node_stat(darwin_process *process, const darwin_node *node, struct st
     case DARWIN_NODE_MISSING:
         errno = ENOENT;
         return -1;
-    case DARWIN_NODE_SYNTHETIC:
-        synthetic_stat_of(process->container, node->synthetic, node->guest, info);
-        return 0;
     case DARWIN_NODE_SYMLINK:
         virtual_stat(process->container, node->guest, node->device->mode, 0, (off_t)strlen(node->device->target), info);
         return 0;
@@ -1084,8 +1074,7 @@ int darwin_node_access(darwin_process *process, const darwin_node *node, int mod
     if (mode == F_OK || node->kind == DARWIN_NODE_DESCRIPTOR) {
         return 0;
     }
-    if ((mode & W_OK) != 0 && ((node->kind == DARWIN_NODE_HOST && (node->mount->options.flags & MNT_RDONLY) != 0) ||
-                               node->kind == DARWIN_NODE_SYNTHETIC)) {
+    if ((mode & W_OK) != 0 && node->kind == DARWIN_NODE_HOST && (node->mount->options.flags & MNT_RDONLY) != 0) {
         errno = EROFS;
         return -1;
     }
@@ -1240,22 +1229,6 @@ darwin_file *darwin_node_open(darwin_process *process, const darwin_node *node, 
         return darwin_file_create_object(node->device->ops, (void *)node->device, flags & ~O_CLOEXEC, path);
     case DARWIN_NODE_DESCRIPTOR:
         return darwin_fd_get(process, node->descriptor);
-    case DARWIN_NODE_SYNTHETIC: {
-        if ((flags & O_DIRECTORY) != 0) {
-            errno = ENOTDIR;
-            return nullptr;
-        }
-        if (access_mode != O_RDONLY || (flags & O_TRUNC) != 0) {
-            errno = darwin_process_cred(process)->uid == 0 ? EROFS : EACCES;
-            return nullptr;
-        }
-        synthetic_state *state = calloc(1, sizeof(*state));
-        state->synthetic = node->synthetic;
-        pthread_mutex_init(&state->lock, nullptr);
-        darwin_file *file = darwin_file_create_object(&synthetic_ops, state, flags & ~O_CLOEXEC, path);
-        file->stream = false;
-        return file;
-    }
     case DARWIN_NODE_SYMLINK:
         errno = ELOOP;
         return nullptr;
@@ -1284,6 +1257,7 @@ static void statfs_devfs(struct statfs *info) {
 
 // Describes the host file system statistics in `info` as the mount that holds a file.
 static void statfs_place(const darwin_mount *mount, struct statfs *info) {
+    mount = mount->volume;
     strlcpy(info->f_mntonname, guest_display(mount->guest), sizeof(info->f_mntonname));
     strlcpy(info->f_mntfromname, mount->host, sizeof(info->f_mntfromname));
     info->f_fsid = (fsid_t){.val = {(int32_t)mount->device, 0}};
@@ -1306,7 +1280,7 @@ int darwin_node_statfs(darwin_container *container, const darwin_node *node, str
     if (node->kind == DARWIN_NODE_HOST) {
         return statfs_mount(node->mount, info);
     }
-    if ((node->kind == DARWIN_NODE_DIRECTORY || node->kind == DARWIN_NODE_SYNTHETIC) && !in_dev(node->guest)) {
+    if (node->kind == DARWIN_NODE_DIRECTORY && !in_dev(node->guest)) {
         darwin_mounts *mounts = mounts_retain(container);
         darwin_mount *mount = mount_covering(mounts, node->guest, true);
         if (mount == nullptr) {
@@ -1355,7 +1329,8 @@ static int mounts_list(darwin_container *container, struct statfs *out, size_t c
     size_t total = 0;
     struct statfs info;
     for (size_t index = 0; index < count; ++index) {
-        if (!sorted[index]->directory || statfs_mount(sorted[index], &info) != 0) {
+        if (!sorted[index]->directory || sorted[index]->volume != sorted[index] ||
+            statfs_mount(sorted[index], &info) != 0) {
             continue;
         }
         if (total < capacity) {
@@ -1473,17 +1448,16 @@ DARWIN_SHIM(fstatvfs)
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object) {
     darwin_container *container = darwin_process_current()->container;
     darwin_mounts *mounts = mounts_retain(container);
-    darwin_mount *mount = nullptr;
-    for (size_t index = 0; mounts != nullptr && index < mounts->count && mount == nullptr; ++index) {
-        if ((int32_t)mounts->entries[index]->device == fsid->val[0]) {
-            mount = mounts->entries[index];
-        }
-    }
     char host[PATH_MAX];
     char guest[DARWIN_PATH_MAX];
-    fsid_t host_fsid = mount == nullptr ? (fsid_t){} : mount->host_fsid;
-    bool found = mount != nullptr && fsgetpath(host, sizeof(host), &host_fsid, object) >= 0 &&
-                 (guest_in_mount(mount, host, guest) || mount_of_host(mounts, host, guest) != nullptr);
+    bool found = false;
+    // Parts of the root volume share its device.
+    for (size_t index = 0; mounts != nullptr && index < mounts->count && !found; ++index) {
+        darwin_mount *mount = mounts->entries[index];
+        fsid_t host_fsid = mount->host_fsid;
+        found = (int32_t)mount->device == fsid->val[0] && fsgetpath(host, sizeof(host), &host_fsid, object) >= 0 &&
+                (guest_in_mount(mount, host, guest) || mount_of_host(mounts, host, guest) != nullptr);
+    }
     mounts_release(mounts);
     if (!found) {
         errno = ENOENT;
@@ -1500,37 +1474,6 @@ ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object)
 DARWIN_SHIM(fsgetpath)
 
 // MARK: - Directories
-
-typedef struct {
-    char name[NAME_MAX + 1];
-    // Shadows a host entry of the same name: a mount point, a synthetic file or a command.
-    bool shadows;
-    uint8_t type;
-    ino_t inode;
-    bool listed;
-} extra_entry;
-
-typedef struct {
-    extra_entry *entries;
-    size_t count;
-    size_t capacity;
-} extra_list;
-
-static extra_entry *extra_add(extra_list *list, const char *name, size_t length) {
-    for (size_t index = 0; index < list->count; ++index) {
-        if (strlen(list->entries[index].name) == length && strncmp(list->entries[index].name, name, length) == 0) {
-            return &list->entries[index];
-        }
-    }
-    if (list->count == list->capacity) {
-        list->capacity = list->capacity == 0 ? 8 : list->capacity * 2;
-        list->entries = realloc(list->entries, list->capacity * sizeof(extra_entry));
-    }
-    extra_entry *entry = &list->entries[list->count++];
-    *entry = (extra_entry){.type = DT_DIR};
-    memcpy(entry->name, name, length < NAME_MAX ? length : NAME_MAX);
-    return entry;
-}
 
 static void list_virtual(darwin_process *process, const char *guest, darwin_entry_visitor visit, void *context) {
     char path[DARWIN_PATH_MAX];
@@ -1558,61 +1501,7 @@ static void list_virtual(darwin_process *process, const char *guest, darwin_entr
     }
 }
 
-typedef struct {
-    extra_list *list;
-    const char *directory;
-} command_listing;
-
-static void command_listed(void *context, const char *name) {
-    command_listing *listing = context;
-    extra_entry *entry = extra_add(listing->list, name, strlen(name));
-    char path[DARWIN_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", listing->directory, name);
-    *entry = (extra_entry){.shadows = true, .type = DT_REG, .inode = path_inode(path)};
-    strlcpy(entry->name, name, sizeof(entry->name));
-}
-
-// Collects the names that mounts, synthetic files and commands add to the listing of `guest`.
-static void extras_collect(darwin_container *container, const darwin_mounts *mounts, const char *guest,
-                           extra_list *list) {
-    size_t length = strlen(guest);
-    for (size_t index = 0; mounts != nullptr && index < mounts->count; ++index) {
-        const darwin_mount *mount = mounts->entries[index];
-        if (mount->guest_length <= length || strncmp(mount->guest, guest, length) != 0 || mount->guest[length] != '/') {
-            continue;
-        }
-        const char *name = mount->guest + length + 1;
-        size_t name_length = strcspn(name, "/");
-        extra_entry *entry = extra_add(list, name, name_length);
-        struct stat info;
-        if (name[name_length] == '\0' && fstatat(mount->fd, mount->leaf, &info, AT_SYMLINK_NOFOLLOW) == 0) {
-            entry->shadows = true;
-            entry->type = mode_type(info.st_mode);
-            entry->inode = info.st_ino;
-        } else if (entry->inode == 0) {
-            char path[DARWIN_PATH_MAX];
-            snprintf(path, sizeof(path), "%s/%.*s", guest, (int)name_length, name);
-            entry->inode = path_inode(path);
-        }
-    }
-    for (darwin_synthetic *synthetic = atomic_load(&synthetics); synthetic != nullptr; synthetic = synthetic->next) {
-        const char *slash = strrchr(synthetic->guest, '/');
-        if ((size_t)(slash - synthetic->guest) == length && strncmp(synthetic->guest, guest, length) == 0) {
-            extra_entry *entry = extra_add(list, slash + 1, strlen(slash + 1));
-            *entry = (extra_entry){.shadows = true, .type = DT_REG, .inode = path_inode(synthetic->guest)};
-            strlcpy(entry->name, slash + 1, sizeof(entry->name));
-        }
-    }
-    command_listing listing = {.list = list, .directory = guest};
-    darwin_commands_list(container, guest, command_listed, &listing);
-    if (length == 0) {
-        extra_entry *entry = extra_add(list, "dev", 3);
-        entry->shadows = true;
-        entry->inode = path_inode("/dev");
-    }
-}
-
-static bool list_host(int host_fd, extra_list *extras, darwin_entry_visitor visit, void *context) {
+static bool list_host(int host_fd, darwin_entry_visitor visit, void *context) {
     int fd = openat(host_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     DIR *source = fd < 0 ? nullptr : fdopendir(fd);
     if (source == nullptr) {
@@ -1623,18 +1512,6 @@ static bool list_host(int host_fd, extra_list *extras, darwin_entry_visitor visi
     }
     struct dirent *entry;
     while ((entry = readdir(source)) != nullptr) {
-        extra_entry *extra = nullptr;
-        for (size_t index = 0; index < extras->count && extra == nullptr; ++index) {
-            if (strcmp(extras->entries[index].name, entry->d_name) == 0) {
-                extra = &extras->entries[index];
-            }
-        }
-        if (extra != nullptr && extra->shadows) {
-            continue;
-        }
-        if (extra != nullptr) {
-            extra->listed = true;
-        }
         visit(context, entry->d_name, entry->d_type, entry->d_ino);
     }
     closedir(source);
@@ -1646,30 +1523,46 @@ bool darwin_directory_list(darwin_process *process, darwin_file *file, darwin_en
     if (!darwin_file_guest_path(file, guest)) {
         return false;
     }
-    if (strcmp(guest, "/") == 0) {
-        guest[0] = '\0';
+    if (file->fd >= 0 && !in_dev(guest)) {
+        return list_host(file->fd, visit, context);
     }
-    if (in_dev(guest)) {
-        list_virtual(process, guest, visit, context);
+    list_virtual(process, guest, visit, context);
+    return true;
+}
+
+bool darwin_node_device_host_path(darwin_container *container, const darwin_node *node, char host[PATH_MAX]) {
+    if (node->kind == DARWIN_NODE_DEVICE && node->device->ops != nullptr) {
+        snprintf(host, PATH_MAX, "/dev/%s", node->device->name);
         return true;
     }
-    darwin_mounts *mounts = mounts_retain(process->container);
-    extra_list extras = {};
-    extras_collect(process->container, mounts, guest, &extras);
-    bool listed = true;
-    if (file->fd >= 0) {
-        listed = list_host(file->fd, &extras, visit, context);
-    } else {
-        list_virtual(process, guest, visit, context);
-    }
-    for (size_t index = 0; listed && index < extras.count; ++index) {
-        if (!extras.entries[index].listed) {
-            visit(context, extras.entries[index].name, extras.entries[index].type, extras.entries[index].inode);
+    darwin_mounts *mounts = mounts_retain(container);
+    darwin_mount *root = mount_covering(mounts, "", true);
+    bool found = root != nullptr && snprintf(host, PATH_MAX, "%s%s", root->host, node->guest) < PATH_MAX;
+    mounts_release(mounts);
+    return found || (errno = root == nullptr ? ENOENT : ENAMETOOLONG, false);
+}
+
+// Entries named after the devices for host libraries: those the runtime implements as the host's devices behave
+// lead to them, terminals of the container cannot be opened.
+int darwin_devices_populate(int directory) {
+    for (size_t index = 0; index < sizeof(devices) / sizeof(devices[0]); ++index) {
+        const darwin_device *device = &devices[index];
+        char host[PATH_MAX];
+        snprintf(host, sizeof(host), "/dev/%s", device->name);
+        int fd = -1;
+        int result = S_ISDIR(device->mode)    ? mkdirat(directory, device->name, 0555)
+                     : S_ISLNK(device->mode)  ? symlinkat(device->target, directory, device->name)
+                     : device->ops != nullptr ? symlinkat(host, directory, device->name)
+                                              : (fd = openat(directory, device->name,
+                                                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0)) < 0 ? -1 : 0;
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (result != 0 && errno != EEXIST) {
+            return errno;
         }
     }
-    free(extras.entries);
-    mounts_release(mounts);
-    return listed;
+    return 0;
 }
 
 // MARK: - Data layer

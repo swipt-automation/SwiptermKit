@@ -8,8 +8,8 @@ import (
 
 // libc++ comes from the host, except std::filesystem's operations, directory entries and directory iterators, which
 // are built from upstream sources of the release whose headers the SDK has: they reach files through the system calls
-// of the guest, so that they see the container's namespace as the guest does, mounts, synthetic files and symbolic
-// links included. Paths, errors and the clock, which reach no file, stay the host's.
+// of the guest, so that they see the container's namespace as the guest does, mounts, /dev and symbolic links
+// included. Paths, errors and the clock, which reach no file, stay the host's.
 
 var libcxxSource = gitSource("llvm-project-22.1.6", "https://github.com/llvm/llvm-project.git", "llvmorg-22.1.6",
 	"libcxx/src")

@@ -21,8 +21,9 @@ import (
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
-// The system is the read-only root of every container, laid out like the macOS system volume: the data volume of a
-// container is mounted at each firmlink, and System/Library/Templates/Data holds what a new data volume starts with.
+// The system is laid out like the macOS system volume and every container shows it read-only: its root entries make
+// the root directory of a container, the data volume of a container is mounted at each firmlink, and
+// System/Library/Templates/Data holds what a new data volume starts with.
 
 //go:embed all:template
 var templateFiles embed.FS

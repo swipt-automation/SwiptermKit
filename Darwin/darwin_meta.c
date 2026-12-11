@@ -70,7 +70,15 @@ const darwin_manifest *darwin_manifest_load(const void *data, size_t size) {
     return manifest;
 }
 
-static const manifest_entry *manifest_find(const darwin_manifest *manifest, const char *rel) {
+// The entry of the file at `rel` of `mount`, which shows the system directory `options.manifest_prefix`.
+static const manifest_entry *manifest_find(const darwin_mount *mount, const char *rel) {
+    const darwin_manifest *manifest = mount->options.manifest;
+    const char *prefix = mount->options.manifest_prefix;
+    char path[PATH_MAX];
+    if (prefix != nullptr && prefix[0] != '\0') {
+        snprintf(path, sizeof(path), strcmp(rel, ".") == 0 ? "%s" : "%s/%s", prefix, rel);
+        rel = path;
+    }
     const char *key = strcmp(rel, ".") == 0 ? "" : rel;
     uint32_t low = 0;
     uint32_t high = manifest->count;
@@ -163,7 +171,7 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
             *attr = (darwin_attr){.mode = info->st_mode};
             return;
         }
-        const manifest_entry *entry = manifest_find(mount->options.manifest, rel == nullptr ? path : rel);
+        const manifest_entry *entry = manifest_find(mount, rel == nullptr ? path : rel);
         *attr = entry == nullptr ? (darwin_attr){.mode = info->st_mode}
                                  : (darwin_attr){.uid = entry->uid,
                                                  .gid = entry->gid,

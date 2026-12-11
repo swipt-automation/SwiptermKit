@@ -20,6 +20,8 @@
 
 // MARK: - Registry
 
+const char darwin_command_stub[] = "#!/bin/sh\necho \"$0: command provided by the host\" >&2\nexit 126\n";
+
 typedef darwin_builtin builtin;
 
 struct darwin_command {
@@ -58,6 +60,12 @@ static int command_register(darwin_container *container, const char *path, const
     if ((guest[0] != '/' && strncmp(guest, "*/", 2) != 0) || length >= (int)sizeof(guest)) {
         return EINVAL;
     }
+    if (guest[0] == '/') {
+        int error = darwin_namespace_provide(container, guest, darwin_command_stub, strlen(darwin_command_stub), 0755);
+        if (error != 0) {
+            return error;
+        }
+    }
     pthread_mutex_lock(&container->lock);
     darwin_command *existing = command_find_locked(container, guest, false);
     if (existing != nullptr) {
@@ -83,26 +91,6 @@ static int command_register(darwin_container *container, const char *path, const
 
 int swipterm_darwin_register_command(swipterm_darwin_container *handle, const char *path, void *context) {
     return command_register((darwin_container *)handle, path, nullptr, context);
-}
-
-bool darwin_command_exists(darwin_container *container, const char *guest) {
-    pthread_mutex_lock(&container->lock);
-    bool found = command_find_locked(container, guest, false) != nullptr;
-    pthread_mutex_unlock(&container->lock);
-    return found;
-}
-
-void darwin_commands_list(darwin_container *container, const char *directory,
-                          void (*visit)(void *context, const char *name), void *context) {
-    size_t length = strlen(directory);
-    pthread_mutex_lock(&container->lock);
-    for (darwin_command *command = container->commands; command != nullptr; command = command->next) {
-        const char *slash = strrchr(command->path, '/');
-        if ((size_t)(slash - command->path) == length && strncmp(command->path, directory, length) == 0) {
-            visit(context, slash + 1);
-        }
-    }
-    pthread_mutex_unlock(&container->lock);
 }
 
 void darwin_commands_free(darwin_container *container) {

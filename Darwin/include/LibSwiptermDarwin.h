@@ -39,10 +39,11 @@ typedef enum {
 } swipterm_darwin_execution_mode;
 
 typedef struct {
-    // The embedded system that swipterm_darwin_system_install installed: the read-only root.
+    // The embedded system that swipterm_darwin_system_install installed, which the container shows read-only.
     const char *system_path;
     // The container's own writable data layer, which holds the directories behind the system's firmlinks (/private,
-    // /Users, /usr/local, ...). It is brought up to the template of the embedded system as the container starts.
+    // /Users, /usr/local, ...) and the container's root directory. It is brought up to the template of the embedded
+    // system as the container starts.
     const char *data_path;
     const char *hostname;
     swipterm_darwin_callbacks callbacks;
@@ -88,7 +89,7 @@ typedef struct {
     size_t code_bytes;
 } swipterm_darwin_stats;
 
-// The digest of the embedded system, the read-only root every container shares: a lowercase hexadecimal SHA-256.
+// The digest of the embedded system, which every container shares: a lowercase hexadecimal SHA-256.
 const char *swipterm_darwin_system_digest(void);
 // Installs the embedded system as `parent_path`/<digest> unless it is already there, then removes everything else in
 // `parent_path`, such as the systems of earlier versions. Returns 0 with the system directory in `*path_out`, which the
@@ -127,16 +128,20 @@ void swipterm_darwin_terminal_resize(swipterm_darwin_terminal *terminal, unsigne
 void swipterm_darwin_terminal_close(swipterm_darwin_terminal *terminal);
 void swipterm_darwin_terminal_release(swipterm_darwin_terminal *terminal);
 
-// Makes `host_path` visible at `guest_path`, which need not exist in the root. Its files belong to `owner` and
-// `group`, ownership changes are ignored and set-ID bits have no effect, as on external storage.
+// Makes `host_path` visible at `guest_path`. Its files belong to `owner` and `group`, ownership changes are ignored and
+// set-ID bits have no effect, as on external storage. The mount point and its missing ancestors are made where the
+// container keeps its own files (its root directory, the data layer and writable mounts) and go away on unmount;
+// elsewhere, as inside the system or a read-only mount, the mount point must exist (ENOENT).
 int swipterm_darwin_mount(swipterm_darwin_container *container, const char *host_path, const char *guest_path,
                           bool read_only, uid_t owner, gid_t group);
 int swipterm_darwin_unmount(swipterm_darwin_container *container, const char *guest_path);
 
 // Registers a host command at `path`, or at /usr/local/bin/`path` when it has no slash. The command behaves as an
-// executable file there: it can be found with stat, access and PATH lookup, and exec or posix_spawn of it calls
-// `command_start` with `context`. It takes the place of a file at that path and of a built-in command such as
-// /bin/ps. Returns 0, EEXIST when a host command is already registered there, or EINVAL for an invalid path.
+// executable file there: when nothing is at that path, a script that reports the command as provided by the host is
+// made there, which stays after the container ends, and exec or posix_spawn of the path calls `command_start` with
+// `context`. It takes the place of a built-in command such as /bin/ps. Returns 0, EEXIST when a host command is
+// already registered there, EROFS when the path is missing where the container cannot make files, or EINVAL for an
+// invalid path.
 int swipterm_darwin_register_command(swipterm_darwin_container *container, const char *path, void *context);
 // Puts the terminal of the invocation's input into raw mode until the process ends and reports its size. Returns 0,
 // -ENOTTY when the input is not a terminal, or -ESRCH once the process ended.

@@ -660,6 +660,109 @@ static void system_manifest_load(void) {
                                            (size_t)(swipterm_darwin_system_manifest_end - swipterm_darwin_system_manifest));
 }
 
+// The directory of the data volume that holds the root layer of the container: an entry for each one at the root of
+// the system, on which the system's directories are mounted, entries named after the devices of /dev, and the mount
+// points that the runtime makes.
+static const char root_layer_name[] = ".swipterm-root";
+
+static int root_layer_make(int system, const char *root_path, char **error_message) {
+    int code = remove_tree(root_path);
+    if (code != 0) {
+        return fail(error_message, code, "%s: %s", root_path, strerror(code));
+    }
+    if (mkdir(root_path, 0755) != 0) {
+        return fail(error_message, errno, "%s: %s", root_path, strerror(errno));
+    }
+    int root = open(root_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int listing = root < 0 ? -1 : openat(system, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *directory = listing < 0 ? nullptr : fdopendir(listing);
+    if (directory == nullptr) {
+        code = fail(error_message, errno, "%s: %s", root_path, strerror(errno));
+        if (listing >= 0) {
+            close(listing);
+        }
+        if (root >= 0) {
+            close(root);
+        }
+        return code;
+    }
+    struct dirent *item;
+    while (code == 0 && (item = readdir(directory)) != nullptr) {
+        const char *name = item->d_name;
+        struct stat info;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+            fstatat(system, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        int result;
+        if (S_ISDIR(info.st_mode)) {
+            result = mkdirat(root, name, 0755);
+        } else if (S_ISLNK(info.st_mode)) {
+            char target[PATH_MAX];
+            ssize_t length = readlinkat(system, name, target, sizeof(target) - 1);
+            target[length < 0 ? 0 : length] = '\0';
+            result = length < 0 ? -1 : symlinkat(target, root, name);
+        } else {
+            int fd = openat(root, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+            result = fd < 0 ? -1 : close(fd);
+        }
+        if (result != 0) {
+            code = fail(error_message, errno, "%s/%s: %s", root_path, name, strerror(errno));
+        }
+    }
+    closedir(directory);
+    int devices = code == 0 ? openat(root, "dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+    if (code == 0 && (devices < 0 || (code = darwin_devices_populate(devices)) != 0)) {
+        code = fail(error_message, devices < 0 ? errno : code, "%s/dev: %s", root_path,
+                    strerror(devices < 0 ? errno : code));
+    }
+    if (devices >= 0) {
+        close(devices);
+    }
+    close(root);
+    return code;
+}
+
+// Writes the files of the system whose contents the runtime knows: the system version, from the host's release, and
+// the files at the paths of built-in commands.
+static int system_files_provide(int system, char **error_message) {
+    static const struct {
+        const char *path;
+        bool compat;
+    } versions[] = {
+        {"System/Library/CoreServices/SystemVersion.plist", false},
+        {"System/Library/CoreServices/SystemVersionCompat.plist", true},
+    };
+    for (size_t index = 0; index < sizeof(versions) / sizeof(versions[0]); ++index) {
+        const char *content = darwin_identity_system_version(versions[index].compat);
+        int code = darwin_file_provide(system, versions[index].path, content, strlen(content), 0644);
+        if (code != 0) {
+            return fail(error_message, code, "%s: %s", versions[index].path, strerror(code));
+        }
+    }
+    for (size_t index = 0, count = manifest_count(); index < count; ++index) {
+        manifest_entry entry = manifest_get(index);
+        if ((entry.flags & MANIFEST_FLAG_COMMAND) == 0) {
+            continue;
+        }
+        int code = darwin_file_provide(system, entry.path, darwin_command_stub, strlen(darwin_command_stub), 0755);
+        if (code != 0) {
+            return fail(error_message, code, "%s: %s", entry.path, strerror(code));
+        }
+    }
+    return 0;
+}
+
+// Whether the firmlink table names the guest path `/name`.
+static bool firmlinked(char *const *firmlinks, size_t count, const char *name) {
+    for (size_t index = 0; index < count; ++index) {
+        if (strcmp(firmlinks[index] + 1, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int darwin_system_mount(darwin_container *container, const char *system_path, const char *data_path,
                         char **error_message) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -673,27 +776,72 @@ int darwin_system_mount(darwin_container *container, const char *system_path, co
     if (table == nullptr) {
         return fail(error_message, errno, "%s: %s", path, strerror(errno));
     }
-    int code = swipterm_darwin_data_prepare(system_path, data_path, error_message);
+    char **firmlinks = nullptr;
+    size_t firmlink_count = 0;
+    char *line = nullptr;
+    size_t capacity = 0;
+    ssize_t length;
+    while ((length = getline(&line, &capacity, table)) > 0) {
+        line[length - 1] = line[length - 1] == '\n' ? '\0' : line[length - 1];
+        if (line[0] == '/' && strchr(line, '\t') != nullptr) {
+            firmlinks = realloc(firmlinks, (firmlink_count + 1) * sizeof(char *));
+            firmlinks[firmlink_count++] = strdup(line);
+            *strchr(firmlinks[firmlink_count - 1], '\t') = '\0';
+        }
+    }
+    free(line);
+    fclose(table);
+    int system = open(system_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int code = system < 0 ? fail(error_message, errno, "%s: %s", system_path, strerror(errno))
+                          : swipterm_darwin_data_prepare(system_path, data_path, error_message);
+    char root_path[PATH_MAX];
+    snprintf(root_path, sizeof(root_path), "%s/%s", data_path, root_layer_name);
+    if (code == 0) {
+        code = system_files_provide(system, error_message);
+    }
+    if (code == 0) {
+        code = root_layer_make(system, root_path, error_message);
+    }
     darwin_mount_options root = {
         .flags = MNT_RDONLY,
         .metadata = DARWIN_METADATA_MANIFEST,
         .manifest = system_manifest,
+        .mount_points = true,
     };
-    if (code == 0 && (code = darwin_mount_add(container, system_path, "/", &root)) != 0) {
-        fail(error_message, code, "%s: %s", system_path, strerror(code));
+    if (code == 0 && (code = darwin_mount_add(container, root_path, "/", &root)) != 0) {
+        fail(error_message, code, "%s: %s", root_path, strerror(code));
     }
-    char *line = nullptr;
-    size_t capacity = 0;
-    ssize_t length;
-    while (code == 0 && (length = getline(&line, &capacity, table)) > 0) {
-        line[length - 1] = line[length - 1] == '\n' ? '\0' : line[length - 1];
-        char *target = strchr(line, '\t');
-        if (line[0] != '/' || target == nullptr) {
+    DIR *directory = code == 0 ? fdopendir(dup(system)) : nullptr;
+    struct dirent *item;
+    while (directory != nullptr && code == 0 && (item = readdir(directory)) != nullptr) {
+        const char *name = item->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 || strcmp(name, "dev") == 0 ||
+            item->d_type == DT_LNK || firmlinked(firmlinks, firmlink_count, name)) {
             continue;
         }
-        *target++ = '\0';
+        darwin_mount_options options = {
+            .flags = MNT_RDONLY,
+            .metadata = DARWIN_METADATA_MANIFEST,
+            .manifest = system_manifest,
+            .manifest_prefix = name,
+            .root_volume = true,
+        };
         char host[PATH_MAX];
-        snprintf(host, sizeof(host), "%s/%s", data_path, target);
+        char guest[PATH_MAX];
+        snprintf(host, sizeof(host), "%s/%s", system_path, name);
+        snprintf(guest, sizeof(guest), "/%s", name);
+        code = darwin_mount_add(container, host, guest, &options);
+        if (code != 0) {
+            fail(error_message, code, "%s: %s", host, strerror(code));
+        }
+    }
+    if (directory != nullptr) {
+        closedir(directory);
+    }
+    for (size_t index = 0; index < firmlink_count && code == 0; ++index) {
+        const char *guest = firmlinks[index];
+        char host[PATH_MAX];
+        snprintf(host, sizeof(host), "%s/%s", data_path, guest + 1);
         int made = mkpath_np(host, 0755);
         if (made != 0 && made != EEXIST) {
             code = fail(error_message, made, "%s: %s", host, strerror(made));
@@ -704,12 +852,17 @@ int darwin_system_mount(darwin_container *container, const char *system_path, co
             .owner = DARWIN_DATA_OWNER,
             .group = DARWIN_DATA_GROUP,
         };
-        code = darwin_mount_add(container, host, line, &options);
+        code = darwin_mount_add(container, host, guest, &options);
         if (code != 0) {
-            fail(error_message, code, "%s: %s", line, strerror(code));
+            fail(error_message, code, "%s: %s", guest, strerror(code));
         }
     }
-    free(line);
-    fclose(table);
+    for (size_t index = 0; index < firmlink_count; ++index) {
+        free(firmlinks[index]);
+    }
+    free(firmlinks);
+    if (system >= 0) {
+        close(system);
+    }
     return code;
 }

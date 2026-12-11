@@ -1,5 +1,6 @@
-// Commands the runtime implements itself, as BUILTIN(path, main). The system image has no file at these paths; the
-// image builder reads this list to make sure of that and to describe them in the system manifest.
+// Commands the runtime implements itself, as BUILTIN(path, main). The system image has no file at these paths, which
+// the runtime writes into the installed system; the image builder reads this list to make sure of that and to describe
+// them in the system manifest.
 BUILTIN("/bin/ps", ps_main)
 BUILTIN("/usr/bin/codesign", codesign_main)
 BUILTIN("/usr/bin/pgrep", pgrep_main)

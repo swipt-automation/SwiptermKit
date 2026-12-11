@@ -54,21 +54,6 @@ static int plist_write(char *out, size_t size, const char *build, const char *ve
                     build, version, version, ios_support);
 }
 
-static ssize_t plist_read(void *context, void *buffer, size_t size, off_t offset) {
-    const char *plist = context;
-    size_t length = strlen(plist);
-    if ((size_t)offset >= length) {
-        return 0;
-    }
-    size_t count = length - (size_t)offset < size ? length - (size_t)offset : size;
-    memcpy(buffer, plist + offset, count);
-    return (ssize_t)count;
-}
-
-static size_t plist_size(void *context) {
-    return strlen(context);
-}
-
 // The macOS release of the host: iOS 17 and 18 correspond to macOS 14 and 15, and from 26 on the numbers match.
 void darwin_identity_global_init(void) {
     char host_version[32];
@@ -119,10 +104,10 @@ void darwin_identity_global_init(void) {
                 identity.ios_support_version);
     plist_write(system_version_compat_plist, sizeof(system_version_compat_plist), identity.build_version, "10.16",
                 identity.ios_support_version);
-    darwin_synthetic_file_register("/System/Library/CoreServices/SystemVersion.plist", plist_read, plist_size,
-                                   system_version_plist);
-    darwin_synthetic_file_register("/System/Library/CoreServices/SystemVersionCompat.plist", plist_read, plist_size,
-                                   system_version_compat_plist);
+}
+
+const char *darwin_identity_system_version(bool compat) {
+    return compat ? system_version_compat_plist : system_version_plist;
 }
 
 const darwin_identity *darwin_identity_current(void) {
