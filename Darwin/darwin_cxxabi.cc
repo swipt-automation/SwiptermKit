@@ -54,7 +54,7 @@ void terminate_dispatch() {
         darwin_cxxabi_default_terminate();
     }
     try {
-        current();
+        DARWIN_GUEST_CALL(void (*)(handler))(current);
     } catch (...) {
         guest_abort_message("terminate_handler unexpectedly threw an exception");
     }
@@ -71,7 +71,7 @@ void unexpected_dispatch() {
     if (current == nullptr) {
         darwin_cxxabi_default_unexpected();
     }
-    current();
+    DARWIN_GUEST_CALL(void (*)(handler))(current);
     guest_abort_message("unexpected_handler unexpectedly returned");
 }
 
