@@ -1322,54 +1322,6 @@ bool darwin_host_library_lookup(darwin_domain *domain, darwin_host_library *libr
     return false;
 }
 
-static id shell_nothing(id self, SEL selector) {
-    (void)self;
-    (void)selector;
-    return nil;
-}
-
-// Unknown messages to a stand-in class and its instances answer nil, zero or NO, as messages to nil do.
-static BOOL shell_resolve_class_method(id self, SEL selector, SEL missing) {
-    (void)selector;
-    darwin_log("darwin: +[%s %s] of an unavailable class answers nil\n", class_getName((Class)self), sel_getName(missing));
-    return class_addMethod(object_getClass(self), missing, (IMP)shell_nothing, "@@:");
-}
-
-static BOOL shell_resolve_instance_method(id self, SEL selector, SEL missing) {
-    (void)selector;
-    darwin_log("darwin: -[%s %s] of an unavailable class answers nil\n", class_getName((Class)self), sel_getName(missing));
-    return class_addMethod((Class)self, missing, (IMP)shell_nothing, "@@:");
-}
-
-// An empty subclass of NSObject stands in for a class that neither the host nor the guest provides, so that
-// subclasses and categories of it still register.
-static bool objc_class_shell(const char *name, uintptr_t *address) {
-    bool meta = strncmp(name, "_OBJC_METACLASS_$_", 18) == 0;
-    if (!meta && strncmp(name, "_OBJC_CLASS_$_", 14) != 0) {
-        return false;
-    }
-    const char *class_name = name + (meta ? 18 : 14);
-    Class cls = objc_lookUpClass(class_name);
-    if (cls == Nil) {
-        Class created = objc_allocateClassPair(objc_getClass("NSObject"), class_name, 0);
-        if (created != Nil) {
-            Class meta_class = object_getClass((id)created);
-            class_addMethod(meta_class, sel_registerName("resolveClassMethod:"), (IMP)shell_resolve_class_method,
-                            "c@::");
-            class_addMethod(meta_class, sel_registerName("resolveInstanceMethod:"),
-                            (IMP)shell_resolve_instance_method, "c@::");
-            objc_registerClassPair(created);
-            darwin_log("darwin: class %s is unavailable; it stands in as an empty NSObject subclass\n", class_name);
-        }
-        cls = created != Nil ? created : objc_lookUpClass(class_name);
-    }
-    if (cls == Nil) {
-        return false;
-    }
-    *address = (uintptr_t)(meta ? object_getClass((id)cls) : cls);
-    return true;
-}
-
 // Per-process state of libSystem for `image`: resident images share the state that stands for every process.
 static darwin_domain *state_domain(darwin_image *image) {
     return image->tier == DARWIN_IMAGE_RESIDENT ? nullptr : image->domain;
@@ -1427,13 +1379,7 @@ static uintptr_t resolve_bind(darwin_image *image, int64_t ordinal, const char *
     if (found) {
         return address;
     }
-    if (weak_import) {
-        return 0;
-    }
-    if (objc_class_shell(name, &address)) {
-        return address;
-    }
-    return darwin_missing_symbol(library, name);
+    return weak_import ? 0 : darwin_missing_symbol(library, name);
 }
 
 // Whether a bind of `image` refers to what differs between the domains that use the image over time: images that are
@@ -1817,19 +1763,70 @@ static bool run_bind_opcodes(const fixup_pass *pass, uint32_t off, uint32_t size
     return true;
 }
 
+static uint64_t *objc_link(const fixup_pass *pass, uint64_t address, uint64_t offset) {
+    darwin_image *image = pass->image;
+    address &= 0x00FFFFFFFFFFFFFF;
+    if (address < image->base || address + offset + 8 > image->base + image->size) {
+        return nullptr;
+    }
+    return fixup_location(pass, address - image->base + offset);
+}
+
+static void unlink_missing(uint64_t *link) {
+    if (link != nullptr && darwin_missing_symbol_range((uintptr_t)(*link & 0x00FFFFFFFFFFFFFF))) {
+        *link = 0;
+    }
+}
+
+// libobjc does not register a class whose superclass is nil although it is not a root class, nor a category whose
+// class is nil (objc4 missingWeakSuperclass, attachCategories), as for a weakly linked class that is missing. A missing
+// class that strong imports name gets the same treatment where classes and categories link to it.
+static void unlink_missing_classes(const fixup_pass *pass) {
+    darwin_image *image = pass->image;
+    uint32_t count = 0;
+    const struct section_64 *sections = image_sections(image, &count);
+    for (uint32_t index = 0; index < count; ++index) {
+        const struct section_64 *section = &sections[index];
+        bool classes = strncmp(section->sectname, "__objc_classlist", 16) == 0;
+        bool categories = strncmp(section->sectname, "__objc_catlist", 16) == 0 ||
+                          strncmp(section->sectname, "__objc_catlist2", 16) == 0 ||
+                          strncmp(section->sectname, "__objc_nlcatlist", 16) == 0;
+        uint64_t list = image->base + (section->addr - image->vm_base);
+        for (uint64_t entry = 0; (classes || categories) && entry + 8 <= section->size; entry += 8) {
+            uint64_t *object = objc_link(pass, list, entry);
+            if (object == nullptr) {
+                continue;
+            }
+            if (categories) {
+                unlink_missing(objc_link(pass, *object, 8));
+                continue;
+            }
+            unlink_missing(objc_link(pass, *object, 8));
+            uint64_t *metaclass = objc_link(pass, *object, 0);
+            if (metaclass != nullptr) {
+                unlink_missing(objc_link(pass, *metaclass, 0));
+                unlink_missing(objc_link(pass, *metaclass, 8));
+            }
+        }
+    }
+}
+
 static bool apply_fixups(darwin_image *image, bool selective, char **error_message) {
     fixup_pass pass = {.image = image, .selective = selective};
+    bool applied = true;
     if (image->chained_fixups != nullptr) {
-        return apply_chained_fixups(&pass, error_message);
+        applied = apply_chained_fixups(&pass, error_message);
+    } else if (image->dyld_info != nullptr) {
+        const struct dyld_info_command *info = image->dyld_info;
+        applied = (selective || run_rebase_opcodes(image, error_message)) &&
+                  run_bind_opcodes(&pass, info->bind_off, info->bind_size, BIND_REGULAR, error_message) &&
+                  run_bind_opcodes(&pass, info->lazy_bind_off, info->lazy_bind_size, BIND_LAZY, error_message) &&
+                  run_bind_opcodes(&pass, info->weak_bind_off, info->weak_bind_size, BIND_WEAK, error_message);
     }
-    if (image->dyld_info == nullptr) {
-        return true;
+    if (applied && image->has_objc) {
+        unlink_missing_classes(&pass);
     }
-    const struct dyld_info_command *info = image->dyld_info;
-    return (selective || run_rebase_opcodes(image, error_message)) &&
-           run_bind_opcodes(&pass, info->bind_off, info->bind_size, BIND_REGULAR, error_message) &&
-           run_bind_opcodes(&pass, info->lazy_bind_off, info->lazy_bind_size, BIND_LAZY, error_message) &&
-           run_bind_opcodes(&pass, info->weak_bind_off, info->weak_bind_size, BIND_WEAK, error_message);
+    return applied;
 }
 
 // MARK: - Tiers
