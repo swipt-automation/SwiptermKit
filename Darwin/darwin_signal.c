@@ -182,6 +182,7 @@ int darwin_signal_send(darwin_process *sender, pid_t pid, int signal) {
     }
     pthread_mutex_lock(&container->lock);
     bool found = false;
+    bool permitted = false;
     for (darwin_process *process = container->processes; process != nullptr; process = process->next) {
         if (process->state != DARWIN_PROCESS_RUNNING) {
             continue;
@@ -194,13 +195,22 @@ int darwin_signal_send(darwin_process *sender, pid_t pid, int signal) {
             continue;
         }
         found = true;
+        // As kill(2): the sender is the superuser, or its real or effective user is the real or saved user of the
+        // target, or it continues a process of its session.
+        const darwin_cred *from = darwin_process_cred(sender);
+        const darwin_cred *to = darwin_process_cred(process);
+        if (from->uid != 0 && from->ruid != to->ruid && from->ruid != to->svuid && from->uid != to->ruid &&
+            from->uid != to->svuid && !(signal == SIGCONT && process->sid == sender->sid)) {
+            continue;
+        }
+        permitted = true;
         if (signal != 0) {
             darwin_signal_post_locked(process, nullptr, signal);
         }
     }
     pthread_mutex_unlock(&container->lock);
-    if (!found) {
-        errno = ESRCH;
+    if (!found || !permitted) {
+        errno = found ? EPERM : ESRCH;
         return -1;
     }
     return 0;
