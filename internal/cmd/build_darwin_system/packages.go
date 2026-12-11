@@ -280,11 +280,15 @@ var packages = []pkg{
 			if err != nil {
 				return err
 			}
-			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
+			err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
 				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-I" + include, "-D__FBSDID(id)=",
 				"-D__predict_false(e)=__builtin_expect((e), 0)", "-Droundup2(x, y)=(((x) + ((y) - 1)) & ~((y) - 1))",
 				"-o", library, "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c",
 			})...)
+			if err != nil {
+				return err
+			}
+			return checkCompleteExports(library, stub, nil)
 		},
 		ship: []string{"usr/lib/libsbuf.dylib"},
 	},

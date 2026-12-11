@@ -253,28 +253,87 @@ func tbdVersions(content []byte) []string {
 	return versions
 }
 
-var tbdList = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
+var (
+	tbdSection = regexp.MustCompile(`(?m)^([a-z-]+):`)
+	tbdList    = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
+)
 
-// tbdExports returns the symbols that a text stub declares.
-func tbdExports(content []byte) map[string]bool {
+// The platforms of text stub targets: guests are built for macOS, and host libraries are those of iOS.
+const (
+	platformGuest = "macos"
+	platformHost  = "ios"
+)
+
+// tbdExports returns the symbols that a text stub declares for arm64 on `platform`, with those of the libraries it
+// re-exports.
+func tbdExports(content []byte, platform string) map[string]bool {
 	known := make(map[string]bool)
-	for _, list := range tbdList.FindAllSubmatch(content, -1) {
-		for _, token := range strings.Split(string(list[2]), ",") {
-			name := strings.Trim(strings.TrimSpace(token), "'")
-			switch string(list[1]) {
-			case "symbols", "weak-symbols", "thread-local-symbols":
-				known[name] = true
-			case "objc-classes":
-				known["_OBJC_CLASS_$_"+name] = true
-				known["_OBJC_METACLASS_$_"+name] = true
-			case "objc-eh-types":
-				known["_OBJC_EHTYPE_$_"+name] = true
-			case "objc-ivars":
-				known["_OBJC_IVAR_$_"+name] = true
+	sections := tbdSection.FindAllSubmatchIndex(content, -1)
+	for index, section := range sections {
+		key := string(content[section[2]:section[3]])
+		if key != "exports" && key != "reexports" {
+			continue
+		}
+		end := len(content)
+		if index+1 < len(sections) {
+			end = sections[index+1][0]
+		}
+		for _, item := range strings.Split(string(content[section[1]:end]), "\n  - ")[1:] {
+			lists := tbdList.FindAllStringSubmatch(item, -1)
+			if len(lists) == 0 || lists[0][1] != "targets" || !tbdTargets(lists[0][2], platform) {
+				continue
+			}
+			for _, list := range lists[1:] {
+				for _, token := range strings.Split(list[2], ",") {
+					name := strings.Trim(strings.TrimSpace(token), "'")
+					switch list[1] {
+					case "symbols", "weak-symbols", "thread-local-symbols":
+						known[name] = true
+					case "objc-classes":
+						known["_OBJC_CLASS_$_"+name] = true
+						known["_OBJC_METACLASS_$_"+name] = true
+					case "objc-eh-types":
+						known["_OBJC_EHTYPE_$_"+name] = true
+					case "objc-ivars":
+						known["_OBJC_IVAR_$_"+name] = true
+					}
+				}
 			}
 		}
 	}
 	return known
+}
+
+// tbdTargets reports whether a list of text stub targets ("arm64e-macos", "arm64e.x1-ios", "arm64-ios-simulator")
+// has arm64 on `platform`.
+func tbdTargets(targets string, platform string) bool {
+	for _, target := range strings.Split(targets, ",") {
+		architecture, targetPlatform, _ := strings.Cut(strings.Trim(strings.TrimSpace(target), "'"), "-")
+		if strings.HasPrefix(architecture, "arm64") && targetPlatform == platform {
+			return true
+		}
+	}
+	return false
+}
+
+// checkCompleteExports makes sure a library built from upstream sources exports everything that the macOS library
+// it stands for does, which guests may import, but for `absent`: what no upstream release has.
+func checkCompleteExports(library string, stub []byte, absent []string) error {
+	exports, err := libraryExports(library)
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for name := range tbdExports(stub, platformGuest) {
+		if !exports[name] && !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		return E.New("missing exports of the macOS library:\n", strings.Join(missing, "\n"))
+	}
+	return nil
 }
 
 // checkWrapperExports makes sure a wrapper exports nothing of its own that the library it stands for does not:
@@ -284,7 +343,7 @@ func checkWrapperExports(library string, stub string) error {
 	if err != nil {
 		return err
 	}
-	known := tbdExports(content)
+	known := tbdExports(content, platformGuest)
 	exports, err := libraryExports(library)
 	if err != nil {
 		return err

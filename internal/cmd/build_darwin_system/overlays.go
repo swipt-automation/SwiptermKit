@@ -20,13 +20,27 @@ var swiftSource = gitSource("swift-5.9-RELEASE", "https://github.com/apple/swift
 
 var swiftSystemSource = gitSource("swift-system-1.9.1", "https://github.com/apple/swift-system.git", "1.9.1")
 
-// What each library exports on iOS 17.
-//
-//go:embed source/overlays/libswiftDarwin.exports
-var swiftDarwinExports []byte
-
-//go:embed source/overlays/libswiftSystem.exports
-var swiftSystemExports []byte
+// Exports of the macOS libraries that are Apple's own, in no upstream release.
+var (
+	swiftDarwinAbsent = []string{
+		"_$s6Darwin24KERNEL_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg", "_$s6Darwin25INVALID_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg",
+		"_$sSo13audit_token_ta6DarwinE2eeoiySbAB_ABtFZ", "_$sSo13audit_token_ta6DarwinE4fromABs7Decoder_p_tKcfC",
+		"_$sSo13audit_token_ta6DarwinE4hash4intoys6HasherVz_tF", "_$sSo13audit_token_ta6DarwinE6encode2toys7Encoder_p_tKF",
+		"_$sSo13audit_token_ta6DarwinE9hashValueSivg", "_$sSo13audit_token_ta6DarwinE9hashValueSivpMV",
+		"_$sSo13audit_token_taSE6DarwinMc", "_$sSo13audit_token_taSH6DarwinMc", "_$sSo13audit_token_taSQ6DarwinMc",
+		"_$sSo13audit_token_taSe6DarwinMc",
+	}
+	swiftSystemAbsent = []string{
+		"_$s6System13MachPortRightTL", "_$s6System18SensitiveRawBufferV16insecureReadByteys5UInt8VSiF",
+		"_$s6System18SensitiveRawBufferV17withInsecureBytesyxxs0C4SpanVq_YKXEq_YKs5ErrorR_Ri_zr0_lF",
+		"_$s6System18SensitiveRawBufferV24withInsecureMutableBytesyxxs0gC4SpanVzq_YKXEq_YKs5ErrorR_Ri_zr0_lF",
+		"_$s6System18SensitiveRawBufferV4_ptrSwvg", "_$s6System18SensitiveRawBufferV5cloneACyF",
+		"_$s6System18SensitiveRawBufferV8copyFromACx_tcSlRzs5UInt8V7ElementRtzlufC",
+		"_$s6System18SensitiveRawBufferV9byteCountACSi_tcfC", "_$s6System18SensitiveRawBufferV9byteCountSivg",
+		"_$s6System18SensitiveRawBufferV9writeByte_5valueySi_s5UInt8VtF", "_$s6System18SensitiveRawBufferVMa",
+		"_$s6System18SensitiveRawBufferVMn", "_$s6System18SensitiveRawBufferVN", "_$s6System18SensitiveRawBufferVfD",
+	}
+)
 
 // Entries of the Darwin System ABI whose upstream declarations no longer throw.
 //
@@ -82,7 +96,7 @@ func (b *builder) buildSwiftDarwin(directory string, root string) error {
 		"-module-name", "Darwin", "-module-link-name", "swiftDarwin", "-Xfrontend", "-autolink-force-load",
 		"-enable-library-evolution", "-Xfrontend", "-disable-objc-attr-requires-foundation-module",
 		"-D", "SWIFT_ENABLE_REFLECTION", "-D", "SWIFT_STDLIB_HAS_ENVIRON", "-Xcc", "-DSWIFT_STDLIB_HAS_ENVIRON")
-	return b.buildOverlay(platform, root, "/usr/lib/swift/libswiftDarwin.dylib", swiftDarwinExports, arguments, sources)
+	return b.buildOverlay(platform, root, "/usr/lib/swift/libswiftDarwin.dylib", swiftDarwinAbsent, arguments, sources)
 }
 
 func (b *builder) buildSwiftSystem(directory string, root string) error {
@@ -111,17 +125,18 @@ func (b *builder) buildSwiftSystem(directory string, root string) error {
 	}
 	sources = append(sources, shims)
 	arguments := []string{
-		"-module-name", "System", "-swift-version", "6", "-enable-library-evolution",
+		"-module-name", "System", "-module-link-name", "swiftSystem", "-Xfrontend", "-autolink-force-load",
+		"-swift-version", "6", "-enable-library-evolution",
 		"-D", "SYSTEM_PACKAGE_DARWIN", "-D", "SYSTEM_ABI_STABLE", "-enable-experimental-feature", "Lifetimes",
 		"-I", include,
 	}
 	for _, availability := range swiftSystemAvailability {
 		arguments = append(arguments, "-enable-experimental-feature", "AvailabilityMacro=System "+availability)
 	}
-	return b.buildOverlay(system, root, "/usr/lib/swift/libswiftSystem.dylib", swiftSystemExports, arguments, sources)
+	return b.buildOverlay(system, root, "/usr/lib/swift/libswiftSystem.dylib", swiftSystemAbsent, arguments, sources)
 }
 
-func (b *builder) buildOverlay(directory string, root string, installName string, exports []byte, arguments []string, sources []string) error {
+func (b *builder) buildOverlay(directory string, root string, installName string, absent []string, arguments []string, sources []string) error {
 	output := filepath.Join(root, installName)
 	err := os.MkdirAll(filepath.Dir(output), 0o755)
 	if err != nil {
@@ -136,28 +151,9 @@ func (b *builder) buildOverlay(directory string, root string, installName string
 	if err != nil {
 		return err
 	}
-	err = checkOverlayExports(output, exports)
+	err = checkCompleteExports(output, stub, absent)
 	if err != nil {
 		return E.Cause(err, installName)
 	}
 	return b.command(directory, nil, "codesign", "-f", "-s", "-", output)
-}
-
-// checkOverlayExports makes sure a library exports everything the host's does, which guests built for any host may
-// import.
-func checkOverlayExports(library string, reference []byte) error {
-	exports, err := libraryExports(library)
-	if err != nil {
-		return err
-	}
-	var missing []string
-	for _, name := range strings.Fields(string(reference)) {
-		if !exports[name] {
-			missing = append(missing, name)
-		}
-	}
-	if len(missing) > 0 {
-		return E.New("missing exports of the host library:\n", strings.Join(missing, "\n"))
-	}
-	return nil
 }

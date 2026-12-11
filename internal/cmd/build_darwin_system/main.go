@@ -29,6 +29,7 @@ const (
 type builder struct {
 	work    string
 	sdk     string
+	hostSDK string
 	cc      string
 	jobs    string
 	epoch   int64
@@ -98,6 +99,10 @@ func newBuilder() (*builder, error) {
 	if err != nil {
 		return nil, err
 	}
+	hostSDK, err := tool.Output(exec.Command("xcrun", "--sdk", "iphoneos", "--show-sdk-path"))
+	if err != nil {
+		return nil, err
+	}
 	cc, err := tool.Output(exec.Command("xcrun", "--sdk", "macosx", "-f", "clang"))
 	if err != nil {
 		return nil, err
@@ -117,6 +122,7 @@ func newBuilder() (*builder, error) {
 	b := &builder{
 		work:    work,
 		sdk:     sdk,
+		hostSDK: hostSDK,
 		cc:      cc,
 		jobs:    strconv.Itoa(runtime.NumCPU()),
 		headers: filepath.Join(work, "include"),

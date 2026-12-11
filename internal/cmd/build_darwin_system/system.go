@@ -94,7 +94,7 @@ type system struct {
 	links   map[[2]uint64]string
 	images  map[string]*image
 	builtin []string
-	sdk     string
+	hostSDK string
 }
 
 func (b *builder) writeSystem() error {
@@ -102,7 +102,7 @@ func (b *builder) writeSystem() error {
 		entries: make(map[string]*entry),
 		links:   make(map[[2]uint64]string),
 		images:  make(map[string]*image),
-		sdk:     b.sdk,
+		hostSDK: b.hostSDK,
 	}
 	var err error
 	s.builtin, err = readBuiltins()

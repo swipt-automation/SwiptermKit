@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +74,21 @@ func hostLibrary(library string) bool {
 		}
 	}
 	return false
+}
+
+// runtimeLibrary reports whether library is libSystem, which the runtime provides to guests rather than the host.
+func runtimeLibrary(library string) bool {
+	return library == "/usr/lib/libSystem.B.dylib" || strings.HasPrefix(library, "/usr/lib/system/")
+}
+
+// hostInstallName is the install name on iOS of a host library at `installName` on macOS, where frameworks are
+// shallow.
+func hostInstallName(installName string) string {
+	framework := frameworkDirectory(installName)
+	if framework == "" {
+		return installName
+	}
+	return framework + "/" + path.Base(installName)
 }
 
 type image struct {
@@ -196,7 +212,7 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 			if err != nil {
 				return "", E.Cause(err, "load ", d.library)
 			}
-			if d.image == nil && !d.weak && !hostLibrary(d.library) {
+			if d.image == nil && !d.weak && !runtimeLibrary(d.library) {
 				problems = append(problems, "missing "+d.library)
 			} else if d.image != nil && d.image.compatibility < binary.LittleEndian.Uint32(raw[20:]) {
 				problems = append(problems, "incompatible "+d.library)
@@ -249,6 +265,9 @@ func (s *system) image(library string) (*image, error) {
 	e := s.resolve(strings.TrimPrefix(library, "/"))
 	if e != nil && e.node != nil {
 		e = e.node
+	}
+	if e == nil && hostLibrary(library) && !runtimeLibrary(library) {
+		return s.hostImage(library)
 	}
 	if e == nil || e.source == "" {
 		return nil, nil
@@ -313,18 +332,21 @@ func (s *system) image(library string) (*image, error) {
 	return loaded, nil
 }
 
-// hostImage is the host library at `installName` as the SDK declares it.
+// hostImage is the host library at `installName` as the iOS SDK declares it, or nil when iOS has none.
 func (s *system) hostImage(installName string) (*image, error) {
 	loaded, cached := s.images["@host"+installName]
 	if cached {
 		return loaded, nil
 	}
-	content, err := os.ReadFile(sdkStub(s.sdk, installName))
-	if err != nil {
+	content, err := os.ReadFile(sdkStub(s.hostSDK, hostInstallName(installName)))
+	if errors.Is(err, os.ErrNotExist) {
+		s.images["@host"+installName] = nil
+		return nil, nil
+	} else if err != nil {
 		return nil, err
 	}
 	// Text stubs leave out the compatibility version when it is 1.0.
-	loaded = &image{compatibility: 1 << 16, exports: tbdExports(content)}
+	loaded = &image{compatibility: 1 << 16, exports: tbdExports(content, platformHost)}
 	for _, match := range tbdVersion.FindAllSubmatch(tbdLibrary(content), -1) {
 		if string(match[1]) == "compatibility" {
 			loaded.compatibility = packedVersion(string(match[2]))
