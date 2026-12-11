@@ -362,6 +362,10 @@ typedef enum cpu_fast_kind : uint8_t {
     FAST_KIND_FP_SCALAR,
     FAST_KIND_SIMD,
     FAST_KIND_PASSTHROUGH,
+#if CPU_FLAT
+    FAST_KIND_PAUTH,
+    FAST_KIND_BRANCH_PAUTH,
+#endif
 } cpu_fast_kind_t;
 
 static_assert(FAST_movk64 == FAST_movk32 + 1 && FAST_extr64 == FAST_extr32 + 1);
@@ -475,6 +479,10 @@ static const cpu_fast_entry_t cpu_fast_entries[] = {
     {cpu_op_lse_memop, FAST_KIND_PASSTHROUGH, FAST_COUNT},
     {cpu_op_lse_cas, FAST_KIND_PASSTHROUGH, FAST_COUNT},
     {cpu_op_lse_casp, FAST_KIND_PASSTHROUGH, FAST_COUNT},
+#if CPU_FLAT
+    {op_pauth, FAST_KIND_PAUTH, FAST_pacia},
+    {op_branch_pauth, FAST_KIND_BRANCH_PAUTH, FAST_COUNT},
+#endif
 };
 
 enum { CPU_FAST_SLOTS = 256 };
@@ -1142,6 +1150,19 @@ static void cpu_fast_decode(ir_insn_t *ir, const ir_page_t *pg) {
     case FAST_KIND_PASSTHROUGH:
         cpu_fast_decode_passthrough(ir);
         return;
+#if CPU_FLAT
+    case FAST_KIND_PAUTH:
+        op += ir->op;
+        break;
+    case FAST_KIND_BRANCH_PAUTH: {
+        static const cpu_fast_op_t branches[2][3][2] = {
+            {{FAST_braa, FAST_brab}, {FAST_blraa, FAST_blrab}, {FAST_retaa, FAST_retab}},
+            {{FAST_braa_x, FAST_brab_x}, {FAST_blraa_x, FAST_blrab_x}, {FAST_retaa_x, FAST_retab_x}},
+        };
+        op = branches[pauth_combined_xor()][ir->ra][ir->op == PAUTH_AUTIB];
+        break;
+    }
+#endif
     }
     ir->fast_offset = cpu_fast_offsets[op];
 }

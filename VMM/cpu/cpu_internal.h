@@ -796,9 +796,9 @@ enum : uint16_t {
     SUBOP_SISD_PAIR,
 };
 
-#define CPU_HOST_FEATURES(X)                                                                   \
-    X(AES) X(BF16) X(CSSC) X(DotProd) X(FCMA) X(FHM) X(FlagM) X(FlagM2) X(FP16) X(FRINTTS) X(I8MM) \
-    X(JSCVT) X(LRCPC) X(LSE) X(LSE2) X(RDM) X(SHA1) X(SHA256) X(SHA3) X(SHA512)
+#define CPU_HOST_FEATURES(X)                                                                         \
+    X(AES) X(BF16) X(CSSC) X(DotProd) X(FCMA) X(FHM) X(FlagM) X(FlagM2) X(FP16) X(FPAC) X(FPACCOMBINE) \
+    X(FRINTTS) X(I8MM) X(JSCVT) X(LRCPC) X(LSE) X(LSE2) X(RDM) X(SHA1) X(SHA256) X(SHA3) X(SHA512)
 
 enum : uint32_t {
 #define CPU_HOST_FEATURE_INDEX(name) CPU_HOST_INDEX_##name,
