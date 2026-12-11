@@ -203,8 +203,10 @@ struct darwin_domain {
     uint32_t next_tlv_key;
     // MAP_SHARED mappings, which live outside the regions so that every member sees the same pages. Guarded by `lock`.
     struct darwin_mapping *mappings;
-    // The queue that guest images of the domain bind as the main queue (darwin_dispatch.c).
+    // The queue that guest images of the domain bind as the main queue, and its reference count before it was pinned
+    // (darwin_dispatch.c).
     void *main_queue;
+    int main_queue_xref_cnt;
     darwin_domain *next;
 };
 

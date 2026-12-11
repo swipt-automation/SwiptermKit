@@ -78,6 +78,9 @@ typedef struct darwin_dispatch {
     int root_xref_cnt;
     pthread_mutex_t lock;
     dispatch_queue_t main;
+    // The main queue is the process's own rather than its domain's, with this count before it was pinned.
+    bool main_own;
+    int main_xref_cnt;
     main_runner *runner;
 } darwin_dispatch;
 
@@ -99,18 +102,19 @@ enum : int {
     OS_OBJECT_GLOBAL_REFCNT = INT_MAX,
 };
 
-// The root queue of a process stands in for the global queues, which ignore reference counting. Since
-// dispatch_get_global_queue is declared const, ARC code may retain its result once and release it for every use, so
-// the external reference count of the root queue is pinned as theirs is while the process lives. Returns the count
-// that releasing the queue restores.
-static int root_pin(dispatch_queue_t root) {
-    return __atomic_exchange_n(&((os_object_header *)(void *)root)->xref_cnt, OS_OBJECT_GLOBAL_REFCNT,
+// The root queue of a process stands in for the global queues, and the main queue of a domain or process for the main
+// queue, which ignore reference counting. Since dispatch_get_global_queue is declared const and dispatch_get_main_queue
+// returns a global, ARC code may retain their results once and release them for every use, so the external reference
+// count of the queues that stand in for them is pinned as theirs is while they are in use. Returns the count that
+// releasing the queue restores.
+static int queue_pin(dispatch_queue_t queue) {
+    return __atomic_exchange_n(&((os_object_header *)(void *)queue)->xref_cnt, OS_OBJECT_GLOBAL_REFCNT,
                                __ATOMIC_ACQ_REL);
 }
 
-static void root_release(dispatch_queue_t root, int xref_cnt) {
-    __atomic_store_n(&((os_object_header *)(void *)root)->xref_cnt, xref_cnt, __ATOMIC_RELEASE);
-    dispatch_release(root);
+static void queue_release_pinned(dispatch_queue_t queue, int xref_cnt) {
+    __atomic_store_n(&((os_object_header *)(void *)queue)->xref_cnt, xref_cnt, __ATOMIC_RELEASE);
+    dispatch_release(queue);
 }
 
 static darwin_dispatch *dispatch_state(darwin_process *process) {
@@ -124,11 +128,11 @@ static darwin_dispatch *dispatch_state(darwin_process *process) {
     snprintf(label, sizeof(label), "swipterm.darwin.%d.root", process->pid);
     state->root = dispatch_queue_create(label, DISPATCH_QUEUE_CONCURRENT);
     dispatch_queue_set_specific(state->root, &process_key, ref_copy(process), free);
-    state->root_xref_cnt = root_pin(state->root);
+    state->root_xref_cnt = queue_pin(state->root);
     darwin_dispatch *expected = nullptr;
     if (!__atomic_compare_exchange_n(&process->dispatch, &expected, state, false, __ATOMIC_ACQ_REL,
                                      __ATOMIC_ACQUIRE)) {
-        root_release(state->root, state->root_xref_cnt);
+        queue_release_pinned(state->root, state->root_xref_cnt);
         pthread_mutex_destroy(&state->lock);
         free(state);
         return expected;
@@ -372,6 +376,7 @@ void *darwin_dispatch_domain_main_queue(darwin_domain *domain) {
     pthread_mutex_lock(&domain_queue_lock);
     if (domain->main_queue == nullptr) {
         domain->main_queue = dispatch_queue_create("com.apple.main-thread", INACTIVE_SERIAL);
+        domain->main_queue_xref_cnt = queue_pin(domain->main_queue);
     }
     void *queue = domain->main_queue;
     pthread_mutex_unlock(&domain_queue_lock);
@@ -379,13 +384,13 @@ void *darwin_dispatch_domain_main_queue(darwin_domain *domain) {
 }
 
 // A new main queue for `process`, inactive and naming it: the queue of its domain unless another process claimed it.
-static dispatch_queue_t main_queue_claim(darwin_process *process) {
+static dispatch_queue_t main_queue_claim(darwin_process *process, darwin_dispatch *state) {
     pthread_mutex_lock(&domain_queue_lock);
     dispatch_queue_t queue = process->domain->main_queue;
-    if (queue != nullptr && dispatch_queue_get_specific(queue, &process_key) == nullptr) {
-        dispatch_retain(queue);
-    } else {
+    if (queue == nullptr || dispatch_queue_get_specific(queue, &process_key) != nullptr) {
         queue = dispatch_queue_create("com.apple.main-thread", INACTIVE_SERIAL);
+        state->main_own = true;
+        state->main_xref_cnt = queue_pin(queue);
     }
     dispatch_queue_set_specific(queue, &process_key, ref_copy(process), free);
     pthread_mutex_unlock(&domain_queue_lock);
@@ -401,7 +406,7 @@ void darwin_dispatch_domain_discard(darwin_domain *domain) {
     if (dispatch_queue_get_specific(queue, &process_key) == nullptr) {
         dispatch_activate(queue);
     }
-    dispatch_release(queue);
+    queue_release_pinned(queue, domain->main_queue_xref_cnt);
 }
 
 void *darwin_dispatch_current_main_queue(void) {
@@ -426,7 +431,7 @@ void *darwin_dispatch_main_queue(darwin_process *process) {
         CFRunLoopSourceContext context = {.info = runner, .perform = runner_perform};
         runner->source = CFRunLoopSourceCreate(nullptr, 0, &context);
         CFRunLoopAddSource(runner->run_loop, runner->source, kCFRunLoopCommonModes);
-        state->main = main_queue_claim(process);
+        state->main = main_queue_claim(process, state);
         dispatch_set_target_queue(state->main, state->root);
         dispatch_queue_set_specific(state->main, &main_key, runner, runner_release);
         dispatch_activate(state->main);
@@ -598,10 +603,12 @@ void darwin_dispatch_process_exit(darwin_process *process) {
         main_executor_register(state->runner->executor_ref.identity, false);
         runner_close(state->runner);
         runner_release(state->runner);
-        dispatch_release(state->main);
+        if (state->main_own) {
+            queue_release_pinned(state->main, state->main_xref_cnt);
+        }
     }
     // Blocks still queued find the process gone and do not run.
-    root_release(state->root, state->root_xref_cnt);
+    queue_release_pinned(state->root, state->root_xref_cnt);
     pthread_mutex_destroy(&state->lock);
     free(state);
 }
