@@ -376,6 +376,31 @@ int shim_backtrace(void **buffer, int size) {
 }
 DARWIN_SHIM(backtrace)
 
+// A fault that the process survives, which macOS reports as a crash report without ending it: the report goes to the
+// log of the runtime with the backtrace of the caller, as those of faults that end a process do.
+int shim_os_fault_with_payload(uint32_t reason_namespace, uint64_t reason_code, void *payload, uint32_t payload_size,
+                               const char *reason_string, uint64_t reason_flags) {
+    (void)payload;
+    (void)payload_size;
+    (void)reason_flags;
+    const char *reason = reason_string != nullptr ? reason_string : "";
+    size_t length = strlen(reason);
+    while (length > 0 && reason[length - 1] == '\n') {
+        --length;
+    }
+    darwin_log("darwin: pid %d: fault reported (namespace %u, code 0x%llx): %.*s\n", darwin_process_current()->pid,
+               reason_namespace, (unsigned long long)reason_code, (int)length, reason);
+    void *frames[24];
+    int count = shim_backtrace(frames, (int)(sizeof(frames) / sizeof(frames[0])));
+    for (int index = 0; index < count; ++index) {
+        char at[384];
+        darwin_describe_address((uintptr_t)frames[index], at, sizeof(at));
+        darwin_log("  %d %s\n", index, at);
+    }
+    return 0;
+}
+DARWIN_SHIM(os_fault_with_payload)
+
 // MARK: - Mach
 
 // Exception ports belong to the host process, whose crash handling must stay intact.
