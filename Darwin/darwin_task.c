@@ -241,8 +241,7 @@ static void time_value_from_ns(uint64_t ns, time_value_t *out) {
     out->microseconds = (integer_t)(ns % 1000000000 / 1000);
 }
 
-// The base priority of the host task, which container processes run in.
-static int32_t host_base_priority(void) {
+int32_t darwin_host_base_priority(void) {
     policy_timeshare_base_data_t base;
     mach_msg_type_number_t count = POLICY_TIMESHARE_BASE_COUNT;
     if (task_info(mach_task_self(), TASK_SCHED_TIMESHARE_INFO, (task_info_t)&base, &count) != KERN_SUCCESS) {
@@ -336,7 +335,7 @@ static kern_return_t emulated_task_info(uint64_t serial, task_flavor_t flavor, t
         if (*count < POLICY_TIMESHARE_BASE_COUNT) {
             return KERN_INVALID_ARGUMENT;
         }
-        ((policy_timeshare_base_t)out)->base_priority = host_base_priority();
+        ((policy_timeshare_base_t)out)->base_priority = darwin_host_base_priority();
         *count = POLICY_TIMESHARE_BASE_COUNT;
         return KERN_SUCCESS;
     }

@@ -128,6 +128,7 @@ static darwin_exec_args *exec_args_build(pid_t pid, const char *path, char *cons
         memcpy(cursor, envp[index], length);
         cursor += length;
     }
+    // A host command runs as the host's main image.
     const struct mach_header *host = _dyld_get_image_header(0);
     args->cputype = host->cputype;
     args->cpusubtype = host->cpusubtype;

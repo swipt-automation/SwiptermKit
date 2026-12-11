@@ -72,6 +72,8 @@ typedef struct {
     uint32_t suspend_count;
 } darwin_task_usage;
 
+// The base priority of the host task, which every container process runs in.
+int32_t darwin_host_base_priority(void);
 bool darwin_task_usage_locked(darwin_process *process, darwin_task_usage *usage);
 void darwin_task_threads_locked(darwin_process *process, bool (*visit)(void *context, thread_act_t thread),
                                 void *context);

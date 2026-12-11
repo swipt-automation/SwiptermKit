@@ -248,20 +248,6 @@ static uint64_t ns_to_abs(uint64_t ns) {
     return (uint64_t)((__uint128_t)ns * timebase.denom / timebase.numer);
 }
 
-static int32_t host_task_priority(void) {
-    task_basic_info_data_t info;
-    mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    policy_timeshare_base_data_t base;
-    count = POLICY_TIMESHARE_BASE_COUNT;
-    if (task_info(mach_task_self(), TASK_SCHED_TIMESHARE_INFO, (task_info_t)&base, &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    return base.base_priority;
-}
-
 static uint32_t bsd_flags(const darwin_procdesc *desc) {
     uint32_t flags = 0;
     if ((desc->flags & P_WEXIT) != 0) {
@@ -341,7 +327,7 @@ static void fill_taskinfo(const darwin_task_usage *usage, struct xnu_proc_taskin
         .pti_policy = POLICY_TIMESHARE,
         .pti_threadnum = (int32_t)usage->thread_count,
         .pti_numrunning = (int32_t)usage->running,
-        .pti_priority = host_task_priority(),
+        .pti_priority = darwin_host_base_priority(),
     };
 }
 
