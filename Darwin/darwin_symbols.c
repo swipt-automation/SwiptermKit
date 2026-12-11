@@ -76,6 +76,13 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
     return missing_base + index * MISSING_SLOT_SIZE;
 }
 
+// swipterm_missing_symbol(library, name): for the libraries of the system that stand in front of host libraries, the
+// address of an export of `library` that the host lacks, which ends the process with the report of a missing symbol.
+static void *shim_swipterm_missing_symbol(const char *library, const char *name) {
+    return (void *)darwin_missing_symbol(library, name, 0);
+}
+DARWIN_SHIM_AS(swipterm_missing_symbol, shim_swipterm_missing_symbol)
+
 bool darwin_missing_symbol_range(uintptr_t address) {
     return address >= missing_base && address < missing_base + MISSING_SLOTS * MISSING_SLOT_SIZE;
 }

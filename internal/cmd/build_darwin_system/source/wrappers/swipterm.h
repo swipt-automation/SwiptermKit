@@ -25,6 +25,11 @@ bool swipterm_path_to_host(const char *path, char host[PATH_MAX], bool follow);
 // The guest path of the host path `host`, which stays as it is when it is outside the container.
 void swipterm_path_to_guest(const char *host, char guest[PATH_MAX]);
 
+// An address that stands for `name` (as Mach-O names it), an export of the library at `library` that the host's
+// library lacks: calling it ends the process with the report of a missing symbol, as an import that no library
+// provides does.
+void *swipterm_missing_symbol(const char *library, const char *name);
+
 // Makes the message `selector` to instances of `cls` (a metaclass for class methods) reach `guest_caller` when guest
 // code sends it, `guest_thread` when other code sends it on a thread of a guest process, and otherwise, or where either
 // is null, the implementation it had, which it returns. A method that `cls` inherits gets its own definition there.

@@ -46,7 +46,8 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/system/libsystem_swipterm.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_process_object ]
+    symbols: [ _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host,
+                _swipterm_process_object ]
 ...
 `
 

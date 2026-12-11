@@ -8,6 +8,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -45,6 +46,7 @@ typedef SWIFT void (*url_from_path_directory_base_function)(void *url RESULT, sw
 typedef SWIFT void (*url_from_file_path_function)(void *url RESULT, swift_string path, void *hint, void *base);
 typedef SWIFT void (*url_from_representation_function)(void *url RESULT, const char *path, bool directory,
                                                        const void *base);
+typedef SWIFT void (*url_current_directory_function)(void *url RESULT);
 typedef SWIFT swift_string (*url_path_function)(const void *url SELF);
 typedef SWIFT swift_string (*url_encoded_path_function)(bool encoded, const void *url SELF);
 typedef SWIFT bool (*url_is_file_function)(const void *url SELF);
@@ -72,6 +74,8 @@ static struct {
     url_path_function relative_path;
     url_is_file_function is_file;
     const void *url_metadata;
+    // Null where the host has URL.currentDirectory().
+    url_current_directory_function current_directory_missing;
 } swift;
 
 static pthread_once_t swift_once = PTHREAD_ONCE_INIT;
@@ -87,6 +91,17 @@ static void *host_symbol(const char *name) {
     return symbol != nullptr || overlay == nullptr ? symbol : dlsym(overlay, name);
 }
 
+// The host's implementation of the entry `name` that guests call, or where the host has none, what reports it missing.
+static void *host_entry(const char *name) {
+    void *symbol = host_symbol(name);
+    if (symbol != nullptr) {
+        return symbol;
+    }
+    char mangled[512];
+    snprintf(mangled, sizeof(mangled), "_%s", name);
+    return swipterm_missing_symbol("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation", mangled);
+}
+
 static CFURLRef (*host_url_create)(CFAllocatorRef, const UInt8 *, CFIndex, Boolean);
 
 static void swift_load(void) {
@@ -97,17 +112,17 @@ static void swift_load(void) {
     swift.string_from_cf =
         host_symbol("$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ");
     swift.string_release = dlsym(RTLD_DEFAULT, "swift_bridgeObjectRelease");
-    swift.from_path = host_symbol("$s10Foundation3URLV15fileURLWithPathACSSh_tcfC");
-    swift.from_path_directory = host_symbol("$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC");
-    swift.from_path_base = host_symbol("$s10Foundation3URLV15fileURLWithPath10relativeToACSSh_ACSghtcfC");
+    swift.from_path = host_entry("$s10Foundation3URLV15fileURLWithPathACSSh_tcfC");
+    swift.from_path_directory = host_entry("$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC");
+    swift.from_path_base = host_entry("$s10Foundation3URLV15fileURLWithPath10relativeToACSSh_ACSghtcfC");
     swift.from_path_directory_base =
-        host_symbol("$s10Foundation3URLV15fileURLWithPath11isDirectory10relativeToACSSh_SbACSghtcfC");
+        host_entry("$s10Foundation3URLV15fileURLWithPath11isDirectory10relativeToACSSh_SbACSghtcfC");
     swift.from_file_path =
-        host_symbol("$s10Foundation3URLV8filePath13directoryHint10relativeToACSS_AC09DirectoryF0OACSgtcfC");
-    swift.from_representation = host_symbol("$s10Foundation3URLV35fileURLWithFileSystemRepresentation11isDirectory10relativeToACSPys4Int8VG_SbACSghtcfC");
-    swift.path = host_symbol("$s10Foundation3URLV4pathSSvg");
-    swift.encoded_path = host_symbol("$s10Foundation3URLV4path14percentEncodedSSSb_tF");
-    swift.relative_path = host_symbol("$s10Foundation3URLV12relativePathSSvg");
+        host_entry("$s10Foundation3URLV8filePath13directoryHint10relativeToACSS_AC09DirectoryF0OACSgtcfC");
+    swift.from_representation = host_entry("$s10Foundation3URLV35fileURLWithFileSystemRepresentation11isDirectory10relativeToACSPys4Int8VG_SbACSghtcfC");
+    swift.path = host_entry("$s10Foundation3URLV4pathSSvg");
+    swift.encoded_path = host_entry("$s10Foundation3URLV4path14percentEncodedSSSb_tF");
+    swift.relative_path = host_entry("$s10Foundation3URLV12relativePathSSvg");
     swift.is_file = host_symbol("$s10Foundation3URLV06isFileB0Sbvg");
     metadata_accessor_function url_metadata = host_symbol("$s10Foundation3URLVMa");
     if (url_metadata != nullptr) {
@@ -116,6 +131,8 @@ static void swift_load(void) {
         const uintptr_t *witnesses = ((const uintptr_t *const *)metadata)[-1];
         swift.url_metadata = witnesses[8] <= sizeof(url_storage) ? metadata : nullptr;
     }
+    const char *current_directory = "$s10Foundation3URLV16currentDirectoryACyFZ";
+    swift.current_directory_missing = host_symbol(current_directory) == nullptr ? host_entry(current_directory) : nullptr;
 }
 
 static void swift_ensure(void) {
@@ -236,6 +253,9 @@ SWIFT void url_from_representation(void *url RESULT, const char *path, bool dire
 EXPORT SWIFT void url_current_directory(void *url RESULT) __asm__("_$s10Foundation3URLV16currentDirectoryACyFZ");
 SWIFT void url_current_directory(void *url RESULT) {
     swift_ensure();
+    if (swift.current_directory_missing != nullptr) {
+        swift.current_directory_missing(url);
+    }
     char guest[PATH_MAX];
     char host[PATH_MAX];
     if (getcwd(guest, sizeof(guest)) == nullptr || !swipterm_path_to_host(guest, host, true)) {
@@ -306,7 +326,7 @@ typedef SWIFT swift_string (*url_string_function)(const void *url SELF);
         static url_string_function original;                                                                           \
         swift_ensure();                                                                                                \
         if (original == nullptr) {                                                                                     \
-            original = (url_string_function)host_symbol(symbol);                                                       \
+            original = (url_string_function)host_entry(symbol);                                                        \
         }                                                                                                              \
         return guest_url_string(url, original(url));                                                                   \
     }
@@ -349,7 +369,7 @@ static void host_url_release(const void *url, url_storage *storage) {
         static url_entry_function original;                                                                            \
         swift_ensure();                                                                                                \
         if (original == nullptr) {                                                                                     \
-            original = (url_entry_function)host_symbol(symbol);                                               \
+            original = (url_entry_function)host_entry(symbol);                                                \
         }                                                                                                              \
         url_storage storage;                                                                                           \
         const void *host = host_url(url, &storage);                                                                    \
@@ -366,7 +386,7 @@ static void host_url_release(const void *url, url_storage *storage) {
         static path_entry_function original;                                                                           \
         swift_ensure();                                                                                                \
         if (original == nullptr) {                                                                                     \
-            original = (path_entry_function)host_symbol(symbol);                                              \
+            original = (path_entry_function)host_entry(symbol);                                               \
         }                                                                                                              \
         swift_string host;                                                                                             \
         bool translated = host_string(path, true, &host);                                                              \
