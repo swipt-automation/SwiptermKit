@@ -61,8 +61,10 @@ _cpu_fast_run:
 .endmacro
 
 .macro LAND
+#if !CPU_FLAT
     ldrb w9, [x20, #IR_HEAT]
     cbnz w9, Lheat
+#endif
     DISPATCH
 .endmacro
 
@@ -128,6 +130,7 @@ Lcold_return:
     cbz x0, Lresolve
     b Lreload
 
+#if !CPU_FLAT
 Ljit_helper:
     stp x29, x30, [sp, #-16]!
     bl _cpu_jit_helper
@@ -155,6 +158,7 @@ Ljit_compile:
     msr nzcv, x9
     add x16, x24, w0, uxtw
     br x16
+#endif
 
 #ifdef CPU_STATS
 Lstat_dispatch:
@@ -503,6 +507,7 @@ BITFIELD sbfiz32, w, asr, 1
 BITFIELD sbfiz64, x, asr, 1
 
 .macro TLB bank, bytes, alignment, cold=Lcold
+#if !CPU_FLAT
 .if \bytes > 1
     tbnz x23, #SALT_ALIGN, \cold
     add x10, x12, #(\bytes - 1)
@@ -530,6 +535,7 @@ BITFIELD sbfiz64, x, asr, 1
     eor x9, x9, x10
     cbnz x9, \cold
     add x12, x12, x11
+#endif
 .endmacro
 
 .macro BASE
@@ -2341,6 +2347,11 @@ EXCLUSIVE_STORE stlxr64, casal, x, 8
 #include "generated/a64_passthrough_code.inc"
 
 .cfi_endproc
+#if CPU_FLAT
+.globl _cpu_fast_end
+.private_extern _cpu_fast_end
+_cpu_fast_end:
+#endif
 
 .section __TEXT,__const
 .p2align 2

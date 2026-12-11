@@ -54,6 +54,12 @@ bool mmu_write_pair_64_slow(vcpu_t *cpu, uint64_t va, uint64_t val1, uint64_t va
 
 static inline bool mmu_tlb_lookup_aligned(const softtlb_entry_t *bank, uint64_t asid_salt,
                                           uint64_t va, uintptr_t *hva_out) {
+#if CPU_FLAT
+    (void)bank;
+    (void)asid_salt;
+    *hva_out = (uintptr_t)va;
+    return true;
+#endif
     uint64_t top = va >> 48;
     uint64_t page = va & 0x0000fffffffff000ULL;
     uint32_t idx;
@@ -77,6 +83,10 @@ static inline bool mmu_tlb_lookup_aligned(const softtlb_entry_t *bank, uint64_t 
 
 static inline bool mmu_tlb_lookup(const softtlb_entry_t *bank, uint64_t asid_salt,
                                   uint64_t va, uint64_t size, uintptr_t *hva_out) {
+#if CPU_FLAT
+    (void)size;
+    return mmu_tlb_lookup_aligned(bank, asid_salt, va, hva_out);
+#endif
     if (__builtin_expect(size > 1 && (va & (size - 1)) != 0, 0)) {
         if ((((va + (size - 1)) ^ va) & (1ULL << VMM_PAGE_SHIFT)) != 0 ||
             (asid_salt & MMU_SALT_ALIGN) != 0) {

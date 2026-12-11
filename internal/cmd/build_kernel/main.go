@@ -138,7 +138,11 @@ func build(overlay string) error {
 	if err != nil {
 		return err
 	}
-	return packageModules(output, info.ModTime().Unix())
+	err = packageModules(output, info.ModTime().Unix())
+	if err != nil {
+		return err
+	}
+	return tool.MarkLocal(outputPath, headerOutputPath, modulesPath)
 }
 
 func packageModules(output string, mtime int64) error {

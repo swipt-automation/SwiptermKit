@@ -262,10 +262,13 @@ CPU_COLD_MISS void cpu_fp_enter_guest_slow(vcpu_t *cpu) {
 }
 
 CPU_COLD_MISS void cpu_fp_leave_guest_slow(vcpu_t *cpu) {
-    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
     cpu->fpsr = (cpu->fpsr | cpu_hw_read_fpsr()) & CPU_FPSR_MASK;
+#if !CPU_FLAT
+    // The flat core shares FPCR and FPSR with the native code of its thread instead.
+    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
     cpu_hw_write_fpcr(ic->host_fpcr);
     cpu_hw_write_fpsr(ic->host_fpsr);
+#endif
     cpu->fp_host_active = false;
 }
 
@@ -624,17 +627,25 @@ void vcpu_eret(vcpu_t *cpu) {
 }
 
 static void invalidate_ctx_tlb(vcpu_mmu_ctx_t *ctx) {
+#if CPU_FLAT
+    (void)ctx;
+#else
     for (uint32_t b = 0; b < SOFTTLB_BANK_COUNT; ++b) {
         for (uint32_t i = 0; i < SOFTTLB_ENTRIES; ++i) {
             ctx->tlb[b][i].tag = SOFTTLB_TAG_INVALID;
             ctx->tlb[b][i].addend = 0;
         }
     }
+#endif
 }
 
 static vcpu_mmu_ctx_t *alloc_ctx(void) {
     vcpu_mmu_ctx_t *ctx = NULL;
+#if CPU_FLAT
+    posix_memalign((void **)&ctx, 64, sizeof(*ctx));
+#else
     posix_memalign((void **)&ctx, sizeof(ctx->tlb), sizeof(*ctx));
+#endif
     invalidate_ctx_tlb(ctx);
     memset(ctx->exec_cache, 0, sizeof(ctx->exec_cache));
     return ctx;
@@ -676,7 +687,9 @@ static void vcpu_select_ctx(vcpu_t *cpu) {
         cpu->ras_epoch++;
     }
     cpu->ctx_slot = (uint8_t)slot;
+#if !CPU_FLAT
     cpu->tlb = ctx->tlb;
+#endif
     cpu->exec_cache = ctx->exec_cache;
 }
 
@@ -770,6 +783,7 @@ void vcpu_destroy(vcpu_t *cpu) {
     cpu_stats_dump(cpu);
     free(ic->stats);
 #endif
+    cpu_pool_detach(cpu);
     free(ic->jit_work);
     free(ic->step_page);
     free(ic);
@@ -2888,7 +2902,9 @@ static void fuse_page(ir_page_t *pg, const uint32_t *targets) {
 }
 
 #include "cpu_fast_decode.inc"
+#if !CPU_FLAT
 #include "cpu_jit.inc"
+#endif
 
 static void decode_page(ir_page_t *pg, bool jit) {
     uint32_t targets[IR_PAGE_INSNS / 32] = {0};
@@ -2914,7 +2930,11 @@ static void decode_page(ir_page_t *pg, bool jit) {
             }
         }
         cpu_fast_decode(ir, pg);
+#if CPU_FLAT
+        (void)jit;
+#else
         ir->heat = jit && jit_classify(pg->words[i], ir, pg) != JIT_NONE ? JIT_HEAT : 0;
+#endif
     }
 #ifdef CPU_STATS
     atomic_fetch_add_explicit(&cpu_stats_tiles, 1, memory_order_relaxed);
@@ -2942,9 +2962,11 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
 
     while (cpu->exit.kind == VCPU_EXIT_NONE &&
            !atomic_load_explicit(&cpu->stop_requested, memory_order_acquire)) {
+#if !CPU_FLAT
         if (__builtin_expect(cpu_jit_stale(cpu), 0)) {
             cpu_jit_sync(cpu);
         }
+#endif
         mmu_poll_shootdown(cpu);
         cpu_qs_announce(cpu);
 
@@ -3010,17 +3032,22 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
 const ir_insn_t *cpu_fast_call(vcpu_t *cpu, const ir_insn_t *ir,
                                softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     cpu->fast_next = nullptr;
+#if CPU_FLAT
+    cpu->flat_ir = ir;
+#endif
     CPU_STATS_COLD(cpu, ir);
     ir->handler(cpu, ir, tlb_r, tlb_w);
     return cpu->fast_next;
 }
 
+#if !CPU_FLAT
 uintptr_t cpu_jit_helper(vcpu_t *cpu, const ir_insn_t *ir, softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     const cpu_icache_t *ic = (const cpu_icache_t *)cpu->icache;
     uint64_t ticks = ic->qs_ticks;
     uintptr_t next = (uintptr_t)cpu_fast_call(cpu, ir, tlb_r, tlb_w);
     return ic->qs_ticks == ticks ? next : next | 1U;
 }
+#endif
 
 bool cpu_fast_poll(vcpu_t *cpu, const ir_insn_t *target) {
     return cpu_backedge_miss_pc(cpu, cpu_ir_pc(cpu, target));

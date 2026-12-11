@@ -413,10 +413,7 @@ public final class LinuxRuntime: @unchecked Sendable {
         try await LinuxDisk(runtime: self, root: root, readOnly: readOnly)
     }
 
-    public func registerCommand(
-        named name: String,
-        handler: @escaping @Sendable (HostCommandInvocation) async throws -> Int32
-    ) async throws {
+    public func registerCommand(named name: String, handler: @escaping HostCommandHandler) async throws {
         try await register(CommandBox(name: name, handler: handler), in: \.registeredCommands) { runtimeHandle, context in
             swipterm_register_command(runtimeHandle, name, context)
         }
@@ -487,3 +484,5 @@ public final class LinuxRuntime: @unchecked Sendable {
         }
     }
 }
+
+extension LinuxRuntime: HostCommandRegistry {}

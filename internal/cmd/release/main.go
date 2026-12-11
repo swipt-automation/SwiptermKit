@@ -26,7 +26,7 @@ const (
 	manifestPath = "Package.swift"
 )
 
-var frameworkNames = []string{"LibSwipterm", "LibSwiptermKernel"}
+var frameworkNames = []string{"LibSwipterm", "LibSwiptermKernel", "LibSwiptermDarwin"}
 
 var (
 	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)
@@ -94,7 +94,7 @@ func resolve(arguments []string) error {
 	}
 	var result strings.Builder
 	result.WriteString(F.ToString("version=", nextVersion, "\n"))
-	for _, item := range []artifact.Artifact{artifact.Guest, artifact.Kernel, artifact.Binary} {
+	for _, item := range []artifact.Artifact{artifact.Guest, artifact.Kernel, artifact.Binary, artifact.DarwinSystem} {
 		tag, err := item.Tag()
 		if err != nil {
 			return err

@@ -40,39 +40,15 @@ final class RuntimeCallbacks: Sendable {
                 callbacks.readiness.resolve(Result { try check(status) })
             },
             process_exit: { context, status in
-                Unmanaged<LinuxProcess.State>.fromOpaque(context!).takeRetainedValue().exit(status: status)
+                Unmanaged<TerminationState<LinuxProcess.Termination>>.fromOpaque(context!).takeRetainedValue()
+                    .exit(LinuxProcess.Termination(status: status))
             },
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
-                let command = Unmanaged<CommandBox>.fromOpaque(context!).takeUnretainedValue()
-                let arguments = (0 ..< argc).map { String(cString: argv![$0]!) }
-                var environment: [String: String] = [:]
-                var entry = envp!
-                while let pointer = entry.pointee {
-                    let string = String(cString: pointer)
-                    if let separator = string.firstIndex(of: "="), environment[String(string[..<separator])] == nil {
-                        environment[String(string[..<separator])] = String(string[string.index(after: separator)...])
-                    }
-                    entry += 1
-                }
-                let box = command.start(
-                    invocation!,
-                    arguments: arguments,
-                    environment: environment,
-                    workingDirectory: String(cString: workingDirectory!),
-                    descriptors: (input, output, error)
-                )
-                return Unmanaged.passRetained(box).toOpaque()
+                CommandBox.start(context, LinuxInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))
             },
-            command_abort: { context in
-                Unmanaged<InvocationBox>.fromOpaque(context!).takeUnretainedValue().task.cancel()
-            },
-            command_resize: { context, columns, rows in
-                Unmanaged<InvocationBox>.fromOpaque(context!).takeUnretainedValue()
-                    .resizes.yield(LinuxTerminal.Size(columns: columns, rows: rows))
-            },
-            command_release: { context in
-                Unmanaged<InvocationBox>.fromOpaque(context!).release()
-            },
+            command_abort: InvocationBox.abort,
+            command_resize: InvocationBox.resize,
+            command_release: InvocationBox.release,
             device_open: { context, flags, errorOut in
                 let device = Unmanaged<DeviceBox>.fromOpaque(context!).takeUnretainedValue().device
                 let access: LinuxFileAccess = switch flags & 3 {

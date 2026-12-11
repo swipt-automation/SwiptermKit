@@ -60,6 +60,7 @@ typedef struct {
     const char *symlink;
     const char *hardlink;
     int64_t data_offset;
+    int64_t mtime;
 } swipterm_archive_entry;
 
 swipterm_archive *swipterm_archive_open(const char *path, bool decompress, char **error_message);
@@ -120,6 +121,14 @@ bool swipterm_jit_is_prepared(void);
 bool swipterm_jit_is_enabled(void);
 void swipterm_jit_set_enabled(bool enabled);
 bool swipterm_jit_prepare(char **error_message);
+// Asks swipterm_jit_prepare to also prepare `size` bytes (a multiple of 16 KiB) of executable memory for code another
+// component generates, where executable memory can only be made while preparing (iOS 26 and later, whose debugger
+// prepares it). Returns an index for swipterm_jit_region, -EINVAL for a bad size, -EBUSY once prepared, or -ENOSPC.
+int swipterm_jit_request_region(size_t size);
+// Returns the executable view and its writable alias of a region requested with swipterm_jit_request_region, or false
+// when it was not prepared, either because swipterm_jit_prepare has not succeeded or because the caller can make
+// executable memory itself on this system.
+bool swipterm_jit_region(int index, void **rx_out, void **rw_out, size_t *size_out);
 
 int swipterm_root_kernels(const char *root_path, char ***releases_out, size_t *count_out);
 void swipterm_free_strings(char **strings, size_t count);
@@ -210,5 +219,4 @@ typedef void (*swipterm_usage_handler)(void *context, size_t count, const char *
                                        const uint64_t *energy_nanojoules, const uint64_t *cpu_microseconds);
 int swipterm_collect_usage(swipterm_runtime *runtime, uint64_t min_vcpu_ns, void *context,
                            swipterm_usage_handler handler);
-
 #endif

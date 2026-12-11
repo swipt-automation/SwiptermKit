@@ -72,7 +72,9 @@ CHECK_OFFSET(ras_entry_t, ir, 8);
 CHECK_OFFSET(ras_entry_t, tag, 16);
 CHECK_OFFSET(ras_entry_t, gen, 24);
 static_assert(sizeof(((vcpu_t *)0)->tlb[0]) == (1U << TLB_BANK_SHIFT));
+#if !CPU_FLAT
 static_assert(SOFTTLB_BANK_COUNT == SOFTTLB_BANKS && offsetof(vcpu_mmu_ctx_t, tlb) == 0);
+#endif
 static_assert(sizeof(((vcpu_mmu_ctx_t *)0)->exec_cache[0]) == (1U << EXEC_BANK_SHIFT));
 static_assert(EXEC_CACHE_ENTRIES == (1U << (EXEC_BANK_SHIFT - 5)));
 static_assert(SOFTTLB_EL0_R == 0 && SOFTTLB_EL0_W == 1 && SOFTTLB_EL1_R == 2 && SOFTTLB_EL1_W == 3 &&

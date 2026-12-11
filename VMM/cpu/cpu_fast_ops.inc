@@ -781,10 +781,14 @@ FAST_OP(cross_page)
 FAST_OP(poll)
 FAST_OP(ret_target)
 FAST_OP(cold_return)
+#if !CPU_FLAT
 FAST_OP(jit_helper)
+#endif
 FAST_OP(native_entry)
 FAST_OP(native_return)
 FAST_OP(cntvct_read)
+#if !CPU_FLAT
 FAST_OP(heat)
+#endif
 FAST_OP(cross_probe)
 FAST_OP(ret_probe)

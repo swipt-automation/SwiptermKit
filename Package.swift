@@ -8,6 +8,7 @@ let package = Package(
     products: [
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
         .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
+        .library(name: "SwiptermDarwin", targets: ["SwiptermDarwin"]),
     ],
     targets: [
         .binaryTarget(
@@ -18,6 +19,10 @@ let package = Package(
             name: "LibSwiptermKernel",
             path: "Frameworks/LibSwiptermKernel.xcframework"
         ),
+        .binaryTarget(
+            name: "LibSwiptermDarwin",
+            path: "Frameworks/LibSwiptermDarwin.xcframework"
+        ),
         .target(
             name: "CSwiptermKit",
             dependencies: ["LibSwipterm"],
@@ -26,6 +31,7 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("archive"),
                 .linkedLibrary("z"),
+                .linkedFramework("CoreFoundation"),
             ]
         ),
         .target(
@@ -35,6 +41,18 @@ let package = Package(
         .target(
             name: "SwiptermKernel",
             dependencies: ["SwiptermKit", "LibSwiptermKernel"]
+        ),
+        .target(
+            name: "SwiptermDarwin",
+            dependencies: ["SwiptermKit", "LibSwiptermDarwin"],
+            linkerSettings: [
+                .linkedFramework("Foundation"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
+                .linkedLibrary("objc"),
+                .linkedLibrary("c++"),
+                .linkedLibrary("xml2", .when(platforms: [.iOS])),
+            ]
         ),
     ]
 )

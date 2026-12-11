@@ -209,6 +209,7 @@ struct vcpu {
     bool main_guest;
     bool user_only;
     vcpu_exit_t exit;
+    const ir_insn_t *flat_ir;
 };
 
 typedef struct cpu_host_profile {

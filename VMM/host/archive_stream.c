@@ -345,6 +345,7 @@ int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *ent
         .symlink = archive_entry_symlink(entry),
         .hardlink = archive_entry_hardlink(entry),
         .data_offset = addressable ? archive_filter_bytes(a, 0) : -1,
+        .mtime = (int64_t)archive_entry_mtime(entry),
     };
     return 1;
 }

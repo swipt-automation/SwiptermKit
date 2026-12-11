@@ -22,8 +22,11 @@ var (
 		"internal/cmd/build_kernel", "internal/cpio", "internal/tool",
 	}}
 	Binary = Artifact{"binary", []string{
-		"VMM", "Kernel", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
+		"VMM", "Darwin", "Kernel", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
 		":(exclude)internal/cmd/release",
+	}}
+	DarwinSystem = Artifact{"darwin-system", []string{
+		"internal/cmd/build_darwin_system", "internal/tool", "Darwin/darwin_builtins.def",
 	}}
 )
 

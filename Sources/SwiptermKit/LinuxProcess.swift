@@ -45,41 +45,9 @@ public final class LinuxProcess: @unchecked Sendable {
         }
     }
 
-    final class State: @unchecked Sendable {
-        private let lock = NSLock()
-        private var termination: Termination?
-        private var waiters: [CheckedContinuation<Termination, Never>] = []
-
-        func exit(status: Int32) {
-            let termination = Termination(status: status)
-            let waiters = lock.withLock {
-                self.termination = termination
-                defer { self.waiters.removeAll() }
-                return self.waiters
-            }
-            for waiter in waiters {
-                waiter.resume(returning: termination)
-            }
-        }
-
-        func wait() async -> Termination {
-            await withCheckedContinuation { continuation in
-                let termination = lock.withLock {
-                    if self.termination == nil {
-                        waiters.append(continuation)
-                    }
-                    return self.termination
-                }
-                if let termination {
-                    continuation.resume(returning: termination)
-                }
-            }
-        }
-    }
-
     private let runtime: LinuxRuntime
     private let handle: OpaquePointer
-    private let state: State
+    private let state: TerminationState<Termination>
     private let terminals: [LinuxTerminal]
 
     private struct Launch: Sendable {
@@ -104,7 +72,7 @@ public final class LinuxProcess: @unchecked Sendable {
                 nil
             }
         }
-        let invocationHandle = invocation?.handle
+        let invocationHandle = invocation.map { UnsafeSendable(value: $0.linuxInvocation) }
         try await self.init(runtime: runtime, terminals: terminals, forwarding: invocation?.standardInput) { runtimeHandle, context in
             func stdio(_ io: StandardIO) -> swipterm_stdio {
                 switch io {
@@ -191,7 +159,7 @@ public final class LinuxProcess: @unchecked Sendable {
         forwarding source: LinuxPipeReader?,
         launch: @escaping @Sendable (OpaquePointer, UnsafeSendable<UnsafeMutableRawPointer>) throws -> Launch
     ) async throws {
-        let state = State()
+        let state = TerminationState<Termination>()
         let context = Unmanaged.passRetained(state)
         let spawned: Launch
         do {

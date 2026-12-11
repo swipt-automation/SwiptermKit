@@ -1,0 +1,661 @@
+#include "darwin_internal.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <regex.h>
+#include <stdlib.h>
+#include <string.h>
+
+// The part of Seatbelt that the runtime enforces: the file write operations of SBPL profiles. Every other operation is
+// allowed, so a profile limits where a process may write and nothing else.
+
+// MARK: - Profiles
+
+typedef enum {
+    FILTER_LITERAL,
+    FILTER_SUBPATH,
+    FILTER_PREFIX,
+    FILTER_REGEX,
+    FILTER_ANY,
+    FILTER_ALL,
+    FILTER_NOT,
+    // A filter on something other than the path, such as a vnode type or a Mach service.
+    FILTER_OTHER,
+} filter_kind;
+
+typedef struct filter {
+    filter_kind kind;
+    char *path;
+    regex_t regex;
+    struct filter **children;
+    size_t count;
+} filter;
+
+typedef struct {
+    bool allow;
+    char *operation;
+    // nullptr when the rule applies to every path.
+    filter *filter;
+} rule;
+
+struct darwin_sandbox {
+    _Atomic uint32_t refs;
+    rule *rules;
+    size_t count;
+    // A profile applied earlier, which keeps restricting the process.
+    darwin_sandbox *outer;
+};
+
+static void filter_free(filter *filter) {
+    if (filter == nullptr) {
+        return;
+    }
+    for (size_t index = 0; index < filter->count; ++index) {
+        filter_free(filter->children[index]);
+    }
+    if (filter->kind == FILTER_REGEX) {
+        regfree(&filter->regex);
+    }
+    free(filter->children);
+    free(filter->path);
+    free(filter);
+}
+
+darwin_sandbox *darwin_sandbox_retain(darwin_sandbox *sandbox) {
+    if (sandbox != nullptr) {
+        atomic_fetch_add_explicit(&sandbox->refs, 1, memory_order_relaxed);
+    }
+    return sandbox;
+}
+
+void darwin_sandbox_release(darwin_sandbox *sandbox) {
+    if (sandbox == nullptr || atomic_fetch_sub_explicit(&sandbox->refs, 1, memory_order_acq_rel) != 1) {
+        return;
+    }
+    for (size_t index = 0; index < sandbox->count; ++index) {
+        free(sandbox->rules[index].operation);
+        // Rules of one form share their filter, which the first of them owns.
+        if (index == 0 || sandbox->rules[index].filter != sandbox->rules[index - 1].filter) {
+            filter_free(sandbox->rules[index].filter);
+        }
+    }
+    free(sandbox->rules);
+    darwin_sandbox_release(sandbox->outer);
+    free(sandbox);
+}
+
+// MARK: - Parsing
+
+typedef enum {
+    NODE_LIST,
+    NODE_SYMBOL,
+    NODE_STRING,
+} node_kind;
+
+typedef struct node {
+    node_kind kind;
+    char *text;
+    struct node **items;
+    size_t count;
+} node;
+
+typedef struct {
+    const char *cursor;
+    const char *const *parameters;
+    char *error;
+} parser;
+
+static void node_free(node *node) {
+    if (node == nullptr) {
+        return;
+    }
+    for (size_t index = 0; index < node->count; ++index) {
+        node_free(node->items[index]);
+    }
+    free(node->items);
+    free(node->text);
+    free(node);
+}
+
+static void parse_fail(parser *parser, const char *format, ...) {
+    if (parser->error != nullptr) {
+        return;
+    }
+    va_list arguments;
+    va_start(arguments, format);
+    if (vasprintf(&parser->error, format, arguments) < 0) {
+        parser->error = strdup("invalid profile");
+    }
+    va_end(arguments);
+}
+
+static void skip_space(parser *parser) {
+    for (;;) {
+        while (isspace((unsigned char)*parser->cursor)) {
+            ++parser->cursor;
+        }
+        if (*parser->cursor != ';') {
+            return;
+        }
+        while (*parser->cursor != '\0' && *parser->cursor != '\n') {
+            ++parser->cursor;
+        }
+    }
+}
+
+static node *node_create(node_kind kind, char *text) {
+    node *created = calloc(1, sizeof(*created));
+    created->kind = kind;
+    created->text = text;
+    return created;
+}
+
+// A "string" with backslash escapes, or a #"string" whose backslashes are literal, as SBPL writes regular expressions.
+static node *parse_string(parser *parser, bool raw) {
+    size_t capacity = 64;
+    size_t length = 0;
+    char *text = malloc(capacity);
+    for (;;) {
+        char character = *parser->cursor++;
+        if (character == '\0') {
+            free(text);
+            parse_fail(parser, "unterminated string");
+            return nullptr;
+        }
+        if (character == '"') {
+            break;
+        }
+        if (character == '\\' && !raw) {
+            character = *parser->cursor++;
+            if (character == '\0') {
+                free(text);
+                parse_fail(parser, "unterminated string");
+                return nullptr;
+            }
+            character = character == 'n' ? '\n' : character == 't' ? '\t' : character;
+        }
+        if (length + 2 > capacity) {
+            capacity *= 2;
+            text = realloc(text, capacity);
+        }
+        text[length++] = character;
+    }
+    text[length] = '\0';
+    return node_create(NODE_STRING, text);
+}
+
+static node *parse_node(parser *parser) {
+    skip_space(parser);
+    char character = *parser->cursor;
+    if (character == '\0') {
+        parse_fail(parser, "unexpected end of profile");
+        return nullptr;
+    }
+    if (character == ')') {
+        parse_fail(parser, "unexpected )");
+        return nullptr;
+    }
+    if (character == '(') {
+        ++parser->cursor;
+        node *list = node_create(NODE_LIST, nullptr);
+        for (;;) {
+            skip_space(parser);
+            if (*parser->cursor == ')') {
+                ++parser->cursor;
+                return list;
+            }
+            node *item = parse_node(parser);
+            if (item == nullptr) {
+                node_free(list);
+                return nullptr;
+            }
+            list->items = realloc(list->items, (list->count + 1) * sizeof(node *));
+            list->items[list->count++] = item;
+        }
+    }
+    if (character == '"') {
+        ++parser->cursor;
+        return parse_string(parser, false);
+    }
+    if (character == '#' && parser->cursor[1] == '"') {
+        parser->cursor += 2;
+        return parse_string(parser, true);
+    }
+    const char *start = parser->cursor;
+    while (*parser->cursor != '\0' && !isspace((unsigned char)*parser->cursor) && *parser->cursor != '(' &&
+           *parser->cursor != ')' && *parser->cursor != ';') {
+        ++parser->cursor;
+    }
+    return node_create(NODE_SYMBOL, strndup(start, (size_t)(parser->cursor - start)));
+}
+
+static bool node_is(const node *node, const char *symbol) {
+    return node->kind == NODE_SYMBOL && strcmp(node->text, symbol) == 0;
+}
+
+static bool list_headed(const node *node, const char *symbol) {
+    return node->kind == NODE_LIST && node->count > 0 && node_is(node->items[0], symbol);
+}
+
+// Evaluates a string expression: a literal, (param "NAME") or (string-append ...).
+static char *evaluate_string(parser *parser, const node *expression) {
+    if (expression->kind == NODE_STRING) {
+        return strdup(expression->text);
+    }
+    if (list_headed(expression, "param") && expression->count == 2 && expression->items[1]->kind == NODE_STRING) {
+        const char *name = expression->items[1]->text;
+        for (const char *const *parameter = parser->parameters; parameter != nullptr && parameter[0] != nullptr;
+             parameter += 2) {
+            if (strcmp(parameter[0], name) == 0) {
+                return strdup(parameter[1] == nullptr ? "" : parameter[1]);
+            }
+        }
+        parse_fail(parser, "undefined parameter %s", name);
+        return nullptr;
+    }
+    if (list_headed(expression, "string-append")) {
+        char *joined = strdup("");
+        for (size_t index = 1; index < expression->count; ++index) {
+            char *part = evaluate_string(parser, expression->items[index]);
+            if (part == nullptr) {
+                free(joined);
+                return nullptr;
+            }
+            char *next;
+            asprintf(&next, "%s%s", joined, part);
+            free(joined);
+            free(part);
+            joined = next;
+        }
+        return joined;
+    }
+    parse_fail(parser, "expected a string");
+    return nullptr;
+}
+
+static filter *filter_create(filter_kind kind) {
+    filter *created = calloc(1, sizeof(*created));
+    created->kind = kind;
+    return created;
+}
+
+static void filter_add(filter *parent, filter *child) {
+    parent->children = realloc(parent->children, (parent->count + 1) * sizeof(filter *));
+    parent->children[parent->count++] = child;
+}
+
+static filter *parse_filter(parser *parser, const node *expression);
+
+// The filters of `expression` from `first` on, which a path matches by matching any of them.
+static filter *parse_filters(parser *parser, const node *expression, size_t first, filter_kind kind) {
+    filter *combined = filter_create(kind);
+    for (size_t index = first; index < expression->count; ++index) {
+        filter *child = parse_filter(parser, expression->items[index]);
+        if (child == nullptr) {
+            filter_free(combined);
+            return nullptr;
+        }
+        filter_add(combined, child);
+    }
+    return combined;
+}
+
+static filter *parse_path_filter(parser *parser, const node *expression, filter_kind kind) {
+    if (expression->count != 2) {
+        parse_fail(parser, "%s takes one path", expression->items[0]->text);
+        return nullptr;
+    }
+    char *path = evaluate_string(parser, expression->items[1]);
+    if (path == nullptr) {
+        return nullptr;
+    }
+    size_t length = strlen(path);
+    while (kind == FILTER_SUBPATH && length > 1 && path[length - 1] == '/') {
+        path[--length] = '\0';
+    }
+    filter *created = filter_create(kind);
+    created->path = path;
+    return created;
+}
+
+static filter *parse_regex(parser *parser, const node *expression) {
+    filter *any = filter_create(FILTER_ANY);
+    for (size_t index = 1; index < expression->count; ++index) {
+        char *pattern = evaluate_string(parser, expression->items[index]);
+        if (pattern == nullptr) {
+            filter_free(any);
+            return nullptr;
+        }
+        filter *created = filter_create(FILTER_REGEX);
+        int error = regcomp(&created->regex, pattern, REG_EXTENDED | REG_NOSUB);
+        if (error != 0) {
+            parse_fail(parser, "invalid regular expression %s", pattern);
+            free(pattern);
+            free(created);
+            filter_free(any);
+            return nullptr;
+        }
+        created->path = pattern;
+        filter_add(any, created);
+    }
+    return any;
+}
+
+static filter *parse_filter(parser *parser, const node *expression) {
+    if (expression->kind != NODE_LIST || expression->count == 0 || expression->items[0]->kind != NODE_SYMBOL) {
+        parse_fail(parser, "expected a filter");
+        return nullptr;
+    }
+    const char *name = expression->items[0]->text;
+    if (strcmp(name, "literal") == 0 || strcmp(name, "path") == 0) {
+        return parse_path_filter(parser, expression, FILTER_LITERAL);
+    }
+    if (strcmp(name, "subpath") == 0) {
+        return parse_path_filter(parser, expression, FILTER_SUBPATH);
+    }
+    if (strcmp(name, "prefix") == 0 || strcmp(name, "path-prefix") == 0) {
+        return parse_path_filter(parser, expression, FILTER_PREFIX);
+    }
+    if (strcmp(name, "regex") == 0 || strcmp(name, "path-regex") == 0) {
+        return parse_regex(parser, expression);
+    }
+    if (strcmp(name, "require-any") == 0) {
+        return parse_filters(parser, expression, 1, FILTER_ANY);
+    }
+    if (strcmp(name, "require-all") == 0) {
+        return parse_filters(parser, expression, 1, FILTER_ALL);
+    }
+    if (strcmp(name, "require-not") == 0) {
+        if (expression->count != 2) {
+            parse_fail(parser, "require-not takes one filter");
+            return nullptr;
+        }
+        return parse_filters(parser, expression, 1, FILTER_NOT);
+    }
+    return filter_create(FILTER_OTHER);
+}
+
+static void sandbox_add(darwin_sandbox *sandbox, bool allow, const char *operation, filter *filter) {
+    sandbox->rules = realloc(sandbox->rules, (sandbox->count + 1) * sizeof(rule));
+    sandbox->rules[sandbox->count++] = (rule){.allow = allow, .operation = strdup(operation), .filter = filter};
+}
+
+// (allow|deny operation... filter... (with modifier...)): several filters match a path that matches any of them.
+static bool parse_rule(parser *parser, darwin_sandbox *sandbox, const node *form, bool allow) {
+    size_t index = 1;
+    size_t first_operation = index;
+    while (index < form->count && form->items[index]->kind == NODE_SYMBOL) {
+        ++index;
+    }
+    if (index == first_operation) {
+        parse_fail(parser, "%s needs an operation", allow ? "allow" : "deny");
+        return false;
+    }
+    size_t operation_end = index;
+    filter *filters = filter_create(FILTER_ANY);
+    for (; index < form->count; ++index) {
+        const node *item = form->items[index];
+        if (list_headed(item, "with")) {
+            continue;
+        }
+        filter *child = parse_filter(parser, item);
+        if (child == nullptr) {
+            filter_free(filters);
+            return false;
+        }
+        filter_add(filters, child);
+    }
+    if (filters->count == 0) {
+        filter_free(filters);
+        filters = nullptr;
+    }
+    for (index = first_operation; index < operation_end; ++index) {
+        sandbox_add(sandbox, allow, form->items[index]->text, filters);
+    }
+    return true;
+}
+
+static darwin_sandbox *compile(const char *profile, const char *const *parameters, char **error) {
+    parser parser = {.cursor = profile, .parameters = parameters};
+    darwin_sandbox *sandbox = calloc(1, sizeof(*sandbox));
+    atomic_init(&sandbox->refs, 1);
+    for (;;) {
+        skip_space(&parser);
+        if (*parser.cursor == '\0') {
+            break;
+        }
+        node *form = parse_node(&parser);
+        if (form == nullptr) {
+            break;
+        }
+        bool parsed = true;
+        if (list_headed(form, "allow") || list_headed(form, "deny")) {
+            parsed = parse_rule(&parser, sandbox, form, node_is(form->items[0], "allow"));
+        } else if (form->kind != NODE_LIST) {
+            parse_fail(&parser, "expected a form");
+            parsed = false;
+        }
+        node_free(form);
+        if (!parsed) {
+            break;
+        }
+    }
+    if (parser.error != nullptr) {
+        darwin_sandbox_release(sandbox);
+        *error = parser.error;
+        return nullptr;
+    }
+    return sandbox;
+}
+
+// The profiles of sandbox_init(3)'s SANDBOX_NAMED, as far as they restrict writes.
+static const struct {
+    const char *name;
+    const char *profile;
+} named_profiles[] = {
+    {"no-internet", "(version 1) (allow default)"},
+    {"no-network", "(version 1) (allow default)"},
+    {"no-write", "(version 1) (allow default) (deny file-write*)"},
+    {"no-write-except-temporary", "(version 1) (allow default) (deny file-write*) "
+                                  "(allow file-write* (subpath \"/private/tmp\") (subpath \"/private/var/tmp\") "
+                                  "(regex #\"^/private/var/folders/[^/]+/[^/]+/(C|T)/\"))"},
+    {"pure-computation", "(version 1) (allow default) (deny file-write*)"},
+};
+
+// MARK: - Evaluation
+
+static bool filter_matches(const filter *filter, const char *path) {
+    switch (filter->kind) {
+    case FILTER_LITERAL:
+        return strcmp(path, filter->path) == 0;
+    case FILTER_SUBPATH: {
+        size_t length = strlen(filter->path);
+        return strcmp(filter->path, "/") == 0 ||
+               (strncmp(path, filter->path, length) == 0 && (path[length] == '\0' || path[length] == '/'));
+    }
+    case FILTER_PREFIX:
+        return strncmp(path, filter->path, strlen(filter->path)) == 0;
+    case FILTER_REGEX:
+        return regexec(&filter->regex, path, 0, nullptr, 0) == 0;
+    case FILTER_ANY:
+        for (size_t index = 0; index < filter->count; ++index) {
+            if (filter_matches(filter->children[index], path)) {
+                return true;
+            }
+        }
+        return false;
+    case FILTER_ALL:
+        for (size_t index = 0; index < filter->count; ++index) {
+            if (!filter_matches(filter->children[index], path)) {
+                return false;
+            }
+        }
+        return true;
+    case FILTER_NOT:
+        return !filter_matches(filter->children[0], path);
+    case FILTER_OTHER:
+        return false;
+    }
+    return false;
+}
+
+// How far the operation of a rule is from `operation`: 0 when it names it, more for wildcards that cover it, SIZE_MAX
+// when it does not apply.
+static size_t operation_distance(const char *rule_operation, const char *operation) {
+    if (strcmp(rule_operation, operation) == 0) {
+        return 0;
+    }
+    if (strcmp(rule_operation, "default") == 0) {
+        return SIZE_MAX / 2;
+    }
+    size_t length = strlen(rule_operation);
+    if (length > 0 && rule_operation[length - 1] == '*' && strncmp(operation, rule_operation, length - 1) == 0) {
+        return strlen(operation) - (length - 1) + 1;
+    }
+    return SIZE_MAX;
+}
+
+// Seatbelt decides an operation with the rules that name it, falling back to the wildcards that cover it from the
+// narrowest, and then to the default. At each of these steps the last rule whose filter matches decides, and only
+// then the last rule without a filter. An operation that no rule decides is denied.
+static bool sandbox_allows(const darwin_sandbox *sandbox, const char *operation, const char *path) {
+    for (; sandbox != nullptr; sandbox = sandbox->outer) {
+        size_t best = SIZE_MAX;
+        bool allow = false;
+        for (size_t index = sandbox->count; index-- > 0;) {
+            const rule *entry = &sandbox->rules[index];
+            size_t distance = operation_distance(entry->operation, operation);
+            if (distance == SIZE_MAX) {
+                continue;
+            }
+            size_t rank = distance * 2 + (entry->filter == nullptr ? 1 : 0);
+            if (rank < best && (entry->filter == nullptr || filter_matches(entry->filter, path))) {
+                best = rank;
+                allow = entry->allow;
+            }
+        }
+        if (!allow) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool darwin_sandbox_permits(darwin_process *process, const char *operation, const char *guest) {
+    darwin_sandbox *sandbox = atomic_load_explicit(&process->sandbox, memory_order_acquire);
+    if (sandbox == nullptr || sandbox_allows(sandbox, operation, guest[0] == '\0' ? "/" : guest)) {
+        return true;
+    }
+    errno = EPERM;
+    return false;
+}
+
+bool darwin_sandbox_permits_file(darwin_process *process, const char *operation, darwin_file *file) {
+    if (atomic_load_explicit(&process->sandbox, memory_order_acquire) == nullptr) {
+        return true;
+    }
+    char guest[DARWIN_PATH_MAX];
+    return !darwin_file_guest_path(file, guest) || darwin_sandbox_permits(process, operation, guest);
+}
+
+// MARK: - libSystem
+
+enum : uint64_t {
+    SANDBOX_NAMED = 0x0001,
+    SANDBOX_NAMED_MASK = 0x000f,
+};
+
+enum : int {
+    SANDBOX_FILTER_PATH = 1,
+    SANDBOX_FILTER_TYPE_MASK = 0xffff,
+};
+
+static void error_set(char **errorbuf, const char *message) {
+    if (errorbuf != nullptr) {
+        *errorbuf = strdup(message);
+    }
+}
+
+int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[],
+                                      char **errorbuf) {
+    if (errorbuf != nullptr) {
+        *errorbuf = nullptr;
+    }
+    const char *source = profile;
+    if ((flags & SANDBOX_NAMED_MASK) == SANDBOX_NAMED) {
+        source = nullptr;
+        for (size_t index = 0; index < sizeof(named_profiles) / sizeof(named_profiles[0]); ++index) {
+            if (strcmp(profile, named_profiles[index].name) == 0) {
+                source = named_profiles[index].profile;
+            }
+        }
+        if (source == nullptr) {
+            error_set(errorbuf, "profile not found");
+            errno = ENOENT;
+            return -1;
+        }
+    } else if ((flags & SANDBOX_NAMED_MASK) != 0) {
+        error_set(errorbuf, "unsupported profile source");
+        errno = EINVAL;
+        return -1;
+    }
+    char *error = nullptr;
+    darwin_sandbox *sandbox = compile(source, parameters, &error);
+    if (sandbox == nullptr) {
+        if (errorbuf != nullptr) {
+            *errorbuf = error;
+        } else {
+            free(error);
+        }
+        errno = EINVAL;
+        return -1;
+    }
+    darwin_process *process = darwin_process_current();
+    sandbox->outer = atomic_load_explicit(&process->sandbox, memory_order_acquire);
+    atomic_store_explicit(&process->sandbox, sandbox, memory_order_release);
+    return 0;
+}
+DARWIN_SHIM(sandbox_init_with_parameters)
+
+int shim_sandbox_init(const char *profile, uint64_t flags, char **errorbuf) {
+    return shim_sandbox_init_with_parameters(profile, flags, nullptr, errorbuf);
+}
+DARWIN_SHIM(sandbox_init)
+
+void shim_sandbox_free_error(char *errorbuf) {
+    free(errorbuf);
+}
+DARWIN_SHIM(sandbox_free_error)
+
+// sandbox_check(3): 1 when `pid`'s sandbox denies `operation`, or with no operation when `pid` has a sandbox.
+int shim_sandbox_check(pid_t pid, const char *operation, int type, ...) {
+    darwin_process *current = darwin_process_current();
+    darwin_container *container = current->container;
+    pthread_mutex_lock(&container->lock);
+    darwin_process *process = darwin_process_find_locked(container, pid);
+    darwin_sandbox *sandbox =
+        process == nullptr ? nullptr
+                           : darwin_sandbox_retain(atomic_load_explicit(&process->sandbox, memory_order_acquire));
+    pthread_mutex_unlock(&container->lock);
+    if (process == nullptr) {
+        errno = ESRCH;
+        return -1;
+    }
+    int result = 0;
+    if (sandbox != nullptr && operation == nullptr) {
+        result = 1;
+    } else if (sandbox != nullptr && strncmp(operation, "file-write", strlen("file-write")) == 0 &&
+               (type & SANDBOX_FILTER_TYPE_MASK) == SANDBOX_FILTER_PATH) {
+        va_list arguments;
+        va_start(arguments, type);
+        const char *path = va_arg(arguments, const char *);
+        va_end(arguments);
+        darwin_node node;
+        bool resolved = darwin_node_resolve_at(current, AT_FDCWD, path, true, &node);
+        result = sandbox_allows(sandbox, operation, !resolved || node.guest[0] == '\0' ? path : node.guest) ? 0 : 1;
+    }
+    darwin_sandbox_release(sandbox);
+    return result;
+}
+DARWIN_SHIM(sandbox_check)

@@ -208,7 +208,7 @@ static void shootdown_wait(vcpu_t *cpu, uint64_t target) {
         while (__atomic_load_n(&other->tlb_epoch_local, __ATOMIC_ACQUIRE) < target) {
             mmu_poll_shootdown(cpu);
             if (atomic_load_explicit(&other->halted_wfi, memory_order_seq_cst) ||
-                cpu_qs_parked(vm->cpu_pool, i) ||
+                cpu_qs_parked(other) ||
                 atomic_load_explicit(&other->stop_requested, memory_order_acquire) ||
                 !atomic_load_explicit(&vm->running, memory_order_acquire) ||
                 atomic_load_explicit(&vm->suspended, memory_order_acquire)) {

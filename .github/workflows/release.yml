@@ -29,6 +29,8 @@ jobs:
       kernel-exists: ${{ steps.resolve.outputs.kernel-exists }}
       binary-tag: ${{ steps.resolve.outputs.binary-tag }}
       binary-exists: ${{ steps.resolve.outputs.binary-exists }}
+      darwin-system-tag: ${{ steps.resolve.outputs.darwin-system-tag }}
+      darwin-system-exists: ${{ steps.resolve.outputs.darwin-system-exists }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -131,12 +133,49 @@ jobs:
         env:
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
 
+  darwin-system:
+    needs: resolve
+    if: needs.resolve.outputs.darwin-system-exists != 'true'
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Select Xcode
+        run: |
+          build="$(go run ./internal/cmd/build_darwin_system xcode-build-version)"
+          for app in /Applications/Xcode*.app; do
+            if [ "$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version | tail -n 1)" = "Build version $build" ]; then
+              sudo xcode-select --switch "$app"
+              exit 0
+            fi
+          done
+          echo "Xcode build $build is not installed" >&2
+          exit 1
+
+      - name: Build Darwin System
+        run: go run ./internal/cmd/build_darwin_system
+
+      - name: Publish Darwin System
+        run: |
+          gh release create "$DARWIN_SYSTEM_TAG" build/darwin-system.tar.zst build/darwin-system.manifest build/darwin-system.digest \
+            --target "$GITHUB_SHA" --title "$DARWIN_SYSTEM_TAG" --notes "darwin system $(git rev-parse --short HEAD)" --prerelease
+        env:
+          DARWIN_SYSTEM_TAG: ${{ needs.resolve.outputs.darwin-system-tag }}
+
   release:
     needs:
       - resolve
       - guest
       - kernel
-    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') }}
+      - darwin-system
+    if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') && (needs.kernel.result == 'success' || needs.kernel.result == 'skipped') && (needs.darwin-system.result == 'success' || needs.darwin-system.result == 'skipped') }}
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -172,11 +211,14 @@ jobs:
           p3=$!
           gh release download "$KERNEL_TAG" --pattern modules.cpio --dir build &
           p4=$!
-          wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4"
+          gh release download "$DARWIN_SYSTEM_TAG" --pattern 'darwin-system.*' --dir build &
+          p5=$!
+          wait "$p1" && wait "$p2" && wait "$p3" && wait "$p4" && wait "$p5"
           go run ./internal/cmd/build_libswipterm
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
           KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
+          DARWIN_SYSTEM_TAG: ${{ needs.resolve.outputs.darwin-system-tag }}
 
       - name: Download Binary
         if: needs.resolve.outputs.binary-exists == 'true'
@@ -184,6 +226,7 @@ jobs:
           gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
           ditto -x -k build/LibSwipterm.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
+          ditto -x -k build/LibSwiptermDarwin.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
@@ -201,6 +244,7 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+            build/LibSwiptermDarwin.xcframework.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}

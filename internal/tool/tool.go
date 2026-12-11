@@ -50,3 +50,17 @@ func CopyFile(source string, destination string, mode os.FileMode) error {
 	}
 	return os.Chmod(destination, mode)
 }
+
+// LocalTag marks an input built from the working tree, which build_libswipterm never replaces with a release download.
+const LocalTag = "local"
+
+// MarkLocal records that the files at paths were built from the working tree.
+func MarkLocal(paths ...string) error {
+	for _, path := range paths {
+		err := os.WriteFile(path+".tag", []byte(LocalTag), 0o644)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

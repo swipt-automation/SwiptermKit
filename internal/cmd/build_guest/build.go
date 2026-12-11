@@ -353,8 +353,9 @@ func (b *builder) buildInitramfs() error {
 	err = E.Errors(err, file.Close())
 	if err != nil {
 		os.Remove(outputPath)
+		return err
 	}
-	return err
+	return tool.MarkLocal(outputPath)
 }
 
 func download(link string, destination string) error {
