@@ -281,7 +281,11 @@ var packages = []pkg{
 				return err
 			}
 			exports := filepath.Join(directory, "libsbuf.exp")
-			err = exportList(stub, nil, exports)
+			known, err := b.macosExports("/usr/lib/libsbuf.dylib")
+			if err != nil {
+				return err
+			}
+			err = exportList(known, nil, exports)
 			if err != nil {
 				return err
 			}
@@ -294,7 +298,7 @@ var packages = []pkg{
 			if err != nil {
 				return err
 			}
-			return checkExports(library, stub, nil)
+			return checkExports(library, known, nil)
 		},
 		ship: []string{"usr/lib/libsbuf.dylib"},
 	},

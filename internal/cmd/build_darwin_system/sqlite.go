@@ -64,7 +64,11 @@ func (b *builder) buildSQLite(directory string, root string) error {
 		return err
 	}
 	exports := filepath.Join(directory, "sqlite3.exp")
-	err = exportList(stub, sqliteAbsent, exports)
+	known, err := b.macosExports(installName)
+	if err != nil {
+		return err
+	}
+	err = exportList(known, sqliteAbsent, exports)
 	if err != nil {
 		return err
 	}
@@ -74,5 +78,5 @@ func (b *builder) buildSQLite(directory string, root string) error {
 	if err != nil {
 		return err
 	}
-	return checkExports(library, stub, sqliteAbsent)
+	return checkExports(library, known, sqliteAbsent)
 }

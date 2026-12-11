@@ -132,11 +132,11 @@ func (b *builder) buildXML(directory string, root string) error {
 		return err
 	}
 	for _, installName := range []string{"/usr/lib/libxml2.2.dylib", "/usr/lib/libxslt.1.dylib", "/usr/lib/libexslt.0.dylib"} {
-		stub, err := os.ReadFile(sdkStub(b.sdk, installName))
+		known, err := b.macosExports(installName)
 		if err != nil {
 			return err
 		}
-		err = checkExports(filepath.Join(root, installName), stub, nil)
+		err = checkExports(filepath.Join(root, installName), known, nil)
 		if err != nil {
 			return E.Cause(err, installName)
 		}

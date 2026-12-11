@@ -5,6 +5,7 @@ import (
 	"bytes"
 	_ "embed"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,9 +21,14 @@ var swiftSource = gitSource("swift-5.9-RELEASE", "https://github.com/apple/swift
 
 var swiftSystemSource = gitSource("swift-system-1.9.1", "https://github.com/apple/swift-system.git", "1.9.1")
 
-// Exports of the macOS libraries that are Apple's own, in no upstream release.
+// Exports of the macOS libraries that are Apple's own, in no upstream release: audit tokens and EOPNOTSUPP of
+// POSIXErrorCode for the Darwin overlay, and the markers of the libraries that macOS splits it into, which guests
+// reference weakly.
 var (
 	swiftDarwinAbsent = []string{
+		"_$s6Darwin14POSIXErrorCodeO10EOPNOTSUPPACvgZ", "_$s6Darwin14POSIXErrorCodeO10EOPNOTSUPPACvpZMV",
+		"__swift_FORCE_LOAD_$_swift_Builtin_float", "__swift_FORCE_LOAD_$_swift_DarwinFoundation1",
+		"__swift_FORCE_LOAD_$_swift_DarwinFoundation2", "__swift_FORCE_LOAD_$_swift_DarwinFoundation3",
 		"_$s6Darwin24KERNEL_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg", "_$s6Darwin25INVALID_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg",
 		"_$sSo13audit_token_ta6DarwinE2eeoiySbAB_ABtFZ", "_$sSo13audit_token_ta6DarwinE4fromABs7Decoder_p_tKcfC",
 		"_$sSo13audit_token_ta6DarwinE4hash4intoys6HasherVz_tF", "_$sSo13audit_token_ta6DarwinE6encode2toys7Encoder_p_tKF",
@@ -146,12 +152,22 @@ func (b *builder) buildOverlay(directory string, root string, installName string
 	if err != nil {
 		return err
 	}
-	linker := linkerArguments(append([]string{"-install_name", installName}, tbdVersions(stub)...)...)
+	known, err := b.macosExports(installName)
+	if err != nil {
+		return err
+	}
+	exports := filepath.Join(directory, path.Base(installName)+".exp")
+	err = exportList(known, absent, exports)
+	if err != nil {
+		return err
+	}
+	linker := linkerArguments(slices.Concat([]string{"-install_name", installName, "-exported_symbols_list", exports},
+		tbdVersions(stub))...)
 	err = b.swiftc(directory, slices.Concat(arguments, linker, []string{"-o", output}, sources)...)
 	if err != nil {
 		return err
 	}
-	err = checkExports(output, stub, absent)
+	err = checkExports(output, known, absent)
 	if err != nil {
 		return E.Cause(err, installName)
 	}

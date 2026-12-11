@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"embed"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -307,6 +308,54 @@ func tbdExports(content []byte, platform string) map[string]bool {
 	return known
 }
 
+// tbdReexportedLibraries returns the install names of the libraries that a text stub re-exports for arm64 on
+// `platform`.
+func tbdReexportedLibraries(content []byte, platform string) []string {
+	var libraries []string
+	sections := tbdSection.FindAllSubmatchIndex(content, -1)
+	for index, section := range sections {
+		if string(content[section[2]:section[3]]) != "reexported-libraries" {
+			continue
+		}
+		end := len(content)
+		if index+1 < len(sections) {
+			end = sections[index+1][0]
+		}
+		for _, item := range strings.Split(string(content[section[1]:end]), "\n  - ")[1:] {
+			lists := tbdList.FindAllStringSubmatch(item, -1)
+			if len(lists) < 2 || lists[0][1] != "targets" || !tbdTargets(lists[0][2], platform) {
+				continue
+			}
+			for _, token := range strings.Split(lists[1][2], ",") {
+				libraries = append(libraries, strings.Trim(strings.TrimSpace(token), "'"))
+			}
+		}
+	}
+	return libraries
+}
+
+// macosExports returns the exports of the macOS library at `installName` as the SDK's text stubs declare them, with
+// those of the libraries it re-exports, which guests import from it.
+func (b *builder) macosExports(installName string) (map[string]bool, error) {
+	content, err := os.ReadFile(sdkStub(b.sdk, installName))
+	if err != nil {
+		return nil, err
+	}
+	known := tbdExports(content, platformGuest)
+	for _, library := range tbdReexportedLibraries(content, platformGuest) {
+		exports, err := b.macosExports(library)
+		if os.IsNotExist(err) {
+			// A library whose stub is a document of this one.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(known, exports)
+	}
+	return known, nil
+}
+
 // tbdTargets reports whether a list of text stub targets ("arm64e-macos", "arm64e.x1-ios", "arm64-ios-simulator")
 // has arm64 on `platform`.
 func tbdTargets(targets string, platform string) bool {
@@ -319,11 +368,11 @@ func tbdTargets(targets string, platform string) bool {
 	return false
 }
 
-// exportList writes the exports of the macOS library that `stub` declares, but for `absent`, as a list for the linker:
-// what a library built from sources has beyond them stays its own, and what it lacks fails the link.
-func exportList(stub []byte, absent []string, file string) error {
+// exportList writes the exports of a macOS library, but for `absent`, as a list for the linker: what a library built
+// from sources has beyond them stays its own, and what it lacks fails the link.
+func exportList(known map[string]bool, absent []string, file string) error {
 	var names []string
-	for name := range tbdExports(stub, platformGuest) {
+	for name := range known {
 		if !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
 			names = append(names, name)
 		}
@@ -332,14 +381,13 @@ func exportList(stub []byte, absent []string, file string) error {
 	return os.WriteFile(file, []byte(strings.Join(names, "\n")+"\n"), 0o644)
 }
 
-// checkExports makes sure a library built from sources exports what the macOS library it stands for does, which guests
-// may import, but for `absent`: what no source release has; and nothing else.
-func checkExports(library string, stub []byte, absent []string) error {
+// checkExports makes sure a library built from sources exports what the macOS library it stands for does (`known`),
+// which guests may import, but for `absent`: what no source release has; and nothing else.
+func checkExports(library string, known map[string]bool, absent []string) error {
 	exports, err := libraryExports(library)
 	if err != nil {
 		return err
 	}
-	known := tbdExports(stub, platformGuest)
 	var missing, unknown []string
 	for name := range known {
 		if !exports[name] && !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
