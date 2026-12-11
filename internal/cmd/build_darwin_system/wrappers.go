@@ -357,7 +357,8 @@ func (b *builder) macosExports(installName string) (map[string]bool, error) {
 }
 
 // tbdTargets reports whether a list of text stub targets ("arm64e-macos", "arm64e.x1-ios", "arm64-ios-simulator")
-// has arm64 on `platform`.
+// has arm64 on `platform`. Every arm64 variant counts: some stubs of the macOS SDK list only arm64e-macos, and arm64
+// guests link against them all the same.
 func tbdTargets(targets string, platform string) bool {
 	for _, target := range strings.Split(targets, ",") {
 		architecture, targetPlatform, _ := strings.Cut(strings.Trim(strings.TrimSpace(target), "'"), "-")

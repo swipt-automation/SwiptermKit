@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"debug/macho"
+	"embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"slices"
@@ -94,6 +98,8 @@ func hostInstallName(installName string) string {
 type image struct {
 	compatibility uint32
 	exports       map[string]bool
+	// What it has on the oldest host, which differs from exports for host libraries and those that re-export them.
+	oldest map[string]bool
 }
 
 type symbolImport struct {
@@ -248,6 +254,8 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 		d := dependencies[i.ordinal-1]
 		if d.image != nil && !d.weak && !d.image.exports[i.name] {
 			problems = append(problems, "missing "+i.name+" in "+d.library)
+		} else if d.image != nil && !d.weak && !d.image.oldest[i.name] {
+			problems = append(problems, "missing "+i.name+" in "+d.library+" on iOS 15")
 		}
 	}
 	slices.Sort(problems)
@@ -257,7 +265,7 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 
 func (s *system) image(library string) (*image, error) {
 	if host, found := strings.CutPrefix(library, "@host"); found {
-		return s.hostImage(host)
+		return s.hostImage(host, true)
 	}
 	if !strings.HasPrefix(library, "/") {
 		return nil, nil
@@ -267,7 +275,7 @@ func (s *system) image(library string) (*image, error) {
 		e = e.node
 	}
 	if e == nil && hostLibrary(library) && !runtimeLibrary(library) {
-		return s.hostImage(library)
+		return s.hostImage(library, false)
 	}
 	if e == nil || e.source == "" {
 		return nil, nil
@@ -323,17 +331,53 @@ func (s *system) image(library string) (*image, error) {
 	if loaded.exports == nil {
 		loaded.exports = make(map[string]bool)
 	}
+	loaded.oldest = maps.Clone(loaded.exports)
 	for _, reexported := range reexports {
-		for name := range reexported.exports {
-			loaded.exports[name] = true
-		}
+		maps.Copy(loaded.exports, reexported.exports)
+		maps.Copy(loaded.oldest, reexported.oldest)
 	}
 	s.images[e.source] = loaded
 	return loaded, nil
 }
 
-// hostImage is the host library at `installName` as the iOS SDK declares it, or nil when iOS has none.
-func (s *system) hostImage(installName string) (*image, error) {
+// The exports of the host libraries that the system re-exports as "@host" on iOS 15.8.4 (19H390), the oldest host, as
+// ipsw extracted them from its shared cache.
+//
+//go:embed source/ios15
+var oldestHostStubs embed.FS
+
+func oldestHostExports() (map[string]map[string]bool, error) {
+	exports := make(map[string]map[string]bool)
+	err := fs.WalkDir(oldestHostStubs, "source/ios15", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		file, err := oldestHostStubs.Open(name)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		reader, err := gzip.NewReader(file)
+		if err != nil {
+			return err
+		}
+		content, err := io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+		match := tbdInstallName.FindSubmatch(tbdLibrary(content))
+		if match == nil {
+			return E.New("no install name in ", name)
+		}
+		exports[string(match[1])] = tbdExports(content, platformHost)
+		return nil
+	})
+	return exports, err
+}
+
+// hostImage is the host library at `installName` as the iOS SDK and the oldest host have it, or nil when iOS has none.
+// What the oldest host has is known for the libraries that the system re-exports as "@host" (`reexported`).
+func (s *system) hostImage(installName string, reexported bool) (*image, error) {
 	loaded, cached := s.images["@host"+installName]
 	if cached {
 		return loaded, nil
@@ -351,6 +395,14 @@ func (s *system) hostImage(installName string) (*image, error) {
 		if string(match[1]) == "compatibility" {
 			loaded.compatibility = packedVersion(string(match[2]))
 		}
+	}
+	oldest, found := s.oldest[hostInstallName(installName)]
+	if found {
+		loaded.oldest = oldest
+	} else if reexported {
+		return nil, E.New("no exports of iOS 15 for @host", installName, " under source/ios15")
+	} else {
+		loaded.oldest = loaded.exports
 	}
 	s.images["@host"+installName] = loaded
 	return loaded, nil

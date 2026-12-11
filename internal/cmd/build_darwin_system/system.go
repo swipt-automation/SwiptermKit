@@ -95,6 +95,7 @@ type system struct {
 	images  map[string]*image
 	builtin []string
 	hostSDK string
+	oldest  map[string]map[string]bool
 }
 
 func (b *builder) writeSystem() error {
@@ -105,6 +106,10 @@ func (b *builder) writeSystem() error {
 		hostSDK: b.hostSDK,
 	}
 	var err error
+	s.oldest, err = oldestHostExports()
+	if err != nil {
+		return err
+	}
 	s.builtin, err = readBuiltins()
 	if err != nil {
 		return err
