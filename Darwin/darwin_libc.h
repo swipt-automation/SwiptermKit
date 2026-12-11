@@ -104,8 +104,6 @@ struct darwin_libc {
     void (*quick_exits[32])(void);
     size_t quick_exit_count;
     int iopolicies[16];
-    // The standard C++ streams (darwin_iostream.cc), created when an image first binds one.
-    void *cxx_streams;
 };
 
 static inline darwin_libc *darwin_libc_current(void) {
