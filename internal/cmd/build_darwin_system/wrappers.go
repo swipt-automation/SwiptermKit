@@ -271,11 +271,15 @@ const (
 // tbdExports returns the symbols that a text stub declares for arm64 on `platform`, with those of the libraries it
 // re-exports.
 func tbdExports(content []byte, platform string) map[string]bool {
+	return tbdSymbols(content, platform, "exports", "reexports")
+}
+
+// tbdSymbols returns the symbols that the sections named `keys` of a text stub declare for arm64 on `platform`.
+func tbdSymbols(content []byte, platform string, keys ...string) map[string]bool {
 	known := make(map[string]bool)
 	sections := tbdSection.FindAllSubmatchIndex(content, -1)
 	for index, section := range sections {
-		key := string(content[section[2]:section[3]])
-		if key != "exports" && key != "reexports" {
+		if !slices.Contains(keys, string(content[section[2]:section[3]])) {
 			continue
 		}
 		end := len(content)

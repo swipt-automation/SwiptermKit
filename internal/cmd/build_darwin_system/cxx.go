@@ -1,38 +1,137 @@
 package main
 
 import (
+	_ "embed"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+
+	"golang.org/x/sync/errgroup"
 )
 
-// libc++ comes from the host, except std::filesystem's operations, directory entries and directory iterators, which
-// are built from upstream sources of the release whose headers the SDK has: they reach files through the system calls
-// of the guest, so that they see the container's namespace as the guest does, mounts, /dev and symbolic links
-// included. Paths, errors and the clock, which reach no file, stay the host's.
+// libc++, built whole from upstream sources of the release whose headers the SDK has, configured as Apple configures
+// it: the SDK's __config_site and __assertion_handler, and libc++abi as its ABI library, which it re-exports as macOS's
+// does. Its state (the standard streams, the global locale, the clocks, threads and files it reaches) is the guest's;
+// libc++abi stays the host's, so exceptions, type information and operator new and delete are those of host libraries
+// too, and objects of the standard library cross between them.
 
 var libcxxSource = gitSource("llvm-project-22.1.6", "https://github.com/llvm/llvm-project.git", "llvmorg-22.1.6",
-	"libcxx/src")
+	"libcxx/include", "libcxx/lib", "libcxx/src", "libcxxabi/include", "libc/shared", "libc/hdr",
+	"libc/include/llvm-libc-macros", "libc/include/llvm-libc-types", "libc/src/__support")
+
+// The sources of the shared library in libcxx/src/CMakeLists.txt, with threads, the random device, localization and
+// the filesystem library enabled, and operator new and delete left to libc++abi.
+var libcxxSources = []string{
+	"algorithm.cpp", "any.cpp", "bind.cpp", "call_once.cpp", "charconv.cpp", "chrono.cpp", "error_category.cpp",
+	"exception.cpp", "expected.cpp", "filesystem/filesystem_clock.cpp", "filesystem/filesystem_error.cpp",
+	"filesystem/path.cpp", "functional.cpp", "hash.cpp", "memory.cpp", "memory_resource.cpp", "new_handler.cpp",
+	"new_helpers.cpp", "optional.cpp", "print.cpp", "random_shuffle.cpp", "ryu/d2fixed.cpp", "ryu/d2s.cpp",
+	"ryu/f2s.cpp", "stdexcept.cpp", "string.cpp", "system_error.cpp", "typeinfo.cpp", "valarray.cpp", "variant.cpp",
+	"vector.cpp", "verbose_abort.cpp",
+	"atomic.cpp", "barrier.cpp", "condition_variable_destructor.cpp", "condition_variable.cpp", "future.cpp",
+	"mutex_destructor.cpp", "mutex.cpp", "shared_mutex.cpp", "thread.cpp",
+	"random.cpp",
+	"fstream.cpp", "ios.cpp", "ios.instantiations.cpp", "iostream.cpp", "locale.cpp", "ostream.cpp", "regex.cpp",
+	"strstream.cpp",
+	"filesystem/directory_entry.cpp", "filesystem/directory_iterator.cpp", "filesystem/operations.cpp",
+}
+
+// Apple's own export of macOS's libc++, which no upstream release has.
+//
+//go:embed source/libc++/hardening.cc
+var libcxxHardeningSource []byte
 
 func (b *builder) buildLibcxx(directory string, root string) error {
-	sources := filepath.Join(directory, "libcxx", "src")
-	var objects []string
-	for _, name := range []string{"directory_entry.cpp", "directory_iterator.cpp", "operations.cpp"} {
-		source := filepath.Join(sources, "filesystem", name)
-		object := strings.TrimSuffix(source, ".cpp") + ".o"
-		err := b.command(directory, nil, b.cc+"++", slices.Concat(b.cflags, []string{
-			"-std=c++23", "-D_LIBCPP_BUILDING_LIBRARY", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
-			"-I" + sources, "-c", source, "-o", object,
-		})...)
-		if err != nil {
-			return err
-		}
-		objects = append(objects, object)
+	const installName = "/usr/lib/libc++.1.dylib"
+	stub, err := os.ReadFile(sdkStub(b.sdk, installName))
+	if err != nil {
+		return err
 	}
-	return b.buildWrapper(filepath.Join(directory, "libc++"), root, wrapper{
-		installName: "/usr/lib/libc++.1.dylib",
-		source:      "libc++",
-		ldflags:     []string{"-nostdlib++"},
-		objects:     objects,
+	site := filepath.Join(directory, "site")
+	err = os.MkdirAll(site, 0o755)
+	for _, name := range []string{"__config_site", "__assertion_handler"} {
+		var content []byte
+		if err == nil {
+			content, err = os.ReadFile(filepath.Join(b.sdk, "usr", "include", "c++", "v1", name))
+		}
+		if err == nil {
+			err = os.WriteFile(filepath.Join(site, name), content, 0o644)
+		}
+	}
+	// Building the library takes every interface of libc++abi for available, but that of hosts before iOS 18 lacks
+	// __cxa_init_primary_exception.
+	if err == nil {
+		err = edit(filepath.Join(directory, "libcxx", "include", "__configuration", "availability.h"),
+			"#define _LIBCPP_AVAILABILITY_HAS_INIT_PRIMARY_EXCEPTION _LIBCPP_INTRODUCED_IN_LLVM_18\n",
+			"#define _LIBCPP_AVAILABILITY_HAS_INIT_PRIMARY_EXCEPTION 0\n")
+	}
+	hardening := filepath.Join(directory, "hardening.cc")
+	if err == nil {
+		err = os.WriteFile(hardening, libcxxHardeningSource, 0o644)
+	}
+	if err != nil {
+		return err
+	}
+	sources := filepath.Join(directory, "libcxx", "src")
+	flags := slices.Concat(b.cflags, []string{
+		"-std=c++23", "-nostdinc++", "-I" + site, "-I" + filepath.Join(directory, "libcxx", "include"),
+		"-I" + filepath.Join(directory, "libcxxabi", "include"), "-I" + sources, "-I" + filepath.Join(directory, "libc"),
+		"-DLIBC_NAMESPACE=__llvm_libc_common_utils", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
+		"-fsized-deallocation", "-D_LIBCPP_BUILDING_LIBRARY", "-D_LIBCPP_AVAILABILITY_MINIMUM_HEADER_VERSION=2",
+		"-D_LIBCPP_REMOVE_TRANSITIVE_INCLUDES", "-DLIBCXX_BUILDING_LIBCXXABI",
 	})
+	inputs := []string{hardening}
+	for _, name := range libcxxSources {
+		inputs = append(inputs, filepath.Join(sources, name))
+	}
+	objects := make([]string, len(inputs))
+	var group errgroup.Group
+	group.SetLimit(runtime.NumCPU())
+	for index, input := range inputs {
+		objects[index] = strings.TrimSuffix(input, filepath.Ext(input)) + ".o"
+		group.Go(func() error {
+			return b.command(directory, nil, b.cc+"++", slices.Concat(flags, []string{"-c", input, "-o", objects[index]})...)
+		})
+	}
+	err = group.Wait()
+	if err != nil {
+		return err
+	}
+	known, err := b.macosExports(installName)
+	if err != nil {
+		return err
+	}
+	exports := filepath.Join(directory, "libc++.exp")
+	err = exportList(tbdSymbols(stub, platformGuest, "exports"), nil, exports)
+	if err != nil {
+		return err
+	}
+	reexports := filepath.Join(directory, "libc++abi.exp")
+	err = exportList(tbdSymbols(stub, platformGuest, "reexports"), nil, reexports)
+	if err != nil {
+		return err
+	}
+	abi, _, err := b.hostStub(directory, "/usr/lib/libc++abi.dylib", "libc++abi.tbd")
+	if err != nil {
+		return err
+	}
+	library := filepath.Join(root, installName)
+	err = os.MkdirAll(filepath.Dir(library), 0o755)
+	if err != nil {
+		return err
+	}
+	lists := filepath.Join(directory, "libcxx", "lib")
+	err = b.command(directory, nil, b.cc+"++", slices.Concat(b.cflags, tbdVersions(stub), []string{
+		"-dynamiclib", "-nostdlib++", "-install_name", installName, "-Wl,-not_for_dyld_shared_cache",
+		"-Wl,-exported_symbols_list," + exports, "-Wl,-reexported_symbols_list," + reexports,
+		"-Wl,-force_symbols_not_weak_list," + filepath.Join(lists, "notweak.exp"),
+		"-Wl,-force_symbols_weak_list," + filepath.Join(lists, "weak.exp"),
+		"-o", library, abi,
+	}, objects)...)
+	if err != nil {
+		return err
+	}
+	return checkExports(library, known, nil)
 }
