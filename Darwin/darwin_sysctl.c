@@ -5,15 +5,12 @@
 #include <mach/machine.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
 enum : int {
-    CPU_COUNT = 8,
-    CPU_LEVEL_COUNT = 4,
     MIB_DEPTH = 3,
-    // The number guests see for hw.optional, whose subtree is the host's under the host's number.
-    HW_OPTIONAL = 103,
 };
 
 enum : uint32_t {
@@ -43,14 +40,16 @@ typedef enum {
     SOURCE_INT,
     SOURCE_QUAD,
     SOURCE_STRING,
-    // Read from the host under the same name.
+    // Read from the host under the same name, or under `string` when it is set.
     SOURCE_HOST,
+    // The soft limit on open files of the host process, which every file of the container counts against.
+    SOURCE_HOST_FILES,
     SOURCE_BOOTTIME,
     SOURCE_MEMSIZE,
     SOURCE_PROC,
     SOURCE_PROCARGS,
     SOURCE_PROCARGS2,
-    // A node whose subtree is the host's.
+    // A node whose subtree is the host's node of the same name, whatever number the host gives it.
     SOURCE_HOST_NODE,
     SOURCE_META_NAME,
     SOURCE_META_NEXT,
@@ -90,6 +89,8 @@ typedef struct {
 #define HOST(n, k, f, d, ...) {.name = n, .mib = {__VA_ARGS__}, .kind = k, .format = f, .description = d, .source = SOURCE_HOST}
 #define STRING(n, k, s, d, ...)                                                                                        \
     {.name = n, .mib = {__VA_ARGS__}, .kind = k, .format = "A", .description = d, .source = SOURCE_STRING, .key = s}
+#define HOST_NODE(n, d, ...)                                                                                           \
+    {.name = n, .mib = {__VA_ARGS__}, .kind = KIND_NODE_RD_KERN, .format = "N", .description = d, .source = SOURCE_HOST_NODE}
 #define HANDLER(n, s, ...) {.name = n, .mib = {__VA_ARGS__}, .kind = KIND_HANDLER, .description = "", .source = s}
 
 // Ordered by number, as XNU keeps the children of a node.
@@ -116,10 +117,23 @@ static const sysctl_entry entries[] = {
      .source = SOURCE_STRING,
      .string = "Darwin"},
     STRING("kern.osrelease", KIND_STRING, STRING_KERNEL_RELEASE, "", CTL_KERN, KERN_OSRELEASE),
+    // XNU's BSD revision (BSD in sys/param.h).
     INT("kern.osrevision", KIND_INT, 199506, "", CTL_KERN, KERN_OSREV),
     STRING("kern.version", KIND_STRING, STRING_KERNEL_VERSION, "", CTL_KERN, KERN_VERSION),
-    INT("kern.maxproc", KIND_INT_RW, 6000, "", CTL_KERN, KERN_MAXPROC),
-    INT("kern.maxfiles", KIND_INT_RW_KERN, 184320, "", CTL_KERN, KERN_MAXFILES),
+    // Every running process of the container is at least one thread of the host task.
+    {.name = "kern.maxproc",
+     .mib = {CTL_KERN, KERN_MAXPROC},
+     .kind = KIND_INT_RW,
+     .format = "I",
+     .description = "",
+     .source = SOURCE_HOST,
+     .string = "kern.num_taskthreads"},
+    {.name = "kern.maxfiles",
+     .mib = {CTL_KERN, KERN_MAXFILES},
+     .kind = KIND_INT_RW_KERN,
+     .format = "I",
+     .description = "",
+     .source = SOURCE_HOST_FILES},
     INT("kern.argmax", KIND_INT, ARG_MAX, "", CTL_KERN, KERN_ARGMAX),
     INT("kern.securelevel", KIND_INT_RW, 0, "", CTL_KERN, KERN_SECURELVL),
     STRING("kern.hostname", KIND_STRING_RW, STRING_HOSTNAME, "", CTL_KERN, KERN_HOSTNAME),
@@ -133,6 +147,7 @@ static const sysctl_entry entries[] = {
     HANDLER("kern.proc.uid", SOURCE_PROC, CTL_KERN, KERN_PROC, KERN_PROC_UID),
     HANDLER("kern.proc.ruid", SOURCE_PROC, CTL_KERN, KERN_PROC, KERN_PROC_RUID),
     HANDLER("kern.proc.lcid", SOURCE_PROC, CTL_KERN, KERN_PROC, KERN_PROC_LCID),
+    // XNU's constants.
     INT("kern.posix1version", KIND_INT, 200112, "", CTL_KERN, KERN_POSIX1),
     INT("kern.ngroups", KIND_INT, NGROUPS_MAX, "", CTL_KERN, KERN_NGROUPS),
     INT("kern.job_control", KIND_INT, 1, "", CTL_KERN, KERN_JOB_CONTROL),
@@ -145,8 +160,13 @@ static const sysctl_entry entries[] = {
      .source = SOURCE_BOOTTIME},
     INT("kern.maxfilesperproc", KIND_INT_RW, DARWIN_MAX_FDS, "Maximum files allowed open per process", CTL_KERN,
         KERN_MAXFILESPERPROC),
-    INT("kern.maxprocperuid", KIND_INT_RW, 4000, "Maximum processes allowed per userid", CTL_KERN,
-        KERN_MAXPROCPERUID),
+    {.name = "kern.maxprocperuid",
+     .mib = {CTL_KERN, KERN_MAXPROCPERUID},
+     .kind = KIND_INT_RW,
+     .format = "I",
+     .description = "Maximum processes allowed per userid",
+     .source = SOURCE_HOST,
+     .string = "kern.num_taskthreads"},
     HANDLER("kern.procargs", SOURCE_PROCARGS, CTL_KERN, KERN_PROCARGS),
     HANDLER("kern.procargs2", SOURCE_PROCARGS2, CTL_KERN, KERN_PROCARGS2),
     STRING("kern.osversion", KIND_STRING_RW_KERN, STRING_BUILD, "", CTL_KERN, KERN_OSVERSION),
@@ -154,15 +174,15 @@ static const sysctl_entry entries[] = {
            "The ProductVersion from SystemVersion.plist", CTL_KERN, 152),
     STRING("kern.iossupportversion", KIND_STRING_RW_KERN, STRING_IOS_SUPPORT,
            "The iOSSupportVersion from SystemVersion.plist", CTL_KERN, 154),
-    INT("kern.hv_vmm_present", KIND_INT_ANYBODY, 0, "running on a vmm", CTL_KERN, 295),
-    INT("kern.secure_kernel", KIND_INT_RD, 0, "", CTL_KERN, 297),
+    HOST("kern.hv_vmm_present", KIND_INT_ANYBODY, "I", "running on a vmm", CTL_KERN, 295),
+    HOST("kern.secure_kernel", KIND_INT_RD, "I", "", CTL_KERN, 297),
     NODE("vm", KIND_NODE_RW, "Virtual memory", CTL_VM),
     HOST("vm.loadavg", KIND_OPAQUE_RD, "S,loadavg", "", CTL_VM, VM_LOADAVG),
     HOST("vm.swapusage", KIND_OPAQUE_RD, "S,xsw_usage", "", CTL_VM, VM_SWAPUSAGE),
     NODE("hw", KIND_NODE_RW, "hardware", CTL_HW),
     STRING("hw.machine", KIND_STRING_MASKED, STRING_MACHINE, "", CTL_HW, HW_MACHINE),
     STRING("hw.model", KIND_STRING_MASKED, STRING_MODEL, "", CTL_HW, HW_MODEL),
-    INT("hw.ncpu", KIND_INT, CPU_COUNT, "", CTL_HW, HW_NCPU),
+    HOST("hw.ncpu", KIND_INT, "I", "", CTL_HW, HW_NCPU),
     INT("hw.byteorder", KIND_INT, 1234, "", CTL_HW, HW_BYTEORDER),
     HOST("hw.physmem", KIND_INT_MASKED, "IU", "", CTL_HW, HW_PHYSMEM),
     HOST("hw.usermem", KIND_INT_MASKED, "I", "", CTL_HW, HW_USERMEM),
@@ -178,54 +198,26 @@ static const sysctl_entry entries[] = {
      .format = "Q",
      .description = "",
      .source = SOURCE_MEMSIZE},
-    INT("hw.activecpu", KIND_INT, CPU_COUNT, "", CTL_HW, HW_AVAILCPU),
-    NODE("hw.perflevel0", KIND_NODE_RD_KERN, "Perf level 0 topology and cache geometry parameters", CTL_HW, 100),
-    INT("hw.perflevel0.physicalcpu", KIND_INT, CPU_LEVEL_COUNT, "Currently active physical CPUs in perflevel0", CTL_HW,
-        100, 100),
-    INT("hw.perflevel0.physicalcpu_max", KIND_INT, CPU_LEVEL_COUNT, "Maximum number of physical CPUs in perflevel0",
-        CTL_HW, 100, 101),
-    INT("hw.perflevel0.logicalcpu", KIND_INT, CPU_LEVEL_COUNT, "Currently active logical CPUs in perflevel0", CTL_HW,
-        100, 102),
-    INT("hw.perflevel0.logicalcpu_max", KIND_INT, CPU_LEVEL_COUNT, "Maximum number of logical CPUs in perflevel0",
-        CTL_HW, 100, 103),
-    {.name = "hw.perflevel0.name",
-     .mib = {CTL_HW, 100, 110},
-     .kind = KIND_STRING,
-     .format = "A",
-     .description = "Name of perflevel0",
-     .source = SOURCE_STRING,
-     .string = "Performance"},
-    NODE("hw.perflevel1", KIND_NODE_RD_KERN, "Perf level 1 topology and cache geometry parameters", CTL_HW, 101),
-    INT("hw.perflevel1.physicalcpu", KIND_INT, CPU_LEVEL_COUNT, "Currently active physical CPUs in perflevel1", CTL_HW,
-        101, 100),
-    INT("hw.perflevel1.physicalcpu_max", KIND_INT, CPU_LEVEL_COUNT, "Maximum number of physical CPUs in perflevel1",
-        CTL_HW, 101, 101),
-    INT("hw.perflevel1.logicalcpu", KIND_INT, CPU_LEVEL_COUNT, "Currently active logical CPUs in perflevel1", CTL_HW,
-        101, 102),
-    INT("hw.perflevel1.logicalcpu_max", KIND_INT, CPU_LEVEL_COUNT, "Maximum number of logical CPUs in perflevel1",
-        CTL_HW, 101, 103),
-    {.name = "hw.perflevel1.name",
-     .mib = {CTL_HW, 101, 110},
-     .kind = KIND_STRING,
-     .format = "A",
-     .description = "Name of perflevel1",
-     .source = SOURCE_STRING,
-     .string = "Efficiency"},
+    HOST("hw.activecpu", KIND_INT, "I", "", CTL_HW, HW_AVAILCPU),
+    // XNU registers the nodes of three performance levels whatever the machine has.
+    HOST_NODE("hw.perflevel0", "Perf level 0 topology and cache geometry parameters", CTL_HW, 100),
+    HOST_NODE("hw.perflevel1", "Perf level 1 topology and cache geometry parameters", CTL_HW, 101),
+    HOST_NODE("hw.perflevel2", "Perf level 2 topology and cache geometry parameters", CTL_HW, 102),
     {.name = "hw.optional",
-     .mib = {CTL_HW, HW_OPTIONAL},
+     .mib = {CTL_HW, 103},
      .kind = KIND_NODE_RW,
      .format = "N",
      .description = "optional features",
      .source = SOURCE_HOST_NODE},
-    INT("hw.physicalcpu", KIND_INT, CPU_COUNT, "", CTL_HW, 105),
-    INT("hw.physicalcpu_max", KIND_INT, CPU_COUNT, "", CTL_HW, 106),
-    INT("hw.logicalcpu", KIND_INT, CPU_COUNT, "", CTL_HW, 107),
-    INT("hw.logicalcpu_max", KIND_INT, CPU_COUNT, "", CTL_HW, 108),
-    INT("hw.cputype", KIND_INT, CPU_TYPE_ARM64, "", CTL_HW, 109),
-    INT("hw.cpusubtype", KIND_INT, CPU_SUBTYPE_ARM64E, "", CTL_HW, 110),
+    HOST("hw.physicalcpu", KIND_INT, "I", "", CTL_HW, 105),
+    HOST("hw.physicalcpu_max", KIND_INT, "I", "", CTL_HW, 106),
+    HOST("hw.logicalcpu", KIND_INT, "I", "", CTL_HW, 107),
+    HOST("hw.logicalcpu_max", KIND_INT, "I", "", CTL_HW, 108),
+    HOST("hw.cputype", KIND_INT, "I", "", CTL_HW, 109),
+    HOST("hw.cpusubtype", KIND_INT, "I", "", CTL_HW, 110),
     INT("hw.cpu64bit_capable", KIND_INT, 1, "", CTL_HW, 111),
-    INT("hw.cpufamily", KIND_INT, CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "", CTL_HW, 112),
-    INT("hw.cpusubfamily", KIND_INT, CPUSUBFAMILY_ARM_HG, "", CTL_HW, 113),
+    HOST("hw.cpufamily", KIND_INT, "I", "", CTL_HW, 112),
+    HOST("hw.cpusubfamily", KIND_INT, "I", "", CTL_HW, 113),
     {.name = "hw.pagesize",
      .mib = {CTL_HW, 116},
      .kind = KIND_QUAD,
@@ -238,22 +230,87 @@ static const sysctl_entry entries[] = {
     HOST("hw.l1dcachesize", KIND_QUAD, "Q", "", CTL_HW, 126),
     HOST("hw.l2cachesize", KIND_QUAD, "Q", "", CTL_HW, 127),
     HOST("hw.tbfrequency", KIND_QUAD, "Q", "", CTL_HW, 129),
-    INT("hw.packages", KIND_INT, 1, "", CTL_HW, 131),
-    INT("hw.nperflevels", KIND_INT, 2, "Number of performance levels supported by this system", CTL_HW, 138),
+    HOST("hw.packages", KIND_INT, "I", "", CTL_HW, 131),
+    HOST("hw.nperflevels", KIND_INT, "I", "Number of performance levels supported by this system", CTL_HW, 138),
     NODE("machdep", KIND_NODE_RW, "machine dependent", CTL_MACHDEP),
     NODE("machdep.cpu", KIND_NODE_RW, "CPU info", CTL_MACHDEP, 101),
-    INT("machdep.cpu.cores_per_package", KIND_INT_RD, CPU_COUNT, "CPU cores per package", CTL_MACHDEP, 101, 100),
-    INT("machdep.cpu.core_count", KIND_INT_RD, CPU_COUNT, "Number of enabled cores per package", CTL_MACHDEP, 101, 101),
-    INT("machdep.cpu.logical_per_package", KIND_INT_RD, CPU_COUNT, "CPU logical cpus per package", CTL_MACHDEP, 101,
-        102),
-    INT("machdep.cpu.thread_count", KIND_INT_RD, CPU_COUNT, "Number of enabled threads per package", CTL_MACHDEP, 101,
-        103),
+    HOST("machdep.cpu.cores_per_package", KIND_INT_RD, "I", "CPU cores per package", CTL_MACHDEP, 101, 100),
+    HOST("machdep.cpu.core_count", KIND_INT_RD, "I", "Number of enabled cores per package", CTL_MACHDEP, 101, 101),
+    HOST("machdep.cpu.logical_per_package", KIND_INT_RD, "I", "CPU logical cpus per package", CTL_MACHDEP, 101,
+         102),
+    HOST("machdep.cpu.thread_count", KIND_INT_RD, "I", "Number of enabled threads per package", CTL_MACHDEP, 101,
+         103),
     STRING("machdep.cpu.brand_string", KIND_STRING_RD, STRING_BRAND, "CPU brand string", CTL_MACHDEP, 101, 104),
 };
 
 enum : size_t {
     ENTRY_COUNT = sizeof(entries) / sizeof(entries[0]),
 };
+
+// MARK: - Host subtree
+
+static int host_numbers[ENTRY_COUNT];
+static pthread_once_t host_numbers_once = PTHREAD_ONCE_INIT;
+
+static void host_numbers_lookup(void) {
+    for (size_t index = 0; index < ENTRY_COUNT; ++index) {
+        host_numbers[index] = -1;
+        if (entries[index].source != SOURCE_HOST_NODE) {
+            continue;
+        }
+        int mib[CTL_MAXNAME];
+        size_t length = CTL_MAXNAME;
+        if (sysctlnametomib(entries[index].name, mib, &length) == 0 && length == 2 && mib[0] == entries[index].mib[0]) {
+            host_numbers[index] = mib[1];
+        }
+    }
+}
+
+// The number the host gives the node of `entry`, or -1 when the host has no such node.
+static int host_number(const sysctl_entry *entry) {
+    pthread_once(&host_numbers_once, host_numbers_lookup);
+    return host_numbers[entry - entries];
+}
+
+// Rewrites a name under a host node from the guest's numbering to the host's, or back. Returns the node's entry, or
+// nullptr when the name is under none.
+static const sysctl_entry *host_translate(int *name, u_int length, bool to_host) {
+    if (length < 2) {
+        return nullptr;
+    }
+    for (size_t index = 0; index < ENTRY_COUNT; ++index) {
+        const sysctl_entry *entry = &entries[index];
+        if (entry->source != SOURCE_HOST_NODE || entry->mib[0] != name[0]) {
+            continue;
+        }
+        int host = host_number(entry);
+        if (host < 0 || name[1] != (to_host ? entry->mib[1] : host)) {
+            continue;
+        }
+        name[1] = to_host ? host : entry->mib[1];
+        return entry;
+    }
+    return nullptr;
+}
+
+static int host_call(const int *name, u_int length, darwin_sysctl_request *request, const void *new_value,
+                     size_t new_size) {
+    int host[CTL_MAXNAME + 2];
+    if (length > CTL_MAXNAME + 2) {
+        return EINVAL;
+    }
+    memcpy(host, name, length * sizeof(int));
+    size_t size = request->old == nullptr ? 0 : request->capacity - request->index;
+    void *old = request->old == nullptr ? nullptr : (char *)request->old + request->index;
+    if (sysctl(host, length, old, &size, (void *)new_value, new_size) != 0) {
+        if (errno == ENOMEM && request->old != nullptr) {
+            request->index += size;
+        }
+        return errno;
+    }
+    request->index += size;
+    return 0;
+}
 
 // MARK: - Tree
 
@@ -296,6 +353,9 @@ static const sysctl_entry *child_next(child_cursor *cursor) {
             memcmp(entry->mib, cursor->parent->mib, (depth - 1) * sizeof(int)) != 0) {
             continue;
         }
+        if (entry->source == SOURCE_HOST_NODE && host_number(entry) < 0) {
+            continue;
+        }
         cursor->index++;
         return entry;
     }
@@ -310,52 +370,6 @@ static const sysctl_entry *child_numbered(const sysctl_entry *parent, int number
         }
     }
     return nullptr;
-}
-
-// MARK: - Host subtree
-
-static int host_optional = -1;
-static pthread_once_t host_optional_once = PTHREAD_ONCE_INIT;
-
-static void host_optional_lookup(void) {
-    int mib[CTL_MAXNAME];
-    size_t length = CTL_MAXNAME;
-    if (sysctlnametomib("hw.optional", mib, &length) == 0 && length == 2) {
-        host_optional = mib[1];
-    }
-}
-
-// Rewrites a name under the guest's hw.optional to the host's, or back.
-static bool optional_translate(int *name, u_int length, bool to_host) {
-    pthread_once(&host_optional_once, host_optional_lookup);
-    if (host_optional < 0 || length < 2 || name[0] != CTL_HW) {
-        return false;
-    }
-    int from = to_host ? HW_OPTIONAL : host_optional;
-    if (name[1] != from) {
-        return false;
-    }
-    name[1] = to_host ? host_optional : HW_OPTIONAL;
-    return true;
-}
-
-static int host_call(const int *name, u_int length, darwin_sysctl_request *request, const void *new_value,
-                     size_t new_size) {
-    int host[CTL_MAXNAME + 2];
-    if (length > CTL_MAXNAME + 2) {
-        return EINVAL;
-    }
-    memcpy(host, name, length * sizeof(int));
-    size_t size = request->old == nullptr ? 0 : request->capacity - request->index;
-    void *old = request->old == nullptr ? nullptr : (char *)request->old + request->index;
-    if (sysctl(host, length, old, &size, (void *)new_value, new_size) != 0) {
-        if (errno == ENOMEM && request->old != nullptr) {
-            request->index += size;
-        }
-        return errno;
-    }
-    request->index += size;
-    return 0;
 }
 
 // MARK: - Lookup
@@ -442,7 +456,7 @@ static int meta_name(const int *name, u_int length, darwin_sysctl_request *reque
         if (entry->source == SOURCE_HOST_NODE && index < length) {
             int host[CTL_MAXNAME + 2] = {0, 1};
             memcpy(host + 2, name, length * sizeof(int));
-            optional_translate(host + 2, length, true);
+            host_translate(host + 2, length, true);
             char text[1024];
             size_t size = sizeof(text);
             if (sysctl(host, length + 2, text, &size, nullptr, 0) != 0) {
@@ -460,21 +474,21 @@ static int meta_name(const int *name, u_int length, darwin_sysctl_request *reque
     return darwin_sysctl_out(request, "", 1);
 }
 
-// The first leaf of the host subtree after `name` within it, translated, or false.
-static bool host_next(const int *name, u_int length, int *next, u_int *next_length) {
+// The first leaf of the host subtree of `node` after `name` within it, translated, or false.
+static bool host_next(const sysctl_entry *node, const int *name, u_int length, int *next, u_int *next_length) {
     int host[CTL_MAXNAME + 2] = {0, 2};
     if (length > CTL_MAXNAME) {
         return false;
     }
     memcpy(host + 2, name, length * sizeof(int));
-    optional_translate(host + 2, length, true);
+    host_translate(host + 2, length, true);
     int found[CTL_MAXNAME];
     size_t size = sizeof(found);
     if (sysctl(host, length + 2, found, &size, nullptr, 0) != 0) {
         return false;
     }
     u_int count = (u_int)(size / sizeof(int));
-    if (count < 2 || !optional_translate(found, count, false)) {
+    if (count < 2 || host_translate(found, count, false) != node) {
         return false;
     }
     memcpy(next, found, count * sizeof(int));
@@ -495,7 +509,7 @@ static bool next_walk(const sysctl_entry *parent, const int *name, u_int length,
                 return false;
             }
             if (entry->source == SOURCE_HOST_NODE) {
-                if (host_next(entry->mib, 2, next, next_length)) {
+                if (host_next(entry, entry->mib, 2, next, next_length)) {
                     return false;
                 }
                 *next_length = level;
@@ -520,7 +534,7 @@ static bool next_walk(const sysctl_entry *parent, const int *name, u_int length,
                 int host[CTL_MAXNAME];
                 memcpy(host, entry->mib, 2 * sizeof(int));
                 memcpy(host + 2, name + 1, (length - 1) * sizeof(int));
-                walked = !host_next(host, length + 1, next, next_length);
+                walked = !host_next(entry, host, length + 1, next, next_length);
             } else {
                 walked = next_walk(entry, name + 1, length - 1, next, next_length, level + 1);
             }
@@ -532,7 +546,7 @@ static bool next_walk(const sysctl_entry *parent, const int *name, u_int length,
                 int host[CTL_MAXNAME];
                 memcpy(host, entry->mib, 2 * sizeof(int));
                 memcpy(host + 2, name + 1, (length - 1) * sizeof(int));
-                walked = !host_next(host, length + 1, next, next_length);
+                walked = !host_next(entry, host, length + 1, next, next_length);
             } else {
                 walked = next_walk(entry, name + 1, length - 1, next, next_length, level + 1);
             }
@@ -605,7 +619,7 @@ static int meta_name2oid(const void *new_value, size_t new_size, darwin_sysctl_r
                 return errno;
             }
             u_int host_count = (u_int)(size / sizeof(int));
-            if (!optional_translate(host, host_count, false)) {
+            if (host_translate(host, host_count, false) != found) {
                 return ENOENT;
             }
             return darwin_sysctl_out(request, host, host_count * sizeof(int));
@@ -628,7 +642,7 @@ static int meta_describe(const int *name, u_int length, bool format, darwin_sysc
     if (match.entry->source == SOURCE_HOST_NODE && match.consumed < length) {
         int host[CTL_MAXNAME + 2] = {0, format ? 4 : 5};
         memcpy(host + 2, name, length * sizeof(int));
-        optional_translate(host + 2, length, true);
+        host_translate(host + 2, length, true);
         return host_call(host, length + 2, request, nullptr, 0);
     }
     if (format) {
@@ -690,18 +704,27 @@ static int entry_read(const sysctl_entry *entry, darwin_sysctl_request *request)
         struct timeval value = {.tv_sec = boot.tv_sec, .tv_usec = (int)(boot.tv_nsec / 1000)};
         return leaf_out(request, &value, sizeof(value));
     }
+    case SOURCE_HOST_FILES: {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+            return errno;
+        }
+        int value = limit.rlim_cur > INT_MAX ? INT_MAX : (int)limit.rlim_cur;
+        return leaf_out(request, &value, sizeof(value));
+    }
     case SOURCE_HOST: {
+        const char *host = entry->string != nullptr ? entry->string : entry->name;
         if ((entry->kind & CTLTYPE) == CTLTYPE_QUAD) {
             int64_t value = 0;
             size_t size = sizeof(value);
-            if (sysctlbyname(entry->name, &value, &size, nullptr, 0) != 0) {
+            if (sysctlbyname(host, &value, &size, nullptr, 0) != 0) {
                 return errno;
             }
             return quad_out(request, size == sizeof(int) ? (int64_t) * (int *)&value : value);
         }
         char value[256];
         size_t size = sizeof(value);
-        if (sysctlbyname(entry->name, value, &size, nullptr, 0) != 0) {
+        if (sysctlbyname(host, value, &size, nullptr, 0) != 0) {
             return errno;
         }
         return leaf_out(request, value, size);
@@ -739,7 +762,7 @@ static int sysctl_call(const int *name, u_int length, darwin_sysctl_request *req
         }
         int host[CTL_MAXNAME];
         memcpy(host, name, length * sizeof(int));
-        optional_translate(host, length, true);
+        host_translate(host, length, true);
         return host_call(host, length, request, nullptr, 0);
     }
     case SOURCE_PROC:
@@ -802,9 +825,6 @@ DARWIN_SHIM(sysctlbyname)
 
 long shim_sysconf(int name) {
     switch (name) {
-    case _SC_NPROCESSORS_CONF:
-    case _SC_NPROCESSORS_ONLN:
-        return CPU_COUNT;
     case _SC_PHYS_PAGES: {
         uint64_t memory = 0;
         size_t size = sizeof(memory);
