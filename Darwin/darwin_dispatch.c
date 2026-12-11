@@ -492,9 +492,29 @@ void darwin_dispatch_thread_doom(darwin_thread *thread) {
     CFRunLoopWakeUp(run_loop);
 }
 
+// Signals wake the thread through its wake pipe; the run loop, which host code runs, delivers them from here.
+static void main_thread_woken(CFFileDescriptorRef descriptor, CFOptionFlags flags, void *info) {
+    (void)flags;
+    darwin_thread *thread = info;
+    char drain[64];
+    while (read(thread->wake[0], drain, sizeof(drain)) > 0) {
+    }
+    CFFileDescriptorEnableCallBacks(descriptor, kCFFileDescriptorReadCallBack);
+    if (darwin_signal_interrupts(thread)) {
+        darwin_signals_deliver();
+    }
+}
+
 void darwin_dispatch_main(void) {
     darwin_process *process = darwin_process_current();
     darwin_dispatch_main_queue(process);
+    darwin_thread *thread = darwin_thread_current();
+    CFFileDescriptorContext context = {.info = thread};
+    CFFileDescriptorRef descriptor = CFFileDescriptorCreate(nullptr, thread->wake[0], false, main_thread_woken, &context);
+    CFFileDescriptorEnableCallBacks(descriptor, kCFFileDescriptorReadCallBack);
+    CFRunLoopSourceRef source = CFFileDescriptorCreateRunLoopSource(nullptr, descriptor, 0);
+    CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+    CFRelease(source);
     for (;;) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1.0e10, false);
     }
