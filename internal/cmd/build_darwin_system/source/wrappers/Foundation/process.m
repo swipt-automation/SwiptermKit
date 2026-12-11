@@ -44,19 +44,10 @@ static NSString *sysctl_string(const char *name) {
     return sysctlbyname(name, value, &size, nullptr, 0) == 0 ? @(value) : @"";
 }
 
-// The name of the process, which it may change.
-@interface SwiptermProcessName : NSObject
-@property(atomic, copy) NSString *name;
-@end
-
-@implementation SwiptermProcessName
-@end
-
-static SwiptermProcessName *process_name(void) {
+// The name of the process, which it may change, as the one element of a process object.
+static NSMutableArray<NSString *> *process_name(void) {
     return process_object(@"NSProcessInfo.processName", ^id {
-        SwiptermProcessName *name = [SwiptermProcessName new];
-        name.name = @(getprogname());
-        return name;
+        return [NSMutableArray arrayWithObject:@(getprogname())];
     });
 }
 
@@ -100,12 +91,21 @@ void process_init(void) {
     });
     hook_cluster(classes, @selector(processName), false, ^id(IMP original, bool guest) {
         return ^NSString *(id self) {
-            return process_name().name;
+            NSMutableArray<NSString *> *name = process_name();
+            @synchronized(name) {
+                return name.firstObject;
+            }
         };
     });
     hook_cluster(classes, @selector(setProcessName:), false, ^id(IMP original, bool guest) {
         return ^(id self, NSString *name) {
-            process_name().name = name;
+            if (name == nil) {
+                return;
+            }
+            NSMutableArray<NSString *> *holder = process_name();
+            @synchronized(holder) {
+                holder[0] = [name copy];
+            }
         };
     });
     hook_cluster(classes, @selector(hostName), false, ^id(IMP original, bool guest) {
