@@ -92,7 +92,7 @@ func (b *builder) installHeaders() error {
 			if err != nil {
 				return err
 			}
-			if h.source == xnuSource {
+			if h.source.name == xnuSource.name {
 				err = unifdef(file, destination)
 			} else {
 				err = tool.Run(exec.Command("cp", "-R", file, destination))

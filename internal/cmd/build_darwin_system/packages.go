@@ -510,6 +510,22 @@ var packages = []pkg{
 		wrapper{installName: "/usr/lib/libxslt.1.dylib", source: "libxslt", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
 	),
 	{
+		name:   "libswiftDarwin",
+		source: swiftSource,
+		build: func(b *builder, directory string, root string) error {
+			return b.buildSwiftDarwin(directory, root)
+		},
+		ship: []string{"usr/lib/swift/libswiftDarwin.dylib"},
+	},
+	{
+		name:   "libswiftSystem",
+		source: swiftSystemSource,
+		build: func(b *builder, directory string, root string) error {
+			return b.buildSwiftSystem(directory, root)
+		},
+		ship: []string{"usr/lib/swift/libswiftSystem.dylib"},
+	},
+	{
 		name:   "ArgumentParserInternal",
 		source: gitSource("swift-argument-parser-1.5.1", "https://github.com/apple/swift-argument-parser.git", "1.5.1"),
 		build: func(b *builder, directory string, root string) error {

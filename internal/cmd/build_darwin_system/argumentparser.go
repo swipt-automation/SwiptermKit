@@ -56,17 +56,10 @@ func (b *builder) buildArgumentParserInternal(directory string, root string) err
 		return err
 	}
 	slices.Sort(sources)
-	err = b.command(directory, nil, "xcrun", slices.Concat([]string{
-		"--sdk", "macosx", "swiftc",
-		"-module-name", "ArgumentParserInternal", "-swift-version", "5", "-enable-library-evolution", "-emit-library",
-		"-target", "arm64-apple-macos" + deploymentTarget, "-O", "-whole-module-optimization", "-suppress-warnings", "-no-stdlib-rpath",
-		// The coroutine frame allocator of Swift 6.2 is missing from the Swift 5.9 runtime of iOS 17.
-		"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
-		"-file-compilation-dir", ".", "-debug-prefix-map", directory + "=.",
-		"-Xlinker", "-install_name", "-Xlinker", argumentParserInstallName,
-		"-Xlinker", "-compatibility_version", "-Xlinker", "1.0", "-Xlinker", "-current_version", "-Xlinker", "1.0",
+	err = b.swiftc(directory, slices.Concat([]string{
+		"-module-name", "ArgumentParserInternal", "-swift-version", "5", "-enable-library-evolution", "-suppress-warnings",
 		"-o", output,
-	}, sources)...)
+	}, linkerArguments("-install_name", argumentParserInstallName, "-compatibility_version", "1.0", "-current_version", "1.0"), sources)...)
 	if err != nil {
 		return err
 	}

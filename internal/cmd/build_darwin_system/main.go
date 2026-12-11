@@ -182,6 +182,25 @@ func (b *builder) command(directory string, environment []string, name string, a
 	return tool.Run(command)
 }
 
+// swiftc builds a Swift library of the system in `directory`.
+func (b *builder) swiftc(directory string, arguments ...string) error {
+	return b.command(directory, nil, "xcrun", slices.Concat([]string{
+		"--sdk", "macosx", "swiftc", "-parse-as-library", "-emit-library", "-target", "arm64-apple-macos" + deploymentTarget,
+		"-O", "-whole-module-optimization", "-no-stdlib-rpath",
+		// The coroutine frame allocator of Swift 6.2 is missing from the Swift 5.9 runtime of iOS 17.
+		"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
+		"-file-compilation-dir", ".", "-debug-prefix-map", directory + "=.",
+	}, arguments)...)
+}
+
+func linkerArguments(arguments ...string) []string {
+	var linker []string
+	for _, argument := range arguments {
+		linker = append(linker, "-Xlinker", argument)
+	}
+	return linker
+}
+
 func (b *builder) compilerEnvironment() []string {
 	flags := strings.Join(b.cflags, " ")
 	return []string{

@@ -23,8 +23,10 @@ type source struct {
 	name       string
 	repository string
 	tag        string
-	url        string
-	sha256     string
+	// The parts of the repository that are taken, all of it if none.
+	paths  []string
+	url    string
+	sha256 string
 }
 
 func appleSource(tag string) source {
@@ -32,8 +34,8 @@ func appleSource(tag string) source {
 	return source{name: tag, repository: "https://github.com/apple-oss-distributions/" + project + ".git", tag: tag}
 }
 
-func gitSource(name string, repository string, tag string) source {
-	return source{name: name, repository: repository, tag: tag}
+func gitSource(name string, repository string, tag string, paths ...string) source {
+	return source{name: name, repository: repository, tag: tag, paths: paths}
 }
 
 func archiveSource(name string, url string, sha256 string) source {
@@ -44,7 +46,11 @@ func (s source) identity() string {
 	if s.url != "" {
 		return s.url + "#" + s.sha256
 	}
-	return s.repository + "#" + s.tag
+	identity := s.repository + "#" + s.tag
+	if len(s.paths) > 0 {
+		identity += ":" + strings.Join(s.paths, ",")
+	}
+	return identity
 }
 
 func (b *builder) sourcePath(s source) (string, error) {
@@ -130,7 +136,7 @@ func (b *builder) fetchTag(s source, destination string) error {
 	if err != nil {
 		return err
 	}
-	return pipe(exec.Command("git", "-C", repository, "archive", "--format=tar", s.tag), exec.Command("tar", "-x", "-C", destination))
+	return pipe(exec.Command("git", slices.Concat([]string{"-C", repository, "archive", "--format=tar", s.tag}, s.paths)...), exec.Command("tar", "-x", "-C", destination))
 }
 
 func (b *builder) fetchArchive(s source, destination string) error {

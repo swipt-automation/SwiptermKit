@@ -2,7 +2,6 @@ package main
 
 import (
 	"embed"
-	"encoding/binary"
 	"io/fs"
 	"os"
 	"path"
@@ -148,19 +147,10 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	}
 	link = append(link, "-reexport_library", host, filepath.Join(directory, "libsystem_swipterm.tbd"))
 	if len(swift) > 0 {
-		var linker []string
-		for _, argument := range slices.Concat(link, w.ldflags) {
-			linker = append(linker, "-Xlinker", argument)
-		}
-		err = b.command(directory, nil, "xcrun", slices.Concat([]string{
-			"--sdk", "macosx", "swiftc", "-module-name", strings.TrimSuffix(strings.TrimPrefix(path.Base(w.installName), "lib"), ".dylib"),
-			"-parse-as-library", "-emit-library", "-target", "arm64-apple-macos" + deploymentTarget, "-O",
-			"-whole-module-optimization", "-no-stdlib-rpath",
-			// The coroutine frame allocator of Swift 6.2 is missing from the Swift 5.9 runtime of iOS 17.
-			"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
-			"-file-compilation-dir", ".", "-debug-prefix-map", directory + "=.",
+		err = b.swiftc(directory, slices.Concat([]string{
+			"-module-name", strings.TrimSuffix(strings.TrimPrefix(path.Base(w.installName), "lib"), ".dylib"),
 			"-I", directory, "-o", output,
-		}, linker, swift, objects)...)
+		}, linkerArguments(slices.Concat(link, w.ldflags)...), swift, objects)...)
 	} else {
 		var linker []string
 		for _, argument := range link {
@@ -214,6 +204,12 @@ func (b *builder) hostStub(directory string, installName string) (string, []stri
 		return "", nil, E.New("no install name in ", source)
 	}
 	content = tbdInstallName.ReplaceAll(content, []byte("install-name: '@host$1'"))
+	stub := filepath.Join(directory, "host.tbd")
+	return stub, tbdVersions(content), os.WriteFile(stub, content, 0o644)
+}
+
+// tbdVersions returns the linker arguments for the versions of the library a text stub declares.
+func tbdVersions(content []byte) []string {
 	versions := []string{"-current_version", "1", "-compatibility_version", "1"}
 	for _, match := range tbdVersion.FindAllSubmatch(content, -1) {
 		if string(match[1]) == "current" {
@@ -222,8 +218,7 @@ func (b *builder) hostStub(directory string, installName string) (string, []stri
 			versions[3] = string(match[2])
 		}
 	}
-	stub := filepath.Join(directory, "host.tbd")
-	return stub, versions, os.WriteFile(stub, content, 0o644)
+	return versions
 }
 
 var tbdList = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
@@ -258,29 +253,14 @@ func checkWrapperExports(library string, stub string) error {
 		return err
 	}
 	known := tbdExports(content)
-	file, f, _, err := openMachO(library)
+	exports, err := libraryExports(library)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
 	var unknown []string
-	for _, load := range f.Loads {
-		raw := load.Raw()
-		if binary.LittleEndian.Uint32(raw) != dyldExportsTrie {
-			continue
-		}
-		trie, err := linkedit(file, raw, 8)
-		if err != nil {
-			return err
-		}
-		exports, err := exportTrie(trie)
-		if err != nil {
-			return err
-		}
-		for name := range exports {
-			if !known[name] {
-				unknown = append(unknown, name)
-			}
+	for name := range exports {
+		if !known[name] {
+			unknown = append(unknown, name)
 		}
 	}
 	if len(unknown) > 0 {

@@ -347,6 +347,26 @@ func packedVersion(version string) uint32 {
 	return packed
 }
 
+// libraryExports returns the names in the export trie of the library at `path`.
+func libraryExports(path string) (map[string]bool, error) {
+	file, f, _, err := openMachO(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	for _, load := range f.Loads {
+		raw := load.Raw()
+		if binary.LittleEndian.Uint32(raw) == dyldExportsTrie {
+			trie, err := linkedit(file, raw, 8)
+			if err != nil {
+				return nil, err
+			}
+			return exportTrie(trie)
+		}
+	}
+	return map[string]bool{}, nil
+}
+
 func linkedit(file *os.File, raw []byte, field int) ([]byte, error) {
 	data := make([]byte, binary.LittleEndian.Uint32(raw[field+4:]))
 	_, err := file.ReadAt(data, int64(binary.LittleEndian.Uint32(raw[field:])))
