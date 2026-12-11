@@ -333,7 +333,7 @@ NSArray<NSString *> *darwin_guest_search_paths(NSUInteger directory, NSUInteger 
 static NSString *ns_home_directory(void) {
     return darwin_guest_home();
 }
-DARWIN_OVERRIDE(nullptr, "_NSHomeDirectory", ns_home_directory)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSHomeDirectory", ns_home_directory)
 
 static NSString *ns_home_directory_for_user(NSString *name) {
     if (name == nil || [name isEqualToString:darwin_guest_user_name()]) {
@@ -342,44 +342,44 @@ static NSString *ns_home_directory_for_user(NSString *name) {
     struct passwd *entry = shim_getpwnam(name.UTF8String);
     return entry != nullptr && entry->pw_dir != nullptr ? @(entry->pw_dir) : nil;
 }
-DARWIN_OVERRIDE(nullptr, "_NSHomeDirectoryForUser", ns_home_directory_for_user)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSHomeDirectoryForUser", ns_home_directory_for_user)
 
 static NSString *ns_temporary_directory(void) {
     return darwin_guest_temporary_directory();
 }
-DARWIN_OVERRIDE(nullptr, "_NSTemporaryDirectory", ns_temporary_directory)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSTemporaryDirectory", ns_temporary_directory)
 
 static NSString *ns_user_name(void) {
     return darwin_guest_user_name();
 }
-DARWIN_OVERRIDE(nullptr, "_NSUserName", ns_user_name)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSUserName", ns_user_name)
 
 static NSString *ns_full_user_name(void) {
     return guest_full_user_name();
 }
-DARWIN_OVERRIDE(nullptr, "_NSFullUserName", ns_full_user_name)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSFullUserName", ns_full_user_name)
 
 static NSString *ns_open_step_root_directory(void) {
     return @"/";
 }
-DARWIN_OVERRIDE(nullptr, "_NSOpenStepRootDirectory", ns_open_step_root_directory)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSOpenStepRootDirectory", ns_open_step_root_directory)
 
 static NSArray<NSString *> *ns_search_path(NSSearchPathDirectory directory, NSSearchPathDomainMask domains,
                                            BOOL expand_tilde) {
     return darwin_guest_search_paths(directory, domains, expand_tilde);
 }
-DARWIN_OVERRIDE(nullptr, "_NSSearchPathForDirectoriesInDomains", ns_search_path)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_NSSearchPathForDirectoriesInDomains", ns_search_path)
 
 static CFURLRef cf_copy_home_directory_url(void) {
     return (__bridge_retained CFURLRef)darwin_host_url(darwin_guest_home(), YES);
 }
-DARWIN_OVERRIDE(nullptr, "_CFCopyHomeDirectoryURL", cf_copy_home_directory_url)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFCopyHomeDirectoryURL", cf_copy_home_directory_url)
 
 static CFURLRef cf_copy_home_directory_url_for_user(CFStringRef name) {
     NSString *home = ns_home_directory_for_user((__bridge NSString *)name);
     return home == nil ? nullptr : (__bridge_retained CFURLRef)darwin_host_url(home, YES);
 }
-DARWIN_OVERRIDE(nullptr, "_CFCopyHomeDirectoryURLForUser", cf_copy_home_directory_url_for_user)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFCopyHomeDirectoryURLForUser", cf_copy_home_directory_url_for_user)
 
 // MARK: - Availability
 
@@ -388,7 +388,7 @@ static bool swift_os_version_at_least(intptr_t major, intptr_t minor, intptr_t p
     uint32_t version = darwin_identity_current()->abi_version;
     return version >= ((uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch);
 }
-DARWIN_OVERRIDE(nullptr, "_$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF", swift_os_version_at_least)
+DARWIN_OVERRIDE(DARWIN_LIBSWIFT_CORE, "_$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF", swift_os_version_at_least)
 
 static bool swift_os_or_variant_version_at_least(intptr_t major, intptr_t minor, intptr_t patch,
                                                  intptr_t variant_major, intptr_t variant_minor,
@@ -396,7 +396,7 @@ static bool swift_os_or_variant_version_at_least(intptr_t major, intptr_t minor,
     (void)variant_major, (void)variant_minor, (void)variant_patch;
     return swift_os_version_at_least(major, minor, patch);
 }
-DARWIN_OVERRIDE(nullptr, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF",
+DARWIN_OVERRIDE(DARWIN_LIBSWIFT_CORE, "_$ss042_stdlib_isOSVersionAtLeastOrVariantVersiondE0yBi1_Bw_BwBwBwBwBwtF",
                 swift_os_or_variant_version_at_least)
 
 // MARK: - Process info
@@ -805,7 +805,7 @@ static CFBundleRef cf_bundle_get_main_bundle(void) {
     DarwinProcessState *state = guest_state();
     return state != nil ? state.mainCFBundle : CFBundleGetMainBundle();
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetMainBundle", cf_bundle_get_main_bundle)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetMainBundle", cf_bundle_get_main_bundle)
 
 static CFBundleRef cf_bundle_get_main_bundle_if_looks_like_bundle(void) {
     DarwinProcessState *state = guest_state();
@@ -816,14 +816,14 @@ static CFBundleRef cf_bundle_get_main_bundle_if_looks_like_bundle(void) {
                ? nullptr
                : state.mainCFBundle;
 }
-DARWIN_OVERRIDE(nullptr, "__CFBundleGetMainBundleIfLooksLikeBundle", cf_bundle_get_main_bundle_if_looks_like_bundle)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "__CFBundleGetMainBundleIfLooksLikeBundle", cf_bundle_get_main_bundle_if_looks_like_bundle)
 
 static CFDictionaryRef cf_bundle_get_info_dictionary(CFBundleRef bundle) {
     DarwinProcessState *state = guest_state();
     return state != nil && bundle == state.mainCFBundle ? (__bridge CFDictionaryRef)state.infoDictionary
                                                          : CFBundleGetInfoDictionary(bundle);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetInfoDictionary", cf_bundle_get_info_dictionary)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetInfoDictionary", cf_bundle_get_info_dictionary)
 
 static CFTypeRef cf_bundle_get_value_for_info_dictionary_key(CFBundleRef bundle, CFStringRef key) {
     DarwinProcessState *state = guest_state();
@@ -831,7 +831,7 @@ static CFTypeRef cf_bundle_get_value_for_info_dictionary_key(CFBundleRef bundle,
                ? (__bridge CFTypeRef)state.infoDictionary[(__bridge NSString *)key]
                : CFBundleGetValueForInfoDictionaryKey(bundle, key);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetValueForInfoDictionaryKey", cf_bundle_get_value_for_info_dictionary_key)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetValueForInfoDictionaryKey", cf_bundle_get_value_for_info_dictionary_key)
 
 static CFStringRef cf_bundle_get_identifier(CFBundleRef bundle) {
     DarwinProcessState *state = guest_state();
@@ -839,7 +839,7 @@ static CFStringRef cf_bundle_get_identifier(CFBundleRef bundle) {
                ? (__bridge CFStringRef)state.infoDictionary[(NSString *)kCFBundleIdentifierKey]
                : CFBundleGetIdentifier(bundle);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetIdentifier", cf_bundle_get_identifier)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetIdentifier", cf_bundle_get_identifier)
 
 static CFURLRef cf_bundle_copy_executable_url(CFBundleRef bundle) {
     DarwinProcessState *state = guest_state();
@@ -847,7 +847,7 @@ static CFURLRef cf_bundle_copy_executable_url(CFBundleRef bundle) {
                ? (__bridge_retained CFURLRef)darwin_host_url(state.executablePath, NO)
                : CFBundleCopyExecutableURL(bundle);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleCopyExecutableURL", cf_bundle_copy_executable_url)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleCopyExecutableURL", cf_bundle_copy_executable_url)
 
 static NSString *cf_bundle_path(CFBundleRef bundle) {
     CFURLRef url = CFBundleCopyBundleURL(bundle);
@@ -900,21 +900,21 @@ static Boolean cf_bundle_load_executable_and_return_error(CFBundleRef bundle, CF
     darwin_image *image = cf_bundle_image(bundle, true, &container, error);
     return container ? image != nullptr : CFBundleLoadExecutableAndReturnError(bundle, error);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleLoadExecutableAndReturnError", cf_bundle_load_executable_and_return_error)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleLoadExecutableAndReturnError", cf_bundle_load_executable_and_return_error)
 
 static Boolean cf_bundle_load_executable(CFBundleRef bundle) {
     bool container;
     darwin_image *image = cf_bundle_image(bundle, true, &container, nullptr);
     return container ? image != nullptr : CFBundleLoadExecutable(bundle);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleLoadExecutable", cf_bundle_load_executable)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleLoadExecutable", cf_bundle_load_executable)
 
 static Boolean cf_bundle_is_executable_loaded(CFBundleRef bundle) {
     bool container;
     darwin_image *image = cf_bundle_image(bundle, false, &container, nullptr);
     return container ? image != nullptr : CFBundleIsExecutableLoaded(bundle);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleIsExecutableLoaded", cf_bundle_is_executable_loaded)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleIsExecutableLoaded", cf_bundle_is_executable_loaded)
 
 static void *image_symbol(darwin_image *image, CFStringRef name) {
     char symbol[512];
@@ -934,7 +934,7 @@ static void *cf_bundle_get_function_pointer_for_name(CFBundleRef bundle, CFStrin
     }
     return image == nullptr ? nullptr : image_symbol(image, name);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetFunctionPointerForName", cf_bundle_get_function_pointer_for_name)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetFunctionPointerForName", cf_bundle_get_function_pointer_for_name)
 
 static void *cf_bundle_get_data_pointer_for_name(CFBundleRef bundle, CFStringRef name) {
     bool container;
@@ -944,7 +944,7 @@ static void *cf_bundle_get_data_pointer_for_name(CFBundleRef bundle, CFStringRef
     }
     return image == nullptr ? nullptr : image_symbol(image, name);
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetDataPointerForName", cf_bundle_get_data_pointer_for_name)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetDataPointerForName", cf_bundle_get_data_pointer_for_name)
 
 static void cf_bundle_get_function_pointers_for_names(CFBundleRef bundle, CFArrayRef names, void *pointers[]) {
     bool container;
@@ -957,7 +957,7 @@ static void cf_bundle_get_function_pointers_for_names(CFBundleRef bundle, CFArra
         pointers[index] = image == nullptr ? nullptr : image_symbol(image, CFArrayGetValueAtIndex(names, index));
     }
 }
-DARWIN_OVERRIDE(nullptr, "_CFBundleGetFunctionPointersForNames", cf_bundle_get_function_pointers_for_names)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFBundleGetFunctionPointersForNames", cf_bundle_get_function_pointers_for_names)
 
 // MARK: - Images
 

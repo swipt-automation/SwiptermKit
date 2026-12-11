@@ -194,5 +194,5 @@ static NSMapTable<NSValue *, DarwinDistributedNotificationCenter *> *centers;
 // Guests bind the class of macOS distributed notifications, which iOS lacks, to the center of their container.
 extern char darwin_distributed_class[] __asm__("_OBJC_CLASS_$_DarwinDistributedNotificationCenter");
 extern char darwin_distributed_metaclass[] __asm__("_OBJC_METACLASS_$_DarwinDistributedNotificationCenter");
-DARWIN_OVERRIDE_DATA(nullptr, "_OBJC_CLASS_$_NSDistributedNotificationCenter", darwin_distributed_class)
-DARWIN_OVERRIDE_DATA(nullptr, "_OBJC_METACLASS_$_NSDistributedNotificationCenter", darwin_distributed_metaclass)
+DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_CLASS_$_NSDistributedNotificationCenter", darwin_distributed_class)
+DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_METACLASS_$_NSDistributedNotificationCenter", darwin_distributed_metaclass)

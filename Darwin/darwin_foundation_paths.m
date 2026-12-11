@@ -518,7 +518,7 @@ static CFURLRef cf_url_create_with_file_system_path(CFAllocatorRef allocator, CF
                                                                      : (__bridge NSString *)path;
     return CFURLCreateWithFileSystemPath(allocator, (__bridge CFStringRef)host, style, directory);
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCreateWithFileSystemPath", cf_url_create_with_file_system_path)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithFileSystemPath", cf_url_create_with_file_system_path)
 
 static CFURLRef cf_url_create_with_file_system_path_relative_to_base(CFAllocatorRef allocator, CFStringRef path,
                                                                      CFURLPathStyle style, Boolean directory,
@@ -529,7 +529,7 @@ static CFURLRef cf_url_create_with_file_system_path_relative_to_base(CFAllocator
     }
     return CFURLCreateWithFileSystemPathRelativeToBase(allocator, (__bridge CFStringRef)host, style, directory, base);
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCreateWithFileSystemPathRelativeToBase",
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithFileSystemPathRelativeToBase",
                 cf_url_create_with_file_system_path_relative_to_base)
 
 static const UInt8 *host_representation(const UInt8 *buffer, CFIndex length, bool based, char host[PATH_MAX],
@@ -555,7 +555,7 @@ static CFURLRef cf_url_create_from_file_system_representation(CFAllocatorRef all
     const UInt8 *translated = host_representation(buffer, length, false, host, &host_length);
     return CFURLCreateFromFileSystemRepresentation(allocator, translated, host_length, directory);
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCreateFromFileSystemRepresentation", cf_url_create_from_file_system_representation)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateFromFileSystemRepresentation", cf_url_create_from_file_system_representation)
 
 static CFURLRef cf_url_create_from_file_system_representation_relative_to_base(CFAllocatorRef allocator,
                                                                                const UInt8 *buffer, CFIndex length,
@@ -565,7 +565,7 @@ static CFURLRef cf_url_create_from_file_system_representation_relative_to_base(C
     const UInt8 *translated = host_representation(buffer, length, base != nullptr, host, &host_length);
     return CFURLCreateFromFileSystemRepresentationRelativeToBase(allocator, translated, host_length, directory, base);
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCreateFromFileSystemRepresentationRelativeToBase",
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateFromFileSystemRepresentationRelativeToBase",
                 cf_url_create_from_file_system_representation_relative_to_base)
 
 static CFStringRef cf_url_copy_file_system_path(CFURLRef url, CFURLPathStyle style) {
@@ -580,7 +580,7 @@ static CFStringRef cf_url_copy_file_system_path(CFURLRef url, CFURLPathStyle sty
     CFRelease(host);
     return (__bridge_retained CFStringRef)guest;
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCopyFileSystemPath", cf_url_copy_file_system_path)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCopyFileSystemPath", cf_url_copy_file_system_path)
 
 static Boolean cf_url_get_file_system_representation(CFURLRef url, Boolean resolve, UInt8 *buffer, CFIndex length) {
     if (!guest_import()) {
@@ -598,7 +598,7 @@ static Boolean cf_url_get_file_system_representation(CFURLRef url, Boolean resol
     }
     return length > 0 && strlcpy((char *)buffer, guest, (size_t)length) < (size_t)length;
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLGetFileSystemRepresentation", cf_url_get_file_system_representation)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLGetFileSystemRepresentation", cf_url_get_file_system_representation)
 
 static CFURLRef cf_url_create_with_string(CFAllocatorRef allocator, CFStringRef string, CFURLRef base) {
     CFURLRef url = CFURLCreateWithString(allocator, string, base);
@@ -622,7 +622,7 @@ static CFURLRef cf_url_create_with_string(CFAllocatorRef allocator, CFStringRef 
     CFRelease(url);
     return (__bridge_retained CFURLRef)translated;
 }
-DARWIN_OVERRIDE(nullptr, "_CFURLCreateWithString", cf_url_create_with_string)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFURLCreateWithString", cf_url_create_with_string)
 
 // MARK: - Init
 

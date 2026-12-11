@@ -157,7 +157,7 @@ static SWIFT void url_from_path(void *url RESULT, swift_string path) {
         swift.string_release(host.object);
     }
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV15fileURLWithPathACSSh_tcfC", url_from_path)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV15fileURLWithPathACSSh_tcfC", url_from_path)
 
 static SWIFT void url_from_path_directory(void *url RESULT, swift_string path, bool directory) {
     swift_ensure();
@@ -168,7 +168,7 @@ static SWIFT void url_from_path_directory(void *url RESULT, swift_string path, b
         swift.string_release(host.object);
     }
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC", url_from_path_directory)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV15fileURLWithPath11isDirectoryACSSh_SbtcfC", url_from_path_directory)
 
 static SWIFT void url_from_path_base(void *url RESULT, swift_string path, const void *base) {
     swift_ensure();
@@ -179,7 +179,7 @@ static SWIFT void url_from_path_base(void *url RESULT, swift_string path, const 
         swift.string_release(host.object);
     }
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV15fileURLWithPath10relativeToACSSh_ACSghtcfC", url_from_path_base)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV15fileURLWithPath10relativeToACSSh_ACSghtcfC", url_from_path_base)
 
 static SWIFT void url_from_path_directory_base(void *url RESULT, swift_string path, bool directory, const void *base) {
     swift_ensure();
@@ -190,7 +190,7 @@ static SWIFT void url_from_path_directory_base(void *url RESULT, swift_string pa
         swift.string_release(host.object);
     }
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV15fileURLWithPath11isDirectory10relativeToACSSh_SbACSghtcfC",
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV15fileURLWithPath11isDirectory10relativeToACSSh_SbACSghtcfC",
                 url_from_path_directory_base)
 
 // The path, the directory hint and the base URL are owned: the original consumes them.
@@ -203,7 +203,7 @@ static SWIFT void url_from_file_path(void *url RESULT, swift_string path, void *
     }
     swift.from_file_path(url, path, hint, base);
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV8filePath13directoryHint10relativeToACSS_AC09DirectoryF0OACSgtcfC",
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV8filePath13directoryHint10relativeToACSS_AC09DirectoryF0OACSgtcfC",
                 url_from_file_path)
 
 static SWIFT void url_from_representation(void *url RESULT, const char *path, bool directory, const void *base) {
@@ -215,7 +215,7 @@ static SWIFT void url_from_representation(void *url RESULT, const char *path, bo
     swift.from_representation(url, path, directory, base);
 }
 DARWIN_OVERRIDE(
-    nullptr,
+    DARWIN_FOUNDATION,
     "_$s10Foundation3URLV35fileURLWithFileSystemRepresentation11isDirectory10relativeToACSPys4Int8VG_SbACSghtcfC",
     url_from_representation)
 
@@ -231,7 +231,7 @@ static SWIFT void url_current_directory(void *url RESULT) {
     swift.from_path_directory(url, path, true);
     swift.string_release(path.object);
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV16currentDirectoryACyFZ", url_current_directory)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV16currentDirectoryACyFZ", url_current_directory)
 
 // MARK: - Paths
 
@@ -239,19 +239,19 @@ static SWIFT swift_string url_path(const void *url SELF) {
     swift_ensure();
     return guest_string(swift.path(url));
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV4pathSSvg", url_path)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV4pathSSvg", url_path)
 
 static SWIFT swift_string url_encoded_path(bool encoded, const void *url SELF) {
     swift_ensure();
     return guest_string(swift.encoded_path(encoded, url));
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV4path14percentEncodedSSSb_tF", url_encoded_path)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV4path14percentEncodedSSSb_tF", url_encoded_path)
 
 static SWIFT swift_string url_relative_path(const void *url SELF) {
     swift_ensure();
     return guest_string(swift.relative_path(url));
 }
-DARWIN_OVERRIDE(nullptr, "_$s10Foundation3URLV12relativePathSSvg", url_relative_path)
+DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_$s10Foundation3URLV12relativePathSSvg", url_relative_path)
 
 // MARK: - Files
 
@@ -293,7 +293,7 @@ static void host_url_release(const void *url, url_storage *storage) {
         host_url_release(host, &storage);                                                                              \
         return result;                                                                                                 \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" symbol, entry)
+    DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_" symbol, entry)
 
 #define PATH_ENTRY(symbol, entry)                                                                                      \
     static SWIFT swift_pair entry(swift_string path, uintptr_t a2, uintptr_t a3, void *context SELF,                  \
@@ -311,7 +311,7 @@ static void host_url_release(const void *url, url_storage *storage) {
         }                                                                                                              \
         return result;                                                                                                 \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" symbol, entry)
+    DARWIN_OVERRIDE(DARWIN_FOUNDATION, "_" symbol, entry)
 
 URL_ENTRY("$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC", data_read)
 URL_ENTRY("$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF", data_write)

@@ -819,11 +819,11 @@ static void *interp_retain_autorelease_return(void *object) {
     return objc_retainAutorelease(object);
 }
 
-DARWIN_OVERRIDE_INTERPRETED(nullptr, "_objc_autoreleaseReturnValue", interp_autorelease_return)
-DARWIN_OVERRIDE_INTERPRETED(nullptr, "_objc_retainAutoreleasedReturnValue", interp_retain_autoreleased)
-DARWIN_OVERRIDE_INTERPRETED(nullptr, "_objc_claimAutoreleasedReturnValue", interp_claim_autoreleased)
-DARWIN_OVERRIDE_INTERPRETED(nullptr, "_objc_unsafeClaimAutoreleasedReturnValue", interp_unsafe_claim_autoreleased)
-DARWIN_OVERRIDE_INTERPRETED(nullptr, "_objc_retainAutoreleaseReturnValue", interp_retain_autorelease_return)
+DARWIN_OVERRIDE_INTERPRETED(DARWIN_LIBOBJC, "_objc_autoreleaseReturnValue", interp_autorelease_return)
+DARWIN_OVERRIDE_INTERPRETED(DARWIN_LIBOBJC, "_objc_retainAutoreleasedReturnValue", interp_retain_autoreleased)
+DARWIN_OVERRIDE_INTERPRETED(DARWIN_LIBOBJC, "_objc_claimAutoreleasedReturnValue", interp_claim_autoreleased)
+DARWIN_OVERRIDE_INTERPRETED(DARWIN_LIBOBJC, "_objc_unsafeClaimAutoreleasedReturnValue", interp_unsafe_claim_autoreleased)
+DARWIN_OVERRIDE_INTERPRETED(DARWIN_LIBOBJC, "_objc_retainAutoreleaseReturnValue", interp_retain_autorelease_return)
 
 // MARK: - Initialization
 

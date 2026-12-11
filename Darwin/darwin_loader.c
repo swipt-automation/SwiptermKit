@@ -874,23 +874,179 @@ static bool is_libsystem(const char *name) {
     return strncmp(name, "/usr/lib/libSystem.", 19) == 0 || strncmp(name, "/usr/lib/system/", 16) == 0;
 }
 
-// The path of the host's copy of the library that guests name `name`: iOS frameworks have no Versions directory.
-static void host_library_path(const char *name, char *out, size_t size) {
-#if TARGET_OS_IOS
-    const char *versions = strstr(name, ".framework/Versions/");
-    const char *binary = versions != nullptr ? strchr(versions + strlen(".framework/Versions/"), '/') : nullptr;
-    if (binary != nullptr) {
-        snprintf(out, size, "%.*s.framework%s", (int)(versions - name), name, binary);
-        return;
+void darwin_library_flat_name(const char *name, char *out, size_t size) {
+    size_t length = 0;
+    while (*name != '\0' && length + 1 < size) {
+        const char *binary = strncmp(name, ".framework/Versions/", 20) == 0 ? strchr(name + 20, '/') : nullptr;
+        if (binary != nullptr) {
+            length += strlcpy(out + length, ".framework", size - length);
+            length = length < size ? length : size - 1;
+            name = binary;
+            continue;
+        }
+        out[length++] = *name++;
     }
-#endif
-    strlcpy(out, name, size);
+    out[length] = '\0';
 }
 
-void *darwin_host_library_open(const char *name) {
+static void host_library_path(const char *name, char *out, size_t size) {
+#if TARGET_OS_IOS
+    darwin_library_flat_name(name, out, size);
+#else
+    strlcpy(out, name, size);
+#endif
+}
+
+// MARK: - Host libraries
+
+struct darwin_host_library {
+    const struct mach_header_64 *header;
+    void *handle;
+    // LC_ID_DYLIB, which overrides name the library by.
+    const char *name;
+    const uint8_t *exports;
+    uint32_t exports_size;
+    // The libraries the load commands name, in order, which lookups open as they reach them.
+    uint32_t dep_count;
+    const char **deps;
+    bool *reexports;
+    _Atomic(darwin_host_library *) *opened;
+};
+
+static darwin_host_library **host_libraries;
+static size_t host_library_count;
+static pthread_mutex_t host_library_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct mach_header_64 *host_library_header(const char *path, void *handle) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t index = 0; index < count; ++index) {
+        const char *name = _dyld_get_image_name(index);
+        if (name != nullptr && strcmp(name, path) == 0) {
+            return (const struct mach_header_64 *)_dyld_get_image_header(index);
+        }
+    }
+    // The cache also knows images by other paths, such as a framework's path without its Versions directory.
+    for (uint32_t index = 0; index < count; ++index) {
+        const char *name = _dyld_get_image_name(index);
+        void *other = name != nullptr ? dlopen(name, RTLD_NOLOAD | RTLD_LAZY | RTLD_LOCAL) : nullptr;
+        if (other != nullptr) {
+            dlclose(other);
+        }
+        if (other == handle) {
+            return (const struct mach_header_64 *)_dyld_get_image_header(index);
+        }
+    }
+    return nullptr;
+}
+
+static darwin_host_library *host_library_create(const struct mach_header_64 *header, void *handle) {
+    darwin_host_library *library = calloc(1, sizeof(*library));
+    library->header = header;
+    library->handle = handle;
+    library->deps = calloc(header->ncmds, sizeof(char *));
+    library->reexports = calloc(header->ncmds, sizeof(bool));
+    library->opened = calloc(header->ncmds, sizeof(*library->opened));
+    uint64_t text = 0, linkedit_address = 0, linkedit_offset = 0;
+    uint32_t exports_offset = 0;
+    const uint8_t *cursor = (const uint8_t *)(header + 1);
+    for (uint32_t index = 0; index < header->ncmds; ++index) {
+        const struct load_command *command = (const void *)cursor;
+        switch (command->cmd) {
+        case LC_SEGMENT_64: {
+            const struct segment_command_64 *segment = (const void *)command;
+            if (strcmp(segment->segname, SEG_TEXT) == 0) {
+                text = segment->vmaddr;
+            } else if (strcmp(segment->segname, SEG_LINKEDIT) == 0) {
+                linkedit_address = segment->vmaddr;
+                linkedit_offset = segment->fileoff;
+            }
+            break;
+        }
+        case LC_ID_DYLIB:
+            library->name = (const char *)command + ((const struct dylib_command *)command)->dylib.name.offset;
+            break;
+        case LC_LOAD_DYLIB:
+        case LC_LOAD_WEAK_DYLIB:
+        case LC_REEXPORT_DYLIB:
+        case LC_LOAD_UPWARD_DYLIB:
+        case LC_LAZY_LOAD_DYLIB:
+            library->reexports[library->dep_count] = command->cmd == LC_REEXPORT_DYLIB;
+            library->deps[library->dep_count++] =
+                (const char *)command + ((const struct dylib_command *)command)->dylib.name.offset;
+            break;
+        case LC_DYLD_EXPORTS_TRIE:
+            exports_offset = ((const struct linkedit_data_command *)command)->dataoff;
+            library->exports_size = ((const struct linkedit_data_command *)command)->datasize;
+            break;
+        case LC_DYLD_INFO:
+        case LC_DYLD_INFO_ONLY:
+            exports_offset = ((const struct dyld_info_command *)command)->export_off;
+            library->exports_size = ((const struct dyld_info_command *)command)->export_size;
+            break;
+        default:
+            break;
+        }
+        cursor += command->cmdsize;
+    }
+    if (library->exports_size != 0) {
+        uintptr_t linkedit = (uintptr_t)header - text + linkedit_address - linkedit_offset;
+        library->exports = (const uint8_t *)(linkedit + exports_offset);
+    }
+    return library;
+}
+
+darwin_host_library *darwin_host_library_open(const char *name) {
     char path[DARWIN_PATH_MAX];
     host_library_path(name, path, sizeof(path));
-    return _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_LOCAL) : nullptr;
+    void *handle = _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_LOCAL) : nullptr;
+    const struct mach_header_64 *header = handle != nullptr ? host_library_header(path, handle) : nullptr;
+    if (header == nullptr) {
+        if (handle != nullptr) {
+            dlclose(handle);
+        }
+        return nullptr;
+    }
+    pthread_mutex_lock(&host_library_lock);
+    darwin_host_library *library = nullptr;
+    for (size_t index = 0; index < host_library_count && library == nullptr; ++index) {
+        if (host_libraries[index]->header == header) {
+            library = host_libraries[index];
+        }
+    }
+    if (library == nullptr) {
+        library = host_library_create(header, handle);
+        host_libraries = realloc(host_libraries, (host_library_count + 1) * sizeof(*host_libraries));
+        host_libraries[host_library_count++] = library;
+        handle = nullptr;
+    }
+    pthread_mutex_unlock(&host_library_lock);
+    if (handle != nullptr) {
+        dlclose(handle);
+    }
+    return library;
+}
+
+bool darwin_host_library_is(const void *handle) {
+    pthread_mutex_lock(&host_library_lock);
+    bool found = false;
+    for (size_t index = 0; index < host_library_count && !found; ++index) {
+        found = host_libraries[index] == handle;
+    }
+    pthread_mutex_unlock(&host_library_lock);
+    return found;
+}
+
+void *darwin_host_library_handle(const darwin_host_library *library) {
+    return library->handle;
+}
+
+static darwin_host_library *host_library_dep(darwin_host_library *library, uint32_t index) {
+    darwin_host_library *dep = atomic_load_explicit(&library->opened[index], memory_order_acquire);
+    if (dep == nullptr) {
+        dep = darwin_host_library_open(library->deps[index]);
+        atomic_store_explicit(&library->opened[index], dep, memory_order_release);
+    }
+    return dep;
 }
 
 typedef enum {
@@ -1125,6 +1281,47 @@ bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *addre
     return false;
 }
 
+// As dyld looks a symbol up in a library of the two-level namespace: its exports, then the libraries it re-exports. An
+// override of a library stands for the library's own export.
+bool darwin_host_library_lookup(darwin_domain *domain, darwin_host_library *library, const char *name,
+                                uintptr_t *address) {
+    if (darwin_override_resolve(domain, library->name, name, address)) {
+        return true;
+    }
+    if (library->exports != nullptr) {
+        const uint8_t *end = library->exports + library->exports_size;
+        const uint8_t *info = trie_find(library->exports, end, name);
+        if (info != nullptr) {
+            uint64_t flags = read_uleb(&info, end);
+            if ((flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0) {
+                uint64_t ordinal = read_uleb(&info, end);
+                const char *imported = *(const char *)info == '\0' ? name : (const char *)info;
+                darwin_host_library *dep = ordinal != 0 && ordinal <= library->dep_count
+                                               ? host_library_dep(library, (uint32_t)ordinal - 1)
+                                               : nullptr;
+                return dep != nullptr && darwin_host_library_lookup(domain, dep, imported, address);
+            }
+            uint64_t offset = read_uleb(&info, end);
+            if ((flags & EXPORT_SYMBOL_FLAGS_KIND_MASK) == EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE) {
+                *address = (uintptr_t)offset;
+            } else if ((flags & EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER) != 0) {
+                uintptr_t (*resolver)(void) = (void *)((uintptr_t)library->header + read_uleb(&info, end));
+                *address = resolver();
+            } else {
+                *address = (uintptr_t)library->header + (uintptr_t)offset;
+            }
+            return true;
+        }
+    }
+    for (uint32_t index = 0; index < library->dep_count; ++index) {
+        darwin_host_library *dep = library->reexports[index] ? host_library_dep(library, index) : nullptr;
+        if (dep != nullptr && darwin_host_library_lookup(domain, dep, name, address)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static id shell_nothing(id self, SEL selector) {
     (void)self;
     (void)selector;
@@ -1184,17 +1381,8 @@ static bool resolve_in_dep(darwin_image *image, darwin_dep *dep, const char *nam
         return darwin_image_lookup(dep->image, name, address);
     case DARWIN_DEP_LIBSYSTEM:
         return darwin_libsystem_resolve(state_domain(image), name, address);
-    case DARWIN_DEP_HOST: {
-        if (darwin_override_resolve(state_domain(image), dep->name, name, address)) {
-            return true;
-        }
-        void *symbol = name[0] == '_' ? dlsym(dep->host, name + 1) : nullptr;
-        if (symbol != nullptr) {
-            *address = (uintptr_t)symbol;
-            return true;
-        }
-        return false;
-    }
+    case DARWIN_DEP_HOST:
+        return darwin_host_library_lookup(state_domain(image), dep->host, name, address);
     case DARWIN_DEP_MISSING:
         return false;
     }

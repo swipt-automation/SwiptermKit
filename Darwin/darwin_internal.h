@@ -48,6 +48,7 @@ typedef struct darwin_domain darwin_domain;
 typedef struct darwin_process darwin_process;
 typedef struct darwin_thread darwin_thread;
 typedef struct darwin_image darwin_image;
+typedef struct darwin_host_library darwin_host_library;
 typedef struct darwin_file darwin_file;
 typedef struct darwin_libc darwin_libc;
 typedef struct darwin_semaphore darwin_semaphore;
@@ -254,7 +255,7 @@ typedef enum {
 typedef struct {
     darwin_dep_kind kind;
     darwin_image *image;
-    void *host;
+    darwin_host_library *host;
     const char *name;
     bool weak;
     bool reexport;
@@ -366,9 +367,16 @@ darwin_image *darwin_load_library(darwin_domain *domain, const char *path, char 
 // darwin_load_library on behalf of `caller` (or nullptr), whose LC_RPATHs come first in an @rpath search.
 darwin_image *darwin_load_library_from(darwin_domain *domain, const char *path, darwin_image *caller,
                                        char **error_message);
-// dlopen(3) of the image of the host's dyld shared cache that guests name by the macOS path `name`, or nullptr when the
-// cache has none.
-void *darwin_host_library_open(const char *name);
+// The image of the host's dyld shared cache that guests name by the macOS path `name`, or nullptr when the cache has
+// none.
+darwin_host_library *darwin_host_library_open(const char *name);
+bool darwin_host_library_is(const void *handle);
+void *darwin_host_library_handle(const darwin_host_library *library);
+// Resolves `name` (with its leading underscore) in `library` for an image of `domain` (nullptr for a resident image).
+bool darwin_host_library_lookup(darwin_domain *domain, darwin_host_library *library, const char *name,
+                                uintptr_t *address);
+// `name` without the Versions directories of its frameworks, as iOS names frameworks.
+void darwin_library_flat_name(const char *name, char *out, size_t size);
 void darwin_image_unload(darwin_image *image);
 // Drops `image` from a domain that goes away: unloads a transient image and gives back the lease or use of a pooled or
 // resident one.
@@ -1076,8 +1084,6 @@ darwin_mount *darwin_mount_of_host_fd(darwin_container *container, int fd);
 // Mounts `host_path` at `guest_path`. Returns 0 or an errno value.
 int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
                      const darwin_mount_options *options);
-// Returns the shim standing in for `name` of the host library `handle`, or nullptr.
-void *darwin_fsevents_symbol(void *handle, const char *name);
 int darwin_node_stat(darwin_process *process, const darwin_node *node, struct stat *info);
 // access(2): `effective` checks with the effective IDs instead of the real ones.
 int darwin_node_access(darwin_process *process, const darwin_node *node, int mode, bool effective);
@@ -1360,7 +1366,7 @@ typedef enum : uint32_t {
 typedef void *(*darwin_override_object)(darwin_domain *domain);
 
 typedef struct {
-    // The install name of the host library whose import this replaces, or nullptr for an import from any library.
+    // The install name of the host library whose export this replaces.
     const char *library;
     // The symbol as Mach-O names it, with its leading underscore.
     const char *name;
@@ -1368,8 +1374,14 @@ typedef struct {
     darwin_override_flags flags;
 } darwin_override;
 
-// Makes guest imports of `name` from `library` (a string literal or nullptr) bind to `function` instead of the host
-// library's symbol: the guest side of interfaces whose host implementation must not see guest state directly.
+#define DARWIN_FOUNDATION "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+#define DARWIN_CORE_FOUNDATION "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+#define DARWIN_LIBOBJC "/usr/lib/libobjc.A.dylib"
+#define DARWIN_LIBSWIFT_CORE "/usr/lib/swift/libswiftCore.dylib"
+
+// Makes guest imports of `name` that resolve in the host library `library` (its macOS install name) bind to `function`
+// instead of the library's export: the guest side of interfaces whose host implementation must not see guest state
+// directly.
 #define DARWIN_OVERRIDE(library, name, function)                                                                       \
     __attribute__((used, section("__DATA_CONST,__darwin_ovrd"))) static const darwin_override                      \
         darwin_override_##function = {library, name, (const void *)function, 0};
@@ -1390,8 +1402,8 @@ typedef struct {
     __attribute__((used, section("__DATA_CONST,__darwin_ovrd"))) static const darwin_override                      \
         darwin_override_##function = {library, name, (const void *)function, DARWIN_OVERRIDE_PROCESS};
 
-// Resolves an override for an import of `name` from the host library `library` by an image of `domain` (nullptr for
-// a resident image).
+// Resolves an override of `name` in the host library `library` for an image of `domain` (nullptr for a resident
+// image).
 bool darwin_override_resolve(darwin_domain *domain, const char *library, const char *name, uintptr_t *address);
 
 // MARK: - Foundation

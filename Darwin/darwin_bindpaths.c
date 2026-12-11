@@ -47,7 +47,7 @@ typedef uintptr_t (*forward8)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintpt
         return original(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],            \
                         arguments[6], arguments[7]);                                                                   \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" #symbol, path_entry_##symbol)
+    DARWIN_OVERRIDE(library, "_" #symbol, path_entry_##symbol)
 
 // MARK: - SQLite
 
@@ -90,7 +90,7 @@ static int sqlite_open(const char *name, void **database) {
     char host[PATH_MAX];
     return original(sqlite_name(name, host), database);
 }
-DARWIN_OVERRIDE(nullptr, "_sqlite3_open", sqlite_open)
+DARWIN_OVERRIDE(SQLITE, "_sqlite3_open", sqlite_open)
 
 static int sqlite_open_v2(const char *name, void **database, int flags, const char *vfs) {
     static int (*original)(const char *, void **, int, const char *);
@@ -100,7 +100,7 @@ static int sqlite_open_v2(const char *name, void **database, int flags, const ch
     char host[PATH_MAX];
     return original(sqlite_name(name, host), database, flags, vfs);
 }
-DARWIN_OVERRIDE(nullptr, "_sqlite3_open_v2", sqlite_open_v2)
+DARWIN_OVERRIDE(SQLITE, "_sqlite3_open_v2", sqlite_open_v2)
 
 // Guest names of databases, which live as long as the process.
 typedef struct database_name {
@@ -144,7 +144,7 @@ static const char *sqlite_db_filename(void *database, const char *schema) {
     pthread_mutex_unlock(&database_lock);
     return found;
 }
-DARWIN_OVERRIDE(nullptr, "_sqlite3_db_filename", sqlite_db_filename)
+DARWIN_OVERRIDE(SQLITE, "_sqlite3_db_filename", sqlite_db_filename)
 
 // MARK: - libxml2
 
@@ -174,7 +174,9 @@ PATH_ENTRY(LIBXML2, xmlRelaxNGNewParserCtxt, 0)
 PATH_ENTRY(LIBXML2, htmlReadFile, 0)
 PATH_ENTRY(LIBXML2, htmlParseFile, 0)
 PATH_ENTRY(LIBXML2, htmlCtxtReadFile, 1)
-PATH_ENTRY(LIBXML2, xsltParseStylesheetFile, 0)
+#define LIBXSLT "/usr/lib/libxslt.1.dylib"
+
+PATH_ENTRY(LIBXSLT, xsltParseStylesheetFile, 0)
 
 // MARK: - libc++ strings
 
@@ -309,7 +311,7 @@ static void ofstream_open_string(void *stream, const cxx_string *path, unsigned 
         string_destroy(&host);
     }
 }
-DARWIN_OVERRIDE(nullptr, "__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+DARWIN_OVERRIDE(LIBCXX, "__ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
                 ofstream_open_string)
 
 static void ifstream_open_string(void *stream, const cxx_string *path, unsigned mode) {
@@ -325,7 +327,7 @@ static void ifstream_open_string(void *stream, const cxx_string *path, unsigned 
         string_destroy(&host);
     }
 }
-DARWIN_OVERRIDE(nullptr, "__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
+DARWIN_OVERRIDE(LIBCXX, "__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4openERKNS_12basic_stringIcS2_NS_9allocatorIcEEEEj",
                 ifstream_open_string)
 
 // MARK: - std::filesystem
@@ -347,7 +349,7 @@ DARWIN_OVERRIDE(nullptr, "__ZNSt3__114basic_ifstreamIcNS_11char_traitsIcEEE4open
         }                                                                                                              \
         return result;                                                                                                 \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" symbol, entry)
+    DARWIN_OVERRIDE(LIBCXX, "_" symbol, entry)
 
 FS_PATH1(fs_status, FS("8__statusERKNS1_4pathEPNS_10error_codeE"))
 FS_PATH1(fs_symlink_status, FS("16__symlink_statusERKNS1_4pathEPNS_10error_codeE"))
@@ -387,7 +389,7 @@ static void fs_current_path_set(const cxx_string *path, cxx_error_code *error) {
         *error = result == 0 ? (cxx_error_code){0, system_category()} : (cxx_error_code){errno, generic_category()};
     }
 }
-DARWIN_OVERRIDE(nullptr, "_" FS("14__current_pathERKNS1_4pathEPNS_10error_codeE"), fs_current_path_set)
+DARWIN_OVERRIDE(LIBCXX, "_" FS("14__current_pathERKNS1_4pathEPNS_10error_codeE"), fs_current_path_set)
 
 // Operations that return a path, through the indirect result register.
 #define FS_RESULT(entry, symbol)                                                                                       \
@@ -405,7 +407,7 @@ DARWIN_OVERRIDE(nullptr, "_" FS("14__current_pathERKNS1_4pathEPNS_10error_codeE"
         cxx_guest(&result);                                                                                            \
         return result;                                                                                                 \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" symbol, entry)
+    DARWIN_OVERRIDE(LIBCXX, "_" symbol, entry)
 
 FS_RESULT(fs_canonical, FS("11__canonicalERKNS1_4pathEPNS_10error_codeE"))
 FS_RESULT(fs_weakly_canonical, FS("18__weakly_canonicalERKNS1_4pathEPNS_10error_codeE"))
@@ -425,7 +427,7 @@ static cxx_string fs_current_path(uintptr_t error) {
     }
     return result;
 }
-DARWIN_OVERRIDE(nullptr, "_" FS("14__current_pathEPNS_10error_codeE"), fs_current_path)
+DARWIN_OVERRIDE(LIBCXX, "_" FS("14__current_pathEPNS_10error_codeE"), fs_current_path)
 
 static cxx_string fs_temp_directory_path(uintptr_t error) {
     static cxx_string (*original)(uintptr_t);
@@ -441,7 +443,7 @@ static cxx_string fs_temp_directory_path(uintptr_t error) {
     }
     return result;
 }
-DARWIN_OVERRIDE(nullptr, "_" FS("21__temp_directory_pathEPNS_10error_codeE"), fs_temp_directory_path)
+DARWIN_OVERRIDE(LIBCXX, "_" FS("21__temp_directory_pathEPNS_10error_codeE"), fs_temp_directory_path)
 
 #define FS_PATH2(entry, symbol, first)                                                                                 \
     static uintptr_t entry(const cxx_string *from, const cxx_string *to, uintptr_t a2, uintptr_t a3) {               \
@@ -461,7 +463,7 @@ DARWIN_OVERRIDE(nullptr, "_" FS("21__temp_directory_pathEPNS_10error_codeE"), fs
         }                                                                                                              \
         return result;                                                                                                 \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" symbol, entry)
+    DARWIN_OVERRIDE(LIBCXX, "_" symbol, entry)
 
 FS_PATH2(fs_rename, FS("8__renameERKNS1_4pathES4_PNS_10error_codeE"), true)
 FS_PATH2(fs_copy_file, FS("11__copy_fileERKNS1_4pathES4_NS1_12copy_optionsEPNS_10error_codeE"), true)
@@ -522,7 +524,7 @@ static void shown_restore(const void *iterator) {
             string_destroy(&host);                                                                                     \
         }                                                                                                              \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" ctor, kind##_create)                                                                  \
+    DARWIN_OVERRIDE(LIBCXX, "_" ctor, kind##_create)                                                                  \
     static void *kind##_increment(void *iterator, uintptr_t error) {                                                  \
         static void *(*original)(void *, uintptr_t);                                                                   \
         if (original == nullptr) {                                                                                     \
@@ -531,7 +533,7 @@ static void shown_restore(const void *iterator) {
         shown_restore(iterator);                                                                                       \
         return original(iterator, error);                                                                              \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" increment, kind##_increment)                                                          \
+    DARWIN_OVERRIDE(LIBCXX, "_" increment, kind##_increment)                                                          \
     static cxx_string *kind##_dereference(const void *iterator) {                                                     \
         static cxx_string *(*original)(const void *);                                                                  \
         if (original == nullptr) {                                                                                     \
@@ -564,7 +566,7 @@ static void shown_restore(const void *iterator) {
         }                                                                                                              \
         return entry;                                                                                                  \
     }                                                                                                                  \
-    DARWIN_OVERRIDE(nullptr, "_" dereference, kind##_dereference)
+    DARWIN_OVERRIDE(LIBCXX, "_" dereference, kind##_dereference)
 
 ITERATOR(recursive_iterator, FS("28recursive_directory_iteratorC1ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE"),
          FS("28recursive_directory_iterator11__incrementEPNS_10error_codeE"),

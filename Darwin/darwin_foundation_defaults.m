@@ -547,7 +547,7 @@ static CFPropertyListRef cf_copy_app_value(CFStringRef key, CFStringRef applicat
     }
     return nullptr;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesCopyAppValue", cf_copy_app_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesCopyAppValue", cf_copy_app_value)
 
 static Boolean cf_get_app_boolean_value(CFStringRef key, CFStringRef application, Boolean *valid) {
     id value = CFBridgingRelease(cf_copy_app_value(key, application));
@@ -561,7 +561,7 @@ static Boolean cf_get_app_boolean_value(CFStringRef key, CFStringRef application
     }
     return ok && [value boolValue];
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesGetAppBooleanValue", cf_get_app_boolean_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesGetAppBooleanValue", cf_get_app_boolean_value)
 
 static CFIndex cf_get_app_integer_value(CFStringRef key, CFStringRef application, Boolean *valid) {
     id value = CFBridgingRelease(cf_copy_app_value(key, application));
@@ -571,42 +571,42 @@ static CFIndex cf_get_app_integer_value(CFStringRef key, CFStringRef application
     }
     return ok ? [value integerValue] : 0;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesGetAppIntegerValue", cf_get_app_integer_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesGetAppIntegerValue", cf_get_app_integer_value)
 
 static void cf_set_app_value(CFStringRef key, CFPropertyListRef value, CFStringRef application) {
     prefs_set(cf_file(application, kCFPreferencesCurrentUser, kCFPreferencesAnyHost), (__bridge NSString *)key,
               (__bridge id)value);
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesSetAppValue", cf_set_app_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesSetAppValue", cf_set_app_value)
 
 static void cf_add_suite_preferences_to_app(CFStringRef application, CFStringRef suite) {
     (void)application, (void)suite;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesAddSuitePreferencesToApp", cf_add_suite_preferences_to_app)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesAddSuitePreferencesToApp", cf_add_suite_preferences_to_app)
 
 static void cf_remove_suite_preferences_from_app(CFStringRef application, CFStringRef suite) {
     (void)application, (void)suite;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesRemoveSuitePreferencesFromApp", cf_remove_suite_preferences_from_app)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesRemoveSuitePreferencesFromApp", cf_remove_suite_preferences_from_app)
 
 static Boolean cf_app_synchronize(CFStringRef application) {
     prefs_sync(cf_file(application, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
     return true;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesAppSynchronize", cf_app_synchronize)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesAppSynchronize", cf_app_synchronize)
 
 static Boolean cf_app_value_is_forced(CFStringRef key, CFStringRef application) {
     (void)key, (void)application;
     return false;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesAppValueIsForced", cf_app_value_is_forced)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesAppValueIsForced", cf_app_value_is_forced)
 
 static CFPropertyListRef cf_copy_value(CFStringRef key, CFStringRef application, CFStringRef user, CFStringRef host) {
     return key == nullptr ? nullptr
                           : (__bridge_retained CFPropertyListRef)prefs_get(cf_file(application, user, host),
                                                                            (__bridge NSString *)key);
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesCopyValue", cf_copy_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesCopyValue", cf_copy_value)
 
 static CFDictionaryRef cf_copy_multiple(CFArrayRef keys, CFStringRef application, CFStringRef user, CFStringRef host) {
     NSDictionary *values = prefs_snapshot(cf_file(application, user, host));
@@ -619,13 +619,13 @@ static CFDictionaryRef cf_copy_multiple(CFArrayRef keys, CFStringRef application
     }
     return (__bridge_retained CFDictionaryRef)values;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesCopyMultiple", cf_copy_multiple)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesCopyMultiple", cf_copy_multiple)
 
 static void cf_set_value(CFStringRef key, CFPropertyListRef value, CFStringRef application, CFStringRef user,
                          CFStringRef host) {
     prefs_set(cf_file(application, user, host), (__bridge NSString *)key, (__bridge id)value);
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesSetValue", cf_set_value)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesSetValue", cf_set_value)
 
 static void cf_set_multiple(CFDictionaryRef values, CFArrayRef remove, CFStringRef application, CFStringRef user,
                             CFStringRef host) {
@@ -638,19 +638,19 @@ static void cf_set_multiple(CFDictionaryRef values, CFArrayRef remove, CFStringR
         prefs_set(file, key, nil);
     }
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesSetMultiple", cf_set_multiple)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesSetMultiple", cf_set_multiple)
 
 static Boolean cf_synchronize(CFStringRef application, CFStringRef user, CFStringRef host) {
     prefs_sync(cf_file(application, user, host));
     return true;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesSynchronize", cf_synchronize)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesSynchronize", cf_synchronize)
 
 static CFArrayRef cf_copy_key_list(CFStringRef application, CFStringRef user, CFStringRef host) {
     NSArray *keys = prefs_snapshot(cf_file(application, user, host)).allKeys;
     return keys.count == 0 ? nullptr : (__bridge_retained CFArrayRef)keys;
 }
-DARWIN_OVERRIDE(nullptr, "_CFPreferencesCopyKeyList", cf_copy_key_list)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFPreferencesCopyKeyList", cf_copy_key_list)
 
 // MARK: - Init
 

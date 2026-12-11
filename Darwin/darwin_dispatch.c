@@ -463,7 +463,7 @@ static CFRunLoopRef guest_run_loop_get_main(void) {
     CFRunLoopRef run_loop = process == nullptr ? nullptr : darwin_dispatch_main_run_loop(process);
     return run_loop != nullptr ? run_loop : CFRunLoopGetMain();
 }
-DARWIN_OVERRIDE(nullptr, "_CFRunLoopGetMain", guest_run_loop_get_main)
+DARWIN_OVERRIDE(DARWIN_CORE_FOUNDATION, "_CFRunLoopGetMain", guest_run_loop_get_main)
 
 bool darwin_dispatch_is_main_thread(void) {
     darwin_thread *thread = darwin_thread_current();

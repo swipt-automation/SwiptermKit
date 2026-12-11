@@ -1543,14 +1543,18 @@ void *shim_dlsym(void *handle, const char *name) {
         dl_error_message = "symbol not found";
         return nullptr;
     }
-    void *symbol = darwin_fsevents_symbol(handle, name);
-    if (symbol == nullptr) {
-        symbol = dlsym(handle, name);
+    if (darwin_host_library_is(handle)) {
+        if (darwin_host_library_lookup(domain, handle, mangled, &address)) {
+            return (void *)address;
+        }
+        // dlsym(3) searches the libraries the library loaded too.
+        void *symbol = dlsym(darwin_host_library_handle(handle), name);
+        if (symbol != nullptr) {
+            return symbol;
+        }
     }
-    if (symbol == nullptr) {
-        dl_error_message = "symbol not found";
-    }
-    return symbol;
+    dl_error_message = "symbol not found";
+    return nullptr;
 }
 DARWIN_SHIM(dlsym)
 
@@ -1584,7 +1588,8 @@ void *shim_dlopen(const char *path, int mode) {
 DARWIN_SHIM(dlopen)
 
 int shim_dlclose(void *handle) {
-    return handle == RTLD_DEFAULT || guest_image(darwin_domain_current(), handle) ? 0 : dlclose(handle);
+    (void)handle;
+    return 0;
 }
 DARWIN_SHIM(dlclose)
 

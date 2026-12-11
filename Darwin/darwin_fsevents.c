@@ -169,15 +169,4 @@ static FSEventStreamRef shim_FSEventStreamCreate(CFAllocatorRef allocator, FSEve
     return ref;
 }
 
-void *darwin_fsevents_symbol(void *handle, const char *name) {
-    if (strcmp(name, "FSEventStreamCreate") != 0) {
-        return nullptr;
-    }
-    FSEventStreamCreateFunction create = (FSEventStreamCreateFunction)dlsym(handle, name);
-    if (create == nullptr) {
-        return nullptr;
-    }
-    atomic_store(&host_create, create);
-    return (void *)shim_FSEventStreamCreate;
-}
-DARWIN_OVERRIDE(nullptr, "_FSEventStreamCreate", shim_FSEventStreamCreate)
+DARWIN_OVERRIDE("/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/FSEvents", "_FSEventStreamCreate", shim_FSEventStreamCreate)

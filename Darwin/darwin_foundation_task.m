@@ -520,9 +520,9 @@ static void close_descriptor(void *fd) {
 static NSNotificationName const task_did_terminate[] = {@"NSTaskDidTerminateNotification"};
 extern char darwin_task_class[] __asm__("_OBJC_CLASS_$_DarwinTask");
 extern char darwin_task_metaclass[] __asm__("_OBJC_METACLASS_$_DarwinTask");
-DARWIN_OVERRIDE_DATA(nullptr, "_OBJC_CLASS_$_NSTask", darwin_task_class)
-DARWIN_OVERRIDE_DATA(nullptr, "_OBJC_METACLASS_$_NSTask", darwin_task_metaclass)
-DARWIN_OVERRIDE_DATA(nullptr, "_NSTaskDidTerminateNotification", task_did_terminate)
+DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_CLASS_$_NSTask", darwin_task_class)
+DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_OBJC_METACLASS_$_NSTask", darwin_task_metaclass)
+DARWIN_OVERRIDE_DATA(DARWIN_FOUNDATION, "_NSTaskDidTerminateNotification", task_did_terminate)
 
 @implementation DarwinTask {
     NSURL *_executable;

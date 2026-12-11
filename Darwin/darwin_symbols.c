@@ -540,6 +540,8 @@ bool darwin_override_resolve(darwin_domain *domain, const char *library, const c
     if (found == nullptr) {
         return false;
     }
+    char library_flat[DARWIN_PATH_MAX];
+    darwin_library_flat_name(library, library_flat, sizeof(library_flat));
     while (found > overrides && strcmp(found[-1].name, name) == 0) {
         found--;
     }
@@ -547,7 +549,9 @@ bool darwin_override_resolve(darwin_domain *domain, const char *library, const c
         if ((found->flags & DARWIN_OVERRIDE_INTERPRETER) != 0 && !darwin_interpreting) {
             continue;
         }
-        if (found->library == nullptr || (library != nullptr && strcmp(found->library, library) == 0)) {
+        char flat[DARWIN_PATH_MAX];
+        darwin_library_flat_name(found->library, flat, sizeof(flat));
+        if (strcmp(flat, library_flat) == 0) {
             if ((found->flags & DARWIN_OVERRIDE_PROCESS) != 0) {
                 *address = (uintptr_t)((darwin_override_object)found->address)(domain);
                 return true;
