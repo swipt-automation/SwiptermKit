@@ -449,6 +449,21 @@ bool darwin_users_name(darwin_container *container, uid_t uid, char *name, size_
     return user != nullptr;
 }
 
+bool darwin_users_home(darwin_container *container, uid_t uid, char home[DARWIN_PATH_MAX],
+                       char shell[DARWIN_PATH_MAX]) {
+    const struct darwin_directory *directory = directory_lock(container);
+    const user_entry *user = user_by_uid(directory, uid);
+    bool found = user != nullptr && user->home != nullptr;
+    if (found) {
+        strlcpy(home, user->home, DARWIN_PATH_MAX);
+    }
+    if (found && shell != nullptr) {
+        strlcpy(shell, user->shell != nullptr ? user->shell : "", DARWIN_PATH_MAX);
+    }
+    directory_unlock(container);
+    return found;
+}
+
 // MARK: - Password database
 
 static darwin_container *current_container(void) {

@@ -743,6 +743,21 @@ void darwin_process_job_control_locked(darwin_process *process, int signal);
 // Container timers driven by the ticker. Called with the container lock held; returns the next deadline or 0.
 uint64_t darwin_alarms_fire_locked(darwin_container *container, uint64_t now);
 
+// A program that the runtime starts on its own, as launchd starts jobs: a process of no parent.
+typedef struct {
+    const char *path;
+    char *const *argv;
+    char *const *envp;
+    // Working directory, or nullptr for the root.
+    const char *directory;
+    // Guest paths that descriptors 0 to 2 open.
+    const char *stdio[3];
+} darwin_launch;
+
+// Starts `launch` as `cred`, which it takes. `started` learns the pid before the process runs. Returns 0 or an errno
+// value and a message.
+int darwin_process_launch(darwin_container *container, struct darwin_cred *cred, const darwin_launch *launch,
+                          void (*started)(void *context, pid_t pid), void *context, char **error_message);
 // Ends the process of `thread`, its last thread, with a wait status. Runs on the host stack.
 [[noreturn]] void darwin_process_finish(darwin_thread *thread, int status);
 [[noreturn]] void darwin_process_exit(int status);
@@ -1221,6 +1236,9 @@ int darwin_users_add(const char *data_path, const char *name, const char *real_n
                      const char *home, const char *shell, const char *password, bool administrator);
 // The name of the user `uid` in the container's directory.
 bool darwin_users_name(darwin_container *container, uid_t uid, char *name, size_t size);
+// The home directory of the user `uid` in the container's directory, and its login shell unless `shell` is nullptr.
+bool darwin_users_home(darwin_container *container, uid_t uid, char home[DARWIN_PATH_MAX],
+                       char shell[DARWIN_PATH_MAX]);
 // confstr(3) for the per-user directories: _CS_DARWIN_USER_DIR, _CS_DARWIN_USER_TEMP_DIR and
 // _CS_DARWIN_USER_CACHE_DIR of the current effective user, created on first use. Returns 0 for other names.
 size_t darwin_confstr_user(int name, char *buffer, size_t size);
@@ -1356,6 +1374,22 @@ void darwin_dispatch_exit_locked(darwin_process *process);
 void darwin_dispatch_thread_doom(darwin_thread *thread);
 // Swift Concurrency hooks (the global and main executors of guest tasks).
 void darwin_concurrency_global_init(void);
+// The queue that `queue`, as guest code of the current process names it, is: its root queue for none or a global
+// queue, its main queue for the main queue.
+void *darwin_dispatch_queue_for(void *queue);
+// Targets the dispatch object `object` at the root queue of the process `ref` names. Returns false when it is gone.
+bool darwin_dispatch_target_root(void *object, darwin_process_ref ref);
+// Runs `function(argument)` as a work item of the process `ref` names, from a work item of one of its queues: on its
+// main thread for its main queue. Does not run it when the process is gone.
+void darwin_dispatch_run(darwin_process_ref ref, void (*function)(void *), void *argument);
+
+// MARK: - XPC
+
+// Connections, endpoints and the services behind them (darwin_xpc.c), which launchd provides on macOS: services that
+// launchd job property lists and XPC service bundles in the container declare, launched on demand as processes.
+
+// The program of `process` ends, because it exits (`exiting`) or execs.
+void darwin_xpc_program_end(darwin_process *process, bool exiting);
 
 // MARK: - Binding overrides
 

@@ -610,6 +610,26 @@ static dispatch_queue_t queue_for(dispatch_queue_t queue) {
     return queue;
 }
 
+void *darwin_dispatch_queue_for(void *queue) {
+    return queue_for(queue);
+}
+
+bool darwin_dispatch_target_root(void *object, darwin_process_ref ref) {
+    darwin_container *container = ref.container;
+    pthread_mutex_lock(&container->lock);
+    darwin_process *process = darwin_process_find_locked(container, ref.pid);
+    bool found = process != nullptr && process->serial == ref.serial && process->domain != nullptr;
+    if (found) {
+        dispatch_set_target_queue(object, dispatch_state(process)->root);
+    }
+    pthread_mutex_unlock(&container->lock);
+    return found;
+}
+
+void darwin_dispatch_run(darwin_process_ref ref, void (*function)(void *), void *argument) {
+    item_run(ref, function, argument);
+}
+
 static bool queue_is_main(dispatch_queue_t queue) {
     darwin_process *process = darwin_process_current();
     if ((uintptr_t)queue == host_main_queue) {

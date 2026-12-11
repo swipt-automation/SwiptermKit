@@ -138,7 +138,8 @@ void objc_autoreleasePoolPop(void *token);
 // pool of the thread.
 static void *const all_autorelease_pools = (void *)1;
 
-static void process_release_program(darwin_process *process) {
+static void process_release_program(darwin_process *process, bool exiting) {
+    darwin_xpc_program_end(process, exiting);
     darwin_dispatch_process_exit(process);
     darwin_foundation_process_exit(process);
 }
@@ -153,7 +154,7 @@ void darwin_process_finish(darwin_thread *thread, int status) {
     }
     // The objects in the autorelease pools of the thread go with the program, before the host thread outlives it.
     objc_autoreleasePoolPop(all_autorelease_pools);
-    process_release_program(process);
+    process_release_program(process, true);
     darwin_fs_process_exit(process);
     darwin_domain *domain = process->domain;
     pthread_mutex_lock(&domain->lock);
@@ -815,7 +816,7 @@ static void exec_on_host_stack(void *argument) {
         }
         darwin_thread_exit();
     }
-    process_release_program(process);
+    process_release_program(process, false);
     darwin_fs_process_exec(process, request.image.cred);
     darwin_signals_reset_on_exec(process);
     thread->altstack = (darwin_altstack){};
@@ -1711,6 +1712,29 @@ int swipterm_darwin_spawn(swipterm_darwin_container *handle, const swipterm_darw
     }
     *pid_out = process->pid;
     return 0;
+}
+
+int darwin_process_launch(darwin_container *container, darwin_cred *cred, const darwin_launch *launch,
+                          void (*started)(void *context, pid_t pid), void *context, char **error_message) {
+    darwin_process *process = process_create(container, nullptr, cred);
+    int error = 0;
+    for (int fd = 0; fd < 3 && error == 0; ++fd) {
+        error = darwin_fs_open_into(process, fd, launch->stdio[fd], fd == 0 ? O_RDONLY : O_WRONLY | O_CREAT | O_APPEND,
+                                    0644);
+    }
+    if (error == 0 && launch->directory != nullptr) {
+        error = darwin_fs_chdir_into(process, launch->directory);
+    }
+    if (error == 0) {
+        started(context, process->pid);
+        error = process_spawn(process, launch->path, launch->argv, launch->envp, nullptr, error_message);
+    } else {
+        darwin_set_error(error_message, "%s: %s", launch->path, strerror(error));
+    }
+    if (error != 0) {
+        process_abandon(process);
+    }
+    return error;
 }
 
 int swipterm_darwin_wait(swipterm_darwin_container *handle, pid_t pid, int *status) {
