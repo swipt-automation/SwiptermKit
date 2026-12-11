@@ -1,7 +1,8 @@
 #import <CoreFoundation/CoreFoundation.h>
+#import <objc/objc-exception.h>
 #import <objc/runtime.h>
 
-#include "darwin_internal.h"
+#include "darwin_libc.h"
 
 #include <stdatomic.h>
 
@@ -119,5 +120,28 @@ void darwin_objc_process_exit(darwin_process *process) {
     pthread_mutex_unlock(&objects_lock);
     if (objects != nullptr) {
         CFRelease(objects);
+    }
+}
+
+// MARK: - Uncaught exceptions
+
+static objc_uncaught_exception_handler uncaught_handler;
+
+static void uncaught_ignore(id exception) {
+    (void)exception;
+}
+
+void darwin_objc_exceptions_init(void) {
+    uncaught_handler = objc_setUncaughtExceptionHandler(uncaught_ignore);
+    objc_setUncaughtExceptionHandler(uncaught_handler);
+}
+
+void darwin_objc_report_uncaught(void) {
+    @try {
+        objc_exception_rethrow();
+    } @catch (id exception) {
+        if (uncaught_handler != nullptr) {
+            uncaught_handler(exception);
+        }
     }
 }

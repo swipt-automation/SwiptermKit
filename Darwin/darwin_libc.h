@@ -110,6 +110,13 @@ struct darwin_libc {
     char log_identity[256];
     int log_options;
     int log_mask;
+    // The handlers of the C++ runtime that std::set_terminate, std::set_unexpected and std::set_new_handler set, null
+    // for the default ones.
+    void (*terminate_handler)(void);
+    void (*unexpected_handler)(void);
+    void (*new_handler)(void);
+    // Whether the default terminate handler runs for an exception that broke a dynamic exception specification.
+    bool unexpected_exception;
 };
 
 static inline darwin_libc *darwin_libc_current(void) {
@@ -154,5 +161,16 @@ int shim_getaudit_addr(auditinfo_addr_t *info, int length);
 [[noreturn]] void shim_exit(int status);
 [[noreturn]] void shim__exit(int status);
 [[noreturn]] void shim_abort(void);
+
+// The C++ runtime (libc++abi) is the host's, whose handlers pass guest threads to the handlers of their process
+// (darwin_cxxabi.cc). Installs them once.
+void darwin_cxxabi_init(void);
+// The default terminate and unexpected handlers of guest processes, which macOS's libc++abi and libobjc provide.
+[[noreturn]] void darwin_cxxabi_default_terminate(void);
+[[noreturn]] void darwin_cxxabi_default_unexpected(void);
+// Passes the current exception to the handler of uncaught exceptions that libobjc had when darwin_cxxabi_init ran,
+// when it is an Objective-C object, as libobjc's terminate handler does; otherwise rethrows it (darwin_objc.m).
+void darwin_objc_report_uncaught(void);
+void darwin_objc_exceptions_init(void);
 
 #endif

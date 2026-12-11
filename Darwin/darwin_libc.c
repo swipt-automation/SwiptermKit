@@ -476,7 +476,52 @@ void darwin_libc_init(darwin_domain *domain, const char *path, int argc, char **
         .progname = &libc->progname,
     };
     darwin_stdio_init(domain);
+    darwin_cxxabi_init();
 }
+
+// MARK: - C++ runtime handlers
+
+typedef void (*cxx_handler)(void);
+
+static cxx_handler cxx_handler_set(cxx_handler *slot, cxx_handler handler, cxx_handler fallback) {
+    cxx_handler previous = __atomic_exchange_n(slot, handler == fallback ? nullptr : handler, __ATOMIC_ACQ_REL);
+    return previous == nullptr ? fallback : previous;
+}
+
+static cxx_handler cxx_handler_get(cxx_handler *slot, cxx_handler fallback) {
+    cxx_handler handler = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    return handler == nullptr ? fallback : handler;
+}
+
+static cxx_handler guest_set_terminate(cxx_handler handler) {
+    return cxx_handler_set(&darwin_libc_current()->terminate_handler, handler, darwin_cxxabi_default_terminate);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt13set_terminatePFvvE", guest_set_terminate)
+
+static cxx_handler guest_get_terminate(void) {
+    return cxx_handler_get(&darwin_libc_current()->terminate_handler, darwin_cxxabi_default_terminate);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt13get_terminatev", guest_get_terminate)
+
+static cxx_handler guest_set_unexpected(cxx_handler handler) {
+    return cxx_handler_set(&darwin_libc_current()->unexpected_handler, handler, darwin_cxxabi_default_unexpected);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt14set_unexpectedPFvvE", guest_set_unexpected)
+
+static cxx_handler guest_get_unexpected(void) {
+    return cxx_handler_get(&darwin_libc_current()->unexpected_handler, darwin_cxxabi_default_unexpected);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt14get_unexpectedv", guest_get_unexpected)
+
+static cxx_handler guest_set_new_handler(cxx_handler handler) {
+    return cxx_handler_set(&darwin_libc_current()->new_handler, handler, nullptr);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt15set_new_handlerPFvvE", guest_set_new_handler)
+
+static cxx_handler guest_get_new_handler(void) {
+    return cxx_handler_get(&darwin_libc_current()->new_handler, nullptr);
+}
+DARWIN_OVERRIDE("/usr/lib/libc++abi.dylib", "__ZSt15get_new_handlerv", guest_get_new_handler)
 
 // MARK: - Compatibility modes
 
