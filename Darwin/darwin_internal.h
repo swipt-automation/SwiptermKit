@@ -660,7 +660,8 @@ typedef struct {
     char ios_support_version[32];
     // product_version packed as major << 16 | minor << 8 | patch.
     uint32_t version;
-    // The release whose interfaces the host libraries provide, which availability checks compare against.
+    // The release whose interfaces the host libraries provide, which availability checks and the minimum releases of
+    // images compare against.
     uint32_t abi_version;
     char kernel_release[32];
     char kernel_version[256];

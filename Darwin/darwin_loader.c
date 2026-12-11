@@ -790,6 +790,15 @@ static darwin_image *image_open_as(darwin_domain *domain, const char *raw_path, 
         image_discard_record(image);
         return nullptr;
     }
+    uint32_t container_version = darwin_identity_current()->abi_version;
+    if (image->minimum_version > container_version) {
+        darwin_set_error(error_message, "%s: requires macOS %u.%u.%u, but the container is macOS %u.%u.%u", path,
+                         image->minimum_version >> 16, image->minimum_version >> 8 & 0xFF,
+                         image->minimum_version & 0xFF, container_version >> 16, container_version >> 8 & 0xFF,
+                         container_version & 0xFF);
+        image_discard_record(image);
+        return nullptr;
+    }
     image->tier = image_classify(image);
     if (image->tier != DARWIN_IMAGE_TRANSIENT) {
         darwin_domain *ancestors[64];
