@@ -18,8 +18,8 @@ const (
 	outputPath   = "build/darwin-system.tar.zst"
 	manifestPath = "build/darwin-system.manifest"
 	digestPath   = "build/darwin-system.digest"
-	// The oldest macOS release a supported host maps to: iOS 17 runs the system as macOS 14.
-	deploymentTarget = "14.0"
+	// The oldest macOS release a supported host maps to: iOS 15 runs the system as macOS 12.
+	deploymentTarget = "12.0"
 	// The image depends on the toolchain, so the toolchain is part of the sources: a different Xcode is refused rather
 	// than producing a different image under the same artifact tag.
 	xcodeBuildVersion     = "27B52"
@@ -187,7 +187,7 @@ func (b *builder) swiftc(directory string, arguments ...string) error {
 	return b.command(directory, nil, "xcrun", slices.Concat([]string{
 		"--sdk", "macosx", "swiftc", "-parse-as-library", "-emit-library", "-target", "arm64-apple-macos" + deploymentTarget,
 		"-O", "-whole-module-optimization", "-no-stdlib-rpath",
-		// The coroutine frame allocator of Swift 6.2 is missing from the Swift 5.9 runtime of iOS 17.
+		// The coroutine frame allocator of Swift 6.2 is missing from the Swift runtimes of the supported hosts.
 		"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
 		"-file-compilation-dir", ".", "-debug-prefix-map", directory + "=.",
 	}, arguments)...)

@@ -38,6 +38,8 @@ void shim_syslog(int priority, const char *format, ...) {
     (void)format;
 }
 DARWIN_SHIM(syslog)
+// The variant that macOS headers select, which iOS lacks.
+DARWIN_SHIM_AS(syslog$DARWIN_EXTSN, shim_syslog)
 
 int shim_setlogmask(int mask) {
     return mask;

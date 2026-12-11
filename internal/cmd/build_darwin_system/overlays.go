@@ -20,7 +20,7 @@ var swiftSource = gitSource("swift-5.9-RELEASE", "https://github.com/apple/swift
 
 var swiftSystemSource = gitSource("swift-system-1.9.1", "https://github.com/apple/swift-system.git", "1.9.1")
 
-// What each library exports on iOS 17, the oldest host whose Swift runtime the system targets.
+// What each library exports on iOS 17.
 //
 //go:embed source/overlays/libswiftDarwin.exports
 var swiftDarwinExports []byte

@@ -259,6 +259,36 @@ var packages = []pkg{
 		ship: []string{"usr/lib/libxo.dylib"},
 	},
 	{
+		// macOS has the sbuf library of FreeBSD with an usbuf_ prefix, which iOS hosts before 17 lack.
+		name:   "libsbuf",
+		source: gitSource("freebsd-src-13.2.0", "https://github.com/freebsd/freebsd-src.git", "release/13.2.0", "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c", "sys/sys/ctype.h"),
+		build: func(b *builder, directory string, root string) error {
+			include := filepath.Join(directory, "include")
+			err := copyFiles(include, map[string]string{
+				filepath.Join(b.sdk, "usr", "include", "usbuf.h"): "sys/sbuf.h",
+				filepath.Join(directory, "sys", "sys", "ctype.h"): "sys/ctype.h",
+			})
+			if err != nil {
+				return err
+			}
+			stub, err := os.ReadFile(sdkStub(b.sdk, "/usr/lib/libsbuf.dylib"))
+			if err != nil {
+				return err
+			}
+			library := filepath.Join(root, "usr", "lib", "libsbuf.dylib")
+			err = os.MkdirAll(filepath.Dir(library), 0o755)
+			if err != nil {
+				return err
+			}
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
+				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-I" + include, "-D__FBSDID(id)=",
+				"-D__predict_false(e)=__builtin_expect((e), 0)", "-Droundup2(x, y)=(((x) + ((y) - 1)) & ~((y) - 1))",
+				"-o", library, "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c",
+			})...)
+		},
+		ship: []string{"usr/lib/libsbuf.dylib"},
+	},
+	{
 		name:   "libarchive",
 		source: archiveSource("libarchive-3.8.11", "https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz", "a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2"),
 		build: func(b *builder, directory string, root string) error {
@@ -266,6 +296,8 @@ var packages = []pkg{
 				"--prefix=/usr", "--disable-shared", "--enable-bsdtar=static", "--enable-bsdcpio=static",
 				"--enable-bsdcat=static", "--disable-bsdunzip", "--without-openssl", "--without-nettle",
 				"--without-mbedtls", "--without-lz4", "--without-zstd", "--without-xml2",
+				// The liblzma of iOS hosts before 17 lacks the multithreaded encoder.
+				"ac_cv_lzma_has_mt=no",
 			)
 			if err == nil {
 				err = b.make(directory)
