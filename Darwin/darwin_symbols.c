@@ -55,7 +55,8 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name) {
     pthread_mutex_lock(&missing_lock);
     size_t index = 0;
     for (; index < missing_count; ++index) {
-        if (strcmp(missing_names[index] + strlen(missing_names[index]) + 1, name) == 0) {
+        if (strcmp(missing_names[index], library) == 0 &&
+            strcmp(missing_names[index] + strlen(missing_names[index]) + 1, name) == 0) {
             break;
         }
     }
