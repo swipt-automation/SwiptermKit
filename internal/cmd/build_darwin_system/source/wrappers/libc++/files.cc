@@ -4,8 +4,6 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
-#include <map>
-#include <mutex>
 #include <string>
 #include <unistd.h>
 
@@ -248,18 +246,19 @@ fs::path &entry_path(fs::directory_entry &entry) {
     return *reinterpret_cast<fs::path *>(&entry);
 }
 
-// The entries iterators show the guest, by the host entry they stand for. Iterators keep walking their host entries,
-// which recursive iterators descend into by path.
-const fs::directory_entry &shown_entry(const fs::directory_entry &host) {
-    static std::mutex lock;
-    static auto *shown = new std::map<const fs::directory_entry *, fs::directory_entry>();
-    fs::path guest = to_guest(host.path());
-    std::lock_guard<std::mutex> guard(lock);
-    fs::directory_entry &entry = (*shown)[&host];
-    entry = host;
-    entry_path(entry) = guest;
-    return entry;
+// Iterators hold their current entry under its guest path between calls, and under its host path within the host
+// library's operations, which walk and descend by it. An iterator at its end has no state.
+template <const char *Symbol> void show_entry(void *iterator, bool guest) {
+    static auto dereference = original<const fs::directory_entry &(*)(const void *)>(Symbol);
+    if (*static_cast<void **>(iterator) == nullptr) {
+        return;
+    }
+    fs::path &path = entry_path(const_cast<fs::directory_entry &>(dereference(iterator)));
+    path = guest ? to_guest(path) : to_host(path, false);
 }
+
+constexpr char directory_dereference[] = "__ZNKSt3__14__fs10filesystem18directory_iterator13__dereferenceEv";
+constexpr char recursive_dereference[] = "__ZNKSt3__14__fs10filesystem28recursive_directory_iterator13__dereferenceEv";
 
 } // namespace
 
@@ -277,33 +276,54 @@ ENTRY(std::error_code, entry_refresh, FS("15directory_entry12__do_refreshEv"), f
 ENTRY(void *, directory_iterator_create,
       FS("18directory_iteratorC1ERKNS1_4pathEPNS_10error_codeENS1_17directory_optionsE"), void *iterator,
       const fs::path &path, std::error_code *error, fs::directory_options options) {
-    return directory_iterator_create_original()(iterator, to_host(path, true), error, options);
+    directory_iterator_create_original()(iterator, to_host(path, true), error, options);
+    show_entry<directory_dereference>(iterator, true);
+    return iterator;
 }
 
 ENTRY(void *, directory_iterator_create2,
       FS("18directory_iteratorC2ERKNS1_4pathEPNS_10error_codeENS1_17directory_optionsE"), void *iterator,
       const fs::path &path, std::error_code *error, fs::directory_options options) {
-    return directory_iterator_create2_original()(iterator, to_host(path, true), error, options);
+    directory_iterator_create2_original()(iterator, to_host(path, true), error, options);
+    show_entry<directory_dereference>(iterator, true);
+    return iterator;
 }
 
-ENTRY(const fs::directory_entry &, directory_iterator_dereference,
-      "__ZNKSt3__14__fs10filesystem18directory_iterator13__dereferenceEv", const void *iterator) {
-    return shown_entry(directory_iterator_dereference_original()(iterator));
+ENTRY(void *, directory_iterator_increment, FS("18directory_iterator11__incrementEPNS_10error_codeE"), void *iterator,
+      std::error_code *error) {
+    show_entry<directory_dereference>(iterator, false);
+    directory_iterator_increment_original()(iterator, error);
+    show_entry<directory_dereference>(iterator, true);
+    return iterator;
 }
 
 ENTRY(void *, recursive_iterator_create,
       FS("28recursive_directory_iteratorC1ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE"), void *iterator,
       const fs::path &path, fs::directory_options options, std::error_code *error) {
-    return recursive_iterator_create_original()(iterator, to_host(path, true), options, error);
+    recursive_iterator_create_original()(iterator, to_host(path, true), options, error);
+    show_entry<recursive_dereference>(iterator, true);
+    return iterator;
 }
 
 ENTRY(void *, recursive_iterator_create2,
       FS("28recursive_directory_iteratorC2ERKNS1_4pathENS1_17directory_optionsEPNS_10error_codeE"), void *iterator,
       const fs::path &path, fs::directory_options options, std::error_code *error) {
-    return recursive_iterator_create2_original()(iterator, to_host(path, true), options, error);
+    recursive_iterator_create2_original()(iterator, to_host(path, true), options, error);
+    show_entry<recursive_dereference>(iterator, true);
+    return iterator;
 }
 
-ENTRY(const fs::directory_entry &, recursive_iterator_dereference,
-      "__ZNKSt3__14__fs10filesystem28recursive_directory_iterator13__dereferenceEv", const void *iterator) {
-    return shown_entry(recursive_iterator_dereference_original()(iterator));
+ENTRY(void *, recursive_iterator_increment, FS("28recursive_directory_iterator11__incrementEPNS_10error_codeE"),
+      void *iterator, std::error_code *error) {
+    show_entry<recursive_dereference>(iterator, false);
+    recursive_iterator_increment_original()(iterator, error);
+    show_entry<recursive_dereference>(iterator, true);
+    return iterator;
+}
+
+ENTRY(void, recursive_iterator_pop, FS("28recursive_directory_iterator5__popEPNS_10error_codeE"), void *iterator,
+      std::error_code *error) {
+    show_entry<recursive_dereference>(iterator, false);
+    recursive_iterator_pop_original()(iterator, error);
+    show_entry<recursive_dereference>(iterator, true);
 }
