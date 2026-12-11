@@ -577,10 +577,15 @@ var packages = []pkg{
 		ship: []string{"usr/lib/libsqlite3.dylib"},
 	},
 	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
-	wrapperPackage("libxml2",
-		wrapper{installName: "/usr/lib/libxml2.2.dylib", source: "libxml2", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
-		wrapper{installName: "/usr/lib/libxslt.1.dylib", source: "libxslt", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
-	),
+	{
+		name:   "libxml2",
+		source: libxml2Source,
+		extra:  []source{libxsltSource},
+		build: func(b *builder, directory string, root string) error {
+			return b.buildXML(directory, root)
+		},
+		ship: []string{"usr/lib/libxml2.2.dylib", "usr/lib/libxslt.1.dylib", "usr/lib/libexslt.0.dylib"},
+	},
 	{
 		name:   "libswiftDarwin",
 		source: swiftSource,
