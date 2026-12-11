@@ -1052,6 +1052,9 @@ bool darwin_cred_can_signal(const darwin_cred *sender, const darwin_cred *target
 // The credentials that executing a file with `attr` gives a process with `cred`, applying its set-user-ID and
 // set-group-ID bits. Returns nullptr when they stay the same.
 darwin_cred *darwin_cred_exec(const darwin_cred *cred, const darwin_attr *attr);
+// The process that the task port `name` of the current process names, or nullptr when it names none of the container's
+// processes. Called with the container lock held.
+darwin_process *darwin_task_port_process_locked(darwin_container *container, mach_port_name_t name);
 
 // MARK: - Process file system state
 
