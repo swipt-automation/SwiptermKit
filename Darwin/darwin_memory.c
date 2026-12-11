@@ -845,12 +845,32 @@ static heap_chunk *heap_pages_take(darwin_domain *domain, darwin_heap *heap, uin
     return chunk_pages_take(chunk, count, page_out) ? chunk : nullptr;
 }
 
-static void *heap_large_locked(darwin_domain *domain, darwin_heap *heap, size_t size) {
+// Pages for `size` bytes at a multiple of `alignment`, a power of two: an alignment above the page size takes the pages
+// in between too and returns those before and after the aligned run.
+static void *heap_large_locked(darwin_domain *domain, darwin_heap *heap, size_t size, size_t alignment) {
+    size_t slack_pages = alignment > DARWIN_PAGE_SIZE ? alignment / DARWIN_PAGE_SIZE - 1 : 0;
+    if (size > SIZE_MAX - DARWIN_PAGE_SIZE ||
+        DARWIN_PAGE_ROUND(size) / DARWIN_PAGE_SIZE + slack_pages > PAGE_VALUE_MASK) {
+        return nullptr;
+    }
     uint32_t count = (uint32_t)(DARWIN_PAGE_ROUND(size) / DARWIN_PAGE_SIZE);
+    uint32_t slack = (uint32_t)slack_pages;
     uint32_t page;
-    heap_chunk *chunk = heap_pages_take(domain, heap, count, &page);
+    heap_chunk *chunk = heap_pages_take(domain, heap, count + slack, &page);
     if (chunk == nullptr) {
         return nullptr;
+    }
+    if (slack != 0) {
+        uintptr_t start = chunk->base + (uintptr_t)page * DARWIN_PAGE_SIZE;
+        uintptr_t aligned = (start + alignment - 1) & ~(uintptr_t)(alignment - 1);
+        uint32_t lead = (uint32_t)((aligned - start) / DARWIN_PAGE_SIZE);
+        if (lead != 0) {
+            chunk_run_insert(chunk, page, lead);
+        }
+        if (slack != lead) {
+            chunk_run_insert(chunk, page + lead + count, slack - lead);
+        }
+        page += lead;
     }
     chunk->map[page] = PAGE_LARGE | count;
     for (uint32_t index = 1; index < count; ++index) {
@@ -907,8 +927,8 @@ void *darwin_heap_alloc(darwin_domain *domain, size_t size, size_t alignment) {
             heap->used += heap_classes[class_index];
             result = slot;
         }
-    } else if (alignment <= DARWIN_PAGE_SIZE) {
-        result = heap_large_locked(domain, heap, size);
+    } else {
+        result = heap_large_locked(domain, heap, size, alignment);
     }
     os_unfair_lock_unlock(&heap->lock);
     return result;
@@ -976,7 +996,7 @@ void darwin_heap_free(darwin_domain *domain, void *pointer) {
 void *darwin_pages_alloc(darwin_domain *domain, size_t size) {
     darwin_heap *heap = heap_of(domain);
     os_unfair_lock_lock(&heap->lock);
-    void *result = heap_large_locked(domain, heap, size);
+    void *result = heap_large_locked(domain, heap, size, DARWIN_PAGE_SIZE);
     os_unfair_lock_unlock(&heap->lock);
     return result;
 }
