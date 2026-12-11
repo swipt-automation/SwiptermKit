@@ -198,10 +198,14 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	return err
 }
 
+func sdkStub(sdk string, installName string) string {
+	return filepath.Join(sdk, strings.TrimSuffix(installName, ".dylib")+".tbd")
+}
+
 // hostStub writes the SDK's stub of the host library at `installName` under its "@host" name, and returns it with
 // the linker arguments for the versions guests link against.
 func (b *builder) hostStub(directory string, installName string) (string, []string, error) {
-	source := filepath.Join(b.sdk, strings.TrimSuffix(installName, ".dylib")+".tbd")
+	source := sdkStub(b.sdk, installName)
 	content, err := os.ReadFile(source)
 	if err != nil {
 		return "", nil, err
@@ -224,13 +228,8 @@ func (b *builder) hostStub(directory string, installName string) (string, []stri
 
 var tbdList = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
 
-// checkWrapperExports makes sure a wrapper exports nothing of its own that the library it stands for does not:
-// everything it defines replaces an export of the host library, under the same name.
-func checkWrapperExports(library string, stub string) error {
-	content, err := os.ReadFile(stub)
-	if err != nil {
-		return err
-	}
+// tbdExports returns the symbols that a text stub declares.
+func tbdExports(content []byte) map[string]bool {
 	known := make(map[string]bool)
 	for _, list := range tbdList.FindAllSubmatch(content, -1) {
 		for _, token := range strings.Split(string(list[2]), ",") {
@@ -248,6 +247,17 @@ func checkWrapperExports(library string, stub string) error {
 			}
 		}
 	}
+	return known
+}
+
+// checkWrapperExports makes sure a wrapper exports nothing of its own that the library it stands for does not:
+// everything it defines replaces an export of the host library, under the same name.
+func checkWrapperExports(library string, stub string) error {
+	content, err := os.ReadFile(stub)
+	if err != nil {
+		return err
+	}
+	known := tbdExports(content)
 	file, f, _, err := openMachO(library)
 	if err != nil {
 		return err

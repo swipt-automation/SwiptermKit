@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -64,9 +65,8 @@ var minimumVersion = func() uint32 {
 }()
 
 // hostLibrary reports whether library may be an image of the host's dyld shared cache, which the runtime looks up when
-// the system has no file at that path or the path follows "@host"; the paths are those dyld looks up in its cache.
+// the system has no file at that path; the paths are those dyld looks up in its cache.
 func hostLibrary(library string) bool {
-	library = strings.TrimPrefix(library, "@host")
 	for _, prefix := range []string{"/usr/lib/", "/System/Library/"} {
 		if strings.HasPrefix(library, prefix) {
 			return true
@@ -78,8 +78,6 @@ func hostLibrary(library string) bool {
 type image struct {
 	compatibility uint32
 	exports       map[string]bool
-	// It re-exports a library of the host, whose exports are not known here.
-	host bool
 }
 
 type symbolImport struct {
@@ -232,7 +230,7 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 			continue
 		}
 		d := dependencies[i.ordinal-1]
-		if d.image != nil && !d.weak && !d.image.host && !d.image.exports[i.name] {
+		if d.image != nil && !d.weak && !d.image.exports[i.name] {
 			problems = append(problems, "missing "+i.name+" in "+d.library)
 		}
 	}
@@ -242,6 +240,9 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 }
 
 func (s *system) image(library string) (*image, error) {
+	if host, found := strings.CutPrefix(library, "@host"); found {
+		return s.hostImage(host)
+	}
 	if !strings.HasPrefix(library, "/") {
 		return nil, nil
 	}
@@ -279,10 +280,7 @@ func (s *system) image(library string) (*image, error) {
 			if err != nil {
 				return nil, err
 			}
-			if reexported == nil {
-				loaded.host = true
-			} else {
-				loaded.host = loaded.host || reexported.host
+			if reexported != nil {
 				reexports = append(reexports, reexported)
 			}
 		case dyldExportsTrie:
@@ -313,6 +311,40 @@ func (s *system) image(library string) (*image, error) {
 	}
 	s.images[e.source] = loaded
 	return loaded, nil
+}
+
+// hostImage is the host library at `installName` as the SDK declares it.
+func (s *system) hostImage(installName string) (*image, error) {
+	loaded, cached := s.images["@host"+installName]
+	if cached {
+		return loaded, nil
+	}
+	content, err := os.ReadFile(sdkStub(s.sdk, installName))
+	if err != nil {
+		return nil, err
+	}
+	// Text stubs leave out the compatibility version when it is 1.0.
+	loaded = &image{compatibility: 1 << 16, exports: tbdExports(content)}
+	for _, match := range tbdVersion.FindAllSubmatch(content, -1) {
+		if string(match[1]) == "compatibility" {
+			loaded.compatibility = packedVersion(string(match[2]))
+		}
+	}
+	s.images["@host"+installName] = loaded
+	return loaded, nil
+}
+
+// packedVersion encodes "X.Y.Z" as Mach-O load commands do.
+func packedVersion(version string) uint32 {
+	var packed uint32
+	parts := strings.SplitN(version, ".", 3)
+	for index, shift := range []int{16, 8, 0} {
+		if index < len(parts) {
+			value, _ := strconv.ParseUint(parts[index], 10, 32)
+			packed |= uint32(value) << shift
+		}
+	}
+	return packed
 }
 
 func linkedit(file *os.File, raw []byte, field int) ([]byte, error) {
