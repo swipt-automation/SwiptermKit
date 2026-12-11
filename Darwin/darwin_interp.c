@@ -464,11 +464,18 @@ static uintptr_t *shadow_push(darwin_interp *interp, const vcpu_t *cpu) {
     return record;
 }
 
-// Drops the records of calls whose guest frames lie below `sp`, which an unwinder or longjmp left.
-static void shadow_unwind(darwin_interp *interp, uintptr_t sp) {
+// Drops the records of the calls that an unwinder or longjmp left for guest code at `sp` with frame pointer `fp`: those
+// made from frames below `sp`, and one made from the frame at `sp` itself, as C++ code makes the call that throws an
+// exception it catches. Only code that a native call tail-called runs at the stack pointer of the call while the call
+// is outstanding, and such code has made no frame of its own yet, so `fp` is still the call's record.
+static void shadow_unwind(darwin_interp *interp, uintptr_t sp, uintptr_t fp) {
     darwin_shadow *shadow = shadow_of(interp);
-    while (shadow->top > shadow->base && shadow->top[2 - (int)SHADOW_RECORD_WORDS] < sp) {
-        shadow->top -= SHADOW_RECORD_WORDS;
+    while (shadow->top > shadow->base) {
+        uintptr_t *record = shadow->top - SHADOW_RECORD_WORDS;
+        if (record[2] > sp || (record[2] == sp && (uintptr_t)record == fp)) {
+            break;
+        }
+        shadow->top = record;
     }
 }
 
@@ -569,7 +576,7 @@ static void jmp_restore(darwin_interp *interp) {
     }
     cpu->x[0] = (uint64_t)(value != 0 ? value : 1);
     cpu->pc = cpu->x[30];
-    shadow_unwind(interp, cpu->sp_el[0]);
+    shadow_unwind(interp, cpu->sp_el[0], cpu->x[29]);
 }
 
 typedef struct {
@@ -706,7 +713,7 @@ static void safepoint(darwin_interp *interp) {
     darwin_interp *interp = darwin_interp_current();
     state_to_cpu(frame, interp->cpu);
     if (!function_start(frame->thread_state.__pc)) {
-        shadow_unwind(interp, frame->thread_state.__sp);
+        shadow_unwind(interp, frame->thread_state.__sp, frame->thread_state.__fp);
     }
     darwin_interp_launch(interp);
 }
