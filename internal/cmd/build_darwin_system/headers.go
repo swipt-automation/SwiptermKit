@@ -102,6 +102,10 @@ func (b *builder) installHeaders() error {
 			}
 		}
 	}
+	err = b.installSysmonHeader()
+	if err != nil {
+		return err
+	}
 	return b.writeXcodeConfiguration()
 }
 

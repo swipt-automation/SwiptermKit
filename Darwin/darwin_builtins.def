@@ -1,11 +1,5 @@
 // Commands the runtime implements itself, as BUILTIN(path, main). The system image has no file at these paths, which
 // the runtime writes into the installed system; the image builder reads this list to make sure of that and to describe
 // them in the system manifest.
-BUILTIN("/bin/ps", ps_main)
 BUILTIN("/usr/bin/codesign", codesign_main)
-BUILTIN("/usr/bin/pgrep", pgrep_main)
-BUILTIN("/usr/bin/pkill", pkill_main)
 BUILTIN("/usr/bin/security", security_main)
-BUILTIN("/usr/bin/sw_vers", sw_vers_main)
-BUILTIN("/usr/bin/uptime", uptime_main)
-BUILTIN("/usr/sbin/sysctl", sysctl_main)

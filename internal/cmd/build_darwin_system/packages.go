@@ -1,10 +1,13 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
 type pkg struct {
@@ -57,7 +60,7 @@ var packages = []pkg{
 			}
 			return b.script(directory, root, "xcodescripts/install-files.sh", "TARGET_NAME=All_OSX")
 		},
-		ship: []string{"bin/*", "usr/bin/*", "!usr/bin/uptime", "usr/libexec/path_helper", "usr/libexec/locate.*", "private/etc/locate.rc"},
+		ship: []string{"bin/*", "usr/bin/*", "usr/libexec/path_helper", "usr/libexec/locate.*", "private/etc/locate.rc"},
 	},
 	{
 		name:   "text_cmds",
@@ -86,22 +89,40 @@ var packages = []pkg{
 		ship: []string{"bin/*", "sbin/*", "usr/bin/*"},
 	},
 	{
+		name:  "libsysmon",
+		build: (*builder).buildSysmon,
+		ship:  []string{"usr/lib/libsysmon.dylib"},
+	},
+	{
 		name:   "adv_cmds",
 		source: appleSource("adv_cmds-237"),
 		build: func(b *builder, directory string, root string) error {
-			return b.xcode(directory, root, "adv_cmds", []string{"gencat", "last", "locale", "stty", "tabs", "tty", "whois"})
+			err := b.xcode(directory, root, "adv_cmds", []string{"gencat", "last", "locale", "pkill", "ps", "stty", "tabs", "tty", "whois"})
+			if err != nil {
+				return err
+			}
+			// The Desktop target's "Install ps(1)" phase, which installs ps setuid root.
+			ps := filepath.Join(root, "bin", "ps")
+			err = tool.CopyFile(filepath.Join(directory, ".sym", "Release", "ps"), ps, 0o755)
+			if err == nil {
+				err = os.Chmod(ps, 0o755|fs.ModeSetuid)
+			}
+			if err != nil {
+				return err
+			}
+			return hardlink(root, "usr/bin/pkill", "usr/bin/pgrep")
 		},
-		ship: []string{"bin/stty", "usr/bin/*"},
+		ship: []string{"bin/ps", "bin/stty", "usr/bin/*"},
 	},
 	{
 		name:   "system_cmds",
 		source: appleSource("system_cmds-1042.120.1"),
 		build: func(b *builder, directory string, root string) error {
 			return b.xcode(directory, root, "system_cmds", []string{
-				"arch", "machine", "getconf", "hostinfo", "mkfile", "pagesize", "sync", "vm_stat",
+				"arch", "machine", "getconf", "hostinfo", "mkfile", "pagesize", "sync", "sysctl", "vm_stat",
 			})
 		},
-		ship: []string{"bin/sync", "usr/bin/*", "usr/sbin/mkfile"},
+		ship: []string{"bin/sync", "usr/bin/*", "usr/sbin/mkfile", "usr/sbin/sysctl"},
 	},
 	{
 		name:   "basic_cmds",
@@ -546,6 +567,26 @@ var packages = []pkg{
 			})...)
 		},
 		ship: []string{"usr/bin/sandbox-exec"},
+	},
+	{
+		// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
+		name: "sw_vers",
+		build: func(b *builder, directory string, root string) error {
+			source := filepath.Join(directory, "sw_vers.c")
+			err := os.WriteFile(source, swVersSource, 0o644)
+			if err != nil {
+				return err
+			}
+			output := filepath.Join(root, "usr", "bin", "sw_vers")
+			err = os.MkdirAll(filepath.Dir(output), 0o755)
+			if err != nil {
+				return err
+			}
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
+				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-o", output, source,
+			})...)
+		},
+		ship: []string{"usr/bin/sw_vers"},
 	},
 	{
 		name:   "libc++",

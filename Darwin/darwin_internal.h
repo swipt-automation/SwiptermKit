@@ -1295,11 +1295,6 @@ void darwin_identity_global_init(void);
 // The contents of /System/Library/CoreServices/SystemVersion.plist, or of SystemVersionCompat.plist with `compat`.
 const char *darwin_identity_system_version(bool compat);
 const darwin_identity *darwin_identity_current(void);
-// sysctlbyname(3) against the container's identity and process table.
-int darwin_sysctl_name(darwin_container *container, const char *name, void *old, size_t *old_size,
-                       const void *new_value, size_t new_size);
-// Returns the sysctl name that follows `name` (nullptr for the first) in the order sysctl -a lists them, or nullptr.
-const char *darwin_sysctl_next(const char *name);
 
 // MARK: - Terminals
 

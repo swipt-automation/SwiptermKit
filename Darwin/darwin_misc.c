@@ -227,54 +227,8 @@ int shim_setpriority(int which, id_t who, int priority) {
 }
 DARWIN_SHIM(setpriority)
 
-// MARK: - Process information
 
-int shim_proc_pidpath(int pid, void *buffer, uint32_t size) {
-    darwin_process *process = darwin_process_current();
-    if (pid != process->pid) {
-        errno = ESRCH;
-        return 0;
-    }
-    const char *path = darwin_libc_current()->executable_path;
-    size_t length = strlen(path);
-    if (length + 1 > size) {
-        errno = ENOMEM;
-        return 0;
-    }
-    memcpy(buffer, path, length + 1);
-    return (int)length;
-}
-DARWIN_SHIM(proc_pidpath)
 
-int shim_proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int size) {
-    (void)pid;
-    (void)flavor;
-    (void)argument;
-    (void)buffer;
-    (void)size;
-    errno = ESRCH;
-    return 0;
-}
-DARWIN_SHIM(proc_pidinfo)
-
-int shim_proc_regionfilename(int pid, uint64_t address, void *buffer, uint32_t size) {
-    (void)pid;
-    (void)address;
-    (void)buffer;
-    (void)size;
-    errno = ESRCH;
-    return 0;
-}
-DARWIN_SHIM(proc_regionfilename)
-
-int shim_proc_pid_rusage(int pid, int flavor, void **buffer) {
-    (void)pid;
-    (void)flavor;
-    (void)buffer;
-    errno = ESRCH;
-    return -1;
-}
-DARWIN_SHIM(proc_pid_rusage)
 
 int shim_kpersona_pidinfo(pid_t pid, void *info) {
     (void)pid;
@@ -445,13 +399,6 @@ kern_return_t shim_task_swap_exception_ports(task_t task, exception_mask_t mask,
 }
 DARWIN_SHIM(task_swap_exception_ports)
 
-kern_return_t shim_task_read_for_pid(mach_port_t task, int pid, mach_port_t *target) {
-    (void)task;
-    (void)pid;
-    (void)target;
-    return KERN_FAILURE;
-}
-DARWIN_SHIM(task_read_for_pid)
 
 kern_return_t shim_task_policy_set(task_t task, task_policy_flavor_t flavor, task_policy_t policy,
                                    mach_msg_type_number_t count) {

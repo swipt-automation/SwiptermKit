@@ -8,6 +8,9 @@ var xcselectSource []byte
 //go:embed source/sandbox-exec.c
 var sandboxExecSource []byte
 
+//go:embed source/sw_vers.c
+var swVersSource []byte
+
 // The commands of /usr/bin that, as on macOS, run the tool of the same name from the selected developer directory;
 // /usr/bin/xcrun and /usr/bin/xcode-select are the same program.
 var developerTools = []string{
