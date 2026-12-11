@@ -45,6 +45,7 @@ typedef struct {
     gid_t svgid;
     uint32_t ngroups;
     gid_t groups[DARWIN_NGROUPS];
+    uint32_t cred_refs;
     struct timeval start;
     char comm[MAXCOMLEN + 1];
     char name[2 * MAXCOMLEN + 1];

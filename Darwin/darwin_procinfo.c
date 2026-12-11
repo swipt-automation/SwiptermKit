@@ -217,6 +217,7 @@ void darwin_procdesc_fill_locked(darwin_process *process, darwin_procdesc *desc)
     desc->svgid = cred->svgid;
     desc->ngroups = cred->ngroups;
     memcpy(desc->groups, cred->groups, sizeof(desc->groups));
+    desc->cred_refs = atomic_load_explicit(&cred->refs, memory_order_relaxed);
     desc->start = process->start_time;
     strlcpy(desc->comm, process->name, sizeof(desc->comm));
     desc->flags = P_LP64;
@@ -407,6 +408,10 @@ int darwin_sysctl_out(darwin_sysctl_request *request, const void *data, size_t s
     return request->old != nullptr && copied != size ? ENOMEM : 0;
 }
 
+enum : u_short {
+    XNU_AFORK = 0x01,
+};
+
 static void kinfo_fill(const darwin_procdesc *desc, struct kinfo_proc *info) {
     *info = (struct kinfo_proc){};
     struct extern_proc *proc = &info->kp_proc;
@@ -420,6 +425,10 @@ static void kinfo_fill(const darwin_procdesc *desc, struct kinfo_proc *info) {
     proc->p_realtimer.it_interval = desc->timer_interval;
     memcpy(proc->p_comm, desc->comm, MAXCOMLEN);
     proc->p_xstat = (u_short)(desc->xstatus > USHRT_MAX ? USHRT_MAX : desc->xstatus);
+    // XNU sets AFORK (sys/acct.h) at fork and clears it at exec.
+    if ((desc->flags & P_EXEC) == 0) {
+        proc->p_acflag = XNU_AFORK;
+    }
     struct eproc *eproc = &info->kp_eproc;
     eproc->e_pgid = desc->pgid;
     eproc->e_jobc = (short)desc->jobc;
@@ -434,6 +443,7 @@ static void kinfo_fill(const darwin_procdesc *desc, struct kinfo_proc *info) {
     eproc->e_pcred.p_svuid = desc->svuid;
     eproc->e_pcred.p_rgid = desc->rgid;
     eproc->e_pcred.p_svgid = desc->svgid;
+    eproc->e_ucred.cr_ref = desc->cred_refs;
     eproc->e_ucred.cr_uid = desc->uid;
     eproc->e_ucred.cr_ngroups = (short)desc->ngroups;
     memcpy(eproc->e_ucred.cr_groups, desc->groups, sizeof(eproc->e_ucred.cr_groups));
