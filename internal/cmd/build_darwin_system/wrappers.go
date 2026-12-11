@@ -21,8 +21,9 @@ type wrapper struct {
 	installName string
 	// The directory of its sources under source/wrappers.
 	source string
-	// Compiler and linker arguments beyond the sources.
-	flags []string
+	// Compiler and linker arguments beyond those of every wrapper.
+	cflags  []string
+	ldflags []string
 	// Wrappers of the same package that it re-exports ahead of the host library, as an umbrella framework re-exports
 	// its subframeworks.
 	reexports []string
@@ -127,7 +128,7 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		object := strings.TrimSuffix(source, filepath.Ext(source)) + ".o"
 		err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, language, []string{
 			"-Wall", "-Wextra", "-Werror", "-fvisibility=hidden", "-I" + directory, "-c", source, "-o", object,
-		})...)
+		}, w.cflags)...)
 		if err != nil {
 			return err
 		}
@@ -148,7 +149,7 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	link = append(link, "-reexport_library", host, filepath.Join(directory, "libsystem_swipterm.tbd"))
 	if len(swift) > 0 {
 		var linker []string
-		for _, argument := range slices.Concat(link, w.flags) {
+		for _, argument := range slices.Concat(link, w.ldflags) {
 			linker = append(linker, "-Xlinker", argument)
 		}
 		err = b.command(directory, nil, "xcrun", slices.Concat([]string{
@@ -170,7 +171,7 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 			driver += "++"
 		}
 		err = b.command(directory, nil, driver, slices.Concat(b.cflags, []string{"-dynamiclib", "-o", output},
-			linker, w.flags, objects)...)
+			linker, w.ldflags, objects)...)
 	}
 	if err != nil {
 		return err

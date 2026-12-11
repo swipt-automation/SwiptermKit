@@ -502,7 +502,8 @@ var packages = []pkg{
 		ship: []string{"usr/bin/sandbox-exec"},
 	},
 	// The library itself comes from the host.
-	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", flags: []string{"-nostdlib++"}}),
+	wrapperPackage("libc++", wrapper{installName: "/usr/lib/libc++.1.dylib", source: "libc++", ldflags: []string{"-nostdlib++"}}),
+	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
 	{
 		name:   "ArgumentParserInternal",
 		source: gitSource("swift-argument-parser-1.5.1", "https://github.com/apple/swift-argument-parser.git", "1.5.1"),

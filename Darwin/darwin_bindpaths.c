@@ -1,4 +1,4 @@
-// Guest imports of host C libraries that open files by path: SQLite and libxml2. The host libraries
+// Guest imports of host C libraries that open files by path: libxml2 and libxslt. The host libraries
 // open host paths, so these entries translate the guest paths they take and the host paths they return.
 #include "darwin_internal.h"
 
@@ -48,103 +48,6 @@ typedef uintptr_t (*forward8)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintpt
                         arguments[6], arguments[7]);                                                                   \
     }                                                                                                                  \
     DARWIN_OVERRIDE(library, "_" #symbol, path_entry_##symbol)
-
-// MARK: - SQLite
-
-#define SQLITE "/usr/lib/libsqlite3.dylib"
-
-// In-memory and temporary databases have no file.
-static const char *sqlite_name(const char *name, char host[PATH_MAX]) {
-    if (name == nullptr || name[0] == '\0' || strcmp(name, ":memory:") == 0 || darwin_thread_current() == nullptr) {
-        return name;
-    }
-    if (strncmp(name, "file:", 5) != 0) {
-        return darwin_path_to_host(name, host) ? host : name;
-    }
-    const char *path = name + 5;
-    if (strncmp(path, "//", 2) == 0) {
-        path = strchr(path + 2, '/');
-        if (path == nullptr) {
-            return name;
-        }
-    }
-    size_t length = strcspn(path, "?#");
-    if (length == 0 || strncmp(path, ":memory:", 8) == 0) {
-        return name;
-    }
-    char guest[DARWIN_PATH_MAX];
-    char translated[PATH_MAX];
-    snprintf(guest, sizeof(guest), "%.*s", (int)length, path);
-    if (!darwin_path_to_host(guest, translated)) {
-        return name;
-    }
-    snprintf(host, PATH_MAX, "file:%s%s", translated, path + length);
-    return host;
-}
-
-static int sqlite_open(const char *name, void **database) {
-    static int (*original)(const char *, void **);
-    if (original == nullptr) {
-        original = host_symbol(SQLITE, "sqlite3_open");
-    }
-    char host[PATH_MAX];
-    return original(sqlite_name(name, host), database);
-}
-DARWIN_OVERRIDE(SQLITE, "_sqlite3_open", sqlite_open)
-
-static int sqlite_open_v2(const char *name, void **database, int flags, const char *vfs) {
-    static int (*original)(const char *, void **, int, const char *);
-    if (original == nullptr) {
-        original = host_symbol(SQLITE, "sqlite3_open_v2");
-    }
-    char host[PATH_MAX];
-    return original(sqlite_name(name, host), database, flags, vfs);
-}
-DARWIN_OVERRIDE(SQLITE, "_sqlite3_open_v2", sqlite_open_v2)
-
-// Guest names of databases, which live as long as the process.
-typedef struct database_name {
-    char *host;
-    char *guest;
-    struct database_name *next;
-} database_name;
-
-static database_name *database_names;
-static pthread_mutex_t database_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static const char *sqlite_db_filename(void *database, const char *schema) {
-    static const char *(*original)(void *, const char *);
-    if (original == nullptr) {
-        original = host_symbol(SQLITE, "sqlite3_db_filename");
-    }
-    const char *host = original(database, schema);
-    if (host == nullptr || host[0] != '/' || darwin_thread_current() == nullptr) {
-        return host;
-    }
-    char guest[DARWIN_PATH_MAX];
-    darwin_path_to_guest(host, guest);
-    if (strcmp(guest, host) == 0) {
-        return host;
-    }
-    pthread_mutex_lock(&database_lock);
-    const char *found = nullptr;
-    for (database_name *entry = database_names; entry != nullptr && found == nullptr; entry = entry->next) {
-        if (strcmp(entry->host, host) == 0 && strcmp(entry->guest, guest) == 0) {
-            found = entry->guest;
-        }
-    }
-    if (found == nullptr) {
-        database_name *entry = malloc(sizeof(*entry));
-        entry->host = strdup(host);
-        entry->guest = strdup(guest);
-        entry->next = database_names;
-        database_names = entry;
-        found = entry->guest;
-    }
-    pthread_mutex_unlock(&database_lock);
-    return found;
-}
-DARWIN_OVERRIDE(SQLITE, "_sqlite3_db_filename", sqlite_db_filename)
 
 // MARK: - libxml2
 
