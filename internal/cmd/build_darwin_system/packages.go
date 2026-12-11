@@ -568,7 +568,14 @@ var packages = []pkg{
 		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
 		source:      "CoreServices",
 	}),
-	wrapperPackage("libsqlite3", wrapper{installName: "/usr/lib/libsqlite3.dylib", source: "libsqlite3"}),
+	{
+		name:   "libsqlite3",
+		source: sqliteSource,
+		build: func(b *builder, directory string, root string) error {
+			return b.buildSQLite(directory, root)
+		},
+		ship: []string{"usr/lib/libsqlite3.dylib"},
+	},
 	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
 	wrapperPackage("libxml2",
 		wrapper{installName: "/usr/lib/libxml2.2.dylib", source: "libxml2", cflags: []string{"-iwithsysroot", "/usr/include/libxml2"}},
