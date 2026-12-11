@@ -1571,9 +1571,7 @@ void *shim_dlopen(const char *path, int mode) {
     if (image != nullptr) {
         return image;
     }
-    void *handle = strncmp(path, "/usr/lib/", 9) == 0 || strncmp(path, "/System/", 8) == 0
-                       ? darwin_host_library_open(path, mode)
-                       : nullptr;
+    void *handle = path[0] == '/' ? darwin_host_library_open(path) : nullptr;
     if (handle == nullptr) {
         free(dl_error_storage);
         dl_error_storage = error;

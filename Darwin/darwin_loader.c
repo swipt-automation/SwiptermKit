@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/fixup-chains.h>
 #include <mach/mach.h>
@@ -296,6 +297,20 @@ static bool parse_image(darwin_image *image, char **error_message) {
             memcpy(image->uuid, ((const struct uuid_command *)command)->uuid, sizeof(image->uuid));
             image->has_uuid = true;
             break;
+        case LC_BUILD_VERSION: {
+            const struct build_version_command *version = (const void *)command;
+            if (version->platform == PLATFORM_MACOS) {
+                image->minimum_version = version->minos;
+                image->sdk_version = version->sdk;
+            }
+            break;
+        }
+        case LC_VERSION_MIN_MACOSX: {
+            const struct version_min_command *version = (const void *)command;
+            image->minimum_version = version->version;
+            image->sdk_version = version->sdk;
+            break;
+        }
         default:
             break;
         }
@@ -859,19 +874,39 @@ static bool is_libsystem(const char *name) {
     return strncmp(name, "/usr/lib/libSystem.", 19) == 0 || strncmp(name, "/usr/lib/system/", 16) == 0;
 }
 
-void *darwin_host_library_open(const char *name, int mode) {
+// The path of the host's copy of the library that guests name `name`: iOS frameworks have no Versions directory.
+static void host_library_path(const char *name, char *out, size_t size) {
 #if TARGET_OS_IOS
-    char mapped[DARWIN_PATH_MAX];
     const char *versions = strstr(name, ".framework/Versions/");
-    if (versions != nullptr) {
-        const char *binary = strchr(versions + strlen(".framework/Versions/"), '/');
-        if (binary != nullptr) {
-            snprintf(mapped, sizeof(mapped), "%.*s.framework%s", (int)(versions - name), name, binary);
-            name = mapped;
-        }
+    const char *binary = versions != nullptr ? strchr(versions + strlen(".framework/Versions/"), '/') : nullptr;
+    if (binary != nullptr) {
+        snprintf(out, size, "%.*s.framework%s", (int)(versions - name), name, binary);
+        return;
     }
 #endif
-    return dlopen(name, mode);
+    strlcpy(out, name, size);
+}
+
+void *darwin_host_library_open(const char *name) {
+    char path[DARWIN_PATH_MAX];
+    host_library_path(name, path, sizeof(path));
+    return _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_LOCAL) : nullptr;
+}
+
+typedef enum {
+    LIBRARY_NONE,
+    LIBRARY_FILE,
+    LIBRARY_HOST,
+} library_location;
+
+// A library path names a file of the container, or else the image of the host's shared cache at that path.
+static library_location locate_library(darwin_domain *domain, const char *path) {
+    if (guest_file_exists(domain, path)) {
+        return LIBRARY_FILE;
+    }
+    char host[DARWIN_PATH_MAX];
+    host_library_path(path, host, sizeof(host));
+    return _dyld_shared_cache_contains_path(host) ? LIBRARY_HOST : LIBRARY_NONE;
 }
 
 // The images whose loading led to the current load, innermost first. An @rpath search tries the LC_RPATHs of each in
@@ -883,73 +918,81 @@ typedef struct load_chain {
 
 static bool load_dependencies(darwin_image *image, const load_chain *previous, char **error_message);
 
-static bool rpath_search(darwin_domain *domain, darwin_image *owner, const char *rest, char *path, size_t size) {
+static library_location rpath_search(darwin_domain *domain, darwin_image *owner, const char *rest, char *path,
+                                     size_t size) {
     for (uint32_t index = 0; index < owner->rpath_count; ++index) {
         char base[DARWIN_PATH_MAX];
         if (expand_path(domain, owner, owner->rpaths[index], base, sizeof(base)) &&
             snprintf(path, size, "%s/%s", base, rest) < (int)size) {
             normalize_path(path);
-            if (guest_file_exists(domain, path)) {
-                return true;
+            library_location location = locate_library(domain, path);
+            if (location != LIBRARY_NONE) {
+                return location;
             }
         }
     }
-    return false;
+    return LIBRARY_NONE;
 }
 
-// dyld's fallback directories for a library or framework that its path does not find, plus where Xcode keeps the
-// private frameworks its tools share.
-static bool fallback_search(darwin_domain *domain, const char *name, char *path, size_t size) {
-    static const char *const framework_directories[] = {"/Library/Frameworks", "/System/Library/Frameworks",
-                                                        "/System/Library/PrivateFrameworks",
-                                                        "/Library/Developer/PrivateFrameworks"};
+// "Foo.framework/Foo" or "Foo.framework/Versions/A/Foo" at the end of `path`, as dyld's getFrameworkPartialPath.
+static const char *framework_partial_path(const char *path) {
+    const char *suffix = nullptr;
+    for (const char *found = strstr(path, ".framework/"); found != nullptr; found = strstr(found + 1, ".framework/")) {
+        suffix = found;
+    }
+    if (suffix == nullptr) {
+        return nullptr;
+    }
+    const char *start = suffix;
+    while (start > path && start[-1] != '/') {
+        start--;
+    }
+    const char *leaf = strrchr(path, '/');
+    size_t length = (size_t)(suffix - start);
+    return strlen(leaf + 1) == length && strncmp(start, leaf + 1, length) == 0 ? start : nullptr;
+}
+
+// dyld's standard fallback directories, which it searches for the libraries of binaries built with an SDK older than
+// macOS 14.
+static library_location fallback_search(darwin_domain *domain, const char *name, char *path, size_t size) {
+    static const char *const framework_directories[] = {"/Library/Frameworks", "/System/Library/Frameworks"};
     static const char *const library_directories[] = {"/usr/local/lib", "/usr/lib"};
-    const char *framework = strstr(name, ".framework/");
-    if (framework != nullptr) {
-        const char *start = framework;
-        while (start > name && start[-1] != '/') {
-            start--;
-        }
-        for (size_t index = 0; index < sizeof(framework_directories) / sizeof(framework_directories[0]); ++index) {
-            if (snprintf(path, size, "%s/%s", framework_directories[index], start) < (int)size &&
-                guest_file_exists(domain, path)) {
-                return true;
-            }
-        }
-        return false;
-    }
+    const char *partial = framework_partial_path(name);
     const char *leaf = strrchr(name, '/');
-    leaf = leaf == nullptr ? name : leaf + 1;
-    for (size_t index = 0; index < sizeof(library_directories) / sizeof(library_directories[0]); ++index) {
-        if (snprintf(path, size, "%s/%s", library_directories[index], leaf) < (int)size &&
-            guest_file_exists(domain, path)) {
-            return true;
+    leaf = partial != nullptr ? partial : leaf == nullptr ? name : leaf + 1;
+    const char *const *directories = partial != nullptr ? framework_directories : library_directories;
+    for (size_t index = 0; index < 2; ++index) {
+        if (snprintf(path, size, "%s/%s", directories[index], leaf) >= (int)size || strcmp(path, name) == 0) {
+            continue;
+        }
+        library_location location = locate_library(domain, path);
+        if (location != LIBRARY_NONE) {
+            return location;
         }
     }
-    return false;
+    return LIBRARY_NONE;
 }
 
-// Finds the guest file that `name`, loaded on behalf of `image` (whose @loader_path it is), refers to.
-static bool find_image_file(darwin_domain *domain, darwin_image *image, const load_chain *chain, const char *name,
-                            char *path, size_t size) {
+// Finds what `name`, loaded on behalf of `image` (whose @loader_path it is), refers to.
+static library_location find_library(darwin_domain *domain, darwin_image *image, const load_chain *chain,
+                                     const char *name, char *path, size_t size) {
+    library_location location = LIBRARY_NONE;
     if (strncmp(name, "@rpath/", 7) == 0) {
         bool main_searched = false;
-        for (const load_chain *link = chain; link != nullptr; link = link->previous) {
-            if (rpath_search(domain, link->image, name + 7, path, size)) {
-                return true;
-            }
+        for (const load_chain *link = chain; link != nullptr && location == LIBRARY_NONE; link = link->previous) {
+            location = rpath_search(domain, link->image, name + 7, path, size);
             main_searched |= link->image == domain->main_image;
         }
-        if (!main_searched && domain->main_image != nullptr &&
-            rpath_search(domain, domain->main_image, name + 7, path, size)) {
-            return true;
+        if (location == LIBRARY_NONE && !main_searched && domain->main_image != nullptr) {
+            location = rpath_search(domain, domain->main_image, name + 7, path, size);
         }
-        return fallback_search(domain, name + 7, path, size);
+    } else if (image != nullptr && expand_path(domain, image, name, path, size) && path[0] == '/') {
+        location = locate_library(domain, path);
     }
-    if (image == nullptr || !expand_path(domain, image, name, path, size) || path[0] != '/') {
-        return false;
+    if (location == LIBRARY_NONE && image != nullptr && image->sdk_version < 0x000E0000) {
+        location = fallback_search(domain, name, path, size);
     }
-    return guest_file_exists(domain, path) || (name[0] == '@' && fallback_search(domain, name, path, size));
+    return location;
 }
 
 static bool resolve_dependency(darwin_image *image, darwin_dep *dep, const load_chain *chain, char **error_message) {
@@ -969,22 +1012,21 @@ static bool resolve_dependency(darwin_image *image, darwin_dep *dep, const load_
         return true;
     }
     char path[DARWIN_PATH_MAX];
-    bool compat = dep->name[0] == '/' &&
-                  snprintf(path, sizeof(path), "%s%s", DARWIN_COMPAT_ROOT, dep->name) < (int)sizeof(path) &&
-                  guest_file_exists(domain, path);
-    if (compat || find_image_file(domain, image, chain, dep->name, path, sizeof(path))) {
+    switch (find_library(domain, image, chain, dep->name, path, sizeof(path))) {
+    case LIBRARY_FILE:
         dep->image = image_open(domain, path, error_message);
         if (dep->image == nullptr) {
             return false;
         }
         dep->kind = DARWIN_DEP_IMAGE;
         return load_dependencies(dep->image, chain, error_message);
-    }
-    bool system = strncmp(dep->name, "/usr/lib/", 9) == 0 || strncmp(dep->name, "/System/Library/", 16) == 0;
-    dep->host = system ? darwin_host_library_open(dep->name, RTLD_LAZY | RTLD_LOCAL) : nullptr;
-    dep->kind = dep->host != nullptr ? DARWIN_DEP_HOST : DARWIN_DEP_MISSING;
-    if (dep->kind == DARWIN_DEP_MISSING && !dep->weak) {
-        darwin_log("darwin: %s: library %s is unavailable; its symbols trap when used\n", image->path, dep->name);
+    case LIBRARY_HOST:
+        dep->host = darwin_host_library_open(path);
+        dep->kind = dep->host != nullptr ? DARWIN_DEP_HOST : DARWIN_DEP_MISSING;
+        return true;
+    case LIBRARY_NONE:
+        dep->kind = DARWIN_DEP_MISSING;
+        return true;
     }
     return true;
 }
@@ -1151,11 +1193,10 @@ static bool resolve_in_dep(darwin_image *image, darwin_dep *dep, const char *nam
             *address = (uintptr_t)symbol;
             return true;
         }
-        return darwin_compat_resolve(dep->name, name, address);
+        return false;
     }
     case DARWIN_DEP_MISSING:
-        return darwin_override_resolve(state_domain(image), dep->name, name, address) ||
-               darwin_compat_resolve(dep->name, name, address) || darwin_shim_resolve(name, address);
+        return false;
     }
     return false;
 }
@@ -2141,8 +2182,8 @@ static darwin_image *load_library(darwin_domain *domain, const char *path, darwi
         char found[DARWIN_PATH_MAX];
         const char *file = path;
         if (path[0] == '@') {
-            if (!find_image_file(domain, caller != nullptr ? caller : domain->main_image, chain, path, found,
-                                 sizeof(found))) {
+            if (find_library(domain, caller != nullptr ? caller : domain->main_image, chain, path, found,
+                             sizeof(found)) != LIBRARY_FILE) {
                 darwin_set_error(error_message, "%s: image not found", path);
                 return nullptr;
             }
@@ -2223,11 +2264,6 @@ void darwin_image_unload(darwin_image *image) {
         vm_deallocate(mach_task_self(), (vm_address_t)image->pristine, image->size);
     }
     free(image->kept);
-    for (uint32_t index = 0; index < image->dep_count; ++index) {
-        if (image->deps[index].kind == DARWIN_DEP_HOST && image->deps[index].host != nullptr) {
-            dlclose(image->deps[index].host);
-        }
-    }
     image_discard_record(image);
 }
 

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"debug/macho"
-	_ "embed"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -64,38 +63,15 @@ var minimumVersion = func() uint32 {
 	return major<<16 | minor<<8
 }()
 
-// The install names in the dyld shared cache of every supported host: the intersection of the image lists of iOS
-// 17.3.1 (21D61) and iOS 27.2 (24C65). The runtime loads these from the host's cache, so the system needs no file for
-// them.
-//
-//go:embed cache_images.txt
-var cacheImageList string
-
-var cacheImages = func() map[string]bool {
-	images := make(map[string]bool)
-	for _, name := range strings.Fields(cacheImageList) {
-		images[name] = true
+// hostLibrary reports whether library may be an image of the host's dyld shared cache, which the runtime looks up when
+// the system has no file at that path; the paths are those dyld looks up in its cache.
+func hostLibrary(library string) bool {
+	for _, prefix := range []string{"/usr/lib/", "/System/Library/"} {
+		if strings.HasPrefix(library, prefix) {
+			return true
+		}
 	}
-	return images
-}()
-
-// Libraries the runtime still takes from the host process instead of the cache, until programs load the cache.
-var hostBridgeLibraries = []string{
-	"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
-	"/System/Library/Frameworks/Security.framework/Versions/A/Security",
-}
-
-// cacheImage reports whether the cache provides library; macOS framework paths name a version directory that the flat
-// iOS frameworks lack.
-func cacheImage(library string) bool {
-	if slices.Contains(hostBridgeLibraries, library) {
-		return true
-	}
-	if framework, rest, found := strings.Cut(library, ".framework/Versions/"); found {
-		_, binary, _ := strings.Cut(rest, "/")
-		library = framework + ".framework/" + binary
-	}
-	return cacheImages[library]
+	return false
 }
 
 type image struct {
@@ -219,7 +195,7 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 			if err != nil {
 				return "", E.Cause(err, "load ", d.library)
 			}
-			if d.image == nil && !d.weak && !cacheImage(d.library) {
+			if d.image == nil && !d.weak && !hostLibrary(d.library) {
 				problems = append(problems, "missing "+d.library)
 			} else if d.image != nil && d.image.compatibility < binary.LittleEndian.Uint32(raw[20:]) {
 				problems = append(problems, "incompatible "+d.library)

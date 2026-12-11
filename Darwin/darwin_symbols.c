@@ -560,59 +560,6 @@ bool darwin_override_resolve(darwin_domain *domain, const char *library, const c
     return false;
 }
 
-// MARK: - Compatibility libraries
-
-typedef struct {
-    const darwin_compat_library *library;
-    uintptr_t *entries;
-} compat_entry;
-
-static compat_entry *compat_libraries;
-static size_t compat_count;
-static pthread_rwlock_t compat_lock = PTHREAD_RWLOCK_INITIALIZER;
-
-void darwin_compat_register(const darwin_compat_library *library) {
-    uintptr_t *targets = malloc((library->count + 1) * sizeof(uintptr_t));
-    uintptr_t *entries = malloc((library->count + 1) * sizeof(uintptr_t));
-    for (size_t index = 0; index < library->count; ++index) {
-        targets[index] = (uintptr_t)library->symbols[index].address;
-    }
-    entry_stubs_create(targets, library->count, entries);
-    for (size_t index = 0; index < library->count; ++index) {
-        if ((library->symbols[index].flags & DARWIN_SHIM_DIRECT) != 0) {
-            entries[index] = targets[index];
-        }
-    }
-    free(targets);
-    pthread_rwlock_wrlock(&compat_lock);
-    compat_libraries = realloc(compat_libraries, (compat_count + 1) * sizeof(*compat_libraries));
-    compat_libraries[compat_count++] = (compat_entry){.library = library, .entries = entries};
-    pthread_rwlock_unlock(&compat_lock);
-}
-
-bool darwin_compat_resolve(const char *library, const char *mangled, uintptr_t *address) {
-    if (mangled[0] != '_') {
-        return false;
-    }
-    bool found = false;
-    pthread_rwlock_rdlock(&compat_lock);
-    for (size_t index = 0; index < compat_count && !found; ++index) {
-        const darwin_compat_library *compat = compat_libraries[index].library;
-        if (strcmp(compat->library, library) != 0) {
-            continue;
-        }
-        for (size_t symbol = 0; symbol < compat->count; ++symbol) {
-            if (strcmp(compat->symbols[symbol].name, mangled + 1) == 0) {
-                *address = compat_libraries[index].entries[symbol];
-                found = true;
-                break;
-            }
-        }
-    }
-    pthread_rwlock_unlock(&compat_lock);
-    return found;
-}
-
 // MARK: - Shared state
 
 // The per-process libSystem state that resident images, shared by every domain, bind to.
@@ -630,10 +577,6 @@ bool darwin_libsystem_is_state(const char *mangled) {
         }
     }
     return false;
-}
-
-bool darwin_shim_resolve(const char *mangled, uintptr_t *address) {
-    return mangled[0] == '_' && shim_lookup(mangled + 1, address);
 }
 
 bool darwin_libsystem_resolve(darwin_domain *domain, const char *mangled, uintptr_t *address) {

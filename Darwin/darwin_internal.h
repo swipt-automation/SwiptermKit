@@ -330,6 +330,10 @@ struct darwin_image {
     bool bundle;
     bool has_uuid;
     uint8_t uuid[16];
+    // The macOS release the image requires and the SDK it was built with (LC_BUILD_VERSION or LC_VERSION_MIN_MACOSX),
+    // as xxxx.yy.zz in nibbles; 0 when it names none.
+    uint32_t minimum_version;
+    uint32_t sdk_version;
     darwin_image_tier tier;
     // The domain that holds a pooled image or a resident executable, guarded by the pool lock.
     darwin_domain *lease;
@@ -362,8 +366,9 @@ darwin_image *darwin_load_library(darwin_domain *domain, const char *path, char 
 // darwin_load_library on behalf of `caller` (or nullptr), whose LC_RPATHs come first in an @rpath search.
 darwin_image *darwin_load_library_from(darwin_domain *domain, const char *path, darwin_image *caller,
                                        char **error_message);
-// dlopen(3) of a host library by its macOS path, which on iOS names frameworks without their Versions directory.
-void *darwin_host_library_open(const char *name, int mode);
+// dlopen(3) of the image of the host's dyld shared cache that guests name by the macOS path `name`, or nullptr when the
+// cache has none.
+void *darwin_host_library_open(const char *name);
 void darwin_image_unload(darwin_image *image);
 // Drops `image` from a domain that goes away: unloads a transient image and gives back the lease or use of a pooled or
 // resident one.
@@ -386,8 +391,6 @@ void darwin_loader_global_init(void);
 bool darwin_libsystem_resolve(darwin_domain *domain, const char *name, uintptr_t *address);
 // Whether the libSystem import `name` refers to per-process state.
 bool darwin_libsystem_is_state(const char *name);
-// Resolves a symbol of a system library the host lacks to a shim standing in for it.
-bool darwin_shim_resolve(const char *name, uintptr_t *address);
 void darwin_symbols_global_init(void);
 uintptr_t darwin_missing_symbol(const char *library, const char *name);
 const char *darwin_missing_symbol_name(uintptr_t address);
@@ -1390,25 +1393,6 @@ typedef struct {
 // Resolves an override for an import of `name` from the host library `library` by an image of `domain` (nullptr for
 // a resident image).
 bool darwin_override_resolve(darwin_domain *domain, const char *library, const char *name, uintptr_t *address);
-
-// MARK: - Compatibility libraries
-
-// A library the runtime brings for a system library the host lacks or whose host version lacks symbols guests need,
-// as darwin_shim entries (names without the leading underscore). Imports from `library` (an install name) that the
-// host library does not provide resolve here before they trap.
-typedef struct {
-    const char *library;
-    const darwin_shim *symbols;
-    size_t count;
-} darwin_compat_library;
-
-// Registers `library` for every container; its symbols array lives as long as the process.
-void darwin_compat_register(const darwin_compat_library *library);
-bool darwin_compat_resolve(const char *library, const char *name, uintptr_t *address);
-// Guest libraries that the runtime ships in the system image under this directory, at the path of their install name
-// (/System/Library/PrivateFrameworks/X.framework/Versions/A/X is DARWIN_COMPAT_ROOT + that path), take the place of
-// the host library of that install name.
-#define DARWIN_COMPAT_ROOT "/System/Library/Swipterm/Compat"
 
 // MARK: - Foundation
 
