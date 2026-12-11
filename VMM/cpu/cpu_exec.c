@@ -1668,6 +1668,13 @@ static uint64_t pauth_combined(uint32_t aut, uint64_t value, uint64_t modifier) 
     return value ^ stripped ^ pauth(aut - PAUTH_AUTIA + PAUTH_PACIA, stripped, modifier);
 }
 
+// Hosts without FEAT_PAuth run the hint space forms as NOPs, and XPACLRI is one of them.
+static bool pauth_present(void) {
+    uint64_t lr = 1ULL << 54;
+    __asm__("mov x9, x30\n\tmov x30, %0\n\thint #7\n\tmov %0, x30\n\tmov x30, x9" : "+r"(lr) : : "x9", "x30");
+    return lr == 0;
+}
+
 static uint64_t pauth_operand(const vcpu_t *cpu, uint32_t reg) {
     return reg == REG_SP ? cpu_get_sp(cpu) : cpu_get_x(cpu, reg);
 }
@@ -2312,6 +2319,14 @@ static void predecode_pauth(ir_insn_t *out, uint32_t op, uint32_t reg, uint32_t 
     out->rm = (uint8_t)modifier;
 }
 
+static void predecode_pauth_hint(ir_insn_t *out, uint32_t op, uint32_t reg, uint32_t modifier) {
+    if (pauth_present()) {
+        predecode_pauth(out, op, reg, modifier);
+    } else {
+        out->handler = op_nop;
+    }
+}
+
 static void predecode_branch_pauth(ir_insn_t *out, uint32_t word, uint8_t kind, uint32_t target, uint32_t modifier) {
     out->handler = op_branch_pauth;
     out->op = (uint16_t)(PAUTH_AUTIA + ((word >> 10) & 1U));
@@ -2353,19 +2368,19 @@ static void predecode_insn(uint32_t word, ir_page_t *pg, uint32_t idx, uint32_t 
         out->handler = op_nop;
         return;
 #if CPU_FLAT
-    case A64_DEC_HINTS_PACIA1716: predecode_pauth(out, PAUTH_PACIA, 17, 16); return;
-    case A64_DEC_HINTS_PACIB1716: predecode_pauth(out, PAUTH_PACIB, 17, 16); return;
-    case A64_DEC_HINTS_AUTIA1716: predecode_pauth(out, PAUTH_AUTIA, 17, 16); return;
-    case A64_DEC_HINTS_AUTIB1716: predecode_pauth(out, PAUTH_AUTIB, 17, 16); return;
-    case A64_DEC_HINTS_PACIAZ:    predecode_pauth(out, PAUTH_PACIA, 30, REG_ZR); return;
-    case A64_DEC_HINTS_PACIBZ:    predecode_pauth(out, PAUTH_PACIB, 30, REG_ZR); return;
-    case A64_DEC_HINTS_AUTIAZ:    predecode_pauth(out, PAUTH_AUTIA, 30, REG_ZR); return;
-    case A64_DEC_HINTS_AUTIBZ:    predecode_pauth(out, PAUTH_AUTIB, 30, REG_ZR); return;
-    case A64_DEC_HINTS_PACIASP:   predecode_pauth(out, PAUTH_PACIA, 30, REG_SP); return;
-    case A64_DEC_HINTS_PACIBSP:   predecode_pauth(out, PAUTH_PACIB, 30, REG_SP); return;
-    case A64_DEC_HINTS_AUTIASP:   predecode_pauth(out, PAUTH_AUTIA, 30, REG_SP); return;
-    case A64_DEC_HINTS_AUTIBSP:   predecode_pauth(out, PAUTH_AUTIB, 30, REG_SP); return;
-    case A64_DEC_HINTS_XPACLRI:   predecode_pauth(out, PAUTH_XPACI, 30, REG_ZR); return;
+    case A64_DEC_HINTS_PACIA1716: predecode_pauth_hint(out, PAUTH_PACIA, 17, 16); return;
+    case A64_DEC_HINTS_PACIB1716: predecode_pauth_hint(out, PAUTH_PACIB, 17, 16); return;
+    case A64_DEC_HINTS_AUTIA1716: predecode_pauth_hint(out, PAUTH_AUTIA, 17, 16); return;
+    case A64_DEC_HINTS_AUTIB1716: predecode_pauth_hint(out, PAUTH_AUTIB, 17, 16); return;
+    case A64_DEC_HINTS_PACIAZ:    predecode_pauth_hint(out, PAUTH_PACIA, 30, REG_ZR); return;
+    case A64_DEC_HINTS_PACIBZ:    predecode_pauth_hint(out, PAUTH_PACIB, 30, REG_ZR); return;
+    case A64_DEC_HINTS_AUTIAZ:    predecode_pauth_hint(out, PAUTH_AUTIA, 30, REG_ZR); return;
+    case A64_DEC_HINTS_AUTIBZ:    predecode_pauth_hint(out, PAUTH_AUTIB, 30, REG_ZR); return;
+    case A64_DEC_HINTS_PACIASP:   predecode_pauth_hint(out, PAUTH_PACIA, 30, REG_SP); return;
+    case A64_DEC_HINTS_PACIBSP:   predecode_pauth_hint(out, PAUTH_PACIB, 30, REG_SP); return;
+    case A64_DEC_HINTS_AUTIASP:   predecode_pauth_hint(out, PAUTH_AUTIA, 30, REG_SP); return;
+    case A64_DEC_HINTS_AUTIBSP:   predecode_pauth_hint(out, PAUTH_AUTIB, 30, REG_SP); return;
+    case A64_DEC_HINTS_XPACLRI:   predecode_pauth_hint(out, PAUTH_XPACI, 30, REG_ZR); return;
     case A64_DEC_DP_1SRC_PACIA:
     case A64_DEC_DP_1SRC_PACIB:
     case A64_DEC_DP_1SRC_PACDA:
