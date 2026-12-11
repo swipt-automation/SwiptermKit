@@ -1237,6 +1237,16 @@ static darwin_tty *tty_lookup(darwin_container *container, const char *path) {
     return found;
 }
 
+void darwin_tty_visit(darwin_container *container, void (*visit)(void *context, const char *path), void *context) {
+    pthread_mutex_lock(&registry_lock);
+    for (darwin_tty *tty = registry; tty != nullptr; tty = tty->next) {
+        if (tty->container == container) {
+            visit(context, tty->name);
+        }
+    }
+    pthread_mutex_unlock(&registry_lock);
+}
+
 int darwin_tty_chown(darwin_process *process, const char *path, uid_t owner, gid_t group) {
     darwin_tty *tty = tty_lookup(process->container, path);
     if (tty == nullptr) {

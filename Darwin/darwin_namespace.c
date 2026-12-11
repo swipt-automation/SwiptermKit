@@ -1475,6 +1475,16 @@ DARWIN_SHIM(fsgetpath)
 
 // MARK: - Directories
 
+typedef struct {
+    darwin_entry_visitor visit;
+    void *context;
+} terminal_listing;
+
+static void list_terminal(void *context, const char *path) {
+    terminal_listing *listing = context;
+    listing->visit(listing->context, path + strlen("/dev/"), DT_CHR, path_inode(path));
+}
+
 static void list_virtual(darwin_process *process, const char *guest, darwin_entry_visitor visit, void *context) {
     char path[DARWIN_PATH_MAX];
     visit(context, ".", DT_DIR, path_inode(guest));
@@ -1486,6 +1496,8 @@ static void list_virtual(darwin_process *process, const char *guest, darwin_entr
             snprintf(path, sizeof(path), "/dev/%s", devices[index].name);
             visit(context, devices[index].name, mode_type(devices[index].mode), path_inode(path));
         }
+        terminal_listing listing = {.visit = visit, .context = context};
+        darwin_tty_visit(process->container, list_terminal, &listing);
     } else if (strcmp(guest, "/dev/fd") == 0) {
         for (int fd = 0; fd < DARWIN_MAX_FDS; ++fd) {
             pthread_mutex_lock(&process->fd_lock);

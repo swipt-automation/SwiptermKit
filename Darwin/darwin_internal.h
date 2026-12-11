@@ -1316,6 +1316,8 @@ darwin_file *darwin_tty_open(darwin_process *process, const char *path, int flag
 int darwin_tty_chown(darwin_process *process, const char *path, uid_t owner, gid_t group);
 // Describes the terminal at /dev/ttysNNN. Returns 0 or ENOENT.
 int darwin_tty_stat(darwin_container *container, const char *path, struct stat *info);
+// Visits the guest paths of the terminals of `container`.
+void darwin_tty_visit(darwin_container *container, void (*visit)(void *context, const char *path), void *context);
 const char *darwin_tty_name(struct darwin_tty *tty);
 // The foreground process group, or 0. Called with the container lock held.
 pid_t darwin_tty_foreground_locked(struct darwin_tty *tty);
