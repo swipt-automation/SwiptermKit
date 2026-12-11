@@ -507,7 +507,7 @@ var packages = []pkg{
 		build: func(b *builder, directory string, root string) error {
 			return b.buildArgumentParserInternal(directory, root)
 		},
-		ship: []string{compatRoot + "/"},
+		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
 }
 

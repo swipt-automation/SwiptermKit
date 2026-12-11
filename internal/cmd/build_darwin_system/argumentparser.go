@@ -9,13 +9,9 @@ import (
 	"strings"
 )
 
-// macOS ships swift-argument-parser as the private framework ArgumentParserInternal, which tools of Xcode link and
-// the host lacks; the system brings a build of the upstream sources as a compatibility library under
-// DARWIN_COMPAT_ROOT (Darwin/darwin_internal.h), which takes the place of the framework.
-const (
-	compatRoot                = "System/Library/Swipterm/Compat"
-	argumentParserInstallName = "/System/Library/PrivateFrameworks/ArgumentParserInternal.framework/Versions/A/ArgumentParserInternal"
-)
+// macOS ships swift-argument-parser as the private framework ArgumentParserInternal, which the iOS cache lacks; the
+// system brings a build of the upstream sources at its install name.
+const argumentParserInstallName = "/System/Library/PrivateFrameworks/ArgumentParserInternal.framework/Versions/A/ArgumentParserInternal"
 
 // Declarations the macOS framework exports beyond the upstream sources.
 //
@@ -63,7 +59,7 @@ func (b *builder) buildArgumentParserInternal(directory string, root string) err
 	if err != nil {
 		return err
 	}
-	output := filepath.Join(root, compatRoot, argumentParserInstallName)
+	output := filepath.Join(root, argumentParserInstallName)
 	err = os.MkdirAll(filepath.Dir(output), 0o755)
 	if err != nil {
 		return err
