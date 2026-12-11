@@ -1151,12 +1151,11 @@ static bool resolve_in_dep(darwin_image *image, darwin_dep *dep, const char *nam
             *address = (uintptr_t)symbol;
             return true;
         }
-        return darwin_compat_resolve(dep->name, name, address) || darwin_supplement_resolve(name, address);
+        return darwin_compat_resolve(dep->name, name, address);
     }
     case DARWIN_DEP_MISSING:
         return darwin_override_resolve(state_domain(image), dep->name, name, address) ||
-               darwin_compat_resolve(dep->name, name, address) || darwin_shim_resolve(name, address) ||
-               darwin_supplement_resolve(name, address);
+               darwin_compat_resolve(dep->name, name, address) || darwin_shim_resolve(name, address);
     }
     return false;
 }

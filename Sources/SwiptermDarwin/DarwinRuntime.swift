@@ -99,13 +99,6 @@ public final class DarwinRuntime: @unchecked Sendable {
         }
     }
 
-    /// Links the Xcode tools that render through private host frameworks (actool) into the app; an app that never
-    /// calls this leaves them out.
-    @_alwaysEmitIntoClient
-    public static func linkXcodeTools() {
-        swipterm_darwin_link_xcode_tools()
-    }
-
     deinit {
         guard !isShutDown else {
             return

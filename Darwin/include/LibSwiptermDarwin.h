@@ -99,10 +99,6 @@ int swipterm_darwin_system_install(const char *parent_path, char **path_out, cha
 // can make it (iOS 26 and later). Call it before swipterm_jit_prepare; later calls do nothing. Returns 0 or the
 // negative error of swipterm_jit_request_region (-EBUSY once JIT memory is prepared).
 int swipterm_darwin_request_jit_memory(void);
-// Links the Xcode tools that render through private host frameworks (actool) into the runtime, which leaves them out
-// of an app that never calls this.
-void swipterm_darwin_link_xcode_tools(void);
-
 // Runs darwin/arm64 Mach-O programs of the system and data layers of `options` in this process.
 int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darwin_container **container_out,
                            char **error_message);

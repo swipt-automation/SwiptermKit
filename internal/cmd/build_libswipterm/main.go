@@ -304,10 +304,6 @@ func buildLibraries() error {
 	if err != nil {
 		return err
 	}
-	// Xcode tools that render through private host frameworks stay out of the runtime object, as members of their own
-	// that only apps calling swipterm_darwin_link_xcode_tools load.
-	xcodeToolSources := []string{"Darwin/darwin_actool.m"}
-	darwinSources = slices.DeleteFunc(darwinSources, func(source string) bool { return slices.Contains(xcodeToolSources, source) })
 	zstdSources, err := glob("VMM/deps/zstd/lib/common/*.c", "VMM/deps/zstd/lib/decompress/*.c")
 	if err != nil {
 		return err
@@ -353,7 +349,6 @@ func buildLibraries() error {
 	group.SetLimit(runtime.NumCPU())
 	objects := make([][]string, len(platforms))
 	darwinObjects := make([][]string, len(platforms))
-	xcodeToolObjects := make([][]string, len(platforms))
 	rebuilt := make([]atomic.Bool, len(platforms))
 	darwinRebuilt := make([]atomic.Bool, len(platforms))
 	for index, platform := range platforms {
@@ -386,7 +381,6 @@ func buildLibraries() error {
 		}{
 			{sources, vmmPortable, "", &objects[index], &rebuilt[index]},
 			{darwinSources, vmmPortable, "", &darwinObjects[index], &darwinRebuilt[index]},
-			{xcodeToolSources, vmmPortable, "", &xcodeToolObjects[index], &darwinRebuilt[index]},
 			{flatSources, flatPortable, "flat", &darwinObjects[index], &darwinRebuilt[index]},
 			{zstdSources, zstdPortable, "", &objects[index], &rebuilt[index]},
 			{xzSources, xzPortable, "", &objects[index], &rebuilt[index]},
@@ -484,8 +478,7 @@ func buildLibraries() error {
 				return tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", library}, objects[index]...)...))
 			})
 		}
-		// One object, so that linking the framework loads all of the runtime, with the system image and the Xcode tools
-		// next to it.
+		// One object, so that linking the framework loads all of the runtime, with the system image next to it.
 		darwinLibrary := filepath.Join(buildPath, platform.sdk, "libdarwin.a")
 		if _, err := os.Stat(darwinLibrary); err != nil || darwinRebuilt[index].Load() {
 			archiveGroup.Go(func() error {
@@ -495,7 +488,7 @@ func buildLibraries() error {
 					return err
 				}
 				os.Remove(darwinLibrary)
-				return tool.Run(exec.Command(libtool, append([]string{"-static", "-o", darwinLibrary, darwinObject, filepath.Join(buildPath, platform.sdk, "darwin-system.o")}, xcodeToolObjects[index]...)...))
+				return tool.Run(exec.Command(libtool, "-static", "-o", darwinLibrary, darwinObject, filepath.Join(buildPath, platform.sdk, "darwin-system.o")))
 			})
 		}
 	}

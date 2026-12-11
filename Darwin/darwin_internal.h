@@ -1410,26 +1410,6 @@ bool darwin_compat_resolve(const char *library, const char *name, uintptr_t *add
 // the host library of that install name.
 #define DARWIN_COMPAT_ROOT "/System/Library/Swipterm/Compat"
 
-// MARK: - Supplements
-
-// A symbol of a macOS library that the host lacks, supplied to guests in its place. `name` is the C-level name, the
-// Mach-O symbol without its leading underscore.
-typedef struct {
-    const char *name;
-    const void *address;
-} darwin_supplement;
-
-#define DARWIN_SUPPLEMENT_ENTRY_(counter) darwin_supplement_##counter
-#define DARWIN_SUPPLEMENT_ENTRY(counter) DARWIN_SUPPLEMENT_ENTRY_(counter)
-
-// Supplies `address` to guests as the symbol `name` of any library. Guests call supplied functions directly, as they
-// call host library functions; imports resolve here once their library, host or missing, does not provide them.
-#define DARWIN_SUPPLEMENT(name, address)                                                                               \
-    __attribute__((used, section("__DATA_CONST,__darwin_supps"))) static const darwin_supplement                      \
-        DARWIN_SUPPLEMENT_ENTRY(__COUNTER__) = {name, (const void *)(address)};
-
-bool darwin_supplement_resolve(const char *name, uintptr_t *address);
-
 // MARK: - Foundation
 
 // Foundation and CoreFoundation for guests (darwin_foundation.m): path translation at the boundary between guest and

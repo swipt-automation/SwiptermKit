@@ -613,42 +613,6 @@ bool darwin_compat_resolve(const char *library, const char *mangled, uintptr_t *
     return found;
 }
 
-// MARK: - Supplements
-
-static darwin_supplement *supplements;
-static size_t supplement_count;
-static pthread_once_t supplements_once = PTHREAD_ONCE_INIT;
-
-static int supplement_compare(const void *left, const void *right) {
-    return strcmp(((const darwin_supplement *)left)->name, ((const darwin_supplement *)right)->name);
-}
-
-static void supplements_load(void) {
-    Dl_info info;
-    dladdr((const void *)supplements_load, &info);
-    unsigned long size = 0;
-    const uint8_t *section = getsectiondata(info.dli_fbase, "__DATA_CONST", "__darwin_supps", &size);
-    supplement_count = size / sizeof(darwin_supplement);
-    supplements = malloc(size == 0 ? 1 : size);
-    memcpy(supplements, section, size);
-    qsort(supplements, supplement_count, sizeof(darwin_supplement), supplement_compare);
-}
-
-bool darwin_supplement_resolve(const char *mangled, uintptr_t *address) {
-    if (mangled[0] != '_') {
-        return false;
-    }
-    pthread_once(&supplements_once, supplements_load);
-    darwin_supplement key = {.name = mangled + 1};
-    const darwin_supplement *found =
-        bsearch(&key, supplements, supplement_count, sizeof(darwin_supplement), supplement_compare);
-    if (found == nullptr) {
-        return false;
-    }
-    *address = (uintptr_t)found->address;
-    return true;
-}
-
 // MARK: - Shared state
 
 // The per-process libSystem state that resident images, shared by every domain, bind to.
