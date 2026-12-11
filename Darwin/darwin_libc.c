@@ -1475,29 +1475,70 @@ const char *shim__dyld_get_image_name(uint32_t index) {
 }
 DARWIN_SHIM(_dyld_get_image_name)
 
-// dyld's checks of the macOS release that the program requires or was built with, for a release of one platform. The
-// sets of releases across platforms that Apple's SDK also defines stand for releases that Apple does not publish, so
-// they meet no program.
+// dyld's checks of the macOS release that the program requires or was built with, for a release of one platform or for
+// a set of releases across platforms, which dyld's table maps to a release of each platform.
 typedef struct {
     uint32_t platform;
     uint32_t version;
 } dyld_build_version_t;
 
-static bool program_at_least(dyld_build_version_t version, bool sdk) {
+enum : uint32_t {
+    VERSION_SET = 0xFFFFFFFF,
+};
+
+typedef bool (*version_token_at_least)(uint64_t token, dyld_build_version_t version);
+
+static version_token_at_least host_token_at_least;
+
+// dyld_version_token_at_least() of the host's dyld (iOS 18 and later), the one check of dyld that takes the macOS
+// release of a set from its table on another platform: that of the token, whose layout, a dyld_build_version_t, this
+// confirms against the token of the host's own program.
+static void host_token_load(void) {
+    uint64_t (*sdk_token)(void) = dlsym(RTLD_DEFAULT, "dyld_get_program_sdk_version_token");
+    uint32_t (*active_platform)(void) = dlsym(RTLD_DEFAULT, "dyld_get_active_platform");
+    uint32_t (*sdk_version)(void) = dlsym(RTLD_DEFAULT, "dyld_get_program_sdk_version");
+    version_token_at_least at_least = dlsym(RTLD_DEFAULT, "dyld_version_token_at_least");
+    if (sdk_token == nullptr || active_platform == nullptr || sdk_version == nullptr || at_least == nullptr) {
+        return;
+    }
+    uint64_t token = sdk_token();
+    dyld_build_version_t own = {.platform = active_platform(), .version = sdk_version()};
+    if (memcmp(&token, &own, sizeof(token)) == 0) {
+        host_token_at_least = at_least;
+    }
+}
+
+static bool program_at_least(const char *check, dyld_build_version_t version, bool sdk) {
     const darwin_image *program = darwin_domain_current()->main_image;
-    if (program == nullptr || version.platform != PLATFORM_MACOS) {
+    if (program == nullptr) {
         return false;
     }
-    return (sdk ? program->sdk_version : program->minimum_version) >= version.version;
+    uint32_t release = sdk ? program->sdk_version : program->minimum_version;
+    if (version.platform != VERSION_SET) {
+        return version.platform == PLATFORM_MACOS && release >= version.version;
+    }
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, host_token_load);
+    if (host_token_at_least == nullptr) {
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "dyld: %s(): the host's dyld has no macOS release for the version set 0x%08X before iOS 18", check,
+                 version.version);
+        darwin_process_terminate(SIGABRT, message);
+    }
+    dyld_build_version_t program_version = {.platform = PLATFORM_MACOS, .version = release};
+    uint64_t token;
+    memcpy(&token, &program_version, sizeof(token));
+    return host_token_at_least(token, version);
 }
 
 bool shim_dyld_program_minos_at_least(dyld_build_version_t version) {
-    return program_at_least(version, false);
+    return program_at_least("dyld_program_minos_at_least", version, false);
 }
 DARWIN_SHIM(dyld_program_minos_at_least)
 
 bool shim_dyld_program_sdk_at_least(dyld_build_version_t version) {
-    return program_at_least(version, true);
+    return program_at_least("dyld_program_sdk_at_least", version, true);
 }
 DARWIN_SHIM(dyld_program_sdk_at_least)
 
