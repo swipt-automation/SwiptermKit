@@ -27,8 +27,8 @@ typedef struct {
 // SECOidTag values of the hash algorithms in the hash agility attribute.
 enum {
     SEC_OID_SHA1 = 4,
-    SEC_OID_SHA256 = 191,
-    SEC_OID_SHA384 = 192,
+    SEC_OID_SHA256 = 192,
+    SEC_OID_SHA384 = 193,
 };
 
 void cms_info_free(cms_info *info) {
