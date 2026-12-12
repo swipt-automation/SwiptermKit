@@ -265,10 +265,12 @@ static bool read_file(const char *path, buffer *contents) {
 }
 
 static uint32_t parse_flags(const char *text) {
-    char *end;
-    errno = 0;
-    unsigned long number = strtoul(text, &end, 0);
-    if (text[0] != '\0' && *end == '\0' && errno == 0 && isdigit((unsigned char)text[0])) {
+    if (isdigit((unsigned char)text[0])) {
+        char *end;
+        unsigned long number = strtoul(text, &end, 0);
+        if (*end != '\0') {
+            fatal("invalid argument \"%s\"", text);
+        }
         return (uint32_t)number;
     }
     uint32_t flags = 0;
@@ -277,7 +279,7 @@ static uint32_t parse_flags(const char *text) {
     for (char *word = strsep(&rest, ","); word != nullptr; word = strsep(&rest, ",")) {
         bool known = false;
         for (const flag_name *item = flag_names; item->name != nullptr; ++item) {
-            if (item->signable && strcmp(item->name, word) == 0) {
+            if (item->signable && strncmp(item->name, word, strlen(word)) == 0) {
                 flags |= item->value;
                 known = true;
                 break;
