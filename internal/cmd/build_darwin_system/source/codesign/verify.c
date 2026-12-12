@@ -58,10 +58,6 @@ static int validate_components(const macho_file *file, const macho_slice *slice,
         size_t size = 0;
         buffer fabricated = {};
         if (slot == CSSLOT_RESOURCEDIR) {
-            if (code_directory_slot_present(directory, -(int)slot)) {
-                return fail_detail(failure, errSecCSUnimplemented,
-                                   "sealed resources (CodeResources) are not supported on this system");
-            }
             continue;
         }
         if (slot == CSSLOT_INFOSLOT) {
@@ -472,6 +468,10 @@ int verify_path(const char *path, const verify_options *options, failure *failur
         }
     }
     free(order);
+    if (status == 0 && code_directory_slot_present(signature_best(&main_state.signature), -CSSLOT_RESOURCEDIR)) {
+        // SecStaticCode::validateResources: a Mach-O file outside a bundle has no sealed resources to load.
+        status = fail(failure, errSecCSResourceDirectoryFailed);
+    }
     if (status == 0 && options->strict) {
         bool suspicious = universal_suspicious(&file);
         for (size_t index = 0; index < file.count && !suspicious; ++index) {
