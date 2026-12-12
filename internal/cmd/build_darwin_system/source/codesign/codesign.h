@@ -276,12 +276,13 @@ typedef struct {
     CFArrayRef certificates;
     CFAbsoluteTime signing_time;
     bool has_signing_time;
+    // The time a timestamp authority certified.
+    CFAbsoluteTime timestamp;
+    bool has_timestamp;
 } cms_info;
 
 // Verifies the CMS signature over the primary code directory the way SecStaticCode::verifySignature does.
 int cms_verify(const slice_signature *signature, const code_directory *primary, cms_info *info, failure *failure);
-// Reads the certificates and signing time without validating anything.
-int cms_read(const blob_entry *cms, cms_info *info);
 void cms_info_free(cms_info *info);
 
 // Evaluates a requirement program against signed code.

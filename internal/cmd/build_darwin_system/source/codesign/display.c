@@ -2,6 +2,7 @@
 
 #include <Security/Security.h>
 #include <errno.h>
+#include <math.h>
 #include <sys/xattr.h>
 #include <limits.h>
 #include <stdio.h>
@@ -65,37 +66,43 @@ static CFDictionaryRef constraint_values(const blob_entry *entry) {
     return entry == nullptr || entry->size <= 8 ? nullptr : entitlements_from_der(entry->data + 8, entry->size - 8);
 }
 
-static void print_signed_time(CFAbsoluteTime time) {
+static void time_text(CFAbsoluteTime time, char *text, size_t size) {
     CFLocaleRef locale = CFLocaleCopyCurrent();
     CFDateFormatterRef formatter =
         CFDateFormatterCreate(kCFAllocatorDefault, locale, kCFDateFormatterMediumStyle, kCFDateFormatterMediumStyle);
-    CFStringRef text = CFDateFormatterCreateStringWithAbsoluteTime(kCFAllocatorDefault, formatter, time);
-    char buffer[256];
-    CFStringGetCString(text, buffer, sizeof(buffer), kCFStringEncodingUTF8);
-    fprintf(stderr, "Signed Time=%s\n", buffer);
-    CFRelease(text);
+    CFStringRef string = CFDateFormatterCreateStringWithAbsoluteTime(kCFAllocatorDefault, formatter, time);
+    CFStringGetCString(string, text, (CFIndex)size, kCFStringEncodingUTF8);
+    CFRelease(string);
     CFRelease(formatter);
     CFRelease(locale);
 }
 
+static void print_time(const char *label, CFAbsoluteTime time) {
+    char text[256];
+    time_text(time, text, sizeof(text));
+    fprintf(stderr, "%s=%s\n", label, text);
+}
+
 static void print_authorities(CFArrayRef certificates) {
-    for (CFIndex index = 0, count = certificates == nullptr ? 0 : CFArrayGetCount(certificates); index < count;
-         ++index) {
-        CFStringRef summary =
-            SecCertificateCopySubjectSummary((SecCertificateRef)CFArrayGetValueAtIndex(certificates, index));
-        if (summary == nullptr) {
-            fputs("Authority=(unavailable)\n", stderr);
-            continue;
+    if (certificates == nullptr) {
+        fputs("Authority=(unavailable)\n", stderr);
+        return;
+    }
+    for (CFIndex index = 0, count = CFArrayGetCount(certificates); index < count; ++index) {
+        CFStringRef name = nullptr;
+        SecCertificateCopyCommonName((SecCertificateRef)CFArrayGetValueAtIndex(certificates, index), &name);
+        char text[1024] = "";
+        if (name != nullptr) {
+            CFStringGetCString(name, text, sizeof(text), kCFStringEncodingUTF8);
+            CFRelease(name);
         }
-        char text[1024];
-        CFStringGetCString(summary, text, sizeof(text), kCFStringEncodingUTF8);
         fprintf(stderr, "Authority=%s\n", text);
-        CFRelease(summary);
     }
 }
 
-static void print_details(const char *path, const macho_file *file, const macho_slice *slice,
-                          const slice_signature *signature, const cms_info *cms, const display_options *options) {
+static int print_details(const char *path, const macho_file *file, const macho_slice *slice,
+                         const slice_signature *signature, const cms_info *cms, const display_options *options,
+                         failure *failure) {
     int verbose = options->verbose;
     const code_directory *best = signature_best(signature);
     const code_directory *primary = &signature->directories[0];
@@ -212,9 +219,26 @@ static void print_details(const char *path, const macho_file *file, const macho_
         fputs("Signature=adhoc\n", stderr);
     } else {
         fprintf(stderr, "Signature size=%d\n", (int)(signature->cms->size - 8));
-        print_authorities(cms->certificates);
-        if (cms->has_signing_time) {
-            print_signed_time(cms->signing_time);
+        if (verbose >= 2) {
+            print_authorities(cms->certificates);
+        }
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (cms->has_timestamp) {
+            print_time("Timestamp", cms->timestamp);
+            if (now < cms->timestamp - 180) {
+                return fail_detail(failure, 1, "postdated timestamp or bad system clock");
+            }
+            if (cms->has_signing_time && fabs(cms->signing_time - cms->timestamp) > 180) {
+                char text[256];
+                time_text(cms->signing_time, text, sizeof(text));
+                fprintf(stderr, "%s: timestamp mismatch: internal time %s (%g seconds apart)\n", path, text,
+                        fabs(cms->signing_time - cms->timestamp));
+            }
+        } else if (cms->has_signing_time) {
+            print_time("Signed Time", cms->signing_time);
+            if (now < cms->signing_time - 180) {
+                fprintf(stderr, "%s: postdated signing date or bad system clock\n", path);
+            }
         }
     }
     CFDictionaryRef info = slice_info_plist(file, slice, nullptr);
@@ -248,6 +272,7 @@ static void print_details(const char *path, const macho_file *file, const macho_
     if (verbose >= 2 && signature->cms != nullptr) {
         fputs("Total signatures=1\nChosen signature=1\n", stderr);
     }
+    return 0;
 }
 
 static FILE *open_output(const char *target, bool *close) {
@@ -407,9 +432,8 @@ int display_path(const char *path, const display_options *options, failure *fail
     const macho_slice *slice = &file.slices[native];
     if (state.signature.cms != nullptr && state.signature.cms->size > 8) {
         struct failure ignored = {};
-        if (cms_verify(&state.signature, &state.signature.directories[0], &state.cms, &ignored) != 0 &&
-            state.cms.certificates == nullptr) {
-            cms_read(state.signature.cms, &state.cms);
+        if (cms_verify(&state.signature, &state.signature.directories[0], &state.cms, &ignored) != 0) {
+            cms_info_free(&state.cms);
         }
         failure_clear(&ignored);
     }
@@ -421,9 +445,9 @@ int display_path(const char *path, const display_options *options, failure *fail
     char resolved[PATH_MAX];
     fprintf(stderr, "Executable=%s\n", realpath(path, resolved) != nullptr ? resolved : path);
     if (options->verbose >= 1) {
-        print_details(path, &file, slice, &state.signature, &state.cms, options);
+        status = print_details(path, &file, slice, &state.signature, &state.cms, options, failure);
     }
-    if (options->requirements != nullptr) {
+    if (status == 0 && options->requirements != nullptr) {
         status = print_requirements(&file, native, &state, options->requirements, failure);
     }
     if (status == 0 && options->entitlements != nullptr) {

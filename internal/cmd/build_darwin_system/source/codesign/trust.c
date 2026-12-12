@@ -4,6 +4,7 @@
 #include <Security/Security.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 // Interfaces of the Security framework that its public headers leave out (SecCMS.h, SecCertificatePriv.h).
 extern const void *kSecCMSSignDate;
@@ -18,6 +19,7 @@ OSStatus SecCertificateIsSelfSigned(SecCertificateRef certificate, Boolean *self
 CFAbsoluteTime SecCertificateNotValidBefore(SecCertificateRef certificate);
 CFAbsoluteTime SecCertificateNotValidAfter(SecCertificateRef certificate);
 CFArrayRef SecCertificateCopyRFC822Names(SecCertificateRef certificate);
+CFArrayRef SecCertificateCopyOrganizationalUnit(SecCertificateRef certificate);
 
 typedef struct {
     const uint8_t *data;
@@ -136,6 +138,284 @@ static bool evaluate(SecTrustRef trust) {
     return good;
 }
 
+
+static bool apple_root(SecCertificateRef certificate);
+static bool apple_developer(CFArrayRef chain);
+
+// MARK: - Timestamps
+
+static bool der_element(bytes_view *input, uint8_t *tag, bytes_view *contents) {
+    if (input->size < 2 || (input->data[0] & 0x1f) == 0x1f) {
+        return false;
+    }
+    const uint8_t *start = input->data;
+    uint8_t first = start[1];
+    size_t offset = 2;
+    size_t length = 0;
+    if (first == 0x80) {
+        if (!(start[0] & 0x20)) {
+            return false;
+        }
+        bytes_view rest = {start + 2, input->size - 2};
+        while (!(rest.size >= 2 && rest.data[0] == 0 && rest.data[1] == 0)) {
+            uint8_t inner;
+            bytes_view ignored;
+            if (!der_element(&rest, &inner, &ignored)) {
+                return false;
+            }
+        }
+        *tag = start[0];
+        *contents = (bytes_view){start + 2, (size_t)(rest.data - (start + 2))};
+        input->data = rest.data + 2;
+        input->size = rest.size - 2;
+        return true;
+    }
+    if (first < 0x80) {
+        length = first;
+    } else {
+        size_t count = first & 0x7f;
+        if (count > sizeof(size_t) || count > input->size - 2) {
+            return false;
+        }
+        for (size_t index = 0; index < count; ++index) {
+            length = length << 8 | start[2 + index];
+        }
+        offset += count;
+    }
+    if (length > input->size - offset) {
+        return false;
+    }
+    *tag = start[0];
+    *contents = (bytes_view){start + offset, length};
+    input->data = start + offset + length;
+    input->size -= offset + length;
+    return true;
+}
+
+static bool der_expect(bytes_view *input, uint8_t tag, bytes_view *contents) {
+    uint8_t found;
+    return der_element(input, &found, contents) && found == tag;
+}
+
+static bool der_peek(const bytes_view *input, uint8_t tag) {
+    return input->size > 0 && input->data[0] == tag;
+}
+
+static bool der_skip_optional(bytes_view *input, uint8_t tag) {
+    bytes_view ignored;
+    return !der_peek(input, tag) || der_expect(input, tag, &ignored);
+}
+
+static const uint8_t timestamp_token_oid[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x02, 0x0e};
+
+// The first signer's signature value and its RFC 3161 timestamp token, if it has one.
+static bool signer_timestamp(bytes_view message, bytes_view *signature, bytes_view *token, bool *found) {
+    *found = false;
+    bytes_view info;
+    bytes_view oid;
+    bytes_view explicit;
+    bytes_view data;
+    bytes_view ignored;
+    bytes_view signers;
+    bytes_view signer;
+    if (!der_expect(&message, 0x30, &info) || !der_expect(&info, 0x06, &oid) || !der_expect(&info, 0xa0, &explicit) ||
+        !der_expect(&explicit, 0x30, &data) || !der_expect(&data, 0x02, &ignored) ||
+        !der_expect(&data, 0x31, &ignored) || !der_expect(&data, 0x30, &ignored) || !der_skip_optional(&data, 0xa0) ||
+        !der_skip_optional(&data, 0xa1) || !der_expect(&data, 0x31, &signers) ||
+        !der_expect(&signers, 0x30, &signer)) {
+        return false;
+    }
+    uint8_t tag;
+    if (!der_expect(&signer, 0x02, &ignored) || !der_element(&signer, &tag, &ignored) ||
+        !der_expect(&signer, 0x30, &ignored) || !der_skip_optional(&signer, 0xa0) ||
+        !der_expect(&signer, 0x30, &ignored) || !der_expect(&signer, 0x04, signature)) {
+        return false;
+    }
+    bytes_view attributes;
+    if (!der_peek(&signer, 0xa1)) {
+        return true;
+    }
+    if (!der_expect(&signer, 0xa1, &attributes)) {
+        return false;
+    }
+    while (attributes.size > 0) {
+        bytes_view attribute;
+        bytes_view type;
+        bytes_view values;
+        if (!der_expect(&attributes, 0x30, &attribute) || !der_expect(&attribute, 0x06, &type) ||
+            !der_expect(&attribute, 0x31, &values)) {
+            return false;
+        }
+        if (type.size == sizeof(timestamp_token_oid) && memcmp(type.data, timestamp_token_oid, type.size) == 0) {
+            const uint8_t *start = values.data;
+            if (!der_expect(&values, 0x30, &ignored)) {
+                return false;
+            }
+            *token = (bytes_view){start, (size_t)(values.data - start)};
+            *found = true;
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool generalized_time(bytes_view text, CFAbsoluteTime *time) {
+    if (text.size < 15 || text.data[text.size - 1] != 'Z') {
+        return false;
+    }
+    int fields[6];
+    const int widths[6] = {4, 2, 2, 2, 2, 2};
+    size_t offset = 0;
+    for (size_t field = 0; field < 6; ++field) {
+        fields[field] = 0;
+        for (int digit = 0; digit < widths[field]; ++digit, ++offset) {
+            if (text.data[offset] < '0' || text.data[offset] > '9') {
+                return false;
+            }
+            fields[field] = fields[field] * 10 + (text.data[offset] - '0');
+        }
+    }
+    double fraction = 0;
+    if (offset < text.size - 1) {
+        if (text.data[offset] != '.') {
+            return false;
+        }
+        double scale = 0.1;
+        for (++offset; offset < text.size - 1; ++offset, scale /= 10) {
+            if (text.data[offset] < '0' || text.data[offset] > '9') {
+                return false;
+            }
+            fraction += (text.data[offset] - '0') * scale;
+        }
+    }
+    struct tm parts = {
+        .tm_year = fields[0] - 1900,
+        .tm_mon = fields[1] - 1,
+        .tm_mday = fields[2],
+        .tm_hour = fields[3],
+        .tm_min = fields[4],
+        .tm_sec = fields[5],
+    };
+    *time = (CFAbsoluteTime)timegm(&parts) - kCFAbsoluteTimeIntervalSince1970 + fraction;
+    return true;
+}
+
+typedef struct {
+    uint8_t oid[9];
+    size_t size;
+    size_t length;
+} imprint_algorithm;
+
+static const imprint_algorithm imprint_algorithms[] = {
+    {{0x2b, 0x0e, 0x03, 0x02, 0x1a}, 5, CC_SHA1_DIGEST_LENGTH},
+    {{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01}, 9, CC_SHA256_DIGEST_LENGTH},
+    {{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02}, 9, CC_SHA384_DIGEST_LENGTH},
+    {{0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03}, 9, CC_SHA512_DIGEST_LENGTH},
+};
+
+static bool imprint_matches(bytes_view algorithm, bytes_view hashed, bytes_view signature) {
+    uint8_t hash[CC_SHA512_DIGEST_LENGTH];
+    for (size_t index = 0; index < sizeof(imprint_algorithms) / sizeof(imprint_algorithms[0]); ++index) {
+        const imprint_algorithm *candidate = &imprint_algorithms[index];
+        if (algorithm.size != candidate->size || memcmp(algorithm.data, candidate->oid, candidate->size) != 0) {
+            continue;
+        }
+        switch (candidate->length) {
+        case CC_SHA1_DIGEST_LENGTH:
+            CC_SHA1(signature.data, (CC_LONG)signature.size, hash);
+            break;
+        case CC_SHA256_DIGEST_LENGTH:
+            CC_SHA256(signature.data, (CC_LONG)signature.size, hash);
+            break;
+        case CC_SHA384_DIGEST_LENGTH:
+            CC_SHA384(signature.data, (CC_LONG)signature.size, hash);
+            break;
+        default:
+            CC_SHA512(signature.data, (CC_LONG)signature.size, hash);
+            break;
+        }
+        return hashed.size == candidate->length && memcmp(hashed.data, hash, hashed.size) == 0;
+    }
+    return false;
+}
+
+// Evaluates a chain against its own root, at a given time.
+static bool evaluate_anchored(SecTrustRef trust, CFAbsoluteTime time) {
+    SecTrustSetNetworkFetchAllowed(trust, false);
+    CFDateRef moment = CFDateCreate(kCFAllocatorDefault, time);
+    SecTrustSetVerifyDate(trust, moment);
+    CFRelease(moment);
+    evaluate(trust);
+    CFArrayRef chain = SecTrustCopyCertificateChain(trust);
+    CFIndex count = chain == nullptr ? 0 : CFArrayGetCount(chain);
+    SecCertificateRef root = count == 0 ? nullptr : (SecCertificateRef)CFArrayGetValueAtIndex(chain, count - 1);
+    bool good = false;
+    if (root != nullptr && self_signed(root)) {
+        CFArrayRef anchors = CFArrayCreate(kCFAllocatorDefault, (const void **)&root, 1, &kCFTypeArrayCallBacks);
+        SecTrustSetAnchorCertificates(trust, anchors);
+        SecTrustSetAnchorCertificatesOnly(trust, true);
+        CFRelease(anchors);
+        good = evaluate(trust);
+    }
+    if (chain != nullptr) {
+        CFRelease(chain);
+    }
+    return good;
+}
+
+// CMSDecoderCopySignerTimestampWithPolicy: the time a timestamp authority certified for the signature, after checking
+// the token's signature, its chain at that time, and that it covers this signature value.
+static int signer_timestamp_time(bytes_view message, cms_info *info, CFArrayRef *authorities) {
+    bytes_view signature;
+    bytes_view token;
+    bool found;
+    if (!signer_timestamp(message, &signature, &token, &found)) {
+        return errSecCSSignatureFailed;
+    }
+    if (!found) {
+        return 0;
+    }
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, token.data, (CFIndex)token.size);
+    SecPolicyRef policy = SecPolicyCreateWithProperties(kSecPolicyAppleTimeStamping, nullptr);
+    SecTrustRef trust = nullptr;
+    CFDataRef content = nullptr;
+    OSStatus status = SecCMSVerifyCopyDataAndAttributes(data, nullptr, policy, &trust, &content, nullptr);
+    CFRelease(data);
+    CFRelease(policy);
+    int result = errSecTimestampInvalid;
+    CFAbsoluteTime time = 0;
+    if (status == errSecSuccess && trust != nullptr && content != nullptr) {
+        bytes_view tst = {CFDataGetBytePtr(content), (size_t)CFDataGetLength(content)};
+        bytes_view fields;
+        bytes_view ignored;
+        bytes_view imprint;
+        bytes_view algorithm;
+        bytes_view algorithm_oid;
+        bytes_view hashed;
+        bytes_view generated;
+        if (der_expect(&tst, 0x30, &fields) && der_expect(&fields, 0x02, &ignored) &&
+            der_expect(&fields, 0x06, &ignored) && der_expect(&fields, 0x30, &imprint) &&
+            der_expect(&imprint, 0x30, &algorithm) && der_expect(&algorithm, 0x06, &algorithm_oid) &&
+            der_expect(&imprint, 0x04, &hashed) && der_expect(&fields, 0x02, &ignored) &&
+            der_expect(&fields, 0x18, &generated) && generalized_time(generated, &time) &&
+            imprint_matches(algorithm_oid, hashed, signature)) {
+            result = evaluate_anchored(trust, time) ? 0 : errSecTimestampNotTrusted;
+        }
+    }
+    if (result == 0) {
+        info->timestamp = time;
+        info->has_timestamp = true;
+        *authorities = SecTrustCopyCertificateChain(trust);
+    }
+    if (trust != nullptr) {
+        CFRelease(trust);
+    }
+    if (content != nullptr) {
+        CFRelease(content);
+    }
+    return result;
+}
+
 // SecStaticCode::verifySignature: the chain need not lead to a trusted root, only to its own (implicit) anchor, and
 // expired certificates are tolerated.
 int cms_verify(const slice_signature *signature, const code_directory *primary, cms_info *info, failure *failure) {
@@ -165,53 +445,76 @@ int cms_verify(const slice_signature *signature, const code_directory *primary, 
             info->has_signing_time = true;
         }
     }
+    CFArrayRef authorities = nullptr;
     if (result == 0) {
-        SecTrustSetNetworkFetchAllowed(trust, false);
-        evaluate(trust);
+        bytes_view whole = {signature->cms->data + 8, signature->cms->size - 8};
+        int status = signer_timestamp_time(whole, info, &authorities);
+        if (status != 0) {
+            result = fail(failure, status);
+        }
+    }
+    if (result == 0) {
+        CFAbsoluteTime now = info->has_timestamp ? info->timestamp : CFAbsoluteTimeGetCurrent();
+        bool good = evaluate_anchored(trust, now);
         CFArrayRef chain = SecTrustCopyCertificateChain(trust);
         CFIndex count = chain == nullptr ? 0 : CFArrayGetCount(chain);
-        SecCertificateRef root = count == 0 ? nullptr : (SecCertificateRef)CFArrayGetValueAtIndex(chain, count - 1);
-        bool good = false;
-        if (root != nullptr && self_signed(root)) {
-            CFArrayRef anchors = CFArrayCreate(kCFAllocatorDefault, (const void **)&root, 1, &kCFTypeArrayCallBacks);
-            SecTrustSetAnchorCertificates(trust, anchors);
-            SecTrustSetAnchorCertificatesOnly(trust, true);
-            CFRelease(anchors);
-            good = evaluate(trust);
-            if (!good) {
-                CFAbsoluteTime earliest = 0;
-                CFAbsoluteTime latest = 0;
-                for (CFIndex index = 0; index < count; ++index) {
-                    SecCertificateRef certificate = (SecCertificateRef)CFArrayGetValueAtIndex(chain, index);
-                    CFAbsoluteTime before = SecCertificateNotValidBefore(certificate);
-                    CFAbsoluteTime after = SecCertificateNotValidAfter(certificate);
-                    if (index == 0 || before > earliest) {
-                        earliest = before;
-                    }
-                    if (index == 0 || after < latest) {
-                        latest = after;
-                    }
+        if (!good && !info->has_timestamp && count > 0) {
+            CFAbsoluteTime earliest = 0;
+            CFAbsoluteTime latest = 0;
+            for (CFIndex index = 0; index < count; ++index) {
+                SecCertificateRef certificate = (SecCertificateRef)CFArrayGetValueAtIndex(chain, index);
+                CFAbsoluteTime before = SecCertificateNotValidBefore(certificate);
+                CFAbsoluteTime after = SecCertificateNotValidAfter(certificate);
+                if (index == 0 || before > earliest) {
+                    earliest = before;
                 }
-                CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-                if (earliest <= latest && (now < earliest || now > latest)) {
-                    CFDateRef moment = CFDateCreate(kCFAllocatorDefault, info->has_signing_time &&
-                                                                             info->signing_time >= earliest &&
-                                                                             info->signing_time <= latest
-                                                                         ? info->signing_time
-                                                                         : earliest);
-                    SecTrustSetVerifyDate(trust, moment);
-                    CFRelease(moment);
-                    good = evaluate(trust);
+                if (index == 0 || after < latest) {
+                    latest = after;
                 }
+            }
+            if (earliest <= latest && (now < earliest || now > latest)) {
+                good = evaluate_anchored(trust, info->has_signing_time && info->signing_time >= earliest &&
+                                                        info->signing_time <= latest
+                                                    ? info->signing_time
+                                                    : earliest);
             }
         }
         if (chain != nullptr) {
             CFRelease(chain);
         }
         info->certificates = SecTrustCopyCertificateChain(trust);
-        if (!good) {
+        if (signature_best(signature)->team != nullptr && apple_developer(info->certificates)) {
+            CFArrayRef units = SecCertificateCopyOrganizationalUnit(
+                (SecCertificateRef)CFArrayGetValueAtIndex(info->certificates, 0));
+            if (units != nullptr) {
+                CFStringRef unit = CFArrayGetCount(units) > 0 ? CFArrayGetValueAtIndex(units, 0) : nullptr;
+                CFStringRef team =
+                    CFStringCreateWithCString(kCFAllocatorDefault, signature_best(signature)->team, kCFStringEncodingUTF8);
+                if (team == nullptr) {
+                    result = fail(failure, errSecCSInvalidTeamIdentifier);
+                } else if (unit != nullptr && CFGetTypeID(unit) == CFStringGetTypeID() && !CFEqual(unit, team)) {
+                    result = fail(failure, errSecCSBadTeamIdentifier);
+                }
+                if (team != nullptr) {
+                    CFRelease(team);
+                }
+                CFRelease(units);
+            }
+        }
+        if (result == 0 && !good) {
             result = fail(failure, CSSMERR_TP_NOT_TRUSTED);
         }
+        CFIndex roots = info->certificates == nullptr ? 0 : CFArrayGetCount(info->certificates);
+        if (result == 0 && info->has_timestamp && roots > 0 &&
+            apple_root((SecCertificateRef)CFArrayGetValueAtIndex(info->certificates, roots - 1))) {
+            CFIndex stamps = authorities == nullptr ? 0 : CFArrayGetCount(authorities);
+            if (stamps == 0 || !apple_root((SecCertificateRef)CFArrayGetValueAtIndex(authorities, stamps - 1))) {
+                result = fail(failure, CSSMERR_TP_NOT_TRUSTED);
+            }
+        }
+    }
+    if (authorities != nullptr) {
+        CFRelease(authorities);
     }
     if (trust != nullptr) {
         CFRelease(trust);
@@ -220,36 +523,6 @@ int cms_verify(const slice_signature *signature, const code_directory *primary, 
         CFRelease(attributes);
     }
     return result;
-}
-
-int cms_read(const blob_entry *cms, cms_info *info) {
-    *info = (cms_info){};
-    if (cms == nullptr || cms->size <= 8) {
-        return errSecCSSignatureFailed;
-    }
-    CFDataRef message = CFDataCreate(kCFAllocatorDefault, cms->data + 8, (CFIndex)cms->size - 8);
-    SecPolicyRef policy = SecPolicyCreateBasicX509();
-    SecTrustRef trust = nullptr;
-    CFDictionaryRef attributes = nullptr;
-    // Without the detached contents the signature cannot verify, but the certificates and attributes are decoded.
-    SecCMSVerifyCopyDataAndAttributes(message, nullptr, policy, &trust, nullptr, &attributes);
-    CFRelease(message);
-    CFRelease(policy);
-    if (trust != nullptr) {
-        SecTrustSetNetworkFetchAllowed(trust, false);
-        evaluate(trust);
-        info->certificates = SecTrustCopyCertificateChain(trust);
-        CFRelease(trust);
-    }
-    if (attributes != nullptr) {
-        CFTypeRef date = CFDictionaryGetValue(attributes, kSecCMSSignDate);
-        if (date != nullptr && CFGetTypeID(date) == CFDateGetTypeID()) {
-            info->signing_time = CFDateGetAbsoluteTime(date);
-            info->has_signing_time = true;
-        }
-        CFRelease(attributes);
-    }
-    return info->certificates == nullptr ? errSecCSSignatureFailed : 0;
 }
 
 // MARK: - Requirements
@@ -350,6 +623,32 @@ static bool has_extension(SecCertificateRef certificate, const uint8_t *oid, siz
     }
     CFRelease(value);
     return true;
+}
+
+static const uint8_t developer_leaf_markers[][10] = {
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 1, 2},
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 1, 12},
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 1, 7},
+    {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x63, 0x64, 0x06, 1, 4},
+};
+
+// SecStaticCode::isAppleDeveloperCert: an Apple-anchored development, Mac App Store, Developer ID or distribution
+// signing certificate.
+static bool apple_developer(CFArrayRef chain) {
+    CFIndex count = chain == nullptr ? 0 : CFArrayGetCount(chain);
+    if (count == 0 || !apple_root((SecCertificateRef)CFArrayGetValueAtIndex(chain, count - 1))) {
+        return false;
+    }
+    SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
+    for (size_t index = 0; index < sizeof(developer_leaf_markers) / sizeof(developer_leaf_markers[0]); ++index) {
+        if (has_extension(leaf, developer_leaf_markers[index], sizeof(developer_leaf_markers[index]))) {
+            return true;
+        }
+    }
+    return count > 1 &&
+           has_extension((SecCertificateRef)CFArrayGetValueAtIndex(chain, 1), developer_id_intermediate_marker,
+                         sizeof(developer_id_intermediate_marker)) &&
+           has_extension(leaf, developer_id_leaf_marker, sizeof(developer_id_leaf_marker));
 }
 
 typedef struct {
