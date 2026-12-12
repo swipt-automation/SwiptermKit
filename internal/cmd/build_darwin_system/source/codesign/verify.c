@@ -268,12 +268,29 @@ static char *slice_name(const macho_slice *slice) {
     return strdup(architecture_name(slice->cpu_type, slice->cpu_subtype, scratch, sizeof(scratch)));
 }
 
-static bool slice_selected(const macho_slice *slice, bool has_architecture, cpu_type_t type, cpu_subtype_t subtype) {
-    if (!has_architecture) {
-        return true;
+// Universal::findArch for universal files, Architecture::matches for thin ones.
+static bool find_slice(const macho_file *file, cpu_type_t type, cpu_subtype_t subtype, size_t *index) {
+    if (!file->universal) {
+        const macho_slice *slice = &file->slices[0];
+        *index = 0;
+        return slice->cpu_type == type &&
+               (subtype == CPU_SUBTYPE_MULTIPLE || ((slice->cpu_subtype ^ subtype) & ~CPU_SUBTYPE_MASK) == 0);
     }
-    return slice->cpu_type == type &&
-           ((subtype & ~CPU_SUBTYPE_MASK) == 0 || (slice->cpu_subtype & ~CPU_SUBTYPE_MASK) == (subtype & ~CPU_SUBTYPE_MASK));
+    for (int pass = 0; pass < 4; ++pass) {
+        for (size_t number = 0; number < file->count; ++number) {
+            const macho_slice *slice = &file->slices[number];
+            if (slice->cpu_type != type) {
+                continue;
+            }
+            cpu_subtype_t model = slice->cpu_subtype & ~CPU_SUBTYPE_MASK;
+            if ((pass == 0 && slice->cpu_subtype == subtype) || (pass == 1 && model == (subtype & ~CPU_SUBTYPE_MASK)) ||
+                (pass == 2 && model == 0) || pass == 3) {
+                *index = number;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // The slice an architecture option picks, or the native one. An architecture option narrows the file to that
@@ -284,16 +301,15 @@ int select_slice(macho_file *file, bool has_architecture, cpu_type_t type, cpu_s
         *index = macho_native_slice(file);
         return 0;
     }
-    for (size_t number = 0; number < file->count; ++number) {
-        if (slice_selected(&file->slices[number], true, type, subtype)) {
-            file->slices[0] = file->slices[number];
-            file->count = 1;
-            file->universal = false;
-            *index = 0;
-            return 0;
-        }
+    size_t number;
+    if (!find_slice(file, type, subtype, &number)) {
+        return fail(failure, errSecCSBadObjectFormat);
     }
-    return fail(failure, errSecCSBadObjectFormat);
+    file->slices[0] = file->slices[number];
+    file->count = 1;
+    file->universal = false;
+    *index = 0;
+    return 0;
 }
 
 // SecStaticCode::handleOtherArchitectures: another slice's signature, whose team must match the main one.
