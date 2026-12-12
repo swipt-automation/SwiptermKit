@@ -243,7 +243,7 @@ static void report(const char *path, failure *failure) {
         fprintf(stderr, "In architecture: %s\n", failure->architecture);
     }
     if (numeric_errors && failure->status < 0) {
-        fprintf(stderr, "%d\n", failure->status);
+        printf("%d\n", failure->status);
     }
 }
 
