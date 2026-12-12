@@ -97,7 +97,7 @@ static void print_authorities(CFArrayRef certificates) {
 static void print_details(const char *path, const macho_file *file, const macho_slice *slice,
                           const slice_signature *signature, const cms_info *cms, const display_options *options) {
     int verbose = options->verbose;
-    const code_directory *best = signature->best;
+    const code_directory *best = signature_best(signature);
     const code_directory *primary = &signature->directories[0];
     (void)path;
     fprintf(stderr, "Identifier=%s\n", best->identifier);

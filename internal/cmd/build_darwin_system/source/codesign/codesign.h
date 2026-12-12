@@ -238,9 +238,13 @@ typedef struct {
     superblob blob;
     size_t directory_count;
     code_directory directories[6];
-    const code_directory *best;
+    size_t best;
     const blob_entry *cms;
 } slice_signature;
+
+static inline const code_directory *signature_best(const slice_signature *signature) {
+    return &signature->directories[signature->best];
+}
 
 int slice_signature_read(const macho_file *file, const macho_slice *slice, slice_signature *signature,
                          failure *failure);

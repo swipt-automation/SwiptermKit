@@ -51,7 +51,7 @@ static bool fabricate_der(const slice_signature *signature, buffer *output) {
 // SecStaticCode::validateNonResourceComponents.
 static int validate_components(const macho_file *file, const macho_slice *slice, const slice_signature *signature,
                                failure *failure) {
-    const code_directory *directory = signature->best;
+    const code_directory *directory = signature_best(signature);
     uint32_t highest = directory->special_slots < CSSLOT_MAX ? directory->special_slots : CSSLOT_MAX;
     for (uint32_t slot = highest; slot >= 1; --slot) {
         const uint8_t *data = nullptr;
@@ -100,7 +100,7 @@ static int validate_components(const macho_file *file, const macho_slice *slice,
 // SecStaticCode::validateExecutable: every page against every code directory.
 static int validate_executable(const macho_file *file, const macho_slice *slice, const slice_signature *signature,
                                bool pre_encrypt, failure *failure) {
-    const code_directory *best = signature->best;
+    const code_directory *best = signature_best(signature);
     size_t page_size = best->page_size == 0 ? 0 : (size_t)1 << best->page_size;
     uint64_t remaining = best->code_limit;
     size_t position = slice->offset;
@@ -146,7 +146,7 @@ void slice_state_free(slice_state *state) {
 
 static requirement_context slice_requirement_context(const slice_state *state) {
     return (requirement_context){
-        .directory = state->signature.best,
+        .directory = signature_best(&state->signature),
         .certificates = state->cms.certificates,
         .info = state->info,
         .entitlements = state->entitlements,
@@ -160,7 +160,7 @@ static int validate_slice(const macho_file *file, const macho_slice *slice, bool
     if (status != 0) {
         return status;
     }
-    if (!(state->signature.best->flags & CS_ADHOC)) {
+    if (!(signature_best(&state->signature)->flags & CS_ADHOC)) {
         status = cms_verify(&state->signature, &state->signature.directories[0], &state->cms, failure);
         if (status != 0) {
             return status;
@@ -303,8 +303,8 @@ static int other_architecture(const macho_file *file, const macho_slice *slice, 
     if (status != 0) {
         return status;
     }
-    const char *team = main->best->team;
-    const char *other = signature->best->team;
+    const char *team = signature_best(main)->team;
+    const char *other = signature_best(signature)->team;
     if ((team == nullptr) != (other == nullptr) || (team != nullptr && strcmp(team, other) != 0)) {
         slice_signature_free(signature);
         return fail(failure, errSecCSSignatureInvalid);
@@ -355,7 +355,7 @@ int designated_requirement_of(const macho_file *file, size_t native, const slice
             }
         }
     }
-    if (state->signature.best->flags & CS_ADHOC) {
+    if (signature_best(&state->signature)->flags & CS_ADHOC) {
         buffer program = {};
         size_t hashes = 0;
         for (size_t number = 0; number < file->count + 1; ++number) {

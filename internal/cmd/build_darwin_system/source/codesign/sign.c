@@ -541,7 +541,7 @@ static int resolve_identifier(plan *plan, const char *path, const macho_file *fi
         return 0;
     }
     if ((plan->inherit & PRESERVE_IDENTIFIER) && signed_before) {
-        plan->identifier = strdup(old->best->identifier);
+        plan->identifier = strdup(signature_best(old)->identifier);
         return 0;
     }
     bool explicit = false;
@@ -629,7 +629,7 @@ static uint32_t info_flags(CFDictionaryRef info, bool *found, int *status) {
 static int prepare(plan *plan, const char *path, const macho_file *file, size_t native, const slice_signature *old,
                    bool signed_before, failure *failure) {
     const sign_options *options = plan->options;
-    if (signed_before && !(old->best->flags & CS_LINKER_SIGNED)) {
+    if (signed_before && !(signature_best(old)->flags & CS_LINKER_SIGNED)) {
         plan->inherit = options->preserve;
     }
     int status = resolve_identifier(plan, path, file, native, old, signed_before, failure);
@@ -638,7 +638,7 @@ static int prepare(plan *plan, const char *path, const macho_file *file, size_t 
     }
     plan->team = options->team;
     if ((plan->team == nullptr || plan->team[0] == '\0') && (plan->inherit & PRESERVE_TEAM_IDENTIFIER)) {
-        plan->team = old->best->team;
+        plan->team = signature_best(old)->team;
     }
     if (options->entitlements != nullptr) {
         plan->entitlements = (bytes){options->entitlements, options->entitlements_size};
@@ -683,10 +683,10 @@ static int prepare(plan *plan, const char *path, const macho_file *file, size_t 
         return fail(failure, status);
     }
     if (!have_flags && (plan->inherit & PRESERVE_RUNTIME)) {
-        plan->flags |= old->best->flags & CS_RUNTIME;
+        plan->flags |= signature_best(old)->flags & CS_RUNTIME;
     }
     if (!have_flags && (plan->inherit & PRESERVE_FLAGS)) {
-        plan->flags = old->best->flags & ~(uint32_t)CS_ADHOC;
+        plan->flags = signature_best(old)->flags & ~(uint32_t)CS_ADHOC;
     }
     if (!options->omit_adhoc_flag) {
         plan->flags |= CS_ADHOC;
@@ -725,7 +725,7 @@ static void report_signed(const char *path) {
             free(format);
             free(identifier);
             format = file_format(&file);
-            identifier = strdup(signature.best->identifier);
+            identifier = strdup(signature_best(&signature)->identifier);
             slice_signature_free(&signature);
         }
     }
@@ -767,7 +767,7 @@ int sign_path(const char *path, const sign_options *options, failure *failure) {
             macho_close(&file);
             return status;
         }
-        if (signed_before && !(old.best->flags & CS_LINKER_SIGNED) && !options->force) {
+        if (signed_before && !(signature_best(&old)->flags & CS_LINKER_SIGNED) && !options->force) {
             slice_signature_free(&old);
             macho_close(&file);
             return fail_detail(failure, errSecCSSignatureFailed, "is already signed");

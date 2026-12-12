@@ -113,7 +113,7 @@ static bool agility_matches(const slice_signature *signature, CFDictionaryRef at
             if (!equal) {
                 return false;
             }
-            found |= directory == signature->best;
+            found |= directory == signature_best(signature);
         }
         if (!found) {
             return false;

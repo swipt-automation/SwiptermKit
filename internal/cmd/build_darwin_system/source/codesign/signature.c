@@ -230,9 +230,9 @@ int slice_signature_read(const macho_file *file, const macho_slice *slice, slice
         signature->directories[signature->directory_count++] = directory;
     }
     for (size_t index = 0; index < signature->directory_count; ++index) {
-        if (signature->best == nullptr ||
-            digest_rank(signature->directories[index].hash_type) > digest_rank(signature->best->hash_type)) {
-            signature->best = &signature->directories[index];
+        if (index == 0 ||
+            digest_rank(signature->directories[index].hash_type) > digest_rank(signature_best(signature)->hash_type)) {
+            signature->best = index;
         }
     }
     signature->cms = superblob_find(&signature->blob, CSSLOT_SIGNATURESLOT);
