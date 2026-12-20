@@ -453,6 +453,7 @@ func bind() error {
 		"bind",
 		"-v",
 		"-target", "ios/arm64,iossimulator/arm64,macos/arm64",
+		"-tags", "with_ios_usbhost",
 		"-iosversion", iosVersion,
 		"-macosversion", macOSVersion,
 		"-trimpath",

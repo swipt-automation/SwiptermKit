@@ -7,6 +7,7 @@ let package = Package(
     platforms: [.iOS(.v15), .macOS(.v14)],
     products: [
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
+        .library(name: "SwiptermRuntime", type: .dynamic, targets: ["SwiptermKit", "SwiptermKernel"]),
         .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
     ],
     targets: [
@@ -30,7 +31,10 @@ let package = Package(
         ),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm"]
+            dependencies: ["CSwiptermKit", "LibSwipterm"],
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+            ]
         ),
         .target(
             name: "SwiptermKernel",

@@ -110,6 +110,16 @@ public final class USBHost: @unchecked Sendable {
         try! usb.setLocalSocket(path)
     }
 
+    #if os(iOS)
+        public static func runHelper(listenerFD: Int32, commandFD: Int32) throws {
+            var error: NSError?
+            LibswiptermRunUSBHelper(listenerFD, commandFD, &error)
+            if let error {
+                throw USBError.failed(error.localizedDescription)
+            }
+        }
+    #endif
+
     public static func normalizedAddress(_ address: String, port: UInt16? = nil) throws -> String {
         var error: NSError?
         let normalized = LibswiptermNormalizeUSBHostPort(address.trimmingCharacters(in: .whitespacesAndNewlines), Int32(port ?? 0), &error)
