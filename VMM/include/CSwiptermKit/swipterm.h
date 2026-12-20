@@ -86,6 +86,7 @@ typedef struct {
     void (*halt)(void *context, swipterm_halt_reason reason, int wait_status);
     void (*ready)(void *context, int status);
     void (*process_exit)(void *context, int status);
+    void (*usb_released)(void *context);
     void *(*command_start)(void *context, swipterm_invocation *invocation,
                            size_t argc, const char *const *argv, const char *const *envp,
                            const char *working_directory, int input_fd, int output_fd, int error_fd);
@@ -197,6 +198,12 @@ int swipterm_disk_attach(swipterm_runtime *runtime, const char *root_path, bool 
 int swipterm_disk_detach(swipterm_runtime *runtime, uint32_t disk);
 int swipterm_disk_mount(swipterm_runtime *runtime, uint32_t disk, const char *guest_path);
 int swipterm_disk_unmount(swipterm_runtime *runtime, uint32_t disk, const char *guest_path);
+
+// usb_released fires with context exactly once for each successful attach, once the device is gone for any
+// reason: detach, peer disconnect, guest release, or the machine stopping.
+int swipterm_usb_attach(swipterm_runtime *runtime, int fd, uint32_t devid, uint32_t speed, void *context,
+                        uint32_t *device_out, char ***missing_drivers_out, size_t *missing_driver_count_out);
+int swipterm_usb_detach(swipterm_runtime *runtime, uint32_t device);
 
 int swipterm_register_command(swipterm_runtime *runtime, const char *name, void *context);
 int swipterm_invocation_raw_tty(swipterm_invocation *invocation, unsigned short *columns_out, unsigned short *rows_out);

@@ -230,6 +230,14 @@ typedef struct disk_entry {
     struct disk_entry *next;
 } disk_entry_t;
 
+typedef struct usb_entry {
+    uint32_t id;
+    void *context;
+    bool attaching;
+    bool released;
+    struct usb_entry *next;
+} usb_entry_t;
+
 typedef struct command_entry {
     char *name;
     void *user_context;
@@ -336,6 +344,7 @@ struct swipterm_runtime {
     _Atomic uint32_t next_pty_id;
     _Atomic uint32_t next_mount_id;
     _Atomic uint32_t next_disk_id;
+    _Atomic uint32_t next_usb_id;
     _Atomic uint32_t next_dev_id;
     _Atomic uint64_t next_file_id;
 
@@ -365,6 +374,7 @@ struct swipterm_runtime {
     swipterm_process *processes;
     swipterm_terminal *terminals;
     disk_entry_t *disks;
+    usb_entry_t *usb_devices;
     command_entry_t *commands;
     swipterm_invocation *invocations;
     device_entry_t *devices;
@@ -1572,6 +1582,54 @@ static void handle_dev_rpc(swipterm_runtime *rt, uint16_t opcode, uint32_t req_i
     }
 }
 
+static void usb_notify_released(swipterm_runtime *rt, usb_entry_t *list) {
+    while (list) {
+        usb_entry_t *next = list->next;
+        if (rt->callbacks.usb_released) {
+            rt->callbacks.usb_released(list->context);
+        }
+        free(list);
+        list = next;
+    }
+}
+
+static void usb_release(swipterm_runtime *rt, uint32_t id) {
+    pthread_mutex_lock(&rt->state_lock);
+    usb_entry_t *entry = NULL;
+    for (usb_entry_t **pp = &rt->usb_devices; *pp; pp = &(*pp)->next) {
+        if ((*pp)->id == id) {
+            if ((*pp)->attaching) {
+                (*pp)->released = true;
+            } else {
+                entry = *pp;
+                *pp = entry->next;
+                entry->next = NULL;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&rt->state_lock);
+    usb_notify_released(rt, entry);
+}
+
+static void usb_release_all(swipterm_runtime *rt) {
+    usb_entry_t *released = NULL;
+    pthread_mutex_lock(&rt->state_lock);
+    for (usb_entry_t **pp = &rt->usb_devices; *pp;) {
+        usb_entry_t *entry = *pp;
+        if (entry->attaching) {
+            entry->released = true;
+            pp = &entry->next;
+        } else {
+            *pp = entry->next;
+            entry->next = released;
+            released = entry;
+        }
+    }
+    pthread_mutex_unlock(&rt->state_lock);
+    usb_notify_released(rt, released);
+}
+
 static void *guest_rpc_worker(void *arg) {
     guest_rpc_task_t *task = arg;
     swipterm_runtime *rt = task->rt;
@@ -1604,6 +1662,7 @@ static void *guest_rpc_worker(void *arg) {
         halt_info_t info = rt->halt_info;
         pthread_mutex_unlock(&rt->state_lock);
         free(body);
+        usb_release_all(rt);
         if (!atomic_exchange(&rt->halted, true) && !atomic_load(&rt->shutting_down) && rt->callbacks.halt) {
             rt->callbacks.halt(rt->callbacks.context, info.reason, info.wait_status);
         }
@@ -1813,6 +1872,14 @@ static void handle_guest_frame(swipterm_runtime *rt, const swiptermd_frame_hdr_t
                 }
                 free(entries);
             }
+        }
+        free(body);
+        break;
+    }
+    case SWIPTERMD_OP_USB_RELEASED: {
+        uint32_t id;
+        if (swiptermd_dec_u32(body, hdr->body_len, &id)) {
+            usb_release(rt, id);
         }
         free(body);
         break;
@@ -2361,6 +2428,7 @@ static void teardown_machine(swipterm_runtime *rt) {
     if (rt->vsock) {
         virtio_vsock_notify_halt(rt->vsock);
     }
+    usb_release_all(rt);
     swipterm_network_set_runtime(rt->network, NULL);
     if (rt->vm) {
         vmm_destroy(rt->vm);
@@ -3891,6 +3959,93 @@ int swipterm_disk_mount(swipterm_runtime *rt, uint32_t disk, const char *guest_p
 
 int swipterm_disk_unmount(swipterm_runtime *rt, uint32_t disk, const char *guest_path) {
     return disk_path_rpc(rt, SWIPTERMD_OP_DISK_UNMOUNT, disk, guest_path);
+}
+
+int swipterm_usb_attach(swipterm_runtime *rt, int fd, uint32_t devid, uint32_t speed, void *context,
+                        uint32_t *device_out, char ***missing_drivers_out, size_t *missing_driver_count_out) {
+    *missing_drivers_out = NULL;
+    *missing_driver_count_out = 0;
+    if (!rt || !rt->vsock || atomic_load(&rt->shutting_down)) {
+        close(fd);
+        return -LINUX_EIO;
+    }
+    usb_entry_t *entry = calloc(1, sizeof(*entry));
+    if (!entry) {
+        close(fd);
+        return -LINUX_ENOMEM;
+    }
+    uint32_t id = atomic_fetch_add(&rt->next_usb_id, 1) + 1;
+    *entry = (usb_entry_t){.id = id, .context = context, .attaching = true};
+    pthread_mutex_lock(&rt->state_lock);
+    entry->next = rt->usb_devices;
+    rt->usb_devices = entry;
+    swiptermd_attach_hdr_t header = {
+        .session_nonce = rt->session_nonce,
+        .role = SWIPTERMD_STREAM_USBIP,
+        .resource_id = id,
+    };
+    pthread_mutex_unlock(&rt->state_lock);
+    uint8_t prefix[SWIPTERMD_ATTACH_HEADER_SIZE];
+    swiptermd_attach_hdr_encode(prefix, &header);
+    int32_t status = virtio_vsock_bridge_fd(rt->vsock, SWIPTERMD_DATA_PORT, fd, prefix, sizeof(prefix)) < 0 ? -errno : 0;
+    if (status < 0) {
+        close(fd);
+    } else {
+        uint8_t req[SWIPTERMD_USB_ATTACH_REQ_SIZE];
+        swiptermd_enc_usb_attach_req(req, id, devid, speed);
+        uint8_t *reply = NULL;
+        uint32_t rlen = 0;
+        status = control_rpc(rt, SWIPTERMD_OP_USB_ATTACH, req, sizeof(req), &reply, &rlen, NULL);
+        if (status == 0) {
+            swiptermd_buf_r_t r = {.data = reply, .len = rlen};
+            status = (int32_t)swiptermd_r_u32(&r);
+            char **missing = NULL;
+            size_t missing_count = 0;
+            if (r.underflow || !rpc_r_strv_dup(&r, &missing_count, &missing)) {
+                status = -LINUX_EIO;
+            }
+            free(reply);
+            if (missing_count > 0) {
+                *missing_drivers_out = missing;
+                *missing_driver_count_out = missing_count;
+            } else {
+                free(missing);
+            }
+        }
+    }
+
+    pthread_mutex_lock(&rt->state_lock);
+    bool keep = status == 0 && !entry->released;
+    if (keep) {
+        entry->attaching = false;
+    } else {
+        for (usb_entry_t **pp = &rt->usb_devices; *pp; pp = &(*pp)->next) {
+            if (*pp == entry) {
+                *pp = entry->next;
+                entry->next = NULL;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&rt->state_lock);
+    if (status == 0) {
+        *device_out = id;
+        if (!keep) {
+            usb_notify_released(rt, entry);
+        }
+    } else {
+        free(entry);
+    }
+    return status;
+}
+
+int swipterm_usb_detach(swipterm_runtime *rt, uint32_t device) {
+    if (!rt || !rt->vsock) {
+        return -LINUX_EINVAL;
+    }
+    uint8_t req[SWIPTERMD_U32_MSG_SIZE];
+    swiptermd_enc_u32(req, device);
+    return control_rpc_status(rt, SWIPTERMD_OP_USB_DETACH, req, sizeof(req));
 }
 
 int swipterm_register_command(swipterm_runtime *rt, const char *name, void *context) {

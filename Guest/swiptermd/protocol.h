@@ -69,6 +69,10 @@ typedef enum swiptermd_opcode {
     SWIPTERMD_OP_DISK_SPAWN = 0x0094,
 
     SWIPTERMD_OP_READ_USAGE = 0x00A0,
+
+    SWIPTERMD_OP_USB_ATTACH = 0x00B0,
+    SWIPTERMD_OP_USB_DETACH = 0x00B1,
+    SWIPTERMD_OP_USB_RELEASED = 0x00B2,
 } swiptermd_opcode_t;
 
 typedef enum swiptermd_stream_role {
@@ -84,6 +88,7 @@ typedef enum swiptermd_stream_role {
     SWIPTERMD_STREAM_CLIPBOARD_READ = 10,
     SWIPTERMD_STREAM_CLIPBOARD_WRITE = 11,
     SWIPTERMD_STREAM_UDP_MIRROR = 12,
+    SWIPTERMD_STREAM_USBIP = 13,
 } swiptermd_stream_role_t;
 
 enum {

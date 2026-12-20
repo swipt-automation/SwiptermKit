@@ -42,6 +42,9 @@ final class RuntimeCallbacks: Sendable {
             process_exit: { context, status in
                 Unmanaged<LinuxProcess.State>.fromOpaque(context!).takeRetainedValue().exit(status: status)
             },
+            usb_released: { context in
+                Unmanaged<LinuxUSBDevice.Connection>.fromOpaque(context!).takeRetainedValue().released()
+            },
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 let command = Unmanaged<CommandBox>.fromOpaque(context!).takeUnretainedValue()
                 let arguments = (0 ..< argc).map { String(cString: argv![$0]!) }

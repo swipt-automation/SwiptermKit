@@ -18,7 +18,7 @@ import (
 
 const (
 	kernelRepository = "https://github.com/swipt-automation/swipterm-kernel.git"
-	kernelCommit     = "ace7923618bfcac92416d8a06b207040d9b4451b"
+	kernelCommit     = "a6dcd3a9b89676122a8044f46e59c65c0c6db460"
 	defconfigPath    = "arch/swipterm/configs/container_defconfig"
 	headerPath       = "arch/swipterm/include/asm/host.h"
 	outputPath       = "build/vmlinux"
