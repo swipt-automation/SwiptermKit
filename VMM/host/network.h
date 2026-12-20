@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 #define SWIPTERM_NETWORK_F_CSUM (1ULL << 0)
 #define SWIPTERM_NETWORK_F_GUEST_CSUM (1ULL << 1)
@@ -62,11 +63,13 @@ void swipterm_network_retain(swipterm_network *network);
 void swipterm_network_release(swipterm_network *network);
 void swipterm_network_attach_device(swipterm_network *network, virtio_dev_t *net);
 void swipterm_network_detach_device(swipterm_network *network, virtio_dev_t *net);
+void swipterm_network_arm(swipterm_network *network, swipterm_network_wake wake);
 void swipterm_network_signal(swipterm_network *network, swipterm_network_wake wake);
 int swipterm_network_wake_fd(swipterm_network *network, swipterm_network_wake wake);
-size_t swipterm_network_pop_tx(swipterm_network *network, uint8_t *arena, size_t capacity,
-                               uint32_t *lengths, size_t max_frames);
-int swipterm_network_push_rx(swipterm_network *network, const uint8_t *frame, size_t length, bool flush);
+size_t swipterm_network_read_frames(swipterm_network *network, uint8_t *arena, size_t capacity,
+                                    uint32_t *lengths, size_t max_frames, bool *drained);
+size_t swipterm_network_write_frames(swipterm_network *network, const struct iovec *iovs,
+                                     const uint32_t *iov_counts, size_t count);
 uint64_t swipterm_network_features(swipterm_network *network);
 size_t swipterm_network_take_listeners(swipterm_network *network, swipterm_network_listener *listeners,
                                        size_t capacity, bool *reset_out);

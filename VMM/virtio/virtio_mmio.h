@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/uio.h>
 
 typedef struct virtio_dev virtio_dev_t;
 typedef struct swipterm_network swipterm_network;
@@ -19,8 +20,9 @@ void virtio_blk_flush_host(virtio_dev_t *blk);
 virtio_dev_t *virtio_vsock_create(vmm_machine_t *vm, uint32_t slot, uint64_t guest_cid);
 virtio_dev_t *virtio_net_create(vmm_machine_t *vm, uint32_t slot, const uint8_t mac[6],
                                 swipterm_network *network);
-size_t virtio_net_pop_tx(virtio_dev_t *net, uint8_t *arena, size_t capacity, uint32_t *lengths, size_t max_frames);
-int virtio_net_push_rx(virtio_dev_t *net, const uint8_t *frame, size_t length, bool flush);
+size_t virtio_net_pop_tx(virtio_dev_t *net, uint8_t *arena, size_t capacity, uint32_t *lengths,
+                         size_t max_frames, bool *drained);
+size_t virtio_net_push_rx(virtio_dev_t *net, const struct iovec *iovs, const uint32_t *iov_counts, size_t count);
 uint64_t virtio_net_features(virtio_dev_t *net);
 virtio_dev_t *virtio_balloon_create(vmm_machine_t *vm, uint32_t slot);
 virtio_dev_t *virtio_rng_create(vmm_machine_t *vm, uint32_t slot);

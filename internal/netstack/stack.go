@@ -9,17 +9,12 @@ import (
 
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/ping"
-	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/swipt-automation/SwiptermKit/internal/vmm"
 )
 
-const (
-	udpTimeout     = 5 * time.Minute
-	transmitFrames = 256
-	transmitArena  = 8 * vmm.MaxFrame
-)
+const udpTimeout = 5 * time.Minute
 
 var (
 	inet4Prefix  = netip.MustParsePrefix("100.115.92.0/30")
@@ -35,15 +30,13 @@ type Stack struct {
 	ctx                context.Context
 	cancel             context.CancelFunc
 	network            *vmm.Network
-	tun                *tun.MemoryTun
+	tun                *tun.FrameTun
 	stack              *tun.Go
 	icmp               *ping.Port
 	dns                *dnsResolver
 	mirror             *portMirror
 	connection         *ConnectionManager
 	blockDevicePairing bool
-	outboundAccess     sync.Mutex
-	closed             bool
 	loops              sync.WaitGroup
 }
 
@@ -61,13 +54,16 @@ func New(blockDevicePairing bool) (*Stack, error) {
 		dns:                &dnsResolver{ctx: ctx, queries: make(map[uint64]*dnsPendingQuery)},
 		blockDevicePairing: blockDevicePairing,
 	}
-	s.tun = tun.NewMemoryTun(tun.MemoryTunOptions{
-		MTU:             vmm.MTU,
-		Outbound:        s.writeOutbound,
-		Ethernet:        true,
-		VirtioNetHeader: true,
-		GatewayMAC:      gatewayMAC,
-		Inet6Prefix:     []netip.Prefix{inet6Prefix},
+	s.tun = tun.NewFrameTun(tun.FrameTunOptions{
+		IO:                      network,
+		ReadableEventDescriptor: network.ReadableEventDescriptor(),
+		WritableEventDescriptor: network.WritableEventDescriptor(),
+		MTU:                     vmm.MTU,
+		HandleFrame:             handleDHCP4,
+		Ethernet:                true,
+		VirtioNetHeader:         true,
+		GatewayMAC:              gatewayMAC,
+		Inet6Prefix:             []netip.Prefix{inet6Prefix},
 	})
 	s.mirror = newPortMirror(s)
 	s.connection = &ConnectionManager{mirror: s.mirror}
@@ -99,7 +95,6 @@ func New(blockDevicePairing bool) (*Stack, error) {
 		cancel()
 		return nil, E.Cause(err, "start network stack")
 	}
-	s.loops.Go(s.loopTransmit)
 	s.loops.Go(s.loopEvents)
 	return s, nil
 }
@@ -115,38 +110,9 @@ func (s *Stack) Close() error {
 	s.network.CloseWakes()
 	s.loops.Wait()
 	s.mirror.close()
-	s.outboundAccess.Lock()
-	s.closed = true
-	s.outboundAccess.Unlock()
 	err = E.Errors(err, s.icmp.Close())
 	s.network.Release()
 	return err
-}
-
-func (s *Stack) loopTransmit() {
-	arena := make([]byte, transmitArena)
-	lengths := make([]uint32, transmitFrames)
-	packets := make([][]byte, 0, transmitFrames)
-	for s.network.Wait(vmm.WakeTX) == nil {
-		for {
-			count := s.network.PopTX(arena, lengths)
-			if count == 0 {
-				break
-			}
-			packets = packets[:0]
-			offset := 0
-			for _, length := range lengths[:count] {
-				packet := arena[offset : offset+int(length)]
-				offset += int(length)
-				if !s.handleDHCP4(packet) {
-					packets = append(packets, packet)
-				}
-			}
-			if s.tun.WaitWritePackets(packets) != nil {
-				return
-			}
-		}
-	}
 }
 
 func (s *Stack) loopEvents() {
@@ -166,24 +132,8 @@ func (s *Stack) loopEvents() {
 			features&vmm.FeatureGuestTSO4 != 0 && features&vmm.FeatureGuestTSO6 != 0,
 			features&vmm.FeatureGuestUSO4 != 0 && features&vmm.FeatureGuestUSO6 != 0)
 		s.mirror.update(listeners, reset)
-		if s.network.Wait(vmm.WakeEvent) != nil {
+		if s.network.Wait() != nil {
 			return
-		}
-	}
-}
-
-func (s *Stack) writeOutbound(packets []*buf.Buffer) {
-	s.outboundAccess.Lock()
-	defer s.outboundAccess.Unlock()
-	defer buf.ReleaseMulti(packets)
-	if s.closed {
-		return
-	}
-	for index, packet := range packets {
-		for !s.network.PushRX(packet.Bytes(), index == len(packets)-1) {
-			if s.network.Wait(vmm.WakeRX) != nil {
-				return
-			}
 		}
 	}
 }

@@ -98,9 +98,10 @@ void virtio_raise_irq(virtio_dev_t *dev, uint32_t isr_bits);
 int virtqueue_pop(virtio_dev_t *dev, virtqueue_t *vq, virtio_iov_t *iov, size_t max_iov,
                   uint16_t *head_out, size_t *count_out);
 void virtqueue_push(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t len);
+void virtqueue_stage(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t len);
+void virtqueue_flush(virtio_dev_t *dev, virtqueue_t *vq);
 bool virtqueue_should_notify(virtio_dev_t *dev, virtqueue_t *vq, uint16_t old_used);
 void virtqueue_rewind(virtio_dev_t *dev, virtqueue_t *vq, uint16_t saved_avail);
-bool virtqueue_request_avail(virtio_dev_t *dev, virtqueue_t *vq);
 bool virtqueue_has_avail(virtio_dev_t *dev, virtqueue_t *vq);
 
 void virtio_worker_init(virtio_worker_t *worker, void (*run)(void *ctx), void *ctx);

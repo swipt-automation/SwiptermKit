@@ -7,7 +7,6 @@ import (
 	"github.com/sagernet/sing-tun/gtcpip"
 	"github.com/sagernet/sing-tun/gtcpip/checksum"
 	"github.com/sagernet/sing-tun/gtcpip/header"
-	"github.com/sagernet/sing/common/buf"
 	"github.com/swipt-automation/SwiptermKit/internal/vmm"
 )
 
@@ -51,24 +50,23 @@ var (
 	inet4Broadcast  = netip.AddrFrom4([4]byte{0xff, 0xff, 0xff, 0xff})
 )
 
-func (s *Stack) handleDHCP4(frame []byte) bool {
+func handleDHCP4(frame []byte) ([]byte, bool) {
+	if len(frame) < dhcpFrameHeaderLength {
+		return nil, false
+	}
 	ethernet := header.Ethernet(frame[vmm.HeaderSize:])
 	if len(ethernet) < header.EthernetMinimumSize || ethernet.Type() != header.IPv4ProtocolNumber {
-		return false
+		return nil, false
 	}
 	ip := header.IPv4(ethernet[header.EthernetMinimumSize:])
 	if !ip.IsValid(len(ip)) || ip.TransportProtocol() != header.UDPProtocolNumber {
-		return false
+		return nil, false
 	}
 	udp := header.UDP(ip.Payload())
 	if len(udp) < header.UDPMinimumSize || udp.SourcePort() != dhcpClientPort || udp.DestinationPort() != dhcpServerPort {
-		return false
+		return nil, false
 	}
-	reply := dhcp4Reply(udp.Payload())
-	if reply != nil {
-		s.writeOutbound([]*buf.Buffer{buf.As(reply)})
-	}
-	return true
+	return dhcp4Reply(udp.Payload()), true
 }
 
 func dhcp4Reply(request []byte) []byte {

@@ -32,8 +32,8 @@ github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b h1:dgnXJ
 github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b/go.mod h1:8kslHG4VvYNihcco+i6uxIX7qbT8A56T0y5q7U44ZaQ=
 github.com/sagernet/sing v0.9.7-0.20261110095940-27b73774b240 h1:VtsWVLrPqf1brgvW4pwNxmROSitei/2OrFNsOHQ3/o8=
 github.com/sagernet/sing v0.9.7-0.20261110095940-27b73774b240/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
-github.com/sagernet/sing-tun v0.9.7-0.20261208115507-8bea429fe24d h1:xIIlfic1gHirce0P8e0/G+k6H5dijMopTF+hf8apN+c=
-github.com/sagernet/sing-tun v0.9.7-0.20261208115507-8bea429fe24d/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
+github.com/sagernet/sing-tun v0.9.7-0.20261220151313-aed5b13ba140 h1:sZVa9sx5RstIoarVLOZEfQ1ddS86X2sfOxD1wlJaqQQ=
+github.com/sagernet/sing-tun v0.9.7-0.20261220151313-aed5b13ba140/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
 github.com/sagernet/sing-usbip v0.0.0-20261220094807-8c7044b630de h1:s5RyZAuQTdYRfeYNJ5gYbKwDxk0yoeStmHd0qw6t8Fo=
 github.com/sagernet/sing-usbip v0.0.0-20261220094807-8c7044b630de/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
