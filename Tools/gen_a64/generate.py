@@ -695,12 +695,8 @@ def generate_sysreg_inc(aarchmrs_dir: pathlib.Path, out_path: pathlib.Path):
     return len(sysreg_defs), len(sysop_defs)
 
 
-AARCHMRS_URL = (
-    "https://developer.arm.com/-/cdn-downloads/permalink/"
-    "Exploration-Tools-OS-Machine-Readable-Data/AARCHMRS_BSD/"
-    "AARCHMRS_OPENSOURCE_A_profile_FAT-2025-12.tar.gz"
-)
-AARCHMRS_SHA256 = "4dc5da62a5c856d7b1086b895075f54807f821ea21a333049cb0f40f9479cecc"
+AARCHMRS_REPOSITORY = "https://git.kernel.org/pub/scm/linux/kernel/git/maz/AARCHMRS.git"
+AARCHMRS_COMMIT = "a26a4bc45f66afb8e712dbe7f956d10c98c4afa7"
 
 
 def ensure_aarchmrs() -> pathlib.Path:
@@ -708,37 +704,24 @@ def ensure_aarchmrs() -> pathlib.Path:
         cache_base = pathlib.Path.home() / "Library/Caches"
     else:
         cache_base = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
-    cache_dir = cache_base / "swipterm-aarchmrs/2025-12"
-    if (cache_dir / "Instructions.json").is_file() and (cache_dir / "Registers.json").is_file():
+    cache_dir = cache_base / "swipterm-aarchmrs" / AARCHMRS_COMMIT
+    files = ("Instructions.json", "Registers.json")
+    if all((cache_dir / name).is_file() for name in files):
         return cache_dir
 
-    import hashlib
-    import shutil
-    import tarfile
+    import subprocess
     import tempfile
-    import urllib.request
 
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache_dir.parent) as tmp:
-        tmp_path = pathlib.Path(tmp)
-        archive_path = tmp_path / "aarchmrs.tar.gz"
-        with urllib.request.urlopen(AARCHMRS_URL) as response, archive_path.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-        if digest != AARCHMRS_SHA256:
-            raise RuntimeError(f"unexpected AARCHMRS sha256: {digest}")
-        extract_dir = tmp_path / "extract"
-        with tarfile.open(archive_path, "r:gz") as tar:
-            for member in tar.getmembers():
-                if member.name in ("Instructions.json", "Registers.json") and member.isfile():
-                    extract_dir.mkdir(parents=True, exist_ok=True)
-                    with tar.extractfile(member) as src, (extract_dir / member.name).open("wb") as dst:
-                        shutil.copyfileobj(src, dst)
-        if not (extract_dir / "Instructions.json").is_file() or not (extract_dir / "Registers.json").is_file():
-            raise RuntimeError("AARCHMRS archive missing Instructions.json or Registers.json")
-        if cache_dir.exists():
-            shutil.rmtree(cache_dir)
-        extract_dir.rename(cache_dir)
+        subprocess.run(["git", "init", "-q"], cwd=tmp, check=True)
+        subprocess.run(
+            ["git", "fetch", "-q", "--depth=1", AARCHMRS_REPOSITORY, AARCHMRS_COMMIT], cwd=tmp, check=True
+        )
+        subprocess.run(["git", "checkout", "-q", AARCHMRS_COMMIT, "--", *files], cwd=tmp, check=True)
+        cache_dir.mkdir(exist_ok=True)
+        for name in files:
+            (pathlib.Path(tmp) / name).replace(cache_dir / name)
     return cache_dir
 
 
@@ -772,7 +755,6 @@ def main():
     stamp_hash = hashlib.sha256()
     for script_name in ("generate.py", "passthrough.py"):
         stamp_hash.update((script_dir / script_name).read_bytes())
-    stamp_hash.update(AARCHMRS_SHA256.encode())
     expected_stamp = stamp_hash.hexdigest()
     stamp_file = out_dir / ".stamp"
     expected_outputs = [
