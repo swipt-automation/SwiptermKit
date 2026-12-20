@@ -136,11 +136,30 @@ jobs:
       - resolve
       - guest
     if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+
+      - name: Select Xcode
+        id: xcode
+        run: |
+          XCODE=$(
+            for app in /Applications/Xcode*.app; do
+              [ -L "$app" ] && continue
+              [[ "$(plutil -extract licenseType raw "$app/Contents/Resources/LicenseInfo.plist")" == *Beta* ]] && continue
+              printf '%s\t%s\n' "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/version.plist")" "$app"
+            done | sort -V | tail -1 | cut -f 2
+          )
+          if [ -z "$XCODE" ]; then
+            echo "no stable Xcode found" >&2
+            exit 1
+          fi
+          BUILD=$(plutil -extract ProductBuildVersion raw "$XCODE/Contents/version.plist")
+          echo "$XCODE ($BUILD)"
+          echo "DEVELOPER_DIR=$XCODE/Contents/Developer" >> "$GITHUB_ENV"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -156,9 +175,9 @@ jobs:
             build/macosx
             build/iphoneos
             build/iphonesimulator
-          key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.binary-tag }}
+          key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.resolve.outputs.binary-tag }}
           restore-keys: |
-            libswipterm-${{ runner.os }}-${{ runner.arch }}-
+            libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
 
       - name: Cache Apple Kernels
         id: apple-kernels
@@ -166,7 +185,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build/apple
-          key: apple-kernel-${{ runner.os }}-${{ runner.arch }}-${{ needs.resolve.outputs.kernel-tag }}
+          key: apple-kernel-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.resolve.outputs.kernel-tag }}
 
       - name: Install Kernel Build Tools
         if: needs.resolve.outputs.binary-exists != 'true' && steps.apple-kernels.outputs.cache-hit != 'true'
