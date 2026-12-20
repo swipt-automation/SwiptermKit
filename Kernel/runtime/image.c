@@ -4,10 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern uint8_t image_data_start[] __asm("section$start$__KERNEL$__data");
-extern uint8_t image_data_end[] __asm("section$end$__KERNEL$__data");
-extern uint8_t image_bss_start[] __asm("section$start$__KERNEL$__bss");
-extern uint8_t image_bss_end[] __asm("section$end$__KERNEL$__bss");
+extern uint8_t image_data_start[] IMAGE_SYMBOL(__start_ro_after_init, __start__kernel_data);
+extern uint8_t image_data_end[] IMAGE_SYMBOL(_edata, __stop__kernel_data);
+extern uint8_t image_bss_start[] IMAGE_SYMBOL(__bss_start, __start__kernel_bss);
+extern uint8_t image_bss_end[] IMAGE_SYMBOL(__bss_stop, __stop__kernel_bss);
 
 static void *image_snapshot;
 

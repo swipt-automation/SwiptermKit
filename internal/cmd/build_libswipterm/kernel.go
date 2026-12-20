@@ -4,11 +4,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
 
-	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/swipt-automation/SwiptermKit/internal/elf2macho"
+	"github.com/swipt-automation/SwiptermKit/internal/kernelbuild"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -16,30 +13,26 @@ import (
 
 const (
 	kernelFrameworkName = "LibSwiptermKernel"
-	kernelPath          = buildPath + "/vmlinux"
 	kernelRuntimePath   = "Kernel/runtime"
 )
 
+var kernelRuntimeSources = []string{
+	kernelRuntimePath + "/runtime.c",
+	kernelRuntimePath + "/image.c",
+	kernelRuntimePath + "/stack.S",
+	kernelRuntimePath + "/modules.S",
+}
+
 func buildKernel() error {
-	kernel, err := os.Open(kernelPath)
+	err := kernelbuild.PrepareApple()
 	if err != nil {
 		return err
-	}
-	object, err := elf2macho.Convert(kernel, []string{
-		"swipterm_kernel_start",
-		"swipterm_kernel_irq_replay",
-		"swipterm_kernel_async_irq",
-		"swipterm_kernel_async_irq_ret",
-	})
-	kernel.Close()
-	if err != nil {
-		return E.Cause(err, "convert ", kernelPath)
 	}
 	frameworks := make([]string, len(platforms))
 	var group errgroup.Group
 	for index, platform := range platforms {
 		group.Go(func() error {
-			objects, err := buildKernelObjects(platform, object)
+			objects, err := buildKernelObjects(platform)
 			if err != nil {
 				return err
 			}
@@ -70,53 +63,33 @@ func buildKernel() error {
 	return createXCFramework(kernelFrameworkName, frameworks)
 }
 
-func buildKernelObjects(platform platform, object *elf2macho.Object) ([]string, error) {
+func buildKernelObjects(platform platform) ([]string, error) {
 	sdkPath, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-path"))
 	if err != nil {
 		return nil, err
 	}
-	sdkVersion, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-version"))
-	if err != nil {
-		return nil, err
-	}
-	minimumVersion, err := parseVersion(platform.minimumVersion)
-	if err != nil {
-		return nil, err
-	}
-	parsedSDKVersion, err := parseVersion(sdkVersion)
-	if err != nil {
-		return nil, err
-	}
+	input := kernelbuild.AppleDirectory(platform.target)
 	directory := filepath.Join(buildPath, platform.sdk, "kernel")
 	err = os.MkdirAll(directory, 0o755)
 	if err != nil {
 		return nil, err
 	}
-	kernelObject := filepath.Join(directory, "vmlinux.o")
-	sources := []string{"runtime.c", "image.c", "stack.S", "modules.S"}
-	objects := make([]string, 1+len(sources))
-	objects[0] = kernelObject
+	objects := make([]string, 1+len(kernelRuntimeSources))
+	objects[0] = filepath.Join(input, "vmlinux.a")
 	var group errgroup.Group
-	group.Go(func() error {
-		return os.WriteFile(kernelObject, object.Encode(elf2macho.Target{
-			Platform:       platform.kernel,
-			MinimumVersion: minimumVersion,
-			SDKVersion:     parsedSDKVersion,
-		}), 0o644)
-	})
-	for index, source := range sources {
-		output := filepath.Join(directory, source+".o")
+	for index, source := range kernelRuntimeSources {
+		output := filepath.Join(directory, filepath.Base(source)+".o")
 		objects[1+index] = output
 		group.Go(func() error {
 			arguments := []string{
 				"--sdk", platform.sdk, "clang", "-target", platform.target, "-isysroot", sdkPath, "-O2", "-g",
 				"-Wall", "-Wextra", "-Werror", "-fvisibility=hidden",
-				"-I" + kernelRuntimePath + "/include", "-I" + buildPath,
+				"-I" + kernelRuntimePath + "/include", "-I" + input,
 			}
 			if filepath.Ext(source) == ".c" {
 				arguments = append(arguments, "-std=gnu2x")
 			}
-			return tool.Run(exec.Command("xcrun", append(arguments, "-c", filepath.Join(kernelRuntimePath, source), "-o", output)...))
+			return tool.Run(exec.Command("xcrun", append(arguments, "-c", source, "-o", output)...))
 		})
 	}
 	err = group.Wait()
@@ -124,21 +97,4 @@ func buildKernelObjects(platform platform, object *elf2macho.Object) ([]string, 
 		return nil, err
 	}
 	return objects, nil
-}
-
-func parseVersion(value string) (elf2macho.Version, error) {
-	major, minor, _ := strings.Cut(value, ".")
-	minor, _, _ = strings.Cut(minor, ".")
-	parsedMajor, err := strconv.ParseUint(major, 10, 16)
-	if err != nil {
-		return elf2macho.Version{}, E.Cause(err, "parse version ", value)
-	}
-	var parsedMinor uint64
-	if minor != "" {
-		parsedMinor, err = strconv.ParseUint(minor, 10, 8)
-		if err != nil {
-			return elf2macho.Version{}, E.Cause(err, "parse version ", value)
-		}
-	}
-	return elf2macho.Version{Major: uint32(parsedMajor), Minor: uint32(parsedMinor)}, nil
 }

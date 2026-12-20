@@ -22,7 +22,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/artifact"
-	"github.com/swipt-automation/SwiptermKit/internal/elf2macho"
+	"github.com/swipt-automation/SwiptermKit/internal/kernelbuild"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -30,8 +30,6 @@ import (
 
 const (
 	gomobileModule = "github.com/sagernet/gomobile"
-	iosVersion     = "15.0"
-	macOSVersion   = "14.0"
 	frameworkName  = "LibSwipterm"
 	buildPath      = "build"
 	gomobilePath   = buildPath + "/gomobile/" + frameworkName + ".xcframework"
@@ -42,7 +40,6 @@ type platform struct {
 	sdk               string
 	target            string
 	cpu               string
-	kernel            elf2macho.Platform
 	slice             string
 	bundlePlatform    string
 	minimumVersionKey string
@@ -53,34 +50,31 @@ type platform struct {
 var platforms = []platform{
 	{
 		sdk:               "macosx",
-		target:            "arm64-apple-macos" + macOSVersion,
+		target:            kernelbuild.MacOSTarget,
 		cpu:               "apple-m1",
-		kernel:            elf2macho.PlatformMacOS,
 		slice:             "macos-arm64",
 		bundlePlatform:    "MacOSX",
 		minimumVersionKey: "LSMinimumSystemVersion",
-		minimumVersion:    macOSVersion,
+		minimumVersion:    kernelbuild.MacOSVersion,
 		versioned:         true,
 	},
 	{
 		sdk:               "iphoneos",
-		target:            "arm64-apple-ios" + iosVersion,
+		target:            kernelbuild.IOSTarget,
 		cpu:               "apple-a7",
-		kernel:            elf2macho.PlatformIOS,
 		slice:             "ios-arm64",
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
-		minimumVersion:    iosVersion,
+		minimumVersion:    kernelbuild.IOSVersion,
 	},
 	{
 		sdk:               "iphonesimulator",
-		target:            "arm64-apple-ios" + iosVersion + "-simulator",
+		target:            kernelbuild.SimulatorTarget,
 		cpu:               "apple-m1",
-		kernel:            elf2macho.PlatformIOSSimulator,
 		slice:             "ios-arm64-simulator",
 		bundlePlatform:    "iPhoneSimulator",
 		minimumVersionKey: "MinimumOSVersion",
-		minimumVersion:    iosVersion,
+		minimumVersion:    kernelbuild.IOSVersion,
 	},
 }
 
@@ -184,9 +178,6 @@ func prepareInputs() error {
 		directory string
 	}{
 		{artifact.Guest, "initramfs.cpio.gz", buildPath},
-		{artifact.Kernel, "vmlinux", buildPath},
-		{artifact.Kernel, "host.h", buildPath + "/asm"},
-		{artifact.Kernel, "modules.cpio", buildPath},
 	} {
 		group.Go(func() error {
 			path := filepath.Join(input.directory, input.name)
@@ -454,8 +445,8 @@ func bind() error {
 		"-v",
 		"-target", "ios/arm64,iossimulator/arm64,macos/arm64",
 		"-tags", "with_ios_usbhost",
-		"-iosversion", iosVersion,
-		"-macosversion", macOSVersion,
+		"-iosversion", kernelbuild.IOSVersion,
+		"-macosversion", kernelbuild.MacOSVersion,
 		"-trimpath",
 		"-buildvcs=false",
 		"-ldflags", "-s -w -buildid= -checklinkname=0",
