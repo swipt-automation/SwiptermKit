@@ -225,7 +225,7 @@ static Handle load(SwiptermResource *item) {
 EXPORT OSErr ResError(void) { return last_error; }
 EXPORT ResFileRefNum CurResFile(void) { return current; }
 EXPORT void UseResFile(ResFileRefNum fd) {
-    last_error = file_map(fd) ? noErr : resFNotFound;
+    last_error = fd == -1 || file_map(fd) ? noErr : resFNotFound;
     if (!last_error) current = fd;
 }
 EXPORT void SetResLoad(Boolean value) { load_data = value; }
