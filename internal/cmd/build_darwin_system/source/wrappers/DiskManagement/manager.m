@@ -2,6 +2,11 @@
 #import <Foundation/Foundation.h>
 #include "swipterm.h"
 
+// On macOS 26C60 DMNSError returns nil for every disk status.
+SWIPTERM_EXPORT NSError *DMNSError(int) {
+    return nil;
+}
+
 SWIPTERM_EXPORT
 @interface DMManager : NSObject
 @property(nonatomic) DASessionRef defaultDASession;

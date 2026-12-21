@@ -721,6 +721,7 @@ var packages = slices.Concat([]pkg{
 	wrapperPackage("DiskManagement", wrapper{
 		installName: "/System/Library/PrivateFrameworks/DiskManagement.framework/Versions/A/DiskManagement",
 		source:      "DiskManagement",
+		standalone:  true,
 		ldflags:     []string{"-framework", "DiskArbitration", "-framework", "Foundation", "-lobjc"},
 	}),
 	wrapperPackage("DiskArbitration", wrapper{
