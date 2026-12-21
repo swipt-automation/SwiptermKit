@@ -40,7 +40,7 @@ static int registry_create(int fd, int *maximum) {
 }
 
 int darwin_registry_map(darwin_container *container, bool create) {
-    const uint32_t magic = 0x53575247;
+    const uint32_t magic = 0x53575247, version = 4;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/registry", container->run_path);
     int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0), 0600);
@@ -69,10 +69,10 @@ int darwin_registry_map(darwin_container *container, bool create) {
         return code;
     }
     if (create) {
-        registry->version = 3;
+        registry->version = version;
         registry->magic = magic;
         registry->max_files = maximum;
-    } else if (registry->magic != magic || registry->version != 3) {
+    } else if (registry->magic != magic || registry->version != version) {
         munmap(registry, sizeof(*registry));
         return EINVAL;
     }
@@ -172,6 +172,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         }
         slot->max_files = container->registry->max_files;
         slot->unique_id = 0;
+        slot->dyld_info = 0;
         slot->sequence = 0;
         slot->responsible = 0;
         slot->quarantine = 0;

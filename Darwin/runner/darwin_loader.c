@@ -1,4 +1,5 @@
 #include "darwin_internal.h"
+#include "darwin_dyld_process.h"
 
 #include <TargetConditionals.h>
 #include <crt_externs.h>
@@ -1464,6 +1465,7 @@ static int link_images(size_t first, char **error_message) {
     pthread_mutex_lock(&darwin_locks.images);
     published = end;
     pthread_mutex_unlock(&darwin_locks.images);
+    darwin_dyld_added(images.items + first, end - first, first == 0);
 
     const char *paths[end - first];
     const struct mach_header *headers[end - first];
@@ -1653,6 +1655,7 @@ int darwin_close_library(void *handle) {
         }
         published = images.count = kept;
         pthread_mutex_unlock(&darwin_locks.images);
+        darwin_dyld_removed(unloaded.items, unloaded.count);
         for (size_t i = 0; i < unloaded.count; ++i) {
             darwin_image *item = unloaded.items[i];
             __cxa_finalize((void *)item->base);
@@ -1859,6 +1862,7 @@ int darwin_loader_run(int argc, char **argv, char **envp) {
         return 126;
     }
     initialize(darwin_main_image);
+    darwin_dyld_main();
     int (*entry)(int, char **, char **, char **) = (void *)(darwin_main_image->base + darwin_main_image->entry_offset);
     return entry(argc, argv, envp, apple);
 }

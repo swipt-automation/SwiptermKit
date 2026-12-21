@@ -262,15 +262,15 @@ bool darwin_host_symbol_resolve(void *handle, const char *library, const char *m
     return true;
 }
 
-static void *libsystem;
+void *darwin_libsystem_handle;
 
 bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address) {
-    return darwin_host_symbol_resolve(libsystem, nullptr, mangled, address);
+    return darwin_host_symbol_resolve(darwin_libsystem_handle, nullptr, mangled, address);
 }
 
 int darwin_symbols_init(void) {
-    libsystem = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_FIRST);
-    if (!libsystem) {
+    darwin_libsystem_handle = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_FIRST);
+    if (!darwin_libsystem_handle) {
         darwin_log("dyld: %s\n", dlerror());
         return ENOENT;
     }

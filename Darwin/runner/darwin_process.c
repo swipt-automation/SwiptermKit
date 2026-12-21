@@ -300,6 +300,7 @@ static void fork_child(void) {
     slot->max_files = darwin_self->max_files;
     slot->responsible = responsible_pid(darwin_self);
     slot->quarantine = darwin_self->quarantine;
+    slot->dyld_info = darwin_self->dyld_info;
     darwin_self = slot;
     darwin_xpc_disconnect();
     if (darwin_slot_publish(slot, getpid())) {

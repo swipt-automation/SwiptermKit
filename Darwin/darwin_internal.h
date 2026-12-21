@@ -111,6 +111,7 @@ typedef struct {
     _Atomic pid_t pid;
     int max_files;
     _Atomic uint64_t unique_id;
+    _Atomic uintptr_t dyld_info;
     _Atomic uint32_t sequence;
     _Atomic pid_t responsible;
     _Atomic uint32_t quarantine;

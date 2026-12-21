@@ -97,6 +97,7 @@ void darwin_library_flat_name(const char *name, char *out, size_t size);
 void darwin_loader_lock(void);
 void darwin_loader_unlock(void);
 
+extern void *darwin_libsystem_handle;
 bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address);
 bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, uintptr_t *address);
 bool darwin_override_resolve(const char *library, const char *name, uintptr_t *address);
