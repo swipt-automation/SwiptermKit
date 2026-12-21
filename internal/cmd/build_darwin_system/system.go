@@ -83,7 +83,8 @@ type attributes struct {
 // Owners and permissions that differ from root:wheel and the installed permissions.
 var attributeOverrides = map[string]attributes{
 	"usr/bin/su":                                                  {0, 0, 0o4755},
-	"usr/bin/chsh":                                                {0, 0, 0o4755},
+	"usr/bin/chfn":                                                {0, 0, 0o4755},
+	"usr/bin/passwd":                                              {0, 0, 0o4755},
 	"usr/bin/sudo":                                                {0, 0, 0o4755},
 	templateRoot + "/Applications":                                {0, 80, 0o775},
 	templateRoot + "/Users":                                       {0, 80, 0o755},

@@ -1,6 +1,5 @@
 #include "darwin_directory.h"
 
-#include <CommonCrypto/CommonKeyDerivation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -64,33 +63,6 @@ static void record_append(CFMutableDictionaryRef record, const char *key, const 
     CFRelease(name);
 }
 
-static CFDataRef shadow_hash(const char *password) {
-    uint8_t salt[PBKDF2_SALT_SIZE];
-    uint8_t entropy[PBKDF2_ENTROPY_SIZE];
-    arc4random_buf(salt, sizeof(salt));
-    CCKeyDerivationPBKDF(kCCPBKDF2, password, strlen(password), salt, sizeof(salt), kCCPRFHmacAlgSHA512,
-                         PBKDF2_ITERATIONS, entropy, sizeof(entropy));
-    CFMutableDictionaryRef pbkdf2 =
-        CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFDataRef salt_data = CFDataCreate(nullptr, salt, sizeof(salt));
-    CFDataRef entropy_data = CFDataCreate(nullptr, entropy, sizeof(entropy));
-    int rounds = PBKDF2_ITERATIONS;
-    CFNumberRef iterations = CFNumberCreate(nullptr, kCFNumberIntType, &rounds);
-    CFDictionarySetValue(pbkdf2, CFSTR("salt"), salt_data);
-    CFDictionarySetValue(pbkdf2, CFSTR("entropy"), entropy_data);
-    CFDictionarySetValue(pbkdf2, CFSTR("iterations"), iterations);
-    CFRelease(salt_data);
-    CFRelease(entropy_data);
-    CFRelease(iterations);
-    CFDictionaryRef hashes = CFDictionaryCreate(nullptr, (const void **)&(CFStringRef){CFSTR("SALTED-SHA512-PBKDF2")},
-                                                (const void **)&pbkdf2, 1, &kCFTypeDictionaryKeyCallBacks,
-                                                &kCFTypeDictionaryValueCallBacks);
-    CFRelease(pbkdf2);
-    CFDataRef data = CFPropertyListCreateData(nullptr, hashes, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
-    CFRelease(hashes);
-    return data;
-}
-
 static int record_write(const char *data_path, int fd, const char *kind, const char *name,
                         CFDictionaryRef record) {
     CFDataRef data = CFPropertyListCreateData(nullptr, record, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
@@ -151,13 +123,19 @@ int darwin_users_add(const char *data_path, const char *name, const char *real_n
         record_set(record, "passwd", "********");
         if (password != nullptr) {
             CFDataRef hash = shadow_hash(password);
-            CFArrayRef values = CFArrayCreate(nullptr, (const void **)&hash, 1, &kCFTypeArrayCallBacks);
-            CFDictionarySetValue(record, CFSTR("ShadowHashData"), values);
-            CFRelease(values);
-            CFRelease(hash);
+            if (hash == nullptr) {
+                error = EIO;
+            } else {
+                CFArrayRef values = CFArrayCreate(nullptr, (const void **)&hash, 1, &kCFTypeArrayCallBacks);
+                CFDictionarySetValue(record, CFSTR("ShadowHashData"), values);
+                CFRelease(values);
+                CFRelease(hash);
+            }
         }
         snprintf(file, sizeof(file), "%s.plist", name);
-        error = record_write(data_path, users, "users", file, record);
+        if (error == 0) {
+            error = record_write(data_path, users, "users", file, record);
+        }
         CFRelease(record);
     }
     if (error == 0 && administrator) {

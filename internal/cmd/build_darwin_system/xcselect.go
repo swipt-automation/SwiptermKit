@@ -8,9 +8,6 @@ var xcselectSource []byte
 //go:embed source/sandbox-exec.c
 var sandboxExecSource []byte
 
-//go:embed source/chsh.c
-var chshSource []byte
-
 //go:embed source/sw_vers.c
 var swVersSource []byte
 

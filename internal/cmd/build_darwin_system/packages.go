@@ -580,7 +580,7 @@ var packages = slices.Concat([]pkg{
 		ship: []string{"usr/bin/*", "usr/lib/libxcselect.dylib"},
 	},
 	systemUtility("sandbox-exec", sandboxExecSource),
-	systemUtility("chsh", chshSource, "-framework", "CoreFoundation"),
+	accountTools,
 	// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
 	systemUtility("sw_vers", swVersSource, "-framework", "CoreFoundation"),
 	securityTool("codesign", "source/wrappers/Security/codesign_settings.h"),

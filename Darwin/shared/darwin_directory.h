@@ -1,15 +1,9 @@
 #pragma once
 
 #include "darwin_internal.h"
+#include "account/password.h"
 
 #define DARWIN_DIRECTORY_PATH "/private/var/db/dslocal/nodes/Default"
-#define PBKDF2_PREFIX "$pbkdf2-sha512$"
-
-enum : size_t {
-    PBKDF2_SALT_SIZE = 32,
-    PBKDF2_ENTROPY_SIZE = 128,
-    PBKDF2_ITERATIONS = 100000,
-};
 
 typedef struct {
     char *name;
