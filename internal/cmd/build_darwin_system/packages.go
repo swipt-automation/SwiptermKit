@@ -679,6 +679,11 @@ var packages = []pkg{
 		source:      "CrashReporterSupport",
 		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
 	}),
+	wrapperPackage("SystemConfiguration", wrapper{
+		installName: "/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
+		source:      "SystemConfiguration",
+		ldflags:     []string{"-framework", "CoreFoundation"},
+	}),
 	wrapperPackage("DiskArbitration", wrapper{
 		installName: "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration",
 		source:      "DiskArbitration",
