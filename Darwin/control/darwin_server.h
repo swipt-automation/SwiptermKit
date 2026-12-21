@@ -20,6 +20,7 @@ struct darwin_services {
     xpc_connection_t broker;
     broker_peer *peers;
     service_job *jobs;
+    xpc_object_t submitted;
     pthread_mutex_t command_lock;
     command *commands;
 };

@@ -319,6 +319,69 @@ static void register_crash_port(broker_peer *peer, xpc_object_t reply) {
     xpc_dictionary_set_mach_send(reply, "crash", port);
 }
 
+static xpc_object_t declaring_job(darwin_services *server, const char *name) {
+    if (!server->submitted) {
+        return nullptr;
+    }
+    __block xpc_object_t result = nullptr;
+    xpc_dictionary_apply(server->submitted, ^bool(const char *, xpc_object_t plist) {
+        xpc_object_t services = xpc_dictionary_get_dictionary(plist, "MachServices");
+        if (xpc_dictionary_get_value(services, name)) {
+            result = plist;
+            return false;
+        }
+        return true;
+    });
+    return result;
+}
+
+static int submit_job(darwin_services *server, broker_peer *peer, const char *label, xpc_object_t plist) {
+    const char *manager = xpc_dictionary_get_string(plist, "_ManagedBy");
+    const char *program = xpc_dictionary_get_string(plist, "Program");
+    const char *declared = xpc_dictionary_get_string(plist, "Label");
+    xpc_object_t services = xpc_dictionary_get_dictionary(plist, "MachServices");
+    if (!declared || strcmp(declared, label) || !program || *program != '/' || !services ||
+        !xpc_dictionary_get_count(services)) {
+        return EINVAL;
+    }
+    // Only the broker's own service process may submit jobs managed under its label.
+    service_job *owner = server->jobs;
+    while (owner && owner->pid != peer->pid) {
+        owner = owner->next;
+    }
+    if (!manager || !owner || strcmp(manager, owner->label)) {
+        return EPERM;
+    }
+    if (!server->submitted) {
+        server->submitted = xpc_dictionary_create_empty();
+    }
+    if (xpc_dictionary_get_value(server->submitted, label) ||
+        !xpc_dictionary_apply(services, ^bool(const char *name, xpc_object_t) {
+            return declaring_job(server, name) == nullptr;
+        })) {
+        return EEXIST;
+    }
+    xpc_dictionary_set_value(server->submitted, label, plist);
+    return 0;
+}
+
+static void job_request(darwin_services *server, broker_peer *peer, xpc_object_t request, xpc_object_t reply) {
+    const char *label = xpc_dictionary_get_string(request, "job_label");
+    xpc_object_t plist = xpc_dictionary_get_dictionary(request, "definition");
+    if (plist) {
+        int error = submit_job(server, peer, label, plist);
+        if (error) {
+            xpc_dictionary_set_int64(reply, "errno", error);
+            return;
+        }
+    } else {
+        plist = server->submitted ? xpc_dictionary_get_dictionary(server->submitted, label) : nullptr;
+    }
+    if (plist) {
+        xpc_dictionary_set_value(reply, "definition", plist);
+    }
+}
+
 static void receive(darwin_services *server, broker_peer *peer, xpc_object_t request) {
     audit_token_t token;
     xpc_dictionary_get_audit_token(request, &token);
@@ -330,7 +393,17 @@ static void receive(darwin_services *server, broker_peer *peer, xpc_object_t req
     }
     peer->pid = pid;
     peer->serial = slot->unique_id;
-    if (xpc_dictionary_get_string(request, "lookup")) {
+    const char *lookup_name = xpc_dictionary_get_string(request, "lookup");
+    if (lookup_name && xpc_dictionary_get_bool(request, "managed") && !xpc_dictionary_get_string(request, "key")) {
+        xpc_object_t definition = declaring_job(server, lookup_name);
+        if (definition) {
+            xpc_object_t reply = xpc_dictionary_create_reply(request);
+            xpc_dictionary_set_value(reply, "definition", definition);
+            send_reply(peer, reply);
+            return;
+        }
+    }
+    if (lookup_name) {
         peer->pending = xpc_retain(request);
         lookup(server, peer);
         return;
@@ -338,7 +411,9 @@ static void receive(darwin_services *server, broker_peer *peer, xpc_object_t req
     xpc_object_t reply = xpc_dictionary_create_reply(request);
     const char *name = xpc_dictionary_get_string(request, "register");
     const char *label = xpc_dictionary_get_string(request, "version");
-    if (name) {
+    if (xpc_dictionary_get_string(request, "job_label")) {
+        job_request(server, peer, request, reply);
+    } else if (name) {
         xpc_object_t endpoint = xpc_dictionary_get_value(request, "endpoint");
         bool valid = endpoint && xpc_get_type(endpoint) == XPC_TYPE_ENDPOINT;
         if (valid) {
@@ -437,6 +512,10 @@ int broker_start(darwin_services *server) {
 }
 
 void broker_stop(darwin_services *server) {
+    if (server->submitted) {
+        xpc_release(server->submitted);
+        server->submitted = nullptr;
+    }
     xpc_connection_cancel(server->broker);
     xpc_release(server->broker);
     server->broker = nullptr;

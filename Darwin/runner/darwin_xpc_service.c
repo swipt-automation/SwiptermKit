@@ -1,6 +1,7 @@
 #include "darwin_xpc_service.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <stdlib.h>
@@ -354,11 +355,48 @@ static void find_job(job_search *search, darwin_xpc_scope scope) {
     }
 }
 
+// A managed system job is supplied by a running guest service instead of a LaunchDaemons plist.
+static xpc_object_t launch_job(const char *label, xpc_object_t plist) {
+    xpc_connection_t broker = darwin_xpc_broker();
+    xpc_connection_activate(broker);
+    xpc_object_t request = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(request, "job_label", label);
+    if (plist) {
+        xpc_dictionary_set_value(request, "definition", plist);
+    }
+    xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
+    xpc_release(request);
+    xpc_connection_cancel(broker);
+    xpc_release(broker);
+    int error = EIO;
+    xpc_object_t result = nullptr;
+    if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
+        error = (int)xpc_dictionary_get_int64(reply, "errno");
+        result = xpc_dictionary_get_dictionary(reply, "definition");
+        if (result) {
+            xpc_retain(result);
+        }
+    }
+    xpc_release(reply);
+    if (!result) {
+        errno = error ?: ENOENT;
+    }
+    return result;
+}
+
+DARWIN_SHIM_AS(swipterm_launch_job, launch_job)
+
 xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope, bool non_launching,
                             const unsigned char *instance) {
     xpc_object_t request = xpc_dictionary_create_empty();
     job_search search = {name, uid, instance, request};
     find_job(&search, scope);
+    if (scope != DARWIN_XPC_BUNDLE && !xpc_dictionary_get_string(request, "key")) {
+        xpc_dictionary_set_bool(request, "managed", true);
+        if (instance) {
+            xpc_dictionary_set_uuid(request, "instance", instance);
+        }
+    }
     if (scope == DARWIN_XPC_BUNDLE || scope == DARWIN_XPC_PRIVILEGED) {
         xpc_dictionary_set_bool(request, "isolated", true);
     }
@@ -379,8 +417,20 @@ xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request) {
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
     if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && !xpc_dictionary_get_value(reply, "endpoint") &&
         !xpc_dictionary_get_string(request, "key")) {
+        // The broker only returns a definition for a registered job. Unresolved names cost one lookup.
+        xpc_object_t definition = xpc_dictionary_get_dictionary(reply, "definition");
+        job_search search = {xpc_dictionary_get_string(request, "lookup"), 0,
+                             xpc_dictionary_get_uuid(request, "instance"), request};
+        bool isolated = xpc_dictionary_get_bool(request, "isolated");
+        bool found = definition && build_job(&search, nullptr, definition, SYSTEM);
         xpc_release(reply);
-        return nullptr;
+        if (!found) {
+            return nullptr;
+        }
+        if (isolated) {
+            xpc_dictionary_set_bool(request, "isolated", true);
+        }
+        reply = xpc_connection_send_message_with_reply_sync(broker, request);
     }
     return reply;
 }
