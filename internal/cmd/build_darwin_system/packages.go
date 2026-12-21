@@ -655,6 +655,11 @@ var packages = []pkg{
 		source: "Metal",
 		ldflags: []string{"-framework", "Foundation", "-lobjc"},
 	}),
+	wrapperPackage("CrashReporterSupport", wrapper{
+		installName: "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Versions/A/CrashReporterSupport",
+		source:      "CrashReporterSupport",
+		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+	}),
 	wrapperPackage("DiskArbitration", wrapper{
 		installName: "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration",
 		source:      "DiskArbitration",
