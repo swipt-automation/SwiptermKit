@@ -19,6 +19,7 @@ SWIPTERM_EXPORT NSString *CRCopySanitizedPath(NSString *path, unsigned) NS_RETUR
         if (keep && home && volume && network) options = @{*keep: @YES, *home: @NO, *volume: @NO, *network: @NO};
     });
     if (!sanitize || !options) return nil;
+    if ([path isEqualToString:@"/"]) return @"/Volumes/VOLUME";
     if (![path hasSuffix:@"/"]) return sanitize(path, options);
 
     // OSASanitizePath strips a trailing slash before identifying the filename. Keep the
