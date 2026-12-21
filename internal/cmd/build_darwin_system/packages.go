@@ -644,6 +644,12 @@ var packages = slices.Concat([]pkg{
 	),
 	wrapperPackage("AppKit",
 		wrapper{
+			installName: "/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation",
+			source:      "UIFoundation",
+			from:        "/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation",
+			ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+		},
+		wrapper{
 			installName: "/System/Library/PrivateFrameworks/CollectionViewCore.framework/Versions/A/CollectionViewCore",
 			from:        "/System/Library/Frameworks/UIKit.framework/UIKit",
 		},
@@ -651,9 +657,11 @@ var packages = slices.Concat([]pkg{
 			installName: "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
 			source:      "AppKit",
 			standalone:  true,
-			hosts:       []string{"/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation"},
-			reexports:   []string{"/System/Library/PrivateFrameworks/CollectionViewCore.framework/Versions/A/CollectionViewCore"},
-			cflags:      []string{"-Wno-unused-parameter"},
+			reexports: []string{
+				"/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation",
+				"/System/Library/PrivateFrameworks/CollectionViewCore.framework/Versions/A/CollectionViewCore",
+			},
+			cflags: []string{"-Wno-unused-parameter"},
 			ldflags: []string{
 				"-Wl,-reexport_framework,Foundation", "-Wl,-reexport_framework,ApplicationServices",
 				"-framework", "CoreFoundation", "-framework", "CoreGraphics",
