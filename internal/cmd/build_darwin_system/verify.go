@@ -408,11 +408,10 @@ func (s *system) image(library string) (*image, error) {
 	return loaded, nil
 }
 
-// CoreServices combines several macOS subframeworks on iOS. Its private exports differ
-// between the 19H390, 20H392 and 21D61 shared caches and are absent from SDK stubs.
+// The iOS 15.8.4 (19H390) arm64 shared cache, including private symbols omitted by the SDK.
 //
-//go:embed source/ios15 source/ios16 source/ios17
-var hostStubs embed.FS
+//go:embed source/ios15
+var oldestHostStubs embed.FS
 
 // DARWIN_OVERRIDE entries and the class groups in darwin_appkit_classes.m augment the host framework
 // with these symbols. Some frameworks, including AppKit, have no corresponding image on iOS.
@@ -432,27 +431,23 @@ func runnerExports() (map[string]map[string]bool, error) {
 	return exports, nil
 }
 
-func hostStubContents(name string) ([]byte, error) {
-	compressed, err := hostStubs.ReadFile(name)
-	if err != nil {
-		return nil, err
-	}
-	reader, err := gzip.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	return io.ReadAll(reader)
-}
-
 func oldestHostExports() (map[string]map[string]bool, error) {
 	exports := make(map[string]map[string]bool)
 	reexports := make(map[string][]string)
-	err := fs.WalkDir(hostStubs, "source/ios15", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(oldestHostStubs, "source/ios15", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
-		content, err := hostStubContents(name)
+		compressed, err := oldestHostStubs.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(compressed))
+		if err != nil {
+			return err
+		}
+		defer reader.Close()
+		content, err := io.ReadAll(reader)
 		if err != nil {
 			return err
 		}

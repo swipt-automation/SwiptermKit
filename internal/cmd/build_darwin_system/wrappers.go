@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"embed"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -112,28 +113,6 @@ func coreServicesPackage() pkg {
 	return wrapperPackage("CoreServices", append(children, parent)...)
 }
 
-func sharedExports(installName, host string) ([]string, error) {
-	exports, err := macOSExports(installName)
-	if err != nil {
-		return nil, err
-	}
-	var symbols []string
-	for _, version := range []string{"ios15", "ios16", "ios17"} {
-		content, err := hostStubContents(path.Join("source", version, path.Base(host)+".tbd.gz"))
-		if err != nil {
-			return nil, err
-		}
-		available, _ := tbdExports(content, platformHost)
-		for name := range available {
-			if exports[name] {
-				symbols = append(symbols, name)
-			}
-		}
-	}
-	slices.Sort(symbols)
-	return slices.Compact(symbols), nil
-}
-
 // The .framework directory of a framework's install name, or "" for a library.
 func frameworkDirectory(installName string) string {
 	index := strings.LastIndex(installName, ".framework/Versions/")
@@ -230,15 +209,13 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		link = append(link, "-reexport_library", filepath.Join(root, reexport))
 	}
 	if w.from != "" {
-		symbols, err := sharedExports(w.installName, w.from)
+		exports, err := macOSExports(w.installName)
 		if err != nil {
 			return err
 		}
-		if len(symbols) > 0 {
-			link, err = reexportSymbols(directory, link, "@host"+w.from, symbols)
-			if err != nil {
-				return err
-			}
+		link, err = reexportSymbols(directory, link, "@host"+w.from, slices.Sorted(maps.Keys(exports)))
+		if err != nil {
+			return err
 		}
 	} else if !w.standalone {
 		link = append(link, "-reexport_library", host)
