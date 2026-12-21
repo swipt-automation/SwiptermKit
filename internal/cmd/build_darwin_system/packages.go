@@ -679,6 +679,12 @@ var packages = []pkg{
 		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc", "-lz", "-lcompression"},
 	}),
 	coreServicesPackage(),
+	wrapperPackage("OpenScripting", wrapper{
+		installName: "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/OpenScripting.framework/Versions/A/OpenScripting",
+		source:      "OpenScripting",
+		standalone:  true,
+		ldflags:     []string{"-framework", "CoreServices", "-framework", "Foundation", "-lobjc"},
+	}),
 	wrapperPackage("libsqlite3", wrapper{
 		installName: "/usr/lib/libsqlite3.dylib",
 		source:      "libsqlite3",

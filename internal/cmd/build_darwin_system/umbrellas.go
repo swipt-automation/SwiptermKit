@@ -64,7 +64,10 @@ __attribute__((visibility("default"))) const unsigned char ApplicationServicesVe
 	subframeworkStub("ApplicationServices", "A", "ImageIO", "A", "/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO"),
 	{
 		installName: "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon",
-		reexports:   []string{"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"},
+		reexports: []string{
+			"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices",
+			"/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/OpenScripting.framework/Versions/A/OpenScripting",
+		},
 	},
 	{
 		installName: "/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa",
