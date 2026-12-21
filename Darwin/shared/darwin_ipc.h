@@ -2,41 +2,8 @@
 
 #include "darwin_internal.h"
 
-#include <mach/message.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-
-typedef enum : mach_msg_id_t {
-    PORT_RELAY_PUT = 1,
-    PORT_RELAY_GET = 2,
-    PORT_RELAY_DROP = 3,
-} port_relay_op;
-
-#pragma pack(push, 4)
-typedef struct {
-    mach_msg_header_t header;
-    uint64_t token;
-} port_relay_simple;
-
-typedef struct {
-    mach_msg_header_t header;
-    mach_msg_body_t body;
-    mach_msg_port_descriptor_t port;
-    uint64_t token;
-} port_relay_complex;
-
-typedef union {
-    mach_msg_header_t header;
-    struct {
-        port_relay_simple simple;
-        mach_msg_trailer_t trailer;
-    } in_simple;
-    struct {
-        port_relay_complex complex;
-        mach_msg_trailer_t trailer;
-    } in_complex;
-} port_relay_buffer;
-#pragma pack(pop)
 
 typedef enum : uint32_t {
     IPC_COMMAND,

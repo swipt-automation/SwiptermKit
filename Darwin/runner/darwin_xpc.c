@@ -643,12 +643,15 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) {
         client_bug("Message must be a dictionary.");
     }
-    __block darwin_xpc_wire wire = {.packet.header.kind = IPC_MESSAGE};
-    bool invalid = false;
-    if (!darwin_xpc_encode(&wire, message, &invalid)) {
-        darwin_xpc_wire_dispose(&wire, true);
-        if (invalid) {
-            client_bug("Message contains an unserializable value.");
+    __block ipc_packet packet = {.header.kind = IPC_MESSAGE};
+    xpc_type_t unsupported = nullptr;
+    if (!darwin_xpc_encode(&packet, message, &unsupported)) {
+        ipc_dispose(&packet);
+        if (unsupported) {
+            char reason[160];
+            snprintf(reason, sizeof(reason), "Cannot send a message containing an unsupported XPC value of type %s.",
+                     xpc_type_get_name(unsupported));
+            client_bug(reason);
         }
         if (r) {
             reply_complete(r, xpc_retain(ERROR_INVALID));
@@ -659,8 +662,8 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
     pthread_mutex_lock(&darwin_locks.xpc);
     if (info && info->answers && !r) {
         c = conn_of(info->connection);
-        wire.packet.header.kind = IPC_REPLY;
-        wire.packet.header.id = info->answers;
+        packet.header.kind = IPC_REPLY;
+        packet.header.id = info->answers;
         info->answers = 0;
     }
     ++c->refs;
@@ -670,7 +673,7 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
         bool ready = fd >= 0 && c->fd == fd && !c->ended;
         if (r) {
             if (ready) {
-                wire.packet.header.id = r->id = ++c->next_id;
+                packet.header.id = r->id = ++c->next_id;
                 r->next = c->replies;
                 c->replies = r;
             } else {
@@ -678,15 +681,14 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
             }
         }
         pthread_mutex_unlock(&darwin_locks.xpc);
-        bool sent = ready && ipc_send(fd, &wire.packet);
-        if (ready && !sent) {
+        if (ready && !ipc_send(fd, &packet)) {
             pthread_mutex_lock(&darwin_locks.xpc);
             if (c->fd == fd) {
                 peer_gone_locked(c);
             }
             pthread_mutex_unlock(&darwin_locks.xpc);
         }
-        darwin_xpc_wire_dispose(&wire, !sent);
+        ipc_dispose(&packet);
         conn_release(c);
     });
     pthread_mutex_unlock(&darwin_locks.xpc);

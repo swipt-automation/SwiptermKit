@@ -3,8 +3,6 @@
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach/mach_port.h>
-#include <mach/task_special_ports.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -223,10 +221,6 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         posix_spawnattr_setsigmask(&attributes, &mask);
         posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT |
                                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-        mach_port_t relay = darwin_services_port(container);
-        if (MACH_PORT_VALID(relay)) {
-            posix_spawnattr_setspecialport_np(&attributes, relay, TASK_DEBUG_CONTROL_PORT);
-        }
         code = posix_spawn(pid_out, argv[0], &actions, &attributes, argv, *_NSGetEnviron());
         posix_spawnattr_destroy(&attributes);
         if (!code) {
