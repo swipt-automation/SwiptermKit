@@ -115,7 +115,7 @@ SWIPTERM_EXPORT
 
 - (BOOL)writeToURL:(NSURL *)url ofType:(NSString *)type error:(NSError **)error {
     NSFileWrapper *wrapper = [self fileWrapperOfType:type error:error];
-    return wrapper && [wrapper writeToURL:url options:NSFileWrapperWritingAtomic originalContentsURL:nil error:error];
+    return wrapper && [wrapper writeToURL:url options:0 originalContentsURL:nil error:error];
 }
 
 - (BOOL)writeToURL:(NSURL *)url ofType:(NSString *)type forSaveOperation:(NSUInteger)operation
