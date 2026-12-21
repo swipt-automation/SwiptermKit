@@ -592,7 +592,9 @@ var packages = []pkg{
 			cflags:      []string{"-Wno-unused-parameter"},
 			ldflags: []string{
 				"-framework", "CoreFoundation", "-lobjc",
-				"-lxml2",
+				"-lxml2", "-larchive",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermZipFileArchive,_OBJC_CLASS_$_NSZipFileArchive",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermZipFileArchive,_OBJC_METACLASS_$_NSZipFileArchive",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLNode,_OBJC_CLASS_$_NSXMLNode",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermXMLNode,_OBJC_METACLASS_$_NSXMLNode",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLElement,_OBJC_CLASS_$_NSXMLElement",
