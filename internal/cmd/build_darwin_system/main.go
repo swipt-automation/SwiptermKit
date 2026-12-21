@@ -174,10 +174,12 @@ func (b *builder) command(directory string, environment []string, name string, a
 	return tool.Run(command)
 }
 
-// swiftc builds a Swift library of the system in `directory`.
 func (b *builder) swiftc(directory string, arguments ...string) error {
+	if !slices.Contains(arguments, "-emit-executable") {
+		arguments = append([]string{"-parse-as-library", "-emit-library"}, arguments...)
+	}
 	return b.command(directory, nil, "xcrun", slices.Concat([]string{
-		"--sdk", "macosx", "swiftc", "-parse-as-library", "-emit-library", "-target", "arm64-apple-macos" + deploymentTarget,
+		"--sdk", "macosx", "swiftc", "-target", "arm64-apple-macos" + deploymentTarget,
 		"-O", "-whole-module-optimization", "-no-stdlib-rpath",
 		// The coroutine frame allocator of Swift 6.2 is missing from the Swift runtimes of the supported hosts.
 		"-Xfrontend", "-disable-emit-type-malloc-for-coro-frame",
