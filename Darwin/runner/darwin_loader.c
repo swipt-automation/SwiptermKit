@@ -1375,17 +1375,7 @@ static bool apply_fixups(darwin_image *image, char **error_message) {
     return true;
 }
 
-typedef struct {
-    Class __ptrauth_objc_isa_pointer isa;
-    Class __ptrauth_objc_super_pointer superclass;
-} objc_class_header;
-
-typedef struct {
-    const char *name;
-    Class target;
-} objc_category_header;
-
-static bool prepare_runtime_sections(darwin_image *image, char **error_message) {
+static void prepare_runtime_sections(darwin_image *image) {
     for (uint32_t index = 0; index < image->section_count; ++index) {
         const struct section_64 *section = &image->sections[index];
         uint64_t offset = section->addr - image->vm_base;
@@ -1394,36 +1384,6 @@ static bool prepare_runtime_sections(darwin_image *image, char **error_message) 
                 uint64_t *descriptor = (uint64_t *)(image->base + offset + entry);
                 descriptor[0] = (uint64_t)(uintptr_t)darwin_tlv_get_addr;
                 descriptor[1] = image->tlv_key;
-            }
-        } else if (strncmp(section->sectname, "__objc_classlist", 16) == 0) {
-            objc_class_header **classes = (void *)(image->base + offset);
-            for (size_t i = 0; i < section->size / sizeof(*classes); ++i) {
-                objc_class_header *cls = classes[i];
-                uintptr_t super = (uintptr_t)cls->superclass;
-                if (!darwin_missing_symbol_range(super)) {
-                    continue;
-                }
-                Class parent = darwin_missing_superclass(super);
-                if (!parent) {
-                    darwin_set_error(error_message, "%s: cannot register missing superclass", image->path);
-                    return false;
-                }
-                cls->superclass = parent;
-                objc_class_header *meta = (void *)cls->isa;
-                meta->superclass = object_getClass((id)parent);
-                if (darwin_missing_symbol_range((uintptr_t)meta->isa)) {
-                    meta->isa = object_getClass((id)meta->superclass);
-                }
-            }
-        } else if (strncmp(section->sectname, "__objc_catlist", 16) == 0 ||
-                   strncmp(section->sectname, "__objc_catlist2", 16) == 0 ||
-                   strncmp(section->sectname, "__objc_nlcatlist", 16) == 0) {
-            // libobjc skips a category with a nil target, as for a missing weak-linked class.
-            objc_category_header **categories = (void *)(image->base + offset);
-            for (size_t i = 0; i < section->size / sizeof(*categories); ++i) {
-                if (darwin_missing_symbol_range((uintptr_t)categories[i]->target)) {
-                    categories[i]->target = Nil;
-                }
             }
         } else if (strncmp(section->sectname, "__objc_imageinfo", 16) == 0 && section->size >= 8) {
             // Clear OptimizedByDyld and DyldCategoriesOptimized; libobjc would otherwise index shared cache tables.
@@ -1440,7 +1400,6 @@ static bool prepare_runtime_sections(darwin_image *image, char **error_message) 
             }
         }
     }
-    return true;
 }
 
 static void (*objc_map_images)(unsigned, const char *const[], const struct mach_header *const[]);
@@ -1508,9 +1467,10 @@ static int link_images(size_t first, char **error_message) {
     size_t end = images.count;
     for (size_t i = first; i < end; ++i) {
         darwin_image *image = images.items[i];
-        if (!apply_fixups(image, error_message) || !prepare_runtime_sections(image, error_message)) {
+        if (!apply_fixups(image, error_message)) {
             return ENOEXEC;
         }
+        prepare_runtime_sections(image);
         image->linked = true;
     }
     pthread_mutex_lock(&darwin_locks.images);

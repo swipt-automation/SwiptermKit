@@ -22,15 +22,61 @@ typedef struct {
     const char *name;
     char *message;
     size_t length;
-    Class superclass;
 } missing_symbol;
 
 static uintptr_t missing_base;
 static missing_symbol *missing;
 static _Atomic size_t missing_count;
 
+typedef struct missing_class {
+    const char *name;
+    const char *library;
+    Class cls;
+    struct missing_class *next;
+} missing_class;
+
+static missing_class *missing_classes;
+
+static Class missing_class_for(const char *library, const char *name) {
+    for (missing_class *entry = missing_classes; entry; entry = entry->next) {
+        if (strcmp(entry->name, name) == 0 && strcmp(entry->library, library) == 0) return entry->cls;
+    }
+    missing_class *entry = calloc(1, sizeof(*entry));
+    entry->name = strdup(name);
+    entry->library = strdup(library);
+    // The public name must stay absent for availability probes, even when a strong import needs a class object.
+    char *label;
+    if (asprintf(&label, "__SwiptermMissing_%p_%s", (void *)entry, name) < 0) abort();
+    Class cls = objc_allocateClassPair(objc_lookUpClass("NSObject"), label, 0);
+    free(label);
+    IMP fail = imp_implementationWithBlock((id)^(id receiver, SEL selector) {
+        darwin_log("dyld: method not provided: %c[%s %s] (from %s)\n", object_isClass(receiver) ? '+' : '-',
+                   entry->name, sel_getName(selector), entry->library);
+        _exit(127);
+    });
+    SEL unrecognized = sel_registerName("doesNotRecognizeSelector:");
+    if (!cls || !class_addMethod(cls, unrecognized, fail, "v@::") ||
+        !class_addMethod(object_getClass((id)cls), unrecognized, fail, "v@::")) {
+        darwin_log("dyld: cannot create class for missing %s (from %s)\n", name, library);
+        abort();
+    }
+    objc_registerClassPair(cls);
+    entry->cls = cls;
+    entry->next = missing_classes;
+    missing_classes = entry;
+    return cls;
+}
+
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version) {
+    static const char class_prefix[] = "_OBJC_CLASS_$_";
+    static const char meta_prefix[] = "_OBJC_METACLASS_$_";
+    bool meta = strncmp(name, meta_prefix, sizeof(meta_prefix) - 1) == 0;
     pthread_mutex_lock(&darwin_locks.missing);
+    if (meta || strncmp(name, class_prefix, sizeof(class_prefix) - 1) == 0) {
+        Class cls = missing_class_for(library, name + (meta ? sizeof(meta_prefix) : sizeof(class_prefix)) - 1);
+        pthread_mutex_unlock(&darwin_locks.missing);
+        return (uintptr_t)(meta ? object_getClass((id)cls) : cls);
+    }
     size_t index = 0;
     for (; index < missing_count; ++index) {
         if (strcmp(missing[index].name, name) == 0 && strcmp(missing[index].library, library) == 0) {
@@ -78,35 +124,6 @@ bool darwin_missing_symbol_range(uintptr_t address) {
     missing_symbol *slot = &missing[(address - missing_base) / MISSING_SLOT_SIZE];
     write(STDERR_FILENO, slot->message, slot->length);
     _exit(127);
-}
-
-Class darwin_missing_superclass(uintptr_t address) {
-    size_t index = (address - missing_base) / MISSING_SLOT_SIZE;
-    missing_symbol *slot = &missing[index];
-    if (slot->superclass) {
-        return slot->superclass;
-    }
-    const char *name = strstr(slot->name, "$_");
-    char *label;
-    if (asprintf(&label, "__SwiptermMissing_%zu_%s", index, name ? name + 2 : slot->name) < 0) {
-        return Nil;
-    }
-    Class cls = objc_allocateClassPair(objc_lookUpClass("NSObject"), label, 0);
-    free(label);
-    if (!cls) {
-        return Nil;
-    }
-    IMP initialize = imp_implementationWithBlock((id)^(id) {
-        darwin_missing_symbol_trap(address);
-    });
-    if (!class_addMethod(object_getClass((id)cls), sel_registerName("initialize"), initialize, "v@:")) {
-        imp_removeBlock(initialize);
-        objc_disposeClassPair(cls);
-        return Nil;
-    }
-    objc_registerClassPair(cls);
-    slot->superclass = cls;
-    return cls;
 }
 
 typedef struct {

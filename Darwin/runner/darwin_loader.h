@@ -105,7 +105,6 @@ bool darwin_override_resolve(const char *library, const char *name, bool flat, u
 int darwin_symbols_init(void);
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version);
 bool darwin_missing_symbol_range(uintptr_t address);
-Class darwin_missing_superclass(uintptr_t address);
 [[noreturn]] void darwin_missing_symbol_trap(uintptr_t address);
 void darwin_tlv_get_addr(void);
 void *darwin_tlv_address(void *descriptor);
