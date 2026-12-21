@@ -659,6 +659,11 @@ var packages = []pkg{
 		source: "Metal",
 		ldflags: []string{"-framework", "Foundation", "-lobjc"},
 	}),
+	wrapperPackage("TCC", wrapper{
+		installName: "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC",
+		source:      "TCC",
+		ldflags:     []string{"-framework", "CoreFoundation"},
+	}),
 	wrapperPackage("CrashReporterSupport", wrapper{
 		installName: "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Versions/A/CrashReporterSupport",
 		source:      "CrashReporterSupport",
