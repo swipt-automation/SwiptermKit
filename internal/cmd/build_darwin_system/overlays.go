@@ -13,9 +13,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-// The Darwin and System overlays of the Swift SDK, built whole from upstream sources: the host's would make their
-// system calls with guest paths and descriptors in the host's namespace.
-
 var swiftSource = gitSource("swift-5.9-RELEASE", "https://github.com/apple/swift.git", "swift-5.9-RELEASE",
 	"stdlib/public/Platform", "utils/gyb.py", "utils/availability-macros.def")
 

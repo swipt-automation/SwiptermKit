@@ -1,22 +1,17 @@
 import Foundation
 import LibSwiptermDarwin
-import SwiptermKit
+import SwiptermSupport
 
-/// The read-only system every container runs on, embedded in the app and updated with it. Containers hold only their
-/// data; the system is installed once per version in a directory they share.
 public enum DarwinSystem {
-    /// The SHA-256 of the embedded system image, which names its installation.
     public static let digest = String(cString: swipterm_darwin_system_digest())
 
-    /// Installs the embedded system in `directory` unless it is already there and removes everything else in
-    /// `directory`, such as systems of earlier versions, which no container of this build uses. Returns the system
-    /// directory.
-    public static func install(into directory: URL) async throws -> URL {
+    /// Call after cleaning up all previous runs and before starting any container. Removes older systems.
+    public static func install(archive: URL, into directory: URL) async throws -> URL {
         let parentPath = directory.path
         let path = try await blocking {
             var path: UnsafeMutablePointer<CChar>?
             var message: UnsafeMutablePointer<CChar>?
-            try checkDarwin(swipterm_darwin_system_install(parentPath, &path, &message), message: message)
+            try checkDarwin(swipterm_darwin_system_install(archive.path, parentPath, &path, &message), message: message)
             defer { free(path) }
             return String(cString: path!)
         }
@@ -42,22 +37,12 @@ public struct DarwinFileAttributes: Hashable, Sendable {
     }
 }
 
-/// The writable layer of a container: the directories behind the system's firmlinks, such as /private, /Users and
-/// /usr/local. Working on it needs no runtime and no executable memory. Paths are relative to the volume (/private/etc
-/// is "private/etc"), and a final symbolic link is not followed.
+/// Paths are relative to the writable data volume. A final symbolic link is not followed.
 public struct DarwinDataVolume: Sendable {
     public let url: URL
 
     public init(url: URL) {
         self.url = url
-    }
-
-    /// Brings the volume up to the data template of `system`, creating it if needed: installs what is missing,
-    /// replaces files that still hold an earlier template version, and keeps files that were changed or removed.
-    /// Starting a runtime on the volume does the same.
-    public func prepare(system: URL) throws {
-        var message: UnsafeMutablePointer<CChar>?
-        try checkDarwin(swipterm_darwin_data_prepare(system.path, url.path, &message), message: message)
     }
 
     /// Creates the empty home directory `path`, owned by `userID` and `groupID`.
@@ -66,10 +51,10 @@ public struct DarwinDataVolume: Sendable {
         try checkDarwin(swipterm_darwin_data_create_home(url.path, path, userID, groupID, &message), message: message)
     }
 
-    /// Adds a user to the directory of the prepared volume. The user authenticates with `password`; without one it
-    /// cannot, and an administrator then runs sudo without a password. Administrators are members of the admin group,
-    /// which sudo lets run any command.
+    /// Installs the system's data template before adding the user. A passwordless administrator can run sudo
+    /// without authenticating.
     public func createUser(
+        system: URL,
         name: String,
         realName: String,
         userID: uid_t,
@@ -82,7 +67,7 @@ public struct DarwinDataVolume: Sendable {
         var message: UnsafeMutablePointer<CChar>?
         let code = withOptionalCString(password) { password in
             swipterm_darwin_data_create_user(
-                url.path, name, realName, userID, groupID, home, shell, password, administrator, &message
+                system.path, url.path, name, realName, userID, groupID, home, shell, password, administrator, &message
             )
         }
         try checkDarwin(code, message: message)

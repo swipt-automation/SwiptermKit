@@ -40,7 +40,6 @@ PROFILE_FEATURES = {
     "FEAT_I8MM",
     "FEAT_HBC",
     "FEAT_CSSC",
-    "FEAT_PAuth",
 }
 
 FAMILY_OPCODE_SUBGROUPS = {
@@ -65,7 +64,6 @@ FAMILY_OPCODE_SUBGROUPS = {
     "ldst/ldstpair_post": "A64_DEC_LDST_PAIR_POST",
     "ldst/ldstpair_pre": "A64_DEC_LDST_PAIR_PRE",
     "ldst/loadlit": "A64_DEC_LOADLIT",
-    "ldst/ldst_pac": "A64_DEC_LDST_PAC",
     "ldst/memop": "A64_DEC_LSE_MEMOP",
     "simd_dp/asimdall": "A64_DEC_ASIMDALL",
     "simd_dp/asimddiff": "A64_DEC_ASIMDDIFF",
@@ -141,12 +139,6 @@ PER_SUBGROUP_MNEMONIC = {
     "dpreg/rmif",
     "dpreg/setf",
     "reserved/perm_undef",
-}
-
-HINT_OPCODES = {
-    "WFI", "WFE", "SEV", "SEVL",
-    "XPACLRI", "PACIA1716", "PACIB1716", "AUTIA1716", "AUTIB1716",
-    "PACIAZ", "PACIASP", "PACIBZ", "PACIBSP", "AUTIAZ", "AUTIASP", "AUTIBZ", "AUTIBSP",
 }
 
 SYSREGS_WANTED = [
@@ -408,7 +400,7 @@ def map_opcode(subgroup, name, all_features):
         return "A64_DEC_MOPS_SET" if name.startswith("SET") else "A64_DEC_MOPS_CPY"
     if subgroup in PER_SUBGROUP_MNEMONIC:
         mnem = name.split("_", 1)[0]
-        if subgroup == "control/hints" and mnem not in HINT_OPCODES:
+        if subgroup == "control/hints" and mnem not in ("WFI", "WFE", "SEV", "SEVL"):
             return "A64_DEC_HINT_NOP"
         if subgroup == "control/condbranch":
             return "A64_DEC_B_COND"

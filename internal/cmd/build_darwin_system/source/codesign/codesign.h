@@ -260,7 +260,14 @@ bool entitlements_der(CFDictionaryRef entitlements, buffer *output);
 CFDictionaryRef entitlements_values(const uint8_t *blob, size_t size);
 // Decodes CoreEntitlements DER.
 CFDictionaryRef entitlements_from_der(const uint8_t *data, size_t size);
-void entitlements_print_brackets(CFDictionaryRef entitlements, int depth, FILE *output);
+enum : uint8_t {
+    DER_DICTIONARY_V0 = 0x31,
+    DER_DICTIONARY_V1 = 0xb0,
+    DER_ENTITLEMENTS_V1 = 0x70,
+};
+CFTypeRef der_parse(const uint8_t *data, size_t size, bool raw);
+bool der_encode(buffer *output, CFTypeRef value, uint8_t dictionary_tag);
+void entitlements_print_brackets(CFTypeRef value, int depth, FILE *output);
 void entitlements_print_xml(CFDictionaryRef entitlements, FILE *output);
 
 // MARK: - Requirements
@@ -347,8 +354,22 @@ typedef struct {
 int sign_path(const char *path, const sign_options *options, failure *failure);
 
 typedef struct {
+    int contents;
+    bool signed_before;
+    char *identifier;
+    CFDataRef info;
+    CFDataRef resources;
+} resource_bundle;
+
+int resource_bundle_open(resource_bundle *bundle, const char *path, const sign_options *options, failure *failure);
+int resource_bundle_write(const resource_bundle *bundle, const buffer *directory, const uint8_t *requirements,
+                          size_t requirements_size, failure *failure);
+void resource_bundle_close(resource_bundle *bundle);
+
+typedef struct {
     int verbose;
     bool strict;
+    bool deep;
     bool all_architectures;
     bool has_architecture;
     cpu_type_t cpu_type;

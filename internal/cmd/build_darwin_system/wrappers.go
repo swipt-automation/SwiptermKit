@@ -17,7 +17,7 @@ import (
 )
 
 // A wrapper is a library of the system at the install name of a host library, which guests load in its place. It
-// implements what the container has of its own (process state, the file namespace, macOS interfaces the host library
+// implements what the container has of its own (the file namespace, macOS interfaces the host library
 // lacks) and re-exports the host library, named by "@host" and its install name, for everything else.
 type wrapper struct {
 	installName string
@@ -31,8 +31,6 @@ type wrapper struct {
 	reexports []string
 	// Host libraries that it re-exports after the one it stands for, which have what that one has on some hosts.
 	hosts []string
-	// Objects built from upstream sources that it links in.
-	objects []string
 }
 
 //go:embed source/wrappers
@@ -46,8 +44,7 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/system/libsystem_swipterm.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host,
-                _swipterm_process_object ]
+    symbols: [ _swipterm_guest_address, _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host ]
 ...
 `
 
@@ -104,14 +101,21 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	header, err := wrapperSources.ReadFile("source/wrappers/swipterm.h")
+	headers, err := fs.Glob(wrapperSources, "source/wrappers/*.h")
 	if err != nil {
 		return err
 	}
-	err = os.WriteFile(filepath.Join(directory, "swipterm.h"), header, 0o644)
-	if err == nil {
-		err = os.WriteFile(filepath.Join(directory, "libsystem_swipterm.tbd"), []byte(wrapperPrivateInterface), 0o644)
+	for _, header := range headers {
+		content, err := wrapperSources.ReadFile(header)
+		if err != nil {
+			return err
+		}
+		err = os.WriteFile(filepath.Join(directory, path.Base(header)), content, 0o644)
+		if err != nil {
+			return err
+		}
 	}
+	err = os.WriteFile(filepath.Join(directory, "libsystem_swipterm.tbd"), []byte(wrapperPrivateInterface), 0o644)
 	if err != nil {
 		return err
 	}
@@ -132,19 +136,13 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	objects := slices.Clone(w.objects)
-	var swift []string
+	var objects []string
 	for _, entry := range entries {
 		source := filepath.Join(directory, entry.Name())
 		var language []string
 		switch filepath.Ext(entry.Name()) {
-		case ".swift":
-			swift = append(swift, source)
-			continue
 		case ".c":
 			language = []string{"-std=c2x"}
-		case ".cc":
-			language = []string{"-std=c++20"}
 		case ".m":
 			language = []string{"-std=c2x", "-fobjc-arc"}
 		default:
@@ -176,23 +174,12 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		link = append(link, "-reexport_library", stub)
 	}
 	link = append(link, filepath.Join(directory, "libsystem_swipterm.tbd"))
-	if len(swift) > 0 {
-		err = b.swiftc(directory, slices.Concat([]string{
-			"-module-name", strings.TrimSuffix(strings.TrimPrefix(path.Base(w.installName), "lib"), ".dylib"),
-			"-I", directory, "-o", output,
-		}, linkerArguments(slices.Concat(link, w.ldflags)...), swift, objects)...)
-	} else {
-		var linker []string
-		for _, argument := range link {
-			linker = append(linker, "-Wl,"+argument)
-		}
-		driver := b.cc
-		if slices.ContainsFunc(entries, func(entry os.DirEntry) bool { return filepath.Ext(entry.Name()) == ".cc" }) {
-			driver += "++"
-		}
-		err = b.command(directory, nil, driver, slices.Concat(b.cflags, []string{"-dynamiclib", "-o", output},
-			linker, w.ldflags, objects)...)
+	var linker []string
+	for _, argument := range link {
+		linker = append(linker, "-Wl,"+argument)
 	}
+	err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{"-dynamiclib", "-o", output},
+		linker, w.ldflags, objects)...)
 	if err != nil {
 		return err
 	}

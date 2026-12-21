@@ -211,6 +211,7 @@ typedef enum {
     // proc_bsdinfo, which XNU gives the owner and root.
     SOURCE_BSD_PRIVATE,
     SOURCE_TASK,
+    SOURCE_PATH,
     SOURCE_ARGUMENTS,
     SOURCE_RUSAGE,
     SOURCE_COMPUTED,
@@ -236,6 +237,7 @@ static attribute_source process_source(uint32_t attribute) {
     case SYSMON_ATTR_PROC_VIRTUAL_SIZE ... SYSMON_ATTR_PROC_PRIORITY:
         return SOURCE_TASK;
     case SYSMON_ATTR_PROC_EXECUTABLE_PATH:
+        return SOURCE_PATH;
     case SYSMON_ATTR_PROC_ARGUMENTS:
         return SOURCE_ARGUMENTS;
     case SYSMON_ATTR_PROC_INTERRUPT_WAKEUPS:
@@ -260,7 +262,7 @@ typedef struct {
     struct proc_bsdinfo bsd;
     struct proc_taskinfo task;
     struct rusage_info_v0 rusage;
-    xpc_object_t path;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
     xpc_object_t arguments;
 } process_data;
 
@@ -281,14 +283,12 @@ static uint64_t absolute_to_ns(uint64_t absolute) {
     return (uint64_t)((__uint128_t)absolute * timebase.numer / timebase.denom);
 }
 
-// sysmond's reading of KERN_PROCARGS2: the first string is the executable path and the next argc strings, empty ones
-// not counted, the arguments.
 static bool arguments_fetch(process_data *data) {
     if (argument_max <= 0) {
         return false;
     }
-    char *buffer = malloc((size_t)argument_max);
     size_t size = (size_t)argument_max;
+    char *buffer = malloc(size);
     int mib[3] = {CTL_KERN, KERN_PROCARGS2, data->pid};
     if (sysctl(mib, 3, buffer, &size, nullptr, 0) != 0 || size < sizeof(int)) {
         free(buffer);
@@ -296,20 +296,22 @@ static bool arguments_fetch(process_data *data) {
     }
     int argc;
     memcpy(&argc, buffer, sizeof(argc));
+    const char *end = buffer + size;
+    const char *arg = buffer + sizeof(argc);
+    while (arg < end && *arg != '\0') {
+        ++arg;
+    }
+    while (arg < end && *arg == '\0') {
+        ++arg;
+    }
     data->arguments = xpc_array_create(nullptr, 0);
-    uint64_t found = 0;
-    char previous = '\0';
-    for (size_t offset = sizeof(int); offset < size; ++offset) {
-        char current = buffer[offset];
-        if (current != '\0' && previous == '\0' && memchr(buffer + offset, '\0', size - offset) != nullptr) {
-            if (found == 0) {
-                data->path = xpc_string_create(buffer + offset);
-            } else if (found <= (uint64_t)(int64_t)argc) {
-                xpc_array_set_string(data->arguments, XPC_ARRAY_APPEND, buffer + offset);
-            }
-            found++;
+    for (int index = 0; index < argc && arg < end; ++index) {
+        const char *next = memchr(arg, '\0', (size_t)(end - arg));
+        if (next == nullptr) {
+            break;
         }
-        previous = current;
+        xpc_array_set_string(data->arguments, XPC_ARRAY_APPEND, arg);
+        arg = next + 1;
     }
     free(buffer);
     return true;
@@ -331,6 +333,8 @@ static bool source_fetch(process_data *data, attribute_source source) {
     case SOURCE_TASK:
         return proc_pidinfo(data->pid, PROC_PIDTASKINFO, 0, &data->task, sizeof(data->task)) ==
                (int)sizeof(data->task);
+    case SOURCE_PATH:
+        return proc_pidpath(data->pid, data->path, sizeof(data->path)) > 0;
     case SOURCE_ARGUMENTS:
         return arguments_fetch(data);
     case SOURCE_RUSAGE:
@@ -418,7 +422,7 @@ static xpc_object_t process_value(const process_data *data, uint32_t attribute) 
     case SYSMON_ATTR_PROC_PRIORITY:
         return xpc_int64_create(task->pti_priority);
     case SYSMON_ATTR_PROC_EXECUTABLE_PATH:
-        return data->path == nullptr ? nullptr : xpc_retain(data->path);
+        return xpc_string_create(data->path);
     case SYSMON_ATTR_PROC_ARGUMENTS:
         return xpc_retain(data->arguments);
     case SYSMON_ATTR_PROC_SUPPRESSED:
@@ -470,19 +474,23 @@ static int compare_pids(const void *left, const void *right) {
 static size_t list_pids(pid_t **out) {
     pid_t *pids = nullptr;
     int bytes = 0;
-    for (;;) {
-        int hint = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
-        if (hint <= 0) {
-            break;
+    int capacity = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
+    while (capacity > 0) {
+        capacity *= 2;
+        pids = reallocf(pids, (size_t)capacity);
+        if (pids == nullptr) {
+            *out = nullptr;
+            return 0;
         }
-        pids = realloc(pids, (size_t)hint);
-        bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, hint);
-        if (bytes < hint) {
+        bytes = proc_listpids(PROC_ALL_PIDS, 0, pids, capacity);
+        if (bytes < capacity) {
             break;
         }
     }
     size_t count = bytes <= 0 ? 0 : (size_t)bytes / sizeof(pid_t);
-    qsort(pids, count, sizeof(pid_t), compare_pids);
+    if (count > 1) {
+        qsort(pids, count, sizeof(pid_t), compare_pids);
+    }
     *out = pids;
     return count;
 }
@@ -500,9 +508,6 @@ static sysmon_row_t process_row(xpc_object_t header, pid_t pid) {
             continue;
         }
         if (!source_fetch(&data, source)) {
-            if (data.path != nullptr) {
-                xpc_release(data.path);
-            }
             if (data.arguments != nullptr) {
                 xpc_release(data.arguments);
             }
@@ -521,9 +526,6 @@ static sysmon_row_t process_row(xpc_object_t header, pid_t pid) {
         }
         xpc_array_append_value(values, value);
         xpc_release(value);
-    }
-    if (data.path != nullptr) {
-        xpc_release(data.path);
     }
     if (data.arguments != nullptr) {
         xpc_release(data.arguments);

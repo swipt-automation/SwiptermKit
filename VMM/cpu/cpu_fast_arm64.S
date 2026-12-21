@@ -61,10 +61,8 @@ _cpu_fast_run:
 .endmacro
 
 .macro LAND
-#if !CPU_FLAT
     ldrb w9, [x20, #IR_HEAT]
     cbnz w9, Lheat
-#endif
     DISPATCH
 .endmacro
 
@@ -130,7 +128,6 @@ Lcold_return:
     cbz x0, Lresolve
     b Lreload
 
-#if !CPU_FLAT
 Ljit_helper:
     stp x29, x30, [sp, #-16]!
     bl _cpu_jit_helper
@@ -158,7 +155,6 @@ Ljit_compile:
     msr nzcv, x9
     add x16, x24, w0, uxtw
     br x16
-#endif
 
 #ifdef CPU_STATS
 Lstat_dispatch:
@@ -507,7 +503,6 @@ BITFIELD sbfiz32, w, asr, 1
 BITFIELD sbfiz64, x, asr, 1
 
 .macro TLB bank, bytes, alignment, cold=Lcold
-#if !CPU_FLAT
 .if \bytes > 1
     tbnz x23, #SALT_ALIGN, \cold
     add x10, x12, #(\bytes - 1)
@@ -535,7 +530,6 @@ BITFIELD sbfiz64, x, asr, 1
     eor x9, x9, x10
     cbnz x9, \cold
     add x12, x12, x11
-#endif
 .endmacro
 
 .macro BASE
@@ -1055,83 +1049,6 @@ Lret_probe:
     mov x20, x10
     cbz x30, Lland
     ret
-
-#if CPU_FLAT
-.arch_extension pauth
-
-.macro PAUTH_KEYED name
-L\name:
-    READ_X x10, IR_RN
-    READ_X x12, IR_RM
-    \name x10, x12
-    WRITE_X x10
-    NEXT
-.endmacro
-
-.macro PAUTH_STRIP name
-L\name:
-    READ_X x10, IR_RN
-    \name x10
-    WRITE_X x10
-    NEXT
-.endmacro
-
-PAUTH_KEYED pacia
-PAUTH_KEYED pacib
-PAUTH_KEYED pacda
-PAUTH_KEYED pacdb
-PAUTH_KEYED autia
-PAUTH_KEYED autib
-PAUTH_KEYED autda
-PAUTH_KEYED autdb
-PAUTH_STRIP xpaci
-PAUTH_STRIP xpacd
-
-Lpacga:
-    READ_X x10, IR_RN
-    READ_X x12, IR_RM
-    pacga x10, x10, x12
-    WRITE_X x10
-    NEXT
-
-// kind: 0 branches, 1 calls, 2 returns. The _x form authenticates as pauth_combined does on hosts with FEAT_FPAC but
-// not FEAT_FPACCOMBINE.
-.macro PAUTH_BRANCH_TAIL kind
-.if \kind == 2
-    b Lret_target
-.else
-.if \kind == 1
-    PUSH_RETURN
-.endif
-    b Lcross_page
-.endif
-.endmacro
-
-.macro PAUTH_BRANCH name, key, kind
-L\name:
-    READ_X x13, IR_RN
-    READ_X x12, IR_RM
-    aut\key x13, x12
-    PAUTH_BRANCH_TAIL \kind
-L\name\()_x:
-    READ_X x13, IR_RN
-    READ_X x12, IR_RM
-    mov x14, x13
-    xpaci x14
-    mov x15, x14
-    pac\key x15, x12
-    eor x13, x13, x14
-    eor x13, x13, x15
-    PAUTH_BRANCH_TAIL \kind
-.endmacro
-
-PAUTH_BRANCH braa, ia, 0
-PAUTH_BRANCH brab, ib, 0
-PAUTH_BRANCH blraa, ia, 1
-PAUTH_BRANCH blrab, ib, 1
-PAUTH_BRANCH retaa, ia, 2
-PAUTH_BRANCH retab, ib, 2
-#endif
 
 .macro ZERO_BRANCH name, width, cond
 L\name:
@@ -2424,11 +2341,6 @@ EXCLUSIVE_STORE stlxr64, casal, x, 8
 #include "generated/a64_passthrough_code.inc"
 
 .cfi_endproc
-#if CPU_FLAT
-.globl _cpu_fast_end
-.private_extern _cpu_fast_end
-_cpu_fast_end:
-#endif
 
 .section __TEXT,__const
 .p2align 2

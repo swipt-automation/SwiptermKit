@@ -1,5 +1,6 @@
 // NSUserDefaults of guests, over the preferences of the container (CFPreferences).
 #import "foundation.h"
+#include "../CoreFoundation/preference_paths.h"
 
 #include <crt_externs.h>
 
@@ -28,15 +29,15 @@ static const CFStringRef *const places[][2] = {
     {&kCFPreferencesAnyUser, &kCFPreferencesAnyHost},
 };
 
-static id domain_value(NSString *domain, NSString *key) {
-    for (size_t index = 0; index < sizeof(places) / sizeof(places[0]); ++index) {
-        id value = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)domain,
-                                                            *places[index][0], *places[index][1]));
-        if (value != nil) {
-            return value;
-        }
+// CFPreferences also accepts absolute file names. Use the home of this search for all its user domains.
+static NSString *search_domain(NSString *domain, NSString *home, size_t place) {
+    domain = domain_name(domain);
+    if (*places[place][0] == kCFPreferencesAnyUser || [domain hasPrefix:@"/"] || ![home hasPrefix:@"/"]) {
+        return domain;
     }
-    return nil;
+    char path[PATH_MAX];
+    bool by_host = *places[place][1] == kCFPreferencesCurrentHost;
+    return preference_path(home.fileSystemRepresentation, domain.fileSystemRepresentation, by_host, path) ? @(path) : domain;
 }
 
 static NSDictionary *domain_values(NSString *domain, size_t place) {
@@ -126,9 +127,10 @@ static NSDictionary *argument_domain(void) {
 
 - (NSArray<NSDictionary *> *)searchList {
     NSMutableArray<NSDictionary *> *list = [NSMutableArray arrayWithObject:_arguments];
+    NSString *home = guest_home();
     for (NSString *domain in self.domains) {
         for (size_t place = 0; place < sizeof(places) / sizeof(places[0]); ++place) {
-            [list addObject:domain_values(domain, place)];
+            [list addObject:domain_values(search_domain(domain, home, place), place)];
         }
     }
     @synchronized(self) {
@@ -145,10 +147,15 @@ static NSDictionary *argument_domain(void) {
     if (value != nil) {
         return value;
     }
+    NSString *home = guest_home();
     for (NSString *domain in self.domains) {
-        value = domain_value(domain, key);
-        if (value != nil) {
-            return value;
+        for (size_t place = 0; place < sizeof(places) / sizeof(places[0]); ++place) {
+            NSString *name = search_domain(domain, home, place);
+            value = CFBridgingRelease(CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)name,
+                                                            *places[place][0], *places[place][1]));
+            if (value != nil) {
+                return value;
+            }
         }
     }
     @synchronized(self) {
@@ -244,7 +251,7 @@ static NSDictionary *argument_domain(void) {
     }
     if ([value isKindOfClass:NSString.class]) {
         NSString *path = [value stringByExpandingTildeInPath];
-        return [path isAbsolutePath] ? host_url(path, NO) : [NSURL URLWithString:value];
+        return [path isAbsolutePath] ? [NSURL fileURLWithPath:path isDirectory:NO] : [NSURL URLWithString:value];
     }
     return nil;
 }
@@ -326,7 +333,7 @@ static NSDictionary *argument_domain(void) {
 }
 
 - (NSArray *)persistentDomainNames {
-    NSString *directory = host_path([guest_home() stringByAppendingPathComponent:@"Library/Preferences"], true);
+    NSString *directory = [guest_home() stringByAppendingPathComponent:@"Library/Preferences"];
     NSMutableArray *names = [NSMutableArray array];
     for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory error:nil]) {
         if ([name.pathExtension isEqualToString:@"plist"]) {
@@ -369,32 +376,25 @@ static NSDictionary *argument_domain(void) {
 
 // MARK: - Init
 
-static NSMutableArray *standard_holder(void) {
-    return process_object(@"NSUserDefaults.standard", ^id {
-        return [NSMutableArray array];
-    });
-}
-
 void defaults_init(void) {
+    static SwiptermUserDefaults *standard;
     Class defaults = NSUserDefaults.class;
     hook_alloc(defaults, SwiptermUserDefaults.class);
-    hook(defaults, @selector(standardUserDefaults), true, ^id(IMP original, bool guest) {
+    hook(defaults, @selector(standardUserDefaults), true, ^id(IMP original) {
         return ^NSUserDefaults *(id self) {
-            NSMutableArray *standard = standard_holder();
-            @synchronized(standard) {
-                if (standard.count == 0) {
-                    [standard addObject:[[SwiptermUserDefaults alloc] initWithSuiteName:nil]];
+            @synchronized(defaults) {
+                if (standard == nil) {
+                    standard = [[SwiptermUserDefaults alloc] initWithSuiteName:nil];
                 }
-                return standard.firstObject;
+                return standard;
             }
         };
     });
-    hook(defaults, @selector(resetStandardUserDefaults), true, ^id(IMP original, bool guest) {
+    hook(defaults, @selector(resetStandardUserDefaults), true, ^id(IMP original) {
         return ^(id self) {
-            NSMutableArray *standard = standard_holder();
-            @synchronized(standard) {
-                [standard.firstObject synchronize];
-                [standard removeAllObjects];
+            @synchronized(defaults) {
+                [standard synchronize];
+                standard = nil;
             }
         };
     });

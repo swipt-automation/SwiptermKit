@@ -1,10 +1,15 @@
 #include "codesign.h"
 
+#include <Security/SecCode.h>
+#include <Security/SecRequirement.h>
+#include <Security/SecStaticCode.h>
+#include <errno.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/xattr.h>
 
 static int slot_failure(uint32_t slot) {
@@ -325,10 +330,6 @@ static int other_architecture(const macho_file *file, const macho_slice *slice, 
 }
 
 static int open_code(const char *path, macho_file *file, failure *failure) {
-    if (path_is_bundle(path)) {
-        return fail_detail(failure, errSecCSUnimplemented,
-                           "bundles (sealed resources, CodeResources) are not supported on this system");
-    }
     file_kind kind;
     int status = macho_open(path, file, &kind, failure);
     if (status != 0) {
@@ -426,8 +427,107 @@ int designated_requirement_of(const macho_file *file, size_t native, const slice
     return status == 0 ? 0 : fail(failure, status);
 }
 
+static void report_designated(const char *path, int result, bool *requirement_failed) {
+    if (result == 0) {
+        fprintf(stderr, "%s: satisfies its Designated Requirement\n", path);
+    } else if (result == errSecCSReqFailed) {
+        fprintf(stderr, "%s: does not satisfy its designated Requirement\n", path);
+        *requirement_failed = true;
+    } else {
+        fprintf(stderr, "%s: cannot retrieve designated requirement\n", path);
+        *requirement_failed = true;
+    }
+}
+
+static void report_explicit(const char *path, int verbose, int result, const char *detail, bool *requirement_failed) {
+    if (result != 0) {
+        fprintf(stderr, "test-requirement: %s\n", detail != nullptr ? detail : status_message(result));
+        *requirement_failed = true;
+    } else if (verbose > 1) {
+        fprintf(stderr, "%s: explicit requirement satisfied\n", path);
+    }
+}
+
+static int verify_bundle(const char *path, const verify_options *options, failure *failure, bool *requirement_failed) {
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        return fail(failure, errno);
+    }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, (const UInt8 *)path, (CFIndex)strlen(path),
+                                                          S_ISDIR(info.st_mode));
+    if (url == nullptr) {
+        return fail(failure, errSecCSStaticCodeNotFound);
+    }
+    SecStaticCodeRef code;
+    OSStatus status;
+    if (options->has_architecture) {
+        const void *keys[] = {kSecCodeAttributeArchitecture, kSecCodeAttributeSubarchitecture};
+        const void *values[] = {CFNumberCreate(nullptr, kCFNumberSInt32Type, &options->cpu_type),
+                                CFNumberCreate(nullptr, kCFNumberSInt32Type, &options->cpu_subtype)};
+        CFDictionaryRef attributes = CFDictionaryCreate(nullptr, keys, values, 2, &kCFTypeDictionaryKeyCallBacks,
+                                                        &kCFTypeDictionaryValueCallBacks);
+        status = SecStaticCodeCreateWithPathAndAttributes(url, kSecCSDefaultFlags, attributes, &code);
+        CFRelease(attributes);
+        CFRelease(values[0]);
+        CFRelease(values[1]);
+    } else {
+        status = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, &code);
+    }
+    CFRelease(url);
+    if (status != 0) {
+        return fail(failure, status);
+    }
+    SecCSFlags flags = kSecCSDefaultFlags;
+    if (!options->has_architecture || options->all_architectures) {
+        flags |= kSecCSCheckAllArchitectures;
+    }
+    if (options->deep) {
+        flags |= kSecCSCheckNestedCode;
+    }
+    if (options->strict) {
+        flags |= kSecCSStrictValidate;
+    }
+    if (options->sideband) {
+        flags |= kSecCSRestrictSidebandData;
+    }
+    if (options->pre_encrypt) {
+        flags |= kSecCSValidatePEH;
+    }
+    status = SecStaticCodeCheckValidity(code, flags, nullptr);
+    if (status != 0) {
+        CFRelease(code);
+        return fail(failure, status);
+    }
+    if (options->verbose > 1) {
+        fprintf(stderr, "%s: valid on disk\n", path);
+        SecRequirementRef designated;
+        OSStatus result = SecCodeCopyDesignatedRequirement(code, kSecCSDefaultFlags, &designated);
+        if (result == 0) {
+            result = SecStaticCodeCheckValidity(code, flags, designated);
+            CFRelease(designated);
+        }
+        report_designated(path, result, requirement_failed);
+    }
+    if (options->requirement != nullptr) {
+        CFDataRef data = CFDataCreate(nullptr, options->requirement, (CFIndex)options->requirement_size);
+        SecRequirementRef requirement;
+        OSStatus result = SecRequirementCreateWithData(data, kSecCSDefaultFlags, &requirement);
+        CFRelease(data);
+        if (result == 0) {
+            result = SecStaticCodeCheckValidity(code, flags, requirement);
+            CFRelease(requirement);
+        }
+        report_explicit(path, options->verbose, result, nullptr, requirement_failed);
+    }
+    CFRelease(code);
+    return 0;
+}
+
 int verify_path(const char *path, const verify_options *options, failure *failure, bool *requirement_failed) {
     *requirement_failed = false;
+    if (path_is_bundle(path)) {
+        return verify_bundle(path, options, failure, requirement_failed);
+    }
     macho_file file;
     int status = open_code(path, &file, failure);
     if (status != 0) {
@@ -503,31 +603,14 @@ int verify_path(const char *path, const verify_options *options, failure *failur
             result = requirement_evaluate(designated.data, designated.size, &context, &requirement_failure);
         }
         buffer_free(&designated);
-        if (result == 0) {
-            fprintf(stderr, "%s: satisfies its Designated Requirement\n", path);
-        } else if (result == errSecCSReqFailed) {
-            fprintf(stderr, "%s: does not satisfy its designated Requirement\n", path);
-            *requirement_failed = true;
-        } else {
-            fprintf(stderr, "%s: cannot retrieve designated requirement\n", path);
-            *requirement_failed = true;
-        }
+        report_designated(path, result, requirement_failed);
         failure_clear(&requirement_failure);
     }
     if (options->requirement != nullptr) {
         struct failure requirement_failure = {};
         int result =
             requirement_evaluate(options->requirement, options->requirement_size, &context, &requirement_failure);
-        if (result == 0) {
-            if (options->verbose > 1) {
-                fprintf(stderr, "%s: explicit requirement satisfied\n", path);
-            }
-        } else {
-            const char *message = requirement_failure.detail != nullptr ? requirement_failure.detail
-                                                                         : status_message(result);
-            fprintf(stderr, "test-requirement: %s\n", message);
-            *requirement_failed = true;
-        }
+        report_explicit(path, options->verbose, result, requirement_failure.detail, requirement_failed);
         failure_clear(&requirement_failure);
     }
     slice_state_free(&main_state);

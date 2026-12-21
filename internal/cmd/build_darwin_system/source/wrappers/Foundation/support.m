@@ -1,7 +1,6 @@
 #import "foundation.h"
 
 #import <objc/runtime.h>
-#include <pthread.h>
 #include <pwd.h>
 #include <unistd.h>
 
@@ -18,10 +17,8 @@ void hook(Class cls, SEL selector, bool class_method, hook_factory factory) {
         return;
     }
     IMP original = method_getImplementation(method);
-    id guest_caller = factory(original, true);
-    id guest_thread = factory(original, false);
-    swipterm_objc_route(target, selector, guest_caller == nil ? nullptr : imp_implementationWithBlock(guest_caller),
-                        guest_thread == nil ? nullptr : imp_implementationWithBlock(guest_thread));
+    IMP replacement = imp_implementationWithBlock(factory(original));
+    swipterm_objc_route(target, selector, replacement);
 }
 
 void hook_cluster(NSArray<Class> *classes, SEL selector, bool class_method, hook_factory factory) {
@@ -51,48 +48,26 @@ void hook_alloc(Class cls, Class replacement) {
     IMP replaced = imp_implementationWithBlock(^void *(Class self, NSZone *zone) {
         return ((void *(*)(Class, SEL, NSZone *))original)(self == cls ? replacement : self, selector, zone);
     });
-    swipterm_objc_route(meta, selector, replaced, replaced);
-}
-
-void redirect_class_methods(Class cls, Class replacement, NSArray<NSString *> *names) {
-    for (NSString *name in names) {
-        SEL selector = NSSelectorFromString(name);
-        IMP target = class_getMethodImplementation(object_getClass(replacement), selector);
-        hook(cls, selector, true, ^id(IMP original, bool guest) {
-            (void)guest;
-            return ^void *(Class self, void *a0, void *a1, void *a2, void *a3) {
-                if (self == cls) {
-                    return ((void *(*)(Class, SEL, void *, void *, void *, void *))target)(replacement, selector, a0,
-                                                                                         a1, a2, a3);
-                }
-                return ((void *(*)(Class, SEL, void *, void *, void *, void *))original)(self, selector, a0, a1, a2,
-                                                                                       a3);
-            };
-        });
-    }
+    swipterm_objc_route(meta, selector, replaced);
 }
 
 // MARK: - Paths
 
-const char *host_cpath(const char *path, bool follow, char host[PATH_MAX]) {
-    if (path == nullptr || path[0] == '\0') {
-        return path;
-    }
-    return swipterm_path_to_host(path, host, follow) ? host : path;
-}
-
 NSString *host_path(NSString *path, bool follow) {
-    if (![path isKindOfClass:NSString.class] || path.length == 0) {
+    if (path.length == 0) {
         return path;
     }
     const char *guest = path.UTF8String;
     char host[PATH_MAX];
     const char *translated = host_cpath(guest, follow, host);
-    return translated == guest || strcmp(translated, guest) == 0 ? path : @(translated);
+    if (translated == nullptr) {
+        return nil;
+    }
+    return strcmp(translated, guest) == 0 ? path : @(translated);
 }
 
 NSString *guest_path(NSString *host) {
-    if (![host isKindOfClass:NSString.class] || ![host hasPrefix:@"/"]) {
+    if (![host hasPrefix:@"/"]) {
         return host;
     }
     char guest[PATH_MAX];
@@ -101,7 +76,7 @@ NSString *guest_path(NSString *host) {
 }
 
 NSArray *guest_paths(NSArray *hosts) {
-    if (![hosts isKindOfClass:NSArray.class]) {
+    if (hosts.count == 0) {
         return hosts;
     }
     NSMutableArray *guests = [NSMutableArray arrayWithCapacity:hosts.count];
@@ -109,21 +84,6 @@ NSArray *guest_paths(NSArray *hosts) {
         [guests addObject:guest_path(host)];
     }
     return guests;
-}
-
-NSURL *host_url(NSString *path, BOOL directory) {
-    return [NSURL fileURLWithPath:host_path(path, true) isDirectory:directory];
-}
-
-// MARK: - Process objects
-
-id process_object(NSString *key, id (^create)(void)) {
-    id object = (__bridge id)swipterm_process_object((__bridge const void *)key, nullptr);
-    if (object == nil) {
-        id candidate = create();
-        object = (__bridge id)swipterm_process_object((__bridge const void *)key, (__bridge const void *)candidate);
-    }
-    return object;
 }
 
 // MARK: - Users and directories
@@ -308,5 +268,4 @@ __attribute__((constructor)) static void foundation_init(void) {
     process_init();
     bundles_init();
     defaults_init();
-    task_init();
 }

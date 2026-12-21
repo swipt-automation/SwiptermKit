@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,7 @@ type platform struct {
 	minimumVersionKey string
 	minimumVersion    string
 	versioned         bool
+	darwinArchive     string
 }
 
 var platforms = []platform{
@@ -62,6 +64,7 @@ var platforms = []platform{
 		minimumVersionKey: "LSMinimumSystemVersion",
 		minimumVersion:    macOSVersion,
 		versioned:         true,
+		darwinArchive:     "SwiptermDarwin-macos.zip",
 	},
 	{
 		sdk:               "iphoneos",
@@ -72,6 +75,7 @@ var platforms = []platform{
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
 		minimumVersion:    iosVersion,
+		darwinArchive:     "SwiptermDarwin-ios.zip",
 	},
 	{
 		sdk:               "iphonesimulator",
@@ -168,6 +172,7 @@ func main() {
 		return assemble()
 	})
 	buildGroup.Go(buildKernel)
+	buildGroup.Go(assembleDarwin)
 	err = buildGroup.Wait()
 	if err != nil {
 		log.Fatal(err)
@@ -222,37 +227,16 @@ func prepareInputs() error {
 		return err
 	}
 	const initramfsAsm = ".section __DATA,__const\n.globl _swipterm_initramfs\n.balign 8\n_swipterm_initramfs:\n.incbin \"build/initramfs.cpio.gz\"\n.globl _swipterm_initramfs_end\n_swipterm_initramfs_end:\n"
-	err = writeIfChanged(filepath.Join(buildPath, "initramfs.S"), initramfsAsm)
-	if err != nil {
-		return err
-	}
-	digest, err := os.ReadFile(filepath.Join(buildPath, "darwin-system.digest"))
-	if err != nil {
-		return err
-	}
-	if len(strings.TrimSpace(string(digest))) != 64 {
-		return E.New("malformed ", filepath.Join(buildPath, "darwin-system.digest"))
-	}
-	// The system image, its manifest (see internal/cmd/build_darwin_system) and the digest that names its installation.
-	systemAsm := ".section __TEXT,__const\n" +
-		".globl _swipterm_darwin_system_archive\n.balign 8\n_swipterm_darwin_system_archive:\n.incbin \"build/darwin-system.tar.zst\"\n" +
-		".globl _swipterm_darwin_system_archive_end\n_swipterm_darwin_system_archive_end:\n" +
-		".globl _swipterm_darwin_system_manifest\n.balign 8\n_swipterm_darwin_system_manifest:\n.incbin \"build/darwin-system.manifest\"\n" +
-		".globl _swipterm_darwin_system_manifest_end\n_swipterm_darwin_system_manifest_end:\n" +
-		".globl _swipterm_darwin_system_digest_string\n_swipterm_darwin_system_digest_string:\n.asciz \"" + strings.TrimSpace(string(digest)) + "\"\n"
-	return writeIfChanged(filepath.Join(buildPath, "darwin-system.S"), systemAsm)
-}
-
-func writeIfChanged(path string, content string) error {
-	existing, err := os.ReadFile(path)
-	if err == nil && string(existing) == content {
+	asmPath := filepath.Join(buildPath, "initramfs.S")
+	existing, err := os.ReadFile(asmPath)
+	if err == nil && string(existing) == initramfsAsm {
 		return nil
 	}
-	err = os.MkdirAll(filepath.Dir(path), 0o755)
+	err = os.MkdirAll(buildPath, 0o755)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(content), 0o644)
+	return os.WriteFile(asmPath, []byte(initramfsAsm), 0o644)
 }
 
 func installGomobile() error {
@@ -293,17 +277,6 @@ func buildLibraries() error {
 	if err != nil {
 		return err
 	}
-	// The flat core is the CPU of the Darwin interpreter, built a second time into the Darwin runtime with its symbols
-	// hidden.
-	flatSources := []string{
-		"VMM/cpu/cpu_exec.c", "VMM/cpu/cpu_fp_simd.c", "VMM/cpu/cpu_ldst.c", "VMM/cpu/cpu_pool.c", "VMM/cpu/cpu_sysreg.c",
-		"VMM/cpu/cpu_flat.c", "VMM/cpu/cpu_fast_arm64.S",
-	}
-	sources = slices.DeleteFunc(sources, func(source string) bool { return source == "VMM/cpu/cpu_flat.c" })
-	darwinSources, err := glob("Darwin/*.c", "Darwin/*.m", "Darwin/*.cc", "Darwin/*.swift", "Darwin/darwin_arm64.S")
-	if err != nil {
-		return err
-	}
 	zstdSources, err := glob("VMM/deps/zstd/lib/common/*.c", "VMM/deps/zstd/lib/decompress/*.c")
 	if err != nil {
 		return err
@@ -320,14 +293,6 @@ func buildLibraries() error {
 	if err != nil {
 		return err
 	}
-	linker, err := tool.Output(exec.Command("xcrun", "--find", "ld"))
-	if err != nil {
-		return err
-	}
-	swiftc, err := tool.Output(exec.Command("xcrun", "--find", "swiftc"))
-	if err != nil {
-		return err
-	}
 	statistics := "-UCPU_STATS"
 	if os.Getenv("SWIPTERM_CPU_STATS") == "1" {
 		statistics = "-DCPU_STATS"
@@ -337,20 +302,10 @@ func buildLibraries() error {
 	if err != nil {
 		return err
 	}
-	var systemSum strings.Builder
-	for _, name := range []string{"darwin-system.S", "darwin-system.tar.zst", "darwin-system.manifest"} {
-		sum, err := hasher.sum(filepath.Join(buildPath, name))
-		if err != nil {
-			return err
-		}
-		systemSum.WriteString(sum)
-	}
 	var group errgroup.Group
 	group.SetLimit(runtime.NumCPU())
 	objects := make([][]string, len(platforms))
-	darwinObjects := make([][]string, len(platforms))
 	rebuilt := make([]atomic.Bool, len(platforms))
-	darwinRebuilt := make([]atomic.Bool, len(platforms))
 	for index, platform := range platforms {
 		sdkPath, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-path"))
 		if err != nil {
@@ -366,60 +321,32 @@ func buildLibraries() error {
 			"-DZSTD_LEGACY_SUPPORT=0", "-DXXH_NAMESPACE=swipterm_zstd_", statistics,
 		}
 		vmmPortable := append(slices.Clone(portableBase), "-std=gnu2x", "-Wall", "-Wextra", "-Werror")
-		flatPortable := append(slices.Clone(vmmPortable), "-DCPU_FLAT=1", "-fvisibility=hidden")
 		zstdPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w")
 		xzPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w", "-fvisibility=hidden", "-DHAVE_CONFIG_H", "-DNDEBUG",
 			"-IVMM/deps/xz", "-IVMM/deps/xz/src/common", "-IVMM/deps/xz/src/liblzma/common", "-IVMM/deps/xz/src/liblzma/check",
 			"-IVMM/deps/xz/src/liblzma/lz", "-IVMM/deps/xz/src/liblzma/rangecoder", "-IVMM/deps/xz/src/liblzma/lzma",
 			"-IVMM/deps/xz/src/liblzma/delta", "-IVMM/deps/xz/src/liblzma/simple",
 		)
-		for _, unit := range []struct {
-			sources, portable []string
-			directory         string
-			objects           *[]string
-			rebuilt           *atomic.Bool
-		}{
-			{sources, vmmPortable, "", &objects[index], &rebuilt[index]},
-			{darwinSources, vmmPortable, "", &darwinObjects[index], &darwinRebuilt[index]},
-			{flatSources, flatPortable, "flat", &darwinObjects[index], &darwinRebuilt[index]},
-			{zstdSources, zstdPortable, "", &objects[index], &rebuilt[index]},
-			{xzSources, xzPortable, "", &objects[index], &rebuilt[index]},
+		for _, unit := range []struct{ sources, portable []string }{
+			{sources, vmmPortable},
+			{zstdSources, zstdPortable},
+			{xzSources, xzPortable},
 		} {
 			compileArgs := append(slices.Clone(unit.portable), "-isysroot", sdkPath)
 			signature := sdkVersion + "\n" + strings.Join(unit.portable, " ")
 			for _, source := range unit.sources {
-				object := filepath.Join(buildPath, platform.sdk, unit.directory, source+".o")
-				*unit.objects = append(*unit.objects, object)
+				object := filepath.Join(buildPath, platform.sdk, source+".o")
+				objects[index] = append(objects[index], object)
 				if objectUpToDate(object, signature, hasher) {
 					continue
 				}
-				unit.rebuilt.Store(true)
-				target := platform.target
+				rebuilt[index].Store(true)
 				group.Go(func() error {
 					err := os.MkdirAll(filepath.Dir(object), 0o755)
 					if err != nil {
 						return err
 					}
-					if filepath.Ext(source) == ".swift" {
-						err = tool.Run(exec.Command(swiftc, "-target", target, "-sdk", sdkPath, "-swift-version", "5", "-parse-as-library", "-O", "-g",
-							"-module-name", "SwiptermDarwinRuntime", "-c", source, "-o", object))
-						if err != nil {
-							return err
-						}
-						err = os.WriteFile(strings.TrimSuffix(object, ".o")+".d", []byte(object+": "+source+"\n"), 0o644)
-						if err != nil {
-							return err
-						}
-						return writeObjectStamp(object, signature, hasher)
-					}
-					arguments := slices.Clone(compileArgs)
-					switch filepath.Ext(source) {
-					case ".m":
-						arguments = append(arguments, "-fobjc-arc")
-					case ".cc":
-						arguments[slices.Index(arguments, "-std=gnu2x")] = "-std=gnu++23"
-					}
-					err = tool.Run(exec.Command(clang, append(arguments, "-MMD", "-MP", "-c", source, "-o", object)...))
+					err = tool.Run(exec.Command(clang, append(slices.Clone(compileArgs), "-MMD", "-MP", "-c", source, "-o", object)...))
 					if err != nil {
 						return err
 					}
@@ -446,24 +373,6 @@ func buildLibraries() error {
 				return os.WriteFile(initramfsStamp, []byte(initramfsKey), 0o644)
 			})
 		}
-		systemObject := filepath.Join(buildPath, platform.sdk, "darwin-system.o")
-		systemStamp := filepath.Join(buildPath, platform.sdk, "darwin-system.sha256")
-		systemKey := sdkVersion + ":" + platform.target + ":" + systemSum.String()
-		if _, err := os.Stat(systemObject); err != nil || readString(systemStamp) != systemKey {
-			darwinRebuilt[index].Store(true)
-			target := platform.target
-			group.Go(func() error {
-				err := os.MkdirAll(filepath.Dir(systemObject), 0o755)
-				if err != nil {
-					return err
-				}
-				err = tool.Run(exec.Command(clang, "-target", target, "-isysroot", sdkPath, "-c", filepath.Join(buildPath, "darwin-system.S"), "-o", systemObject))
-				if err != nil {
-					return err
-				}
-				return os.WriteFile(systemStamp, []byte(systemKey), 0o644)
-			})
-		}
 	}
 	err = group.Wait()
 	if err != nil {
@@ -472,25 +381,13 @@ func buildLibraries() error {
 	var archiveGroup errgroup.Group
 	for index, platform := range platforms {
 		library := filepath.Join(buildPath, platform.sdk, "libvmm.a")
-		if _, err := os.Stat(library); err != nil || rebuilt[index].Load() {
-			archiveGroup.Go(func() error {
-				os.Remove(library)
-				return tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", library}, objects[index]...)...))
-			})
+		if _, err := os.Stat(library); err == nil && !rebuilt[index].Load() {
+			continue
 		}
-		// One object, so that linking the framework loads all of the runtime, with the system image next to it.
-		darwinLibrary := filepath.Join(buildPath, platform.sdk, "libdarwin.a")
-		if _, err := os.Stat(darwinLibrary); err != nil || darwinRebuilt[index].Load() {
-			archiveGroup.Go(func() error {
-				darwinObject := filepath.Join(buildPath, platform.sdk, "darwin.o")
-				err := tool.Run(exec.Command(linker, append([]string{"-r", "-o", darwinObject}, darwinObjects[index]...)...))
-				if err != nil {
-					return err
-				}
-				os.Remove(darwinLibrary)
-				return tool.Run(exec.Command(libtool, "-static", "-o", darwinLibrary, darwinObject, filepath.Join(buildPath, platform.sdk, "darwin-system.o")))
-			})
-		}
+		archiveGroup.Go(func() error {
+			os.Remove(library)
+			return tool.Run(exec.Command(libtool, append([]string{"-static", "-no_warning_for_no_symbols", "-o", library}, objects[index]...)...))
+		})
 	}
 	return archiveGroup.Wait()
 }
@@ -614,11 +511,7 @@ func assemble() error {
 	if err != nil {
 		return err
 	}
-	err = createXCFramework(frameworkName, frameworks)
-	if err != nil {
-		return err
-	}
-	return assembleDarwin()
+	return createXCFramework(frameworkName, frameworks)
 }
 
 const darwinModuleMap = `framework module LibSwiptermDarwin {
@@ -629,32 +522,46 @@ const darwinModuleMap = `framework module LibSwiptermDarwin {
 
 func assembleDarwin() error {
 	frameworks := make([]string, len(platforms))
-	var group errgroup.Group
 	for index, platform := range platforms {
-		group.Go(func() error {
-			framework, err := createFramework(darwinName, platform, []string{
-				filepath.Join(buildPath, platform.sdk, "libdarwin.a"),
-			}, func(contents string) error {
-				err := tool.CopyFile("Darwin/include/"+darwinName+".h", filepath.Join(contents, "Headers", darwinName+".h"), 0o644)
-				if err != nil {
-					return err
-				}
-				err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
-				if err != nil {
-					return err
-				}
-				return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(darwinModuleMap), 0o644)
-			})
+		err := tool.Run(exec.Command("make", "-C", "Darwin", "SDK="+platform.sdk, "-j"+strconv.Itoa(runtime.NumCPU()), "all"))
+		if err != nil {
+			return err
+		}
+		directory := filepath.Join(buildPath, platform.sdk)
+		frameworks[index], err = createFramework(darwinName, platform, []string{filepath.Join(directory, "libdarwin.a")}, func(contents string) error {
+			err := tool.CopyFile("Darwin/include/"+darwinName+".h", filepath.Join(contents, "Headers", darwinName+".h"), 0o644)
 			if err != nil {
 				return err
 			}
-			frameworks[index] = framework
-			return nil
+			err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(darwinModuleMap), 0o644)
 		})
-	}
-	err := group.Wait()
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
+		if platform.darwinArchive == "" {
+			continue
+		}
+		archive := filepath.Join(buildPath, platform.darwinArchive)
+		err = os.RemoveAll(archive)
+		if err != nil {
+			return err
+		}
+		args := []string{"-qjX", "-MM", "-n", ".zst", archive,
+			filepath.Join(directory, "swipterm-darwin-runner"),
+			filepath.Join(buildPath, "darwin-system.tar.zst"),
+			filepath.Join(buildPath, "darwin-system.manifest"),
+		}
+		if platform.sdk == "iphoneos" {
+			args = append(args, "Darwin/runner.entitlements")
+		}
+		err = tool.Run(exec.Command("zip", args...))
+		if err != nil {
+			return err
+		}
 	}
 	return createXCFramework(darwinName, frameworks)
 }

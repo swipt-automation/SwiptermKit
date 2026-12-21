@@ -25,12 +25,6 @@ void cpu_stats_walk(vcpu_t *cpu);
 #define CPU_STATS_WALK(cpu) ((void)0)
 #endif
 
-#if CPU_FLAT
-#define CPU_FLAT_TRACK(cpu, ir) ((cpu)->flat_ir = (ir))
-#else
-#define CPU_FLAT_TRACK(cpu, ir) ((void)0)
-#endif
-
 #define CPU_NEXT(cpu, next_ir, tlb_r, tlb_w)                                   \
     do {                                                                       \
         const ir_insn_t *_cpu_next = (next_ir);                                \
@@ -39,18 +33,13 @@ void cpu_stats_walk(vcpu_t *cpu);
             return;                                                            \
         }                                                                      \
         CPU_STATS_COLD((cpu), _cpu_next);                                      \
-        CPU_FLAT_TRACK((cpu), _cpu_next);                                      \
         [[clang::musttail]] return _cpu_next->handler((cpu), _cpu_next,        \
                                                       (tlb_r), (tlb_w));       \
     } while (0)
 
 enum {
     IR_PAGE_INSNS = 1024,
-#if CPU_FLAT
-    EXEC_CACHE_ENTRIES = 1024,
-#else
     EXEC_CACHE_ENTRIES = 16384,
-#endif
     EXEC_CACHE_MASK = EXEC_CACHE_ENTRIES - 1,
     RAS_SIZE = 16,
     RAS_MASK = RAS_SIZE - 1,
@@ -188,9 +177,7 @@ typedef struct exec_cache_entry {
 static_assert(sizeof(exec_cache_entry_t) == 32);
 
 struct vcpu_mmu_ctx {
-#if !CPU_FLAT
     softtlb_entry_t tlb[SOFTTLB_BANK_COUNT][SOFTTLB_ENTRIES];
-#endif
     exec_cache_entry_t exec_cache[2][EXEC_CACHE_ENTRIES];
 };
 
@@ -316,8 +303,6 @@ typedef struct cpu_jit_pool {
 typedef struct cpu_qs {
     alignas(128) _Atomic uint64_t qs;
     _Atomic bool parked;
-    vcpu_t *cpu;
-    struct cpu_qs *next;
 } cpu_qs_t;
 
 typedef struct cpu_pool {
@@ -341,8 +326,7 @@ typedef struct cpu_pool {
     bool slot_live[POOL_SLOTS_MAX];
     bool slot_reusable[POOL_SLOTS_MAX];
     uint32_t heads[POOL_BUCKETS];
-    os_unfair_lock members_lock;
-    cpu_qs_t *members;
+    cpu_qs_t qs[VMM_MAX_VCPUS];
     cpu_jit_pool_t jit;
 } cpu_pool_t;
 
@@ -371,7 +355,6 @@ typedef struct cpu_icache {
 #endif
     alignas(64) ras_entry_t ras[RAS_SIZE];
     cpu_pool_t *pool;
-    cpu_qs_t qs;
     void *jit_work;
     ir_page_t *step_page;
     uint64_t qs_ticks;
@@ -382,13 +365,8 @@ CPU_ALWAYS_INLINE cpu_pool_t *cpu_pool(const vcpu_t *cpu) {
 }
 
 CPU_ALWAYS_INLINE bool cpu_jit_stale(const vcpu_t *cpu) {
-#if CPU_FLAT
-    (void)cpu;
-    return false;
-#else
     return atomic_load_explicit(&cpu_jit_generation, memory_order_relaxed) !=
            ((const cpu_icache_t *)cpu->icache)->jit_generation;
-#endif
 }
 
 CPU_ALWAYS_INLINE bool cpu_page_live(const vcpu_t *cpu) {
@@ -409,11 +387,10 @@ CPU_ALWAYS_INLINE void cpu_ras_rekey(vcpu_t *cpu) {
 }
 
 void cpu_pool_attach(vcpu_t *cpu);
-void cpu_pool_detach(vcpu_t *cpu);
 bool cpu_qs_announce(vcpu_t *cpu);
 void cpu_qs_park(vcpu_t *cpu);
 bool cpu_qs_unpark(vcpu_t *cpu);
-bool cpu_qs_parked(const vcpu_t *cpu);
+bool cpu_qs_parked(const cpu_pool_t *pool, uint32_t cpu_id);
 uint64_t cpu_qs_retire_epoch(cpu_pool_t *pool);
 uint64_t cpu_qs_quiescent(cpu_pool_t *pool, const vcpu_t *self);
 void cpu_jit_publish(cpu_pool_t *pool);
@@ -796,9 +773,9 @@ enum : uint16_t {
     SUBOP_SISD_PAIR,
 };
 
-#define CPU_HOST_FEATURES(X)                                                                         \
-    X(AES) X(BF16) X(CSSC) X(DotProd) X(FCMA) X(FHM) X(FlagM) X(FlagM2) X(FP16) X(FPAC) X(FPACCOMBINE) \
-    X(FRINTTS) X(I8MM) X(JSCVT) X(LRCPC) X(LSE) X(LSE2) X(RDM) X(SHA1) X(SHA256) X(SHA3) X(SHA512)
+#define CPU_HOST_FEATURES(X)                                                                   \
+    X(AES) X(BF16) X(CSSC) X(DotProd) X(FCMA) X(FHM) X(FlagM) X(FlagM2) X(FP16) X(FRINTTS) X(I8MM) \
+    X(JSCVT) X(LRCPC) X(LSE) X(LSE2) X(RDM) X(SHA1) X(SHA256) X(SHA3) X(SHA512)
 
 enum : uint32_t {
 #define CPU_HOST_FEATURE_INDEX(name) CPU_HOST_INDEX_##name,

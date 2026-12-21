@@ -736,10 +736,49 @@ static void report_signed(const char *path) {
     free(identifier);
 }
 
+static int sign_resource_bundle(const char *path, const sign_options *options, failure *failure) {
+    if (options->remove || options->force_library_entitlements || options->omit_adhoc_flag ||
+        options->generate_pre_encrypt || options->preserve != 0 || options->runtime_version != 0 ||
+        options->team != nullptr || options->platform != 0 || options->requirements != nullptr ||
+        options->signature_size_given || options->page_size_given || options->flags_given || options->prefix != nullptr ||
+        (options->digests != 0 && options->digests != (1u << CS_HASHTYPE_SHA256))) {
+        return fail_detail(failure, errSecCSUnimplemented, "unsupported signing options for a resource bundle");
+    }
+    resource_bundle bundle = {.contents = -1};
+    int status = resource_bundle_open(&bundle, path, options, failure);
+    if (status != 0) {
+        resource_bundle_close(&bundle);
+        return status;
+    }
+    directory_spec spec = {
+        .hash_type = CS_HASHTYPE_SHA256,
+        .flags = CS_ADHOC,
+        .identifier = options->identifier != nullptr ? options->identifier : bundle.identifier,
+        .special = {
+            [CSSLOT_INFOSLOT] = {CFDataGetBytePtr(bundle.info), (size_t)CFDataGetLength(bundle.info)},
+            [CSSLOT_REQUIREMENTS] = {empty_requirements, sizeof(empty_requirements)},
+            [CSSLOT_RESOURCEDIR] = {CFDataGetBytePtr(bundle.resources), (size_t)CFDataGetLength(bundle.resources)},
+        },
+    };
+    buffer directory = {};
+    bytes info = spec.special[CSSLOT_INFOSLOT];
+    status = directory_build(&spec, info.data, info.size, &directory);
+    if (status != 0) {
+        fail(failure, status);
+    } else if (!options->dryrun) {
+        status = resource_bundle_write(&bundle, &directory, empty_requirements, sizeof(empty_requirements), failure);
+    }
+    if (status == 0 && options->verbose > 0) {
+        fprintf(stderr, "%s: signed bundle [%s]\n", path, spec.identifier);
+    }
+    buffer_free(&directory);
+    resource_bundle_close(&bundle);
+    return status;
+}
+
 int sign_path(const char *path, const sign_options *options, failure *failure) {
     if (path_is_bundle(path)) {
-        return fail_detail(failure, errSecCSUnimplemented,
-                           "signing bundles (sealed resources, CodeResources) is not supported on this system");
+        return sign_resource_bundle(path, options, failure);
     }
     macho_file file;
     file_kind kind;

@@ -1,67 +1,43 @@
 import Foundation
 import LibSwiptermDarwin
-import SwiptermKit
+@_exported import SwiptermSupport
 
-public final class DarwinRuntime: @unchecked Sendable {
-    public enum ExecutionMode: Sendable {
-        /// JIT where this process can make executable memory, the interpreter otherwise.
-        case automatic
-        /// Guest code runs natively from executable memory.
-        case jit
-        /// Guest code runs in an interpreter and needs no executable memory.
-        case interpreter
-    }
-
+public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     public struct Configuration: Sendable {
+        let runner: URL
         let system: URL
         let data: URL
+        let run: URL
         let hostname: String
-        let executionMode: ExecutionMode
-        let blocksDevicePairing: Bool
 
-        /// Runs on the read-only `system` that `DarwinSystem.install(into:)` returned, with the data volume at `data`
-        /// as the writable layer, which starting the runtime brings up to the system's template. The first runtime of
-        /// the process decides `executionMode` for every later one. `blocksDevicePairing` refuses connections of guests
-        /// to lockdownd and remotepairingd on hosts of the network.
-        public init(
-            system: URL,
-            data: URL,
-            hostname: String,
-            executionMode: ExecutionMode = .automatic,
-            blocksDevicePairing: Bool = false
-        ) {
+        public init(runner: URL, system: URL, data: URL, run: URL, hostname: String) {
+            self.runner = runner
             self.system = system
             self.data = data
+            self.run = run
             self.hostname = hostname
-            self.executionMode = executionMode
-            self.blocksDevicePairing = blocksDevicePairing
         }
     }
 
-    public struct Statistics: Hashable, Sendable {
-        public let processes: UInt32
-        public let threads: UInt32
-        public let domains: UInt32
-        public let zombies: UInt32
-        public let codeBytes: Int
-    }
-
-    let handle: OpaquePointer
+    private let handle: OpaquePointer
     private let stateCondition = NSCondition()
-    private var registeredCommands: [Unmanaged<CommandBox>] = []
+    private var registeredCommands: [CommandBox] = []
     private var activeOperations = 0
     private var isShutDown = false
     private var isShutdownComplete = false
 
-    /// For JIT on iOS, `LinuxRuntime.prepareJIT()` must succeed before the first runtime is created; on iOS 26 and later
-    /// guest code runs only in executable memory that `requestJITMemory()` asks it to prepare.
+    public static func isSupported(runner: URL) -> Bool {
+        swipterm_darwin_supported(runner.path)
+    }
+
+    public static func cleanup(run: URL) throws {
+        var message: UnsafeMutablePointer<CChar>?
+        let code = swipterm_darwin_cleanup(run.path, &message)
+        try checkDarwin(code, message: message)
+    }
+
     public init(_ configuration: Configuration) throws {
         let callbacks = swipterm_darwin_callbacks(
-            context: nil,
-            process_exit: { _, context, status in
-                Unmanaged<TerminationState<DarwinProcess.Termination>>.fromOpaque(context!).takeRetainedValue()
-                    .exit(DarwinProcess.Termination(status: status))
-            },
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 CommandBox.start(context, DarwinInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))
             },
@@ -71,18 +47,22 @@ public final class DarwinRuntime: @unchecked Sendable {
         )
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
-        let code = configuration.system.withUnsafeFileSystemRepresentation { system in
-            configuration.data.withUnsafeFileSystemRepresentation { data in
-                configuration.hostname.withCString { hostname in
-                    var options = swipterm_darwin_options(
-                        system_path: system,
-                        data_path: data,
-                        hostname: hostname,
-                        callbacks: callbacks,
-                        execution_mode: configuration.executionMode.mode,
-                        blocks_device_pairing: configuration.blocksDevicePairing
-                    )
-                    return swipterm_darwin_create(&options, &handle, &message)
+        let code = configuration.runner.withUnsafeFileSystemRepresentation { runner in
+            configuration.system.withUnsafeFileSystemRepresentation { system in
+                configuration.data.withUnsafeFileSystemRepresentation { data in
+                    configuration.run.withUnsafeFileSystemRepresentation { run in
+                        configuration.hostname.withCString { hostname in
+                            var options = swipterm_darwin_options(
+                                runner_path: runner,
+                                system_path: system,
+                                data_path: data,
+                                run_path: run,
+                                hostname: hostname,
+                                callbacks: callbacks
+                            )
+                            return swipterm_darwin_create(&options, &handle, &message)
+                        }
+                    }
                 }
             }
         }
@@ -90,50 +70,32 @@ public final class DarwinRuntime: @unchecked Sendable {
         self.handle = handle!
     }
 
-    /// Asks `LinuxRuntime.prepareJIT()` to also prepare the executable memory guest code needs where only a debugger can
-    /// make it (iOS 26 and later). Call it before `prepareJIT()`; later calls do nothing.
-    public static func requestJITMemory() throws {
-        let code = swipterm_darwin_request_jit_memory()
-        if code != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: -code)!)
-        }
-    }
-
     deinit {
-        guard !isShutDown else {
-            return
-        }
-        let teardown = UnsafeSendable(value: (handle: handle, commands: registeredCommands))
-        DispatchQueue.global(qos: .utility).async {
-            swipterm_darwin_destroy(teardown.value.handle)
-            for command in teardown.value.commands {
-                command.release()
+        guard !isShutDown else { return }
+        let container = UnsafeSendable(value: handle)
+        DispatchQueue.global(qos: .utility).async { [registeredCommands] in
+            withExtendedLifetime(registeredCommands) {
+                swipterm_darwin_destroy(container.value)
             }
         }
     }
 
     public func shutdown() {
-        let commands: [Unmanaged<CommandBox>]? = stateCondition.withLock {
-            if isShutDown {
-                while !isShutdownComplete {
-                    stateCondition.wait()
-                }
-                return nil
-            }
-            isShutDown = true
-            while activeOperations > 0 {
+        stateCondition.lock()
+        if isShutDown {
+            while !isShutdownComplete {
                 stateCondition.wait()
             }
-            defer { registeredCommands.removeAll() }
-            return registeredCommands
-        }
-        guard let commands else {
+            stateCondition.unlock()
             return
         }
-        swipterm_darwin_destroy(handle)
-        for command in commands {
-            command.release()
+        isShutDown = true
+        while activeOperations > 0 {
+            stateCondition.wait()
         }
+        stateCondition.unlock()
+        swipterm_darwin_destroy(handle)
+        registeredCommands.removeAll()
         stateCondition.withLock {
             isShutdownComplete = true
             stateCondition.broadcast()
@@ -141,11 +103,9 @@ public final class DarwinRuntime: @unchecked Sendable {
     }
 
     public func spawn(_ configuration: DarwinProcess.Configuration) async throws -> DarwinProcess {
-        try await DarwinProcess(runtime: self, configuration)
-    }
-
-    public func makeTerminal(size: DarwinTerminal.Size) throws(POSIXError) -> DarwinTerminal {
-        try DarwinTerminal(runtime: self, size: size)
+        try await withActiveHandleBlocking { container in
+            try DarwinProcess(runtime: self, container: container, configuration)
+        }
     }
 
     /// Shows `hostDirectory` at `guestPath` with its files owned by `owner` and `group`, as external storage: ownership
@@ -166,82 +126,41 @@ public final class DarwinRuntime: @unchecked Sendable {
     }
 
     public func registerCommand(named name: String, handler: @escaping HostCommandHandler) async throws {
-        let registered = Unmanaged.passRetained(CommandBox(name: name, handler: handler))
-        let context = UnsafeSendable(value: registered.toOpaque())
-        do {
-            try await withActiveHandleBlocking { container in
-                try checkDarwin(swipterm_darwin_register_command(container, name, context.value))
-            }
-        } catch {
-            registered.release()
-            throw error
-        }
-        stateCondition.withLock {
-            registeredCommands.append(registered)
-        }
-    }
-
-    /// Whether guest code runs natively from executable memory rather than in the interpreter.
-    public var isUsingJIT: Bool {
-        swipterm_darwin_is_using_jit(handle)
-    }
-
-    public var statistics: Statistics {
-        get throws(POSIXError) {
-            var stats = swipterm_darwin_stats()
-            try withActiveHandle { swipterm_darwin_get_stats($0, &stats) }
-            return Statistics(
-                processes: stats.processes,
-                threads: stats.threads,
-                domains: stats.domains,
-                zombies: stats.zombies,
-                codeBytes: stats.code_bytes
-            )
-        }
-    }
-
-    private func beginOperation() throws(POSIXError) {
-        stateCondition.lock()
-        defer { stateCondition.unlock() }
-        if isShutDown {
-            throw POSIXError(.ESHUTDOWN)
-        }
-        activeOperations += 1
-    }
-
-    private func endOperation() {
-        stateCondition.withLock {
-            activeOperations -= 1
-            if activeOperations == 0 {
-                stateCondition.broadcast()
+        let command = CommandBox(name: name, handler: handler)
+        try await withActiveHandleBlocking { container in
+            let context = Unmanaged.passUnretained(command).toOpaque()
+            try checkDarwin(swipterm_darwin_register_command(container, name, context))
+            self.stateCondition.withLock {
+                self.registeredCommands.append(command)
             }
         }
     }
 
-    func withActiveHandle<Result>(_ body: (OpaquePointer) throws(POSIXError) -> Result) throws(POSIXError) -> Result {
-        try beginOperation()
-        defer { endOperation() }
-        return try body(handle)
-    }
-
-    func withActiveHandleBlocking<Result: Sendable>(
+    private func withActiveHandleBlocking<Result: Sendable>(
         _ body: @escaping @Sendable (OpaquePointer) throws -> Result
     ) async throws -> Result {
-        try beginOperation()
-        defer { endOperation() }
-        let container = UnsafeSendable(value: handle)
+        try stateCondition.withLock {
+            if isShutDown { throw POSIXError(.ESHUTDOWN) }
+            activeOperations += 1
+        }
+        defer {
+            stateCondition.withLock {
+                activeOperations -= 1
+                if activeOperations == 0 {
+                    stateCondition.broadcast()
+                }
+            }
+        }
         return try await blocking {
-            try body(container.value)
+            try body(self.handle)
         }
     }
 }
 
-extension DarwinRuntime: HostCommandRegistry {}
-
 struct DarwinInvocationEndpoint: InvocationEndpoint, @unchecked Sendable {
     let pointer: OpaquePointer
 
-    func enableRawTerminal() throws -> LinuxTerminal.Size? {
+    func enableRawTerminal() throws -> TerminalSize? {
         var columns: UInt16 = 0
         var rows: UInt16 = 0
         let status = swipterm_darwin_invocation_raw_tty(pointer, &columns, &rows)
@@ -249,7 +168,7 @@ struct DarwinInvocationEndpoint: InvocationEndpoint, @unchecked Sendable {
             return nil
         }
         try checkDarwin(-status)
-        return LinuxTerminal.Size(columns: columns, rows: rows)
+        return TerminalSize(columns: columns, rows: rows)
     }
 
     func finish(status: Int32) {
@@ -272,14 +191,4 @@ func checkDarwin(_ code: Int32, message: UnsafeMutablePointer<CChar>?) throws {
         throw MessageError(consuming: message)
     }
     try checkDarwin(code)
-}
-
-extension DarwinRuntime.ExecutionMode {
-    var mode: swipterm_darwin_execution_mode {
-        switch self {
-        case .automatic: SWIPTERM_DARWIN_EXECUTION_AUTOMATIC
-        case .jit: SWIPTERM_DARWIN_EXECUTION_JIT
-        case .interpreter: SWIPTERM_DARWIN_EXECUTION_INTERPRETER
-        }
-    }
 }

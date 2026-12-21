@@ -262,13 +262,10 @@ CPU_COLD_MISS void cpu_fp_enter_guest_slow(vcpu_t *cpu) {
 }
 
 CPU_COLD_MISS void cpu_fp_leave_guest_slow(vcpu_t *cpu) {
-    cpu->fpsr = (cpu->fpsr | cpu_hw_read_fpsr()) & CPU_FPSR_MASK;
-#if !CPU_FLAT
-    // The flat core shares FPCR and FPSR with the native code of its thread instead.
     cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
+    cpu->fpsr = (cpu->fpsr | cpu_hw_read_fpsr()) & CPU_FPSR_MASK;
     cpu_hw_write_fpcr(ic->host_fpcr);
     cpu_hw_write_fpsr(ic->host_fpsr);
-#endif
     cpu->fp_host_active = false;
 }
 
@@ -627,25 +624,17 @@ void vcpu_eret(vcpu_t *cpu) {
 }
 
 static void invalidate_ctx_tlb(vcpu_mmu_ctx_t *ctx) {
-#if CPU_FLAT
-    (void)ctx;
-#else
     for (uint32_t b = 0; b < SOFTTLB_BANK_COUNT; ++b) {
         for (uint32_t i = 0; i < SOFTTLB_ENTRIES; ++i) {
             ctx->tlb[b][i].tag = SOFTTLB_TAG_INVALID;
             ctx->tlb[b][i].addend = 0;
         }
     }
-#endif
 }
 
 static vcpu_mmu_ctx_t *alloc_ctx(void) {
     vcpu_mmu_ctx_t *ctx = NULL;
-#if CPU_FLAT
-    posix_memalign((void **)&ctx, 64, sizeof(*ctx));
-#else
     posix_memalign((void **)&ctx, sizeof(ctx->tlb), sizeof(*ctx));
-#endif
     invalidate_ctx_tlb(ctx);
     memset(ctx->exec_cache, 0, sizeof(ctx->exec_cache));
     return ctx;
@@ -687,9 +676,7 @@ static void vcpu_select_ctx(vcpu_t *cpu) {
         cpu->ras_epoch++;
     }
     cpu->ctx_slot = (uint8_t)slot;
-#if !CPU_FLAT
     cpu->tlb = ctx->tlb;
-#endif
     cpu->exec_cache = ctx->exec_cache;
 }
 
@@ -783,7 +770,6 @@ void vcpu_destroy(vcpu_t *cpu) {
     cpu_stats_dump(cpu);
     free(ic->stats);
 #endif
-    cpu_pool_detach(cpu);
     free(ic->jit_work);
     free(ic->step_page);
     free(ic);
@@ -1609,109 +1595,6 @@ static CPU_NOINLINE void op_branch_reg(vcpu_t *cpu, const ir_insn_t *ir,
     CPU_JUMP_PC(cpu, target, tlb_r, tlb_w);
 }
 
-#if CPU_FLAT
-// Pointer authentication runs on the keys of the host process, which guest code running in place there uses too.
-enum : uint16_t {
-    PAUTH_PACIA,
-    PAUTH_PACIB,
-    PAUTH_PACDA,
-    PAUTH_PACDB,
-    PAUTH_AUTIA,
-    PAUTH_AUTIB,
-    PAUTH_AUTDA,
-    PAUTH_AUTDB,
-    PAUTH_XPACI,
-    PAUTH_XPACD,
-    PAUTH_PACGA,
-};
-
-enum : uint8_t {
-    PAUTH_BRANCH,
-    PAUTH_CALL,
-    PAUTH_RETURN,
-};
-
-static uint64_t pauth(uint32_t op, uint64_t value, uint64_t modifier) {
-#define PAUTH_KEYED(insn) __asm__ volatile(".arch_extension pauth\n\t" insn " %0, %1" : "+r"(value) : "r"(modifier))
-    switch (op) {
-    case PAUTH_PACIA: PAUTH_KEYED("pacia"); break;
-    case PAUTH_PACIB: PAUTH_KEYED("pacib"); break;
-    case PAUTH_PACDA: PAUTH_KEYED("pacda"); break;
-    case PAUTH_PACDB: PAUTH_KEYED("pacdb"); break;
-    case PAUTH_AUTIA: PAUTH_KEYED("autia"); break;
-    case PAUTH_AUTIB: PAUTH_KEYED("autib"); break;
-    case PAUTH_AUTDA: PAUTH_KEYED("autda"); break;
-    case PAUTH_AUTDB: PAUTH_KEYED("autdb"); break;
-    case PAUTH_XPACI: __asm__ volatile(".arch_extension pauth\n\txpaci %0" : "+r"(value)); break;
-    case PAUTH_XPACD: __asm__ volatile(".arch_extension pauth\n\txpacd %0" : "+r"(value)); break;
-    case PAUTH_PACGA:
-        __asm__ volatile(".arch_extension pauth\n\tpacga %0, %0, %1" : "+r"(value) : "r"(modifier));
-        break;
-    }
-#undef PAUTH_KEYED
-    return value;
-}
-
-// Apple hosts with FEAT_FPAC but not FEAT_FPACCOMBINE do not trap when a branch or load fails to authenticate its
-// pointer: they use the pointer with the PAC of the stripped pointer XORed in, as FEAT_PAuth2 authentication yields.
-// Elsewhere the standalone authenticating instruction behaves as the combined ones.
-static bool pauth_combined_xor(void) {
-    uint32_t features = cpu_host_features();
-    return (features & CPU_HOST_FEAT_FPAC) != 0 && (features & CPU_HOST_FEAT_FPACCOMBINE) == 0;
-}
-
-static uint64_t pauth_combined(uint32_t aut, uint64_t value, uint64_t modifier) {
-    if (!pauth_combined_xor()) {
-        return pauth(aut, value, modifier);
-    }
-    uint64_t stripped = pauth(aut == PAUTH_AUTIA || aut == PAUTH_AUTIB ? PAUTH_XPACI : PAUTH_XPACD, value, 0);
-    return value ^ stripped ^ pauth(aut - PAUTH_AUTIA + PAUTH_PACIA, stripped, modifier);
-}
-
-// Hosts without FEAT_PAuth run the hint space forms as NOPs, and XPACLRI is one of them.
-static bool pauth_present(void) {
-    uint64_t lr = 1ULL << 54;
-    __asm__("mov x9, x30\n\tmov x30, %0\n\thint #7\n\tmov %0, x30\n\tmov x30, x9" : "+r"(lr) : : "x9", "x30");
-    return lr == 0;
-}
-
-static uint64_t pauth_operand(const vcpu_t *cpu, uint32_t reg) {
-    return reg == REG_SP ? cpu_get_sp(cpu) : cpu_get_x(cpu, reg);
-}
-
-static CPU_NOINLINE void op_pauth(vcpu_t *cpu, const ir_insn_t *ir,
-                                  softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
-    cpu_set_x(cpu, ir->rd, pauth(ir->op, cpu_get_x(cpu, ir->rn), pauth_operand(cpu, ir->rm)));
-    CPU_NEXT(cpu, ir + 1, tlb_r, tlb_w);
-}
-
-static CPU_NOINLINE void op_branch_pauth(vcpu_t *cpu, const ir_insn_t *ir,
-                                         softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
-    uint64_t target = pauth_combined(ir->op, cpu_get_x(cpu, ir->rn), pauth_operand(cpu, ir->rm));
-    if (ir->ra == PAUTH_CALL) {
-        cpu_ras_push(cpu, ir);
-    }
-    CPU_JUMP_PC(cpu, target, tlb_r, tlb_w);
-}
-
-static CPU_NOINLINE void op_ldr_pauth(vcpu_t *cpu, const ir_insn_t *ir,
-                                      softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
-    if (!cpu_check_sp_align(cpu, ir->rn, cpu_ir_pc(cpu, ir))) {
-        return;
-    }
-    uint64_t va = pauth_combined(ir->op, cpu_get_xsp(cpu, ir->rn), 0) + (uint64_t)ir->simm;
-    uint64_t val = 0;
-    if (!cpu_read_64(cpu, ir, 0, tlb_r, va, &val)) {
-        return;
-    }
-    if (ir->flags & IR_FLAG_PRE) {
-        cpu_set_xsp(cpu, ir->rn, va);
-    }
-    cpu_set_x(cpu, ir->rd, val);
-    CPU_NEXT(cpu, ir + 1, tlb_r, tlb_w);
-}
-#endif
-
 static CPU_NOINLINE void op_ldr_u64(vcpu_t *cpu, const ir_insn_t *ir,
                                     softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     if (!cpu_check_sp_align(cpu, ir->rn, cpu_ir_pc(cpu, ir))) {
@@ -2310,32 +2193,6 @@ static void predecode_branch(ir_insn_t *out, ir_page_t *pg, uint32_t idx, int64_
     }
 }
 
-#if CPU_FLAT
-static void predecode_pauth(ir_insn_t *out, uint32_t op, uint32_t reg, uint32_t modifier) {
-    out->handler = op_pauth;
-    out->op = (uint16_t)op;
-    out->rd = (uint8_t)reg;
-    out->rn = (uint8_t)reg;
-    out->rm = (uint8_t)modifier;
-}
-
-static void predecode_pauth_hint(ir_insn_t *out, uint32_t op, uint32_t reg, uint32_t modifier) {
-    if (pauth_present()) {
-        predecode_pauth(out, op, reg, modifier);
-    } else {
-        out->handler = op_nop;
-    }
-}
-
-static void predecode_branch_pauth(ir_insn_t *out, uint32_t word, uint8_t kind, uint32_t target, uint32_t modifier) {
-    out->handler = op_branch_pauth;
-    out->op = (uint16_t)(PAUTH_AUTIA + ((word >> 10) & 1U));
-    out->ra = kind;
-    out->rn = (uint8_t)target;
-    out->rm = (uint8_t)modifier;
-}
-#endif
-
 static void predecode_insn(uint32_t word, ir_page_t *pg, uint32_t idx, uint32_t *targets) {
     ir_insn_t *out = &pg->insns[idx];
     memset(out, 0, sizeof(*out));
@@ -2367,135 +2224,6 @@ static void predecode_insn(uint32_t word, ir_page_t *pg, uint32_t idx, uint32_t 
     case A64_DEC_BARRIERS_SB:
         out->handler = op_nop;
         return;
-#if CPU_FLAT
-    case A64_DEC_HINTS_PACIA1716: predecode_pauth_hint(out, PAUTH_PACIA, 17, 16); return;
-    case A64_DEC_HINTS_PACIB1716: predecode_pauth_hint(out, PAUTH_PACIB, 17, 16); return;
-    case A64_DEC_HINTS_AUTIA1716: predecode_pauth_hint(out, PAUTH_AUTIA, 17, 16); return;
-    case A64_DEC_HINTS_AUTIB1716: predecode_pauth_hint(out, PAUTH_AUTIB, 17, 16); return;
-    case A64_DEC_HINTS_PACIAZ:    predecode_pauth_hint(out, PAUTH_PACIA, 30, REG_ZR); return;
-    case A64_DEC_HINTS_PACIBZ:    predecode_pauth_hint(out, PAUTH_PACIB, 30, REG_ZR); return;
-    case A64_DEC_HINTS_AUTIAZ:    predecode_pauth_hint(out, PAUTH_AUTIA, 30, REG_ZR); return;
-    case A64_DEC_HINTS_AUTIBZ:    predecode_pauth_hint(out, PAUTH_AUTIB, 30, REG_ZR); return;
-    case A64_DEC_HINTS_PACIASP:   predecode_pauth_hint(out, PAUTH_PACIA, 30, REG_SP); return;
-    case A64_DEC_HINTS_PACIBSP:   predecode_pauth_hint(out, PAUTH_PACIB, 30, REG_SP); return;
-    case A64_DEC_HINTS_AUTIASP:   predecode_pauth_hint(out, PAUTH_AUTIA, 30, REG_SP); return;
-    case A64_DEC_HINTS_AUTIBSP:   predecode_pauth_hint(out, PAUTH_AUTIB, 30, REG_SP); return;
-    case A64_DEC_HINTS_XPACLRI:   predecode_pauth_hint(out, PAUTH_XPACI, 30, REG_ZR); return;
-    case A64_DEC_DP_1SRC_PACIA:
-    case A64_DEC_DP_1SRC_PACIB:
-    case A64_DEC_DP_1SRC_PACDA:
-    case A64_DEC_DP_1SRC_PACDB:
-    case A64_DEC_DP_1SRC_AUTIA:
-    case A64_DEC_DP_1SRC_AUTIB:
-    case A64_DEC_DP_1SRC_AUTDA:
-    case A64_DEC_DP_1SRC_AUTDB:
-        predecode_pauth(out, (word >> 10) & 7U, rd, rn == REG_ZR ? REG_SP : rn);
-        return;
-    case A64_DEC_DP_1SRC_PACIZA:
-    case A64_DEC_DP_1SRC_PACIZB:
-    case A64_DEC_DP_1SRC_PACDZA:
-    case A64_DEC_DP_1SRC_PACDZB:
-    case A64_DEC_DP_1SRC_AUTIZA:
-    case A64_DEC_DP_1SRC_AUTIZB:
-    case A64_DEC_DP_1SRC_AUTDZA:
-    case A64_DEC_DP_1SRC_AUTDZB:
-        predecode_pauth(out, (word >> 10) & 7U, rd, REG_ZR);
-        return;
-    case A64_DEC_DP_1SRC_XPACI:
-    case A64_DEC_DP_1SRC_XPACD:
-        predecode_pauth(out, PAUTH_XPACI + ((word >> 10) & 1U), rd, REG_ZR);
-        return;
-    case A64_DEC_DP_2SRC_PACGA:
-        predecode_pauth(out, PAUTH_PACGA, rd, rm == REG_ZR ? REG_SP : rm);
-        out->rn = (uint8_t)rn;
-        return;
-    case A64_DEC_BRANCH_REG_BRAA:
-    case A64_DEC_BRANCH_REG_BRAB:
-        predecode_branch_pauth(out, word, PAUTH_BRANCH, rn, rd == REG_ZR ? REG_SP : rd);
-        return;
-    case A64_DEC_BRANCH_REG_BRAAZ:
-    case A64_DEC_BRANCH_REG_BRABZ:
-        predecode_branch_pauth(out, word, PAUTH_BRANCH, rn, REG_ZR);
-        return;
-    case A64_DEC_BRANCH_REG_BLRAA:
-    case A64_DEC_BRANCH_REG_BLRAB:
-    case A64_DEC_BRANCH_REG_BLRAAZ:
-    case A64_DEC_BRANCH_REG_BLRABZ:
-        predecode_branch_pauth(out, word, PAUTH_CALL, rn,
-                               dec == A64_DEC_BRANCH_REG_BLRAA || dec == A64_DEC_BRANCH_REG_BLRAB
-                                   ? (rd == REG_ZR ? REG_SP : rd)
-                                   : REG_ZR);
-        if (idx + 1U < IR_PAGE_INSNS) {
-            predecode_mark(targets, idx + 1U);
-        }
-        return;
-    case A64_DEC_BRANCH_REG_RETAA:
-    case A64_DEC_BRANCH_REG_RETAB:
-        predecode_branch_pauth(out, word, PAUTH_RETURN, 30, REG_SP);
-        return;
-    case A64_DEC_LDST_PAC:
-        out->handler = op_ldr_pauth;
-        out->op = ((word >> 23) & 1U) ? PAUTH_AUTDB : PAUTH_AUTDA;
-        out->rd = (uint8_t)rd;
-        out->rn = (uint8_t)rn;
-        out->simm = cpu_sext((((word >> 22) & 1U) << 9) | ((word >> 12) & 0x1FFU), 10) * 8;
-        out->flags = ((word >> 11) & 1U) ? IR_FLAG_PRE : IR_FLAG_NONE;
-        return;
-    case A64_DEC_BRANCH_REG_ERETAA:
-    case A64_DEC_BRANCH_REG_ERETAB:
-        out->handler = op_undef;
-        return;
-#else
-    case A64_DEC_HINTS_PACIA1716:
-    case A64_DEC_HINTS_PACIB1716:
-    case A64_DEC_HINTS_AUTIA1716:
-    case A64_DEC_HINTS_AUTIB1716:
-    case A64_DEC_HINTS_PACIAZ:
-    case A64_DEC_HINTS_PACIBZ:
-    case A64_DEC_HINTS_AUTIAZ:
-    case A64_DEC_HINTS_AUTIBZ:
-    case A64_DEC_HINTS_PACIASP:
-    case A64_DEC_HINTS_PACIBSP:
-    case A64_DEC_HINTS_AUTIASP:
-    case A64_DEC_HINTS_AUTIBSP:
-    case A64_DEC_HINTS_XPACLRI:
-        out->handler = op_nop;
-        return;
-    case A64_DEC_DP_1SRC_PACIA:
-    case A64_DEC_DP_1SRC_PACIB:
-    case A64_DEC_DP_1SRC_PACDA:
-    case A64_DEC_DP_1SRC_PACDB:
-    case A64_DEC_DP_1SRC_AUTIA:
-    case A64_DEC_DP_1SRC_AUTIB:
-    case A64_DEC_DP_1SRC_AUTDA:
-    case A64_DEC_DP_1SRC_AUTDB:
-    case A64_DEC_DP_1SRC_PACIZA:
-    case A64_DEC_DP_1SRC_PACIZB:
-    case A64_DEC_DP_1SRC_PACDZA:
-    case A64_DEC_DP_1SRC_PACDZB:
-    case A64_DEC_DP_1SRC_AUTIZA:
-    case A64_DEC_DP_1SRC_AUTIZB:
-    case A64_DEC_DP_1SRC_AUTDZA:
-    case A64_DEC_DP_1SRC_AUTDZB:
-    case A64_DEC_DP_1SRC_XPACI:
-    case A64_DEC_DP_1SRC_XPACD:
-    case A64_DEC_DP_2SRC_PACGA:
-    case A64_DEC_BRANCH_REG_BRAA:
-    case A64_DEC_BRANCH_REG_BRAB:
-    case A64_DEC_BRANCH_REG_BRAAZ:
-    case A64_DEC_BRANCH_REG_BRABZ:
-    case A64_DEC_BRANCH_REG_BLRAA:
-    case A64_DEC_BRANCH_REG_BLRAB:
-    case A64_DEC_BRANCH_REG_BLRAAZ:
-    case A64_DEC_BRANCH_REG_BLRABZ:
-    case A64_DEC_BRANCH_REG_RETAA:
-    case A64_DEC_BRANCH_REG_RETAB:
-    case A64_DEC_BRANCH_REG_ERETAA:
-    case A64_DEC_BRANCH_REG_ERETAB:
-    case A64_DEC_LDST_PAC:
-        out->handler = op_undef;
-        return;
-#endif
     case A64_DEC_HINTS_WFI:
         out->handler = cpu_op_wfi;
         return;
@@ -3160,9 +2888,7 @@ static void fuse_page(ir_page_t *pg, const uint32_t *targets) {
 }
 
 #include "cpu_fast_decode.inc"
-#if !CPU_FLAT
 #include "cpu_jit.inc"
-#endif
 
 static void decode_page(ir_page_t *pg, bool jit) {
     uint32_t targets[IR_PAGE_INSNS / 32] = {0};
@@ -3188,11 +2914,7 @@ static void decode_page(ir_page_t *pg, bool jit) {
             }
         }
         cpu_fast_decode(ir, pg);
-#if CPU_FLAT
-        (void)jit;
-#else
         ir->heat = jit && jit_classify(pg->words[i], ir, pg) != JIT_NONE ? JIT_HEAT : 0;
-#endif
     }
 #ifdef CPU_STATS
     atomic_fetch_add_explicit(&cpu_stats_tiles, 1, memory_order_relaxed);
@@ -3220,11 +2942,9 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
 
     while (cpu->exit.kind == VCPU_EXIT_NONE &&
            !atomic_load_explicit(&cpu->stop_requested, memory_order_acquire)) {
-#if !CPU_FLAT
         if (__builtin_expect(cpu_jit_stale(cpu), 0)) {
             cpu_jit_sync(cpu);
         }
-#endif
         mmu_poll_shootdown(cpu);
         cpu_qs_announce(cpu);
 
@@ -3290,22 +3010,17 @@ const ir_insn_t *cpu_fast_resolve(vcpu_t *cpu) {
 const ir_insn_t *cpu_fast_call(vcpu_t *cpu, const ir_insn_t *ir,
                                softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     cpu->fast_next = nullptr;
-#if CPU_FLAT
-    cpu->flat_ir = ir;
-#endif
     CPU_STATS_COLD(cpu, ir);
     ir->handler(cpu, ir, tlb_r, tlb_w);
     return cpu->fast_next;
 }
 
-#if !CPU_FLAT
 uintptr_t cpu_jit_helper(vcpu_t *cpu, const ir_insn_t *ir, softtlb_entry_t *tlb_r, softtlb_entry_t *tlb_w) {
     const cpu_icache_t *ic = (const cpu_icache_t *)cpu->icache;
     uint64_t ticks = ic->qs_ticks;
     uintptr_t next = (uintptr_t)cpu_fast_call(cpu, ir, tlb_r, tlb_w);
     return ic->qs_ticks == ticks ? next : next | 1U;
 }
-#endif
 
 bool cpu_fast_poll(vcpu_t *cpu, const ir_insn_t *target) {
     return cpu_backedge_miss_pc(cpu, cpu_ir_pc(cpu, target));

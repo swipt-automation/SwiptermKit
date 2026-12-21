@@ -11,7 +11,7 @@ import (
 // on the host cannot keep. Layout, little-endian:
 //
 //	header  { char magic[4] = "SWDM"; uint32 version = 1; uint32 count; uint32 strings_size }
-//	entries { uint32 path; uint32 uid; uint32 gid; uint32 mode; uint32 flags = 0 }[count], sorted by path bytes
+//	entries { uint32 path; uint32 uid; uint32 gid; uint32 mode }[count], sorted by path bytes
 //	strings  NUL-terminated paths relative to the system root ("" is the root); path is an offset here
 const (
 	manifestVersion = 1
@@ -52,13 +52,12 @@ func (s *system) manifest() []byte {
 		return strings.Compare(a.path, b.path)
 	})
 	var pool []byte
-	table := make([]byte, 0, len(entries)*20)
+	table := make([]byte, 0, len(entries)*16)
 	for _, e := range entries {
 		table = binary.LittleEndian.AppendUint32(table, uint32(len(pool)))
 		table = binary.LittleEndian.AppendUint32(table, e.uid)
 		table = binary.LittleEndian.AppendUint32(table, e.gid)
 		table = binary.LittleEndian.AppendUint32(table, e.mode)
-		table = binary.LittleEndian.AppendUint32(table, 0)
 		pool = append(append(pool, e.path...), 0)
 	}
 	output := []byte("SWDM")

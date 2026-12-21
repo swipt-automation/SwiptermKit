@@ -51,15 +51,13 @@ static cpu_pool_t *pool_create(vmm_machine_t *vm) {
     for (uint32_t i = 0; i < POOL_BUCKETS; ++i) {
         pool->heads[i] = POOL_NONE;
     }
-#if CPU_FLAT
-    pool->pfn_count = 1U << 16;
-#else
     pool->pfn_count = vm->ram_size >> VMM_PAGE_SHIFT;
-#endif
     pool->pfn_gen = calloc(pool->pfn_count + 1U, sizeof(*pool->pfn_gen));
-    pool->members_lock = OS_UNFAIR_LOCK_INIT;
     atomic_store_explicit(&pool->epoch, 1, memory_order_relaxed);
     atomic_store_explicit(&pool->jit.pend_epoch, UINT64_MAX, memory_order_relaxed);
+    for (uint32_t i = 0; i < VMM_MAX_VCPUS; ++i) {
+        atomic_store_explicit(&pool->qs[i].parked, true, memory_order_relaxed);
+    }
     return pool;
 }
 
@@ -68,27 +66,8 @@ void cpu_pool_attach(vcpu_t *cpu) {
     if (vm->cpu_pool == NULL) {
         vm->cpu_pool = pool_create(vm);
     }
-    cpu_pool_t *pool = vm->cpu_pool;
-    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
-    ic->pool = pool;
-    ic->qs.cpu = cpu;
-    atomic_store_explicit(&ic->qs.parked, true, memory_order_seq_cst);
-    os_unfair_lock_lock(&pool->members_lock);
-    ic->qs.next = pool->members;
-    pool->members = &ic->qs;
-    os_unfair_lock_unlock(&pool->members_lock);
-}
-
-void cpu_pool_detach(vcpu_t *cpu) {
-    cpu_icache_t *ic = (cpu_icache_t *)cpu->icache;
-    cpu_pool_t *pool = ic->pool;
-    os_unfair_lock_lock(&pool->members_lock);
-    cpu_qs_t **link = &pool->members;
-    while (*link != &ic->qs) {
-        link = &(*link)->next;
-    }
-    *link = ic->qs.next;
-    os_unfair_lock_unlock(&pool->members_lock);
+    ((cpu_icache_t *)cpu->icache)->pool = vm->cpu_pool;
+    atomic_store_explicit(&vm->cpu_pool->qs[cpu->cpu_id].parked, true, memory_order_seq_cst);
 }
 
 void cpu_pool_destroy(vmm_machine_t *vm) {
@@ -96,11 +75,9 @@ void cpu_pool_destroy(vmm_machine_t *vm) {
     if (pool == NULL) {
         return;
     }
-#if !CPU_FLAT
     if (pool->jit.active) {
         cpu_jit_arena_release(vm);
     }
-#endif
     free(pool->jit.seg);
     free(pool->jit.blocks);
     free(pool->jit.patches);
@@ -119,22 +96,20 @@ bool cpu_qs_announce(vcpu_t *cpu) {
     if (((cpu_icache_t *)cpu->icache)->cur_page != NULL && !cpu_page_live(cpu)) {
         return false;
     }
-    atomic_store_explicit(&((cpu_icache_t *)cpu->icache)->qs.qs, epoch, memory_order_seq_cst);
+    atomic_store_explicit(&pool->qs[cpu->cpu_id].qs, epoch, memory_order_seq_cst);
     ((cpu_icache_t *)cpu->icache)->qs_ticks++;
-#if !CPU_FLAT
     cpu_jit_publish(pool);
-#endif
     return true;
 }
 
 void cpu_qs_park(vcpu_t *cpu) {
     ((cpu_icache_t *)cpu->icache)->qs_ticks++;
-    atomic_store_explicit(&((cpu_icache_t *)cpu->icache)->qs.parked, true, memory_order_seq_cst);
+    atomic_store_explicit(&cpu_pool(cpu)->qs[cpu->cpu_id].parked, true, memory_order_seq_cst);
 }
 
 bool cpu_qs_unpark(vcpu_t *cpu) {
     cpu_pool_t *pool = cpu_pool(cpu);
-    atomic_store_explicit(&((cpu_icache_t *)cpu->icache)->qs.parked, false, memory_order_seq_cst);
+    atomic_store_explicit(&pool->qs[cpu->cpu_id].parked, false, memory_order_seq_cst);
     (void)atomic_load_explicit(&pool->epoch, memory_order_seq_cst);
     __builtin_arm_isb(15);
     bool flushed = mmu_poll_shootdown(cpu);
@@ -142,8 +117,8 @@ bool cpu_qs_unpark(vcpu_t *cpu) {
     return !flushed && (ic->cur_page == NULL || (ic->cur_exec_epoch == cpu->exec_epoch && cpu_page_live(cpu)));
 }
 
-bool cpu_qs_parked(const vcpu_t *cpu) {
-    return atomic_load_explicit(&((const cpu_icache_t *)cpu->icache)->qs.parked, memory_order_seq_cst);
+bool cpu_qs_parked(const cpu_pool_t *pool, uint32_t cpu_id) {
+    return atomic_load_explicit(&pool->qs[cpu_id].parked, memory_order_seq_cst);
 }
 
 uint64_t cpu_qs_retire_epoch(cpu_pool_t *pool) {
@@ -151,12 +126,13 @@ uint64_t cpu_qs_retire_epoch(cpu_pool_t *pool) {
 }
 
 void cpu_qs_wait(cpu_pool_t *pool, vcpu_t *self, uint64_t target) {
-    os_unfair_lock_lock(&pool->members_lock);
-    for (cpu_qs_t *qs = pool->members; qs != NULL; qs = qs->next) {
-        vcpu_t *other = qs->cpu;
-        if (other == self) {
+    vmm_machine_t *vm = pool->vm;
+    for (uint32_t i = 0; i < vm->cpu_count; ++i) {
+        vcpu_t *other = vm->cpus[i];
+        if (other == NULL || other == self) {
             continue;
         }
+        cpu_qs_t *qs = &pool->qs[i];
         uint32_t spins = 0;
         while (!atomic_load_explicit(&qs->parked, memory_order_seq_cst) &&
                atomic_load_explicit(&qs->qs, memory_order_seq_cst) < target) {
@@ -169,22 +145,21 @@ void cpu_qs_wait(cpu_pool_t *pool, vcpu_t *self, uint64_t target) {
             }
         }
     }
-    os_unfair_lock_unlock(&pool->members_lock);
 }
 
 uint64_t cpu_qs_quiescent(cpu_pool_t *pool, const vcpu_t *self) {
+    vmm_machine_t *vm = pool->vm;
     uint64_t mature = atomic_load_explicit(&pool->epoch, memory_order_seq_cst);
-    os_unfair_lock_lock(&pool->members_lock);
-    for (const cpu_qs_t *member = pool->members; member != NULL; member = member->next) {
-        if (member->cpu == self || atomic_load_explicit(&member->parked, memory_order_seq_cst)) {
+    for (uint32_t i = 0; i < vm->cpu_count; ++i) {
+        if (vm->cpus[i] == NULL || vm->cpus[i] == self ||
+            atomic_load_explicit(&pool->qs[i].parked, memory_order_seq_cst)) {
             continue;
         }
-        uint64_t qs = atomic_load_explicit(&member->qs, memory_order_seq_cst);
+        uint64_t qs = atomic_load_explicit(&pool->qs[i].qs, memory_order_seq_cst);
         if (qs < mature) {
             mature = qs;
         }
     }
-    os_unfair_lock_unlock(&pool->members_lock);
     return mature;
 }
 
@@ -342,9 +317,6 @@ ir_page_t *cpu_pool_find(cpu_pool_t *pool, uint64_t pa_page, uint8_t el, uint8_t
 }
 
 _Atomic uint32_t *cpu_pool_pfn_gen(cpu_pool_t *pool, uint64_t pa_page) {
-#if CPU_FLAT
-    return &pool->pfn_gen[(pa_page >> VMM_PAGE_SHIFT) & (pool->pfn_count - 1U)];
-#endif
     uint64_t pfn = (pa_page - VMM_RAM_BASE) >> VMM_PAGE_SHIFT;
     return &pool->pfn_gen[pa_page >= VMM_RAM_BASE && pfn < pool->pfn_count ? pfn : pool->pfn_count];
 }

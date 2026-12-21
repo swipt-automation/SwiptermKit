@@ -35,19 +35,9 @@ public final class LinuxProcess: @unchecked Sendable {
         case terminal(LinuxTerminal)
     }
 
-    public enum Termination: Hashable, Sendable {
-        case exited(Int32)
-        case signaled(LinuxSignal)
-
-        init(status: Int32) {
-            let signal = status & 0x7F
-            self = signal != 0 ? .signaled(LinuxSignal(rawValue: signal)) : .exited((status >> 8) & 0xFF)
-        }
-    }
-
     private let runtime: LinuxRuntime
     private let handle: OpaquePointer
-    private let state: TerminationState<Termination>
+    private let state: TerminationState
     private let terminals: [LinuxTerminal]
 
     private struct Launch: Sendable {
@@ -156,10 +146,10 @@ public final class LinuxProcess: @unchecked Sendable {
     private init(
         runtime: LinuxRuntime,
         terminals: [LinuxTerminal],
-        forwarding source: LinuxPipeReader?,
+        forwarding source: PipeReader?,
         launch: @escaping @Sendable (OpaquePointer, UnsafeSendable<UnsafeMutableRawPointer>) throws -> Launch
     ) async throws {
-        let state = TerminationState<Termination>()
+        let state = TerminationState()
         let context = Unmanaged.passRetained(state)
         let spawned: Launch
         do {
@@ -176,7 +166,7 @@ public final class LinuxProcess: @unchecked Sendable {
         self.terminals = terminals
         handle = spawned.handle.value
         if let source, spawned.input >= 0 {
-            let input = LinuxPipeWriter(fileDescriptor: spawned.input)
+            let input = PipeWriter(fileDescriptor: spawned.input)
             Task {
                 while let chunk = try? await source.read() {
                     guard (try? await input.write(chunk)) != nil else { break }
@@ -190,13 +180,13 @@ public final class LinuxProcess: @unchecked Sendable {
         swipterm_process_release(handle)
     }
 
-    public var termination: Termination {
+    public var termination: ProcessTermination {
         get async {
             await state.wait()
         }
     }
 
-    public func send(_ signal: LinuxSignal) throws(LinuxError) {
+    public func send(_ signal: ProcessSignal) throws(LinuxError) {
         try check(swipterm_process_signal(handle, signal.rawValue))
     }
 }

@@ -40,8 +40,8 @@ final class RuntimeCallbacks: Sendable {
                 callbacks.readiness.resolve(Result { try check(status) })
             },
             process_exit: { context, status in
-                Unmanaged<TerminationState<LinuxProcess.Termination>>.fromOpaque(context!).takeRetainedValue()
-                    .exit(LinuxProcess.Termination(status: status))
+                Unmanaged<TerminationState>.fromOpaque(context!).takeRetainedValue()
+                    .exit(ProcessTermination(status: status))
             },
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 CommandBox.start(context, LinuxInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))

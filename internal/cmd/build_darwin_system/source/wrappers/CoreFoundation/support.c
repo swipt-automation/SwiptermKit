@@ -1,6 +1,5 @@
 #include "corefoundation.h"
 
-#include <pthread.h>
 #include <pwd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,24 +7,21 @@
 
 // MARK: - Paths
 
-const char *host_cpath(const char *path, bool follow, char host[PATH_MAX]) {
-    if (path == nullptr || path[0] == '\0') {
-        return path;
-    }
-    return swipterm_path_to_host(path, host, follow) ? host : path;
-}
-
 static bool c_string(CFStringRef string, char buffer[PATH_MAX]) {
     return string != nullptr && CFStringGetFileSystemRepresentation(string, buffer, PATH_MAX);
 }
 
 CFStringRef host_string(CFStringRef path, bool follow) {
     char guest[PATH_MAX], host[PATH_MAX];
-    if (!c_string(path, guest) || guest[0] == '\0' || !swipterm_path_to_host(guest, host, follow) ||
-        strcmp(guest, host) == 0) {
-        return path == nullptr ? nullptr : CFRetain(path);
+    if (!c_string(path, guest)) {
+        return nullptr;
     }
-    return CFStringCreateWithFileSystemRepresentation(nullptr, host);
+    const char *translated = host_cpath(guest, follow, host);
+    if (translated == nullptr) {
+        return nullptr;
+    }
+    return strcmp(guest, translated) == 0 ? CFRetain(path)
+                                          : CFStringCreateWithFileSystemRepresentation(nullptr, translated);
 }
 
 CFStringRef guest_string(CFStringRef host) {
@@ -43,59 +39,45 @@ CFStringRef guest_string(CFStringRef host) {
 CFURLRef host_url(const char *path, bool directory) {
     char host[PATH_MAX];
     const char *translated = host_cpath(path, true, host);
+    if (translated == nullptr) {
+        return nullptr;
+    }
     return HOST(CFURLCreateFromFileSystemRepresentation)(nullptr, (const UInt8 *)translated,
                                                           (CFIndex)strlen(translated), directory);
 }
 
 bool in_container(const char *host) {
     char guest[PATH_MAX];
-    swipterm_path_to_guest(host, guest);
-    return strcmp(guest, host) != 0;
-}
-
-// MARK: - Process objects
-
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-
-void objects_lock(void) {
-    pthread_mutex_lock(&lock);
-}
-
-void objects_unlock(void) {
-    pthread_mutex_unlock(&lock);
-}
-
-CFTypeRef process_object(CFStringRef key, CFTypeRef (*create)(void)) {
-    CFTypeRef object = swipterm_process_object(key, nullptr);
-    if (object == nullptr) {
-        CFTypeRef candidate = create();
-        object = swipterm_process_object(key, candidate);
-        if (candidate != nullptr) {
-            CFRelease(candidate);
-        }
-    }
-    return object;
+    return swipterm_path_to_guest(host, guest);
 }
 
 // MARK: - Users
 
-void guest_home(char home[PATH_MAX]) {
+static void current_home(const struct passwd *entry, char home[PATH_MAX]) {
     const char *fixed = getenv("CFFIXED_USER_HOME");
-    struct passwd *entry = getpwuid(geteuid());
-    const char *variable = getenv("HOME");
     if (fixed != nullptr && fixed[0] == '/') {
         strlcpy(home, fixed, PATH_MAX);
-    } else if (entry != nullptr && entry->pw_dir != nullptr) {
+        return;
+    }
+    if (entry == nullptr) {
+        entry = getpwuid(geteuid());
+    }
+    if (entry != nullptr && entry->pw_dir != nullptr) {
         strlcpy(home, entry->pw_dir, PATH_MAX);
     } else {
+        const char *variable = getenv("HOME");
         strlcpy(home, variable != nullptr ? variable : "/var/root", PATH_MAX);
     }
 }
 
+void guest_home(char home[PATH_MAX]) {
+    current_home(nullptr, home);
+}
+
 bool user_home(const char *name, char home[PATH_MAX]) {
-    struct passwd *current = getpwuid(geteuid());
+    struct passwd *current = name == nullptr ? nullptr : getpwuid(geteuid());
     if (name == nullptr || (current != nullptr && current->pw_name != nullptr && strcmp(name, current->pw_name) == 0)) {
-        guest_home(home);
+        current_home(current, home);
         return true;
     }
     struct passwd *entry = getpwnam(name);

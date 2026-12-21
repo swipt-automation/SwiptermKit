@@ -1,0 +1,51 @@
+package main
+
+import (
+	"embed"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+)
+
+//go:embed source/codesign source/derq source/security
+var securitySources embed.FS
+
+func securityTool(name string, shared ...string) pkg {
+	output := path.Join("usr", "bin", name)
+	return pkg{
+		name: name,
+		build: func(b *builder, directory string, root string) error {
+			sources, err := fs.Glob(securitySources, path.Join("source", name, "*"))
+			if err != nil {
+				return err
+			}
+			var files []string
+			for _, source := range append(sources, shared...) {
+				content, err := securitySources.ReadFile(source)
+				if err != nil {
+					return err
+				}
+				target := filepath.Join(directory, path.Base(source))
+				if path.Ext(source) == ".c" {
+					files = append(files, target)
+				}
+				err = os.WriteFile(target, content, 0o644)
+				if err != nil {
+					return err
+				}
+			}
+			target := filepath.Join(root, filepath.FromSlash(output))
+			err = os.MkdirAll(filepath.Dir(target), 0o755)
+			if err != nil {
+				return err
+			}
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
+				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Security",
+				"-o", target,
+			}, files)...)
+		},
+		ship: []string{output},
+	}
+}

@@ -205,6 +205,14 @@ const char *status_message(int status) {
         return "invalid Info.plist (plist or signature have been modified)";
     case errSecCSResourceDirectoryFailed:
         return "invalid resource directory (directory or signature have been modified)";
+    case errSecCSResourcesNotSealed:
+        return "resources are present but not sealed by signature";
+    case errSecCSResourcesNotFound:
+        return "code has no resources but signature indicates they must be present";
+    case errSecCSResourcesInvalid:
+        return "the sealed resource directory is invalid";
+    case errSecCSBadResource:
+        return "a sealed resource is missing or invalid";
     case errSecCSBadMainExecutable:
         return "main executable failed strict validation";
     case errSecCSInvalidAssociatedFileData:

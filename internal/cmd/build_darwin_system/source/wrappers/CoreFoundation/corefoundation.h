@@ -21,8 +21,6 @@
 
 #define EXPORT SWIPTERM_EXPORT
 
-// The host path of the guest path `path`, `path` itself when it has none.
-const char *host_cpath(const char *path, bool follow, char host[PATH_MAX]);
 // The host path of a guest path as a new string, or a new reference to `path` when it stays as it is.
 CFStringRef host_string(CFStringRef path, bool follow);
 // The guest path of a host path as a new string, or a new reference to `host` when it stays as it is.
@@ -31,12 +29,6 @@ CFStringRef guest_string(CFStringRef host);
 CFURLRef host_url(const char *path, bool directory);
 // Whether the host path `host` is a file of the container.
 bool in_container(const char *host);
-
-// The object of the current process under `key`, made by `create` on first use; NULL on threads of no process.
-CFTypeRef process_object(CFStringRef key, CFTypeRef (*create)(void));
-// The mutex of the objects of every process that the library changes.
-void objects_lock(void);
-void objects_unlock(void);
 
 // The home directory of the process's user, as a guest path.
 void guest_home(char home[PATH_MAX]);

@@ -1,483 +1,12 @@
 #import "foundation.h"
 
-#import <objc/message.h>
-#import <objc/runtime.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <pthread.h>
 #include <spawn.h>
-#include <sys/stat.h>
 #include <sys/wait.h>
-
-#if !TARGET_OS_OSX
-typedef NS_ENUM(NSInteger, NSTaskTerminationReason) {
-    NSTaskTerminationReasonExit = 1,
-    NSTaskTerminationReasonUncaughtSignal = 2,
-};
-#endif
-
-
-// Runs `block` on a new thread of the process.
-static void *detached_main(void *argument) {
-    void (^block)(void) = (__bridge_transfer void (^)(void))argument;
-    block();
-    return nullptr;
-}
-
-static void run_detached(void (^block)(void)) {
-    void *wrapped = (__bridge_retained void *)[block copy];
-    pthread_attr_t attributes;
-    pthread_attr_init(&attributes);
-    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
-    pthread_t thread;
-    pthread_create(&thread, &attributes, detached_main, wrapped);
-    pthread_attr_destroy(&attributes);
-}
 
 static NSError *posix_error(int code, NSString *path) {
     NSDictionary *info = path == nil ? nil : @{NSFilePathErrorKey : path};
     return [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:info];
 }
-
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
-
-// MARK: - File handles
-
-// A file handle over a descriptor of the guest process.
-@interface SwiptermFileHandle : NSFileHandle
-@end
-
-@implementation SwiptermFileHandle {
-    int _fd;
-    BOOL _close_on_dealloc;
-    BOOL _closed;
-    void (^_readability)(NSFileHandle *);
-    void (^_writeability)(NSFileHandle *);
-    uint64_t _readability_generation;
-}
-
-- (instancetype)initWithFileDescriptor:(int)fd closeOnDealloc:(BOOL)close {
-    _fd = fd;
-    _close_on_dealloc = close;
-    return self;
-}
-
-- (instancetype)initWithFileDescriptor:(int)fd {
-    return [self initWithFileDescriptor:fd closeOnDealloc:NO];
-}
-
-- (instancetype)initWithCoder:(NSCoder *)coder {
-    (void)coder;
-    return nil;
-}
-
-// The descriptor stays open when the last reference goes on a thread of no process, until the process ends.
-- (void)dealloc {
-    if (_close_on_dealloc && !_closed) {
-        close(_fd);
-    }
-}
-
-+ (instancetype)handleOpening:(NSString *)path flags:(int)flags error:(NSError **)error {
-    int fd = open(path.fileSystemRepresentation, flags | O_CLOEXEC, 0666);
-    if (fd < 0) {
-        if (error != nullptr) {
-            *error = posix_error(errno, path);
-        }
-        return nil;
-    }
-    return [[SwiptermFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES];
-}
-
-+ (instancetype)fileHandleForReadingAtPath:(NSString *)path {
-    return [self handleOpening:path flags:O_RDONLY error:nullptr];
-}
-
-+ (instancetype)fileHandleForWritingAtPath:(NSString *)path {
-    return [self handleOpening:path flags:O_WRONLY error:nullptr];
-}
-
-+ (instancetype)fileHandleForUpdatingAtPath:(NSString *)path {
-    return [self handleOpening:path flags:O_RDWR error:nullptr];
-}
-
-+ (instancetype)fileHandleForReadingFromURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:guest_path(url.path) flags:O_RDONLY error:error];
-}
-
-+ (instancetype)fileHandleForWritingToURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:guest_path(url.path) flags:O_WRONLY error:error];
-}
-
-+ (instancetype)fileHandleForUpdatingURL:(NSURL *)url error:(NSError **)error {
-    return [self handleOpening:guest_path(url.path) flags:O_RDWR error:error];
-}
-
-+ (NSFileHandle *)fileHandleWithStandardInput {
-    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDIN_FILENO closeOnDealloc:NO];
-}
-
-+ (NSFileHandle *)fileHandleWithStandardOutput {
-    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDOUT_FILENO closeOnDealloc:NO];
-}
-
-+ (NSFileHandle *)fileHandleWithStandardError {
-    return [[SwiptermFileHandle alloc] initWithFileDescriptor:STDERR_FILENO closeOnDealloc:NO];
-}
-
-+ (NSFileHandle *)fileHandleWithNullDevice {
-    return [self handleOpening:@"/dev/null" flags:O_RDWR error:nullptr];
-}
-
-- (int)fileDescriptor {
-    return _fd;
-}
-
-- (void)raise:(NSError *)error {
-    [NSException raise:NSFileHandleOperationException format:@"%@", error.localizedDescription];
-}
-
-- (NSData *)readUpTo:(NSUInteger)limit untilEnd:(BOOL)until_end error:(NSError **)error {
-    NSMutableData *data = [NSMutableData data];
-    while (data.length < limit) {
-        size_t chunk = MIN((size_t)(limit - data.length), (size_t)65536);
-        uint8_t buffer[65536];
-        ssize_t count = read(_fd, buffer, chunk);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count < 0) {
-            if (error != nullptr) {
-                *error = posix_error(errno, nil);
-            }
-            return nil;
-        }
-        if (count == 0) {
-            break;
-        }
-        [data appendBytes:buffer length:(NSUInteger)count];
-        if (!until_end) {
-            break;
-        }
-    }
-    return data;
-}
-
-- (NSData *)availableData {
-    NSError *error = nil;
-    NSData *data = [self readUpTo:65536 untilEnd:NO error:&error];
-    if (data == nil) {
-        [self raise:error];
-    }
-    return data;
-}
-
-- (NSData *)readDataToEndOfFile {
-    return [self readDataOfLength:NSUIntegerMax];
-}
-
-- (NSData *)readDataOfLength:(NSUInteger)length {
-    NSError *error = nil;
-    NSData *data = [self readUpTo:length untilEnd:YES error:&error];
-    if (data == nil) {
-        [self raise:error];
-    }
-    return data;
-}
-
-- (NSData *)readDataToEndOfFileAndReturnError:(NSError **)error {
-    return [self readUpTo:NSUIntegerMax untilEnd:YES error:error];
-}
-
-- (NSData *)readDataUpToLength:(NSUInteger)length error:(NSError **)error {
-    return [self readUpTo:length untilEnd:YES error:error];
-}
-
-- (BOOL)writeData:(NSData *)data error:(NSError **)error {
-    const uint8_t *bytes = data.bytes;
-    NSUInteger offset = 0;
-    while (offset < data.length) {
-        ssize_t count = write(_fd, bytes + offset, data.length - offset);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count < 0) {
-            if (error != nullptr) {
-                *error = posix_error(errno, nil);
-            }
-            return NO;
-        }
-        offset += (NSUInteger)count;
-    }
-    return YES;
-}
-
-- (void)writeData:(NSData *)data {
-    NSError *error = nil;
-    if (![self writeData:data error:&error]) {
-        [self raise:error];
-    }
-}
-
-- (BOOL)seek:(off_t)offset whence:(int)whence result:(unsigned long long *)result error:(NSError **)error {
-    off_t position = lseek(_fd, offset, whence);
-    if (position < 0) {
-        if (error != nullptr) {
-            *error = posix_error(errno, nil);
-        }
-        return NO;
-    }
-    if (result != nullptr) {
-        *result = (unsigned long long)position;
-    }
-    return YES;
-}
-
-- (unsigned long long)offsetInFile {
-    unsigned long long offset = 0;
-    NSError *error = nil;
-    if (![self seek:0 whence:SEEK_CUR result:&offset error:&error]) {
-        [self raise:error];
-    }
-    return offset;
-}
-
-- (unsigned long long)seekToEndOfFile {
-    unsigned long long offset = 0;
-    NSError *error = nil;
-    if (![self seek:0 whence:SEEK_END result:&offset error:&error]) {
-        [self raise:error];
-    }
-    return offset;
-}
-
-- (void)seekToFileOffset:(unsigned long long)offset {
-    NSError *error = nil;
-    if (![self seek:(off_t)offset whence:SEEK_SET result:nullptr error:&error]) {
-        [self raise:error];
-    }
-}
-
-- (BOOL)getOffset:(unsigned long long *)offset error:(NSError **)error {
-    return [self seek:0 whence:SEEK_CUR result:offset error:error];
-}
-
-- (BOOL)seekToEndReturningOffset:(unsigned long long *)offset error:(NSError **)error {
-    return [self seek:0 whence:SEEK_END result:offset error:error];
-}
-
-- (BOOL)seekToOffset:(unsigned long long)offset error:(NSError **)error {
-    return [self seek:(off_t)offset whence:SEEK_SET result:nullptr error:error];
-}
-
-- (BOOL)truncateAtOffset:(unsigned long long)offset error:(NSError **)error {
-    if (ftruncate(_fd, (off_t)offset) != 0 || lseek(_fd, (off_t)offset, SEEK_SET) < 0) {
-        if (error != nullptr) {
-            *error = posix_error(errno, nil);
-        }
-        return NO;
-    }
-    return YES;
-}
-
-- (void)truncateFileAtOffset:(unsigned long long)offset {
-    NSError *error = nil;
-    if (![self truncateAtOffset:offset error:&error]) {
-        [self raise:error];
-    }
-}
-
-- (BOOL)synchronizeAndReturnError:(NSError **)error {
-    if (fsync(_fd) != 0) {
-        if (error != nullptr) {
-            *error = posix_error(errno, nil);
-        }
-        return NO;
-    }
-    return YES;
-}
-
-- (void)synchronizeFile {
-    [self synchronizeAndReturnError:nullptr];
-}
-
-- (BOOL)closeAndReturnError:(NSError **)error {
-    @synchronized(self) {
-        if (_closed) {
-            return YES;
-        }
-        _closed = YES;
-        _readability = nil;
-        _writeability = nil;
-        ++_readability_generation;
-    }
-    if (close(_fd) != 0) {
-        if (error != nullptr) {
-            *error = posix_error(errno, nil);
-        }
-        return NO;
-    }
-    return YES;
-}
-
-- (void)closeFile {
-    [self closeAndReturnError:nullptr];
-}
-
-// Calls the handler of `self` while it stays set and the descriptor becomes ready for `events`.
-- (void)watch:(short)events generation:(uint64_t)generation readable:(BOOL)readable {
-    __weak SwiptermFileHandle *weak = self;
-    int fd = _fd;
-    run_detached(^{
-        for (;;) {
-            struct pollfd descriptor = {.fd = fd, .events = events};
-            int ready = poll(&descriptor, 1, 100);
-            SwiptermFileHandle *handle = weak;
-            if (handle == nil) {
-                return;
-            }
-            void (^handler)(NSFileHandle *);
-            @synchronized(handle) {
-                if (handle->_readability_generation != generation) {
-                    return;
-                }
-                handler = readable ? handle->_readability : handle->_writeability;
-            }
-            if (handler == nil) {
-                return;
-            }
-            if (ready > 0) {
-                handler(handle);
-            }
-        }
-    });
-}
-
-- (void (^)(NSFileHandle *))readabilityHandler {
-    @synchronized(self) {
-        return _readability;
-    }
-}
-
-- (void)setReadabilityHandler:(void (^)(NSFileHandle *))handler {
-    uint64_t generation;
-    @synchronized(self) {
-        _readability = [handler copy];
-        generation = ++_readability_generation;
-    }
-    if (handler != nil) {
-        [self watch:POLLIN generation:generation readable:YES];
-    }
-}
-
-- (void (^)(NSFileHandle *))writeabilityHandler {
-    @synchronized(self) {
-        return _writeability;
-    }
-}
-
-- (void)setWriteabilityHandler:(void (^)(NSFileHandle *))handler {
-    uint64_t generation;
-    @synchronized(self) {
-        _writeability = [handler copy];
-        generation = ++_readability_generation;
-    }
-    if (handler != nil) {
-        [self watch:POLLOUT generation:generation readable:NO];
-    }
-}
-
-// Background reads notify on the main queue of the process, which its main run loop drains.
-- (void)notify:(NSString *)name info:(NSDictionary *)info {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [NSNotificationCenter.defaultCenter postNotificationName:name object:self userInfo:info];
-    });
-}
-
-- (void)readInBackgroundAndNotify:(BOOL)until_end name:(NSString *)name {
-    run_detached(^{
-        NSError *error = nil;
-        NSData *data = [self readUpTo:until_end ? NSUIntegerMax : 65536 untilEnd:until_end error:&error];
-        NSMutableDictionary *info = [NSMutableDictionary dictionary];
-        info[NSFileHandleNotificationDataItem] = data ?: [NSData data];
-        if (error != nil) {
-            info[@"NSFileHandleError"] = @(error.code);
-        }
-        [self notify:name info:info];
-    });
-}
-
-- (void)readInBackgroundAndNotifyForModes:(NSArray<NSRunLoopMode> *)modes {
-    (void)modes;
-    [self readInBackgroundAndNotify:NO name:NSFileHandleReadCompletionNotification];
-}
-
-- (void)readInBackgroundAndNotify {
-    [self readInBackgroundAndNotify:NO name:NSFileHandleReadCompletionNotification];
-}
-
-- (void)readToEndOfFileInBackgroundAndNotifyForModes:(NSArray<NSRunLoopMode> *)modes {
-    (void)modes;
-    [self readInBackgroundAndNotify:YES name:NSFileHandleReadToEndOfFileCompletionNotification];
-}
-
-- (void)readToEndOfFileInBackgroundAndNotify {
-    [self readInBackgroundAndNotify:YES name:NSFileHandleReadToEndOfFileCompletionNotification];
-}
-
-- (void)waitForDataInBackgroundAndNotifyForModes:(NSArray<NSRunLoopMode> *)modes {
-    (void)modes;
-    [self waitForDataInBackgroundAndNotify];
-}
-
-- (void)waitForDataInBackgroundAndNotify {
-    int fd = _fd;
-    run_detached(^{
-        struct pollfd descriptor = {.fd = fd, .events = POLLIN};
-        while (poll(&descriptor, 1, -1) < 0 && errno == EINTR) {
-        }
-        [self notify:NSFileHandleDataAvailableNotification info:nil];
-    });
-}
-
-@end
-
-// MARK: - Pipes
-
-@interface SwiptermPipe : NSPipe
-@end
-
-@implementation SwiptermPipe {
-    SwiptermFileHandle *_reading;
-    SwiptermFileHandle *_writing;
-}
-
-+ (NSPipe *)pipe {
-    return [[SwiptermPipe alloc] init];
-}
-
-- (instancetype)init {
-    int fds[2];
-    if (pipe(fds) != 0) {
-        return nil;
-    }
-    _reading = [[SwiptermFileHandle alloc] initWithFileDescriptor:fds[0] closeOnDealloc:YES];
-    _writing = [[SwiptermFileHandle alloc] initWithFileDescriptor:fds[1] closeOnDealloc:YES];
-    return self;
-}
-
-- (NSFileHandle *)fileHandleForReading {
-    return _reading;
-}
-
-- (NSFileHandle *)fileHandleForWriting {
-    return _writing;
-}
-
-@end
-
-// MARK: - Tasks
 
 // The NSTask of guests, which bind the class (the linker exports it as NSTask) and its notification name here: the
 // system NSTask is no interface of iOS.
@@ -504,8 +33,11 @@ SWIPTERM_EXPORT NSNotificationName const NSTaskDidTerminateNotification = @"NSTa
 }
 
 - (instancetype)init {
-    _exited = dispatch_group_create();
-    _qos = NSQualityOfServiceDefault;
+    self = [super init];
+    if (self != nil) {
+        _exited = dispatch_group_create();
+        _qos = NSQualityOfServiceDefault;
+    }
     return self;
 }
 
@@ -537,11 +69,11 @@ SWIPTERM_EXPORT NSNotificationName const NSTaskDidTerminateNotification = @"NSTa
 }
 
 - (NSString *)launchPath {
-    return _executable == nil ? nil : guest_path(_executable.path);
+    return _executable.path;
 }
 
 - (void)setLaunchPath:(NSString *)path {
-    _executable = path == nil ? nil : host_url(path, NO);
+    _executable = path == nil ? nil : [NSURL fileURLWithPath:path isDirectory:NO];
 }
 
 - (NSArray<NSString *> *)arguments {
@@ -570,13 +102,13 @@ SWIPTERM_EXPORT NSNotificationName const NSTaskDidTerminateNotification = @"NSTa
 
 - (NSString *)currentDirectoryPath {
     if (_directory != nil) {
-        return guest_path(_directory.path);
+        return _directory.path;
     }
     return NSFileManager.defaultManager.currentDirectoryPath;
 }
 
 - (void)setCurrentDirectoryPath:(NSString *)path {
-    _directory = path == nil ? nil : host_url(path, YES);
+    _directory = path == nil ? nil : [NSURL fileURLWithPath:path isDirectory:YES];
 }
 
 - (id)standardInput {
@@ -683,7 +215,7 @@ static int standard_descriptor(id value, int stream) {
     if (_executable == nil) {
         [NSException raise:NSInvalidArgumentException format:@"must provide launch path"];
     }
-    NSString *path = guest_path(_executable.path);
+    NSString *path = _executable.path;
     NSMutableArray<NSString *> *argument_list = [NSMutableArray arrayWithObject:path];
     [argument_list addObjectsFromArray:_arguments ?: @[]];
     char **argv = calloc(argument_list.count + 1, sizeof(char *));
@@ -703,7 +235,7 @@ static int standard_descriptor(id value, int stream) {
         }
     }
     if (_directory != nil) {
-        posix_spawn_file_actions_addchdir_np(&actions, guest_path(_directory.path).fileSystemRepresentation);
+        posix_spawn_file_actions_addchdir_np(&actions, _directory.path.fileSystemRepresentation);
     }
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
@@ -747,7 +279,10 @@ static int standard_descriptor(id value, int stream) {
         _running = YES;
     }
     dispatch_group_enter(_exited);
-    run_detached(^{
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT,
+                                                      dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    dispatch_source_set_event_handler(source, ^{
+        dispatch_source_cancel(source);
         int status = 0;
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
         }
@@ -770,6 +305,7 @@ static int standard_descriptor(id value, int stream) {
         [NSNotificationCenter.defaultCenter postNotificationName:NSTaskDidTerminateNotification object:self];
         dispatch_group_leave(self->_exited);
     });
+    dispatch_activate(source);
     return YES;
 }
 
@@ -822,19 +358,3 @@ static int standard_descriptor(id value, int stream) {
 }
 
 @end
-
-#pragma clang diagnostic pop
-
-// MARK: - Init
-
-void task_init(void) {
-    hook_alloc(NSPipe.class, SwiptermPipe.class);
-    hook_alloc(NSFileHandle.class, SwiptermFileHandle.class);
-    redirect_class_methods(NSPipe.class, SwiptermPipe.class, @[ @"pipe" ]);
-    redirect_class_methods(NSFileHandle.class, SwiptermFileHandle.class, @[
-        @"fileHandleForReadingAtPath:", @"fileHandleForWritingAtPath:", @"fileHandleForUpdatingAtPath:",
-        @"fileHandleForReadingFromURL:error:", @"fileHandleForWritingToURL:error:", @"fileHandleForUpdatingURL:error:",
-        @"fileHandleWithStandardInput", @"fileHandleWithStandardOutput", @"fileHandleWithStandardError",
-        @"fileHandleWithNullDevice"
-    ]);
-}

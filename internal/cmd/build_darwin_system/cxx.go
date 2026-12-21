@@ -4,7 +4,6 @@ import (
 	_ "embed"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,23 +11,16 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// libc++, built whole from upstream sources of the release whose headers the SDK has, configured as Apple configures
-// it: the SDK's __config_site and __assertion_handler, and libc++abi as its ABI library, which it re-exports as macOS's
-// does. Its state (the standard streams, the global locale, the clocks, threads and files it reaches) is the guest's, and
-// so are operator new and delete, which allocate from the guest's malloc, so that what C++ programs leave allocated ends
-// with their process; libc++abi stays the host's, so exceptions and type information are those of host libraries too,
-// and objects of the standard library cross between them.
-
 var libcxxSource = gitSource("llvm-project-22.1.6", "https://github.com/llvm/llvm-project.git", "llvmorg-22.1.6",
 	"libcxx/include", "libcxx/lib", "libcxx/src", "libcxxabi/include", "libc/shared", "libc/hdr",
 	"libc/include/llvm-libc-macros", "libc/include/llvm-libc-types", "libc/src/__support")
 
 // The sources of the shared library in libcxx/src/CMakeLists.txt, with threads, the random device, localization and
-// the filesystem library and the definitions of operator new and delete enabled.
+// the filesystem library enabled.
 var libcxxSources = []string{
 	"algorithm.cpp", "any.cpp", "bind.cpp", "call_once.cpp", "charconv.cpp", "chrono.cpp", "error_category.cpp",
 	"exception.cpp", "expected.cpp", "filesystem/filesystem_clock.cpp", "filesystem/filesystem_error.cpp",
-	"filesystem/path.cpp", "functional.cpp", "hash.cpp", "memory.cpp", "memory_resource.cpp", "new.cpp",
+	"filesystem/path.cpp", "functional.cpp", "hash.cpp", "memory.cpp", "memory_resource.cpp",
 	"new_handler.cpp", "new_helpers.cpp", "optional.cpp", "print.cpp", "random_shuffle.cpp", "ryu/d2fixed.cpp", "ryu/d2s.cpp",
 	"ryu/f2s.cpp", "stdexcept.cpp", "string.cpp", "system_error.cpp", "typeinfo.cpp", "valarray.cpp", "variant.cpp",
 	"vector.cpp", "verbose_abort.cpp",
@@ -49,8 +41,6 @@ var libcxxHardeningSource []byte
 //
 //go:embed source/libc++/typed_new.cc
 var libcxxTypedNewSource []byte
-
-var operatorNewDelete = regexp.MustCompile(`^__Z(nw|na|dl|da)`)
 
 func (b *builder) buildLibcxx(directory string, root string) error {
 	const installName = "/usr/lib/libc++.1.dylib"
@@ -119,7 +109,7 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 	own := tbdSymbols(stub, platformGuest, "exports")
 	abiExports := tbdSymbols(stub, platformGuest, "reexports")
 	for name := range abiExports {
-		if operatorNewDelete.MatchString(name) {
+		if strings.Contains(name, "St19__type_descriptor_t") {
 			own[name] = true
 			delete(abiExports, name)
 		}

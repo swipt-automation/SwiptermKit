@@ -28,9 +28,8 @@ import (
 var templateFiles embed.FS
 
 const (
-	templateRoot      = "System/Library/Templates/Data"
-	firmlinksPath     = "usr/share/firmlinks"
-	systemVersionPath = "System/Library/CoreServices/SystemVersion.plist"
+	templateRoot  = "System/Library/Templates/Data"
+	firmlinksPath = "usr/share/firmlinks"
 )
 
 // The guest paths backed by the data volume, each by the data volume directory of the same name.
@@ -41,6 +40,11 @@ var firmlinks = []string{
 var systemDirectories = []string{
 	"System", "System/Library", "System/Library/CoreServices", "System/Library/Templates", "bin", "dev", "sbin", "usr",
 	"usr/bin", "usr/lib", "usr/libexec", "usr/sbin", "usr/share",
+}
+
+var systemFileMounts = []string{
+	"System/Library/CoreServices/SystemVersion.plist",
+	"System/Library/CoreServices/SystemVersionCompat.plist",
 }
 
 var systemSymlinks = map[string]string{
@@ -64,6 +68,7 @@ type attributes struct {
 
 // Owners and permissions that differ from root:wheel and the installed permissions.
 var attributeOverrides = map[string]attributes{
+	"usr/bin/chsh":                                                {0, 0, 0o4755},
 	"usr/bin/sudo":                                                {0, 0, 0o4755},
 	templateRoot + "/Applications":                                {0, 80, 0o775},
 	templateRoot + "/Users":                                       {0, 80, 0o755},
@@ -110,6 +115,12 @@ func (b *builder) writeSystem() error {
 	}
 	for _, name := range slices.Concat(systemDirectories, firmlinks) {
 		err = s.directory(name, 0o755)
+		if err != nil {
+			return err
+		}
+	}
+	for _, name := range systemFileMounts {
+		err = s.file(name, 0o644, nil)
 		if err != nil {
 			return err
 		}

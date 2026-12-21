@@ -23,6 +23,7 @@ import (
 const (
 	loadDylib           = 0xc
 	identityDylib       = 0xd
+	codeSignature       = 0x1d
 	loadWeakDylib       = 0x80000018
 	reexportDylib       = 0x8000001f
 	lazyLoadDylib       = 0x20
@@ -116,11 +117,6 @@ type dependency struct {
 
 func (s *system) verify() error {
 	var problems []string
-	for _, name := range []string{systemVersionPath, "System/Library/CoreServices/SystemVersionCompat.plist"} {
-		if s.entries[name] != nil {
-			problems = append(problems, name+": the runtime provides the system version")
-		}
-	}
 	for name := range s.entries {
 		for _, firmlink := range firmlinks {
 			if strings.HasPrefix(name, firmlink+"/") {
@@ -195,11 +191,13 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 		dependencies []dependency
 		imports      []symbolImport
 	)
-	platform := false
+	platform, signed := false, false
 	for _, load := range f.Loads {
 		raw := load.Raw()
 		command := binary.LittleEndian.Uint32(raw)
 		switch command {
+		case codeSignature:
+			signed = binary.LittleEndian.Uint32(raw[12:]) != 0
 		case buildVersion:
 			platform = binary.LittleEndian.Uint32(raw[8:]) == platformMacOS
 			if binary.LittleEndian.Uint32(raw[12:]) > minimumVersion {
@@ -213,7 +211,9 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 			if err != nil {
 				return "", E.Cause(err, "load ", d.library)
 			}
-			if d.image == nil && !d.weak && !runtimeLibrary(d.library) {
+			if d.image == nil && command == reexportDylib && strings.HasPrefix(d.library, "@host/") {
+				d.image = &image{}
+			} else if d.image == nil && !d.weak && !runtimeLibrary(d.library) {
 				problems = append(problems, "missing "+d.library)
 			} else if d.image != nil && d.image.compatibility < binary.LittleEndian.Uint32(raw[20:]) {
 				problems = append(problems, "incompatible "+d.library)
@@ -238,6 +238,9 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 				}
 			}
 		}
+	}
+	if !signed {
+		problems = append(problems, "missing code signature")
 	}
 	if !platform {
 		problems = append(problems, "not built for macOS")

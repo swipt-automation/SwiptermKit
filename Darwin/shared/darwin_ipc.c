@@ -1,0 +1,220 @@
+#include "darwin_ipc.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int private_socket(int fd) {
+    if (fd < 0) {
+        return -1;
+    }
+    int enabled = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return darwin_fd_private(fd);
+}
+
+int ipc_socket(darwin_container *container, const char *name, bool listening) {
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", container->registry->socket_dir, name) >=
+        (int)sizeof(address.sun_path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    address.sun_len = (uint8_t)SUN_LEN(&address);
+    int fd = private_socket(socket(AF_UNIX, SOCK_STREAM, 0));
+    if (fd < 0) {
+        return -1;
+    }
+    int result = listening ? bind(fd, (struct sockaddr *)&address, address.sun_len)
+                           : connect(fd, (struct sockaddr *)&address, address.sun_len);
+    if (result != 0 || (listening && listen(fd, SOMAXCONN) != 0)) {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
+}
+
+int ipc_accept(int listener) {
+    return private_socket(accept(listener, nullptr, nullptr));
+}
+
+pid_t ipc_peer(int fd) {
+    pid_t pid;
+    socklen_t size = sizeof(pid);
+    return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : -1;
+}
+
+static bool transfer(int fd, uint8_t *data, size_t size, bool sending) {
+    while (size != 0) {
+        ssize_t bytes = sending ? write(fd, data, size) : read(fd, data, size);
+        if (bytes < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes <= 0) {
+            if (!bytes) {
+                errno = ECONNRESET;
+            }
+            return false;
+        }
+        data += bytes;
+        size -= (size_t)bytes;
+    }
+    return true;
+}
+
+enum { max_fds = 253 };
+
+bool ipc_send(int fd, const ipc_packet *packet) {
+    if (packet->failed || packet->count > max_fds) {
+        errno = EMSGSIZE;
+        return false;
+    }
+    struct iovec header = {(void *)&packet->header, sizeof(packet->header)};
+    struct msghdr message = {.msg_iov = &header, .msg_iovlen = 1};
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(max_fds * sizeof(int))];
+    if (packet->count > 0) {
+        size_t size = packet->count * sizeof(int);
+        message.msg_control = control;
+        message.msg_controllen = (socklen_t)CMSG_SPACE(size);
+        struct cmsghdr *rights = CMSG_FIRSTHDR(&message);
+        *rights = (struct cmsghdr){.cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS, .cmsg_len = (socklen_t)CMSG_LEN(size)};
+        memcpy(CMSG_DATA(rights), packet->fds, size);
+    }
+    ssize_t bytes;
+    do {
+        bytes = sendmsg(fd, &message, 0);
+    } while (bytes < 0 && errno == EINTR);
+    return bytes > 0 && transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, true) &&
+           transfer(fd, packet->data, packet->header.size, true);
+}
+
+bool ipc_receive(int fd, ipc_packet *packet) {
+    *packet = (ipc_packet){};
+    struct iovec header = {&packet->header, sizeof(packet->header)};
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(max_fds * sizeof(int))];
+    struct msghdr message = {.msg_iov = &header, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    ssize_t bytes;
+    do {
+        bytes = recvmsg(fd, &message, 0);
+    } while (bytes < 0 && errno == EINTR);
+    if (bytes <= 0) {
+        if (!bytes) {
+            errno = ECONNRESET;
+        }
+        return false;
+    }
+    for (struct cmsghdr *rights = CMSG_FIRSTHDR(&message); rights; rights = CMSG_NXTHDR(&message, rights)) {
+        if (rights->cmsg_level != SOL_SOCKET || rights->cmsg_type != SCM_RIGHTS) {
+            continue;
+        }
+        size_t count = (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        const int *fds = (const int *)CMSG_DATA(rights);
+        for (size_t index = 0; index < count; ++index) {
+            fcntl(fds[index], F_SETFD, FD_CLOEXEC);
+            ipc_add_fd(packet, fds[index]);
+        }
+    }
+    if (!(message.msg_flags & MSG_CTRUNC) &&
+        transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, false)) {
+        packet->data = malloc(packet->header.size);
+        if (!packet->header.size || (packet->data && transfer(fd, packet->data, packet->header.size, false))) {
+            return true;
+        }
+    }
+    int error = (message.msg_flags & MSG_CTRUNC) ? EMSGSIZE : errno;
+    ipc_dispose(packet);
+    errno = error;
+    return false;
+}
+
+void ipc_dispose(ipc_packet *packet) {
+    for (size_t index = 0; index < packet->count; ++index) {
+        if (packet->fds[index] >= 0) {
+            close(packet->fds[index]);
+        }
+    }
+    free(packet->fds);
+    free(packet->data);
+}
+
+void ipc_append(ipc_packet *packet, const void *data, size_t length) {
+    if (length > UINT32_MAX - packet->header.size) {
+        packet->failed = true;
+        return;
+    }
+    size_t end = packet->header.size + length;
+    if (end > packet->capacity) {
+        packet->capacity = end * 2 + 128;
+        packet->data = realloc(packet->data, packet->capacity);
+    }
+    if (length) {
+        memcpy(packet->data + packet->header.size, data, length);
+    }
+    packet->header.size = (uint32_t)end;
+}
+
+void ipc_add_string(ipc_packet *packet, const char *string) {
+    ipc_append(packet, string ? string : "", string ? strlen(string) + 1 : 1);
+}
+
+void ipc_add_strings(ipc_packet *packet, char *const *strings) {
+    uint32_t count = 0;
+    while (strings && strings[count]) {
+        ++count;
+    }
+    ipc_append(packet, &count, sizeof(count));
+    for (size_t index = 0; index < count; ++index) {
+        ipc_add_string(packet, strings[index]);
+    }
+}
+
+void ipc_add_fd(ipc_packet *packet, int fd) {
+    packet->fds = realloc(packet->fds, (packet->count + 1) * sizeof(int));
+    packet->fds[packet->count++] = fd;
+}
+
+const void *ipc_take(ipc_packet *packet, size_t length) {
+    if (length > packet->header.size - packet->offset) {
+        packet->failed = true;
+        return nullptr;
+    }
+    packet->offset += length;
+    return packet->data + packet->offset - length;
+}
+
+const char *ipc_string(ipc_packet *packet) {
+    const char *start = (const char *)packet->data + packet->offset;
+    const char *end = memchr(start, 0, packet->header.size - packet->offset);
+    if (!end) {
+        packet->failed = true;
+        return nullptr;
+    }
+    packet->offset += (size_t)(end - start) + 1;
+    return start;
+}
+
+const char **ipc_strings(ipc_packet *packet, size_t *count) {
+    uint32_t length;
+    const void *raw = ipc_take(packet, sizeof(length));
+    if (!raw) {
+        return nullptr;
+    }
+    memcpy(&length, raw, sizeof(length));
+    if (length > packet->header.size - packet->offset) {
+        packet->failed = true;
+        return nullptr;
+    }
+    const char **strings = calloc((size_t)length + 1, sizeof(char *));
+    for (size_t index = 0; index < length && !packet->failed; ++index) {
+        strings[index] = ipc_string(packet);
+    }
+    if (count) {
+        *count = length;
+    }
+    return strings;
+}

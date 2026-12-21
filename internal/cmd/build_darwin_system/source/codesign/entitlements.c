@@ -594,8 +594,6 @@ static void der_string(buffer *output, CFStringRef string) {
     free(bytes);
 }
 
-static bool der_value(buffer *output, CFTypeRef value);
-
 typedef struct {
     CFStringRef key;
     uint8_t *bytes;
@@ -614,7 +612,7 @@ static int pair_compare(const void *a, const void *b) {
     return left->size < right->size ? -1 : left->size > right->size;
 }
 
-static bool der_dictionary(buffer *output, CFDictionaryRef dictionary) {
+static bool der_dictionary(buffer *output, CFDictionaryRef dictionary, uint8_t dictionary_tag) {
     CFIndex count = CFDictionaryGetCount(dictionary);
     const void **keys = calloc((size_t)count + 1, sizeof(void *));
     const void **values = calloc((size_t)count + 1, sizeof(void *));
@@ -642,12 +640,12 @@ static bool der_dictionary(buffer *output, CFDictionaryRef dictionary) {
     for (CFIndex index = 0; index < count && good; ++index) {
         buffer pair = {};
         der_string(&pair, pairs[index].key);
-        good = der_value(&pair, pairs[index].value);
+        good = der_encode(&pair, pairs[index].value, dictionary_tag);
         der_wrap(&content, 0x30, &pair);
         buffer_free(&pair);
     }
     if (good) {
-        der_wrap(output, 0xb0, &content);
+        der_wrap(output, dictionary_tag, &content);
     }
     buffer_free(&content);
     for (CFIndex index = 0; index < count; ++index) {
@@ -659,16 +657,16 @@ static bool der_dictionary(buffer *output, CFDictionaryRef dictionary) {
     return good;
 }
 
-static bool der_value(buffer *output, CFTypeRef value) {
+bool der_encode(buffer *output, CFTypeRef value, uint8_t dictionary_tag) {
     CFTypeID type = CFGetTypeID(value);
     if (type == CFDictionaryGetTypeID()) {
-        return der_dictionary(output, value);
+        return der_dictionary(output, value, dictionary_tag);
     }
     if (type == CFArrayGetTypeID()) {
         buffer content = {};
         bool good = true;
         for (CFIndex index = 0, count = CFArrayGetCount(value); index < count && good; ++index) {
-            good = der_value(&content, CFArrayGetValueAtIndex(value, index));
+            good = der_encode(&content, CFArrayGetValueAtIndex(value, index), dictionary_tag);
         }
         if (good) {
             der_wrap(output, 0x30, &content);
@@ -711,9 +709,9 @@ bool entitlements_der(CFDictionaryRef entitlements, buffer *output) {
     buffer content = {};
     der_header(&content, 0x02, 1);
     buffer_u8(&content, 1);
-    bool good = der_dictionary(&content, entitlements);
+    bool good = der_dictionary(&content, entitlements, DER_DICTIONARY_V1);
     if (good) {
-        der_wrap(output, 0x70, &content);
+        der_wrap(output, DER_ENTITLEMENTS_V1, &content);
     }
     buffer_free(&content);
     return good;
@@ -722,6 +720,7 @@ bool entitlements_der(CFDictionaryRef entitlements, buffer *output) {
 typedef struct {
     const uint8_t *data;
     size_t size;
+    bool strict;
 } der_cursor;
 
 static bool der_read(der_cursor *cursor, uint8_t *tag, der_cursor *content) {
@@ -740,30 +739,41 @@ static bool der_read(der_cursor *cursor, uint8_t *tag, der_cursor *content) {
         for (size_t index = 0; index < count; ++index) {
             length = length << 8 | cursor->data[2 + index];
         }
+        if (cursor->strict && (cursor->data[2] == 0 || length < 0x80)) {
+            return false;
+        }
         header += count;
     }
     if (length > cursor->size - header) {
         return false;
     }
-    *content = (der_cursor){cursor->data + header, length};
+    *content = (der_cursor){cursor->data + header, length, cursor->strict};
     cursor->data += header + length;
     cursor->size -= header + length;
     return true;
 }
-
-static CFTypeRef der_decode(uint8_t tag, der_cursor content);
 
 static CFStringRef der_utf8(der_cursor content) {
     return CFStringCreateWithBytes(kCFAllocatorDefault, content.data, (CFIndex)content.size, kCFStringEncodingUTF8,
                                    false);
 }
 
-static CFTypeRef der_decode(uint8_t tag, der_cursor content) {
+static CFTypeRef der_decode(uint8_t tag, der_cursor content, uint8_t dictionary_tag, size_t depth) {
+    if (depth == 0) {
+        return nullptr;
+    }
     switch (tag) {
     case 0x01:
-        return content.size == 1 ? CFRetain(content.data[0] ? kCFBooleanTrue : kCFBooleanFalse) : nullptr;
+        if (content.size != 1 || (content.strict && content.data[0] != 0 && content.data[0] != 0xff)) {
+            return nullptr;
+        }
+        return CFRetain(content.data[0] ? kCFBooleanTrue : kCFBooleanFalse);
     case 0x02: {
         if (content.size == 0 || content.size > 8) {
+            return nullptr;
+        }
+        if (content.strict && content.size > 1 && ((content.data[0] == 0 && content.data[1] < 0x80) ||
+                                                  (content.data[0] == 0xff && content.data[1] >= 0x80))) {
             return nullptr;
         }
         int64_t number = (int8_t)content.data[0];
@@ -779,7 +789,8 @@ static CFTypeRef der_decode(uint8_t tag, der_cursor content) {
         while (content.size > 0) {
             uint8_t inner;
             der_cursor value;
-            CFTypeRef element = der_read(&content, &inner, &value) ? der_decode(inner, value) : nullptr;
+            CFTypeRef element =
+                der_read(&content, &inner, &value) ? der_decode(inner, value, dictionary_tag, depth - 1) : nullptr;
             if (element == nullptr) {
                 CFRelease(array);
                 return nullptr;
@@ -789,7 +800,11 @@ static CFTypeRef der_decode(uint8_t tag, der_cursor content) {
         }
         return array;
     }
-    case 0xb0: {
+    case DER_DICTIONARY_V0:
+    case DER_DICTIONARY_V1: {
+        if (tag != dictionary_tag) {
+            return nullptr;
+        }
         CFMutableDictionaryRef dictionary = CFDictionaryCreateMutable(
             kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         while (content.size > 0) {
@@ -805,7 +820,10 @@ static CFTypeRef der_decode(uint8_t tag, der_cursor content) {
                 return nullptr;
             }
             CFStringRef name = der_utf8(key);
-            CFTypeRef element = name == nullptr ? nullptr : der_decode(value_tag, value);
+            CFTypeRef element = nullptr;
+            if (name != nullptr && (!content.strict || !CFDictionaryContainsKey(dictionary, name))) {
+                element = der_decode(value_tag, value, dictionary_tag, depth - 1);
+            }
             if (element == nullptr) {
                 if (name != nullptr) {
                     CFRelease(name);
@@ -824,19 +842,46 @@ static CFTypeRef der_decode(uint8_t tag, der_cursor content) {
     }
 }
 
-CFDictionaryRef entitlements_from_der(const uint8_t *data, size_t size) {
-    der_cursor cursor = {data, size};
-    uint8_t tag;
-    der_cursor content;
+static bool der_metadata(der_cursor content, der_cursor *dictionary) {
     der_cursor version;
-    der_cursor dictionary;
     uint8_t version_tag;
     uint8_t dictionary_tag;
-    if (!der_read(&cursor, &tag, &content) || tag != 0x70 || !der_read(&content, &version_tag, &version) ||
-        version_tag != 0x02 || !der_read(&content, &dictionary_tag, &dictionary) || dictionary_tag != 0xb0) {
+    return der_read(&content, &version_tag, &version) && version_tag == 0x02 &&
+           der_read(&content, &dictionary_tag, dictionary) && dictionary_tag == DER_DICTIONARY_V1 &&
+           (!content.strict || (version.size == 1 && version.data[0] == 1 && content.size == 0));
+}
+
+CFDictionaryRef entitlements_from_der(const uint8_t *data, size_t size) {
+    der_cursor cursor = {data, size, false};
+    uint8_t tag;
+    der_cursor content;
+    der_cursor dictionary;
+    if (!der_read(&cursor, &tag, &content) || tag != DER_ENTITLEMENTS_V1 || !der_metadata(content, &dictionary)) {
         return nullptr;
     }
-    return der_decode(0xb0, dictionary);
+    return der_decode(DER_DICTIONARY_V1, dictionary, DER_DICTIONARY_V1, SIZE_MAX);
+}
+
+CFTypeRef der_parse(const uint8_t *data, size_t size, bool raw) {
+    der_cursor cursor = {data, size, true};
+    uint8_t tag;
+    der_cursor content;
+    if (!der_read(&cursor, &tag, &content) || cursor.size != 0) {
+        return nullptr;
+    }
+    if (tag == DER_ENTITLEMENTS_V1) {
+        der_cursor dictionary;
+        if (!der_metadata(content, &dictionary)) {
+            return nullptr;
+        }
+        tag = raw ? 0x30 : DER_DICTIONARY_V1;
+        if (!raw) {
+            content = dictionary;
+        }
+    } else if (!raw && tag != DER_DICTIONARY_V0) {
+        return nullptr;
+    }
+    return der_decode(tag, content, tag == DER_DICTIONARY_V0 ? DER_DICTIONARY_V0 : DER_DICTIONARY_V1, 128);
 }
 
 // MARK: - Display
@@ -882,7 +927,7 @@ static void indent(FILE *output, int depth) {
     }
 }
 
-static void print_bracket_value(CFTypeRef value, int depth, FILE *output) {
+void entitlements_print_brackets(CFTypeRef value, int depth, FILE *output) {
     CFTypeID type = CFGetTypeID(value);
     indent(output, depth);
     if (type == CFDictionaryGetTypeID()) {
@@ -894,14 +939,14 @@ static void print_bracket_value(CFTypeRef value, int depth, FILE *output) {
             fprintf(output, "[Key] %s\n", pairs[index].name);
             indent(output, depth + 1);
             fputs("[Value]\n", output);
-            print_bracket_value(pairs[index].value, depth + 2, output);
+            entitlements_print_brackets(pairs[index].value, depth + 2, output);
             free(pairs[index].name);
         }
         free(pairs);
     } else if (type == CFArrayGetTypeID()) {
         fputs("[Array]\n", output);
         for (CFIndex index = 0, count = CFArrayGetCount(value); index < count; ++index) {
-            print_bracket_value(CFArrayGetValueAtIndex(value, index), depth + 1, output);
+            entitlements_print_brackets(CFArrayGetValueAtIndex(value, index), depth + 1, output);
         }
     } else if (type == CFStringGetTypeID()) {
         char *text = utf8(value);
@@ -914,10 +959,6 @@ static void print_bracket_value(CFTypeRef value, int depth, FILE *output) {
         CFNumberGetValue(value, kCFNumberSInt64Type, &number);
         fprintf(output, "[Int] %lld\n", (long long)number);
     }
-}
-
-void entitlements_print_brackets(CFDictionaryRef entitlements, int depth, FILE *output) {
-    print_bracket_value(entitlements, depth, output);
 }
 
 static void print_escaped(const char *text, FILE *output) {

@@ -24,7 +24,6 @@ enum : uint32_t {
     JIT_PROBE_STEP = 1U << 20,
     JIT_BRK_F00D = 0xD43E01A0U,
     JIT_PROBE_VALUE = 0x5A17U,
-    JIT_EXTRA_REGION_MAX = 4,
 };
 
 #if TARGET_OS_OSX
@@ -43,13 +42,6 @@ enum : uint32_t {
 _Atomic uint32_t cpu_jit_generation = 1;
 extern const uint32_t cpu_fast_base_offset;
 
-// Executable memory requested through swipterm_jit_request_region for code generated outside the interpreter.
-typedef struct {
-    size_t size;
-    uint8_t *rx;
-    uint8_t *rw;
-} jit_extra_region;
-
 static struct {
     pthread_mutex_t prepare_lock;
     _Atomic bool available;
@@ -62,8 +54,6 @@ static struct {
     os_unfair_lock owner_lock;
     vmm_machine_t *owner;
     uint32_t users;
-    jit_extra_region extra[JIT_EXTRA_REGION_MAX];
-    uint32_t extra_count;
 } jit_region = {
     .prepare_lock = PTHREAD_MUTEX_INITIALIZER,
     .enabled = true,
@@ -228,67 +218,20 @@ static bool jit_probe_page(uint8_t *rx, uint8_t *rw, const char *label, char **e
     return true;
 }
 
-static bool jit_probe(uint8_t *rx, uint8_t *rw, size_t size, char **error_message) {
+static bool jit_probe(uint8_t *rx, uint8_t *rw, char **error_message) {
     static const int signals[] = {SIGBUS, SIGSEGV, SIGILL, SIGTRAP};
     struct sigaction saved[sizeof(signals) / sizeof(signals[0])];
     struct sigaction action = {.sa_handler = jit_probe_handler, .sa_flags = SA_NODEFER};
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
         sigaction(signals[i], &action, &saved[i]);
     }
-    size_t last = size - JIT_PAGE_SIZE;
+    uint32_t last = jit_region.size - JIT_PAGE_SIZE;
     bool ok = jit_probe_page(rx, rw, "first", error_message) &&
               jit_probe_page(rx + last, rw + last, "last", error_message);
     for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
         sigaction(signals[i], &saved[i], nullptr);
     }
     return ok;
-}
-
-// Maps a writable alias of the executable mapping at `rx`.
-static bool jit_alias_writable(uintptr_t rx, size_t size, vm_address_t *rw, char **error_message) {
-    vm_address_t address = 0;
-    vm_prot_t current, maximum;
-    kern_return_t kr = vm_remap(mach_task_self(), &address, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), rx, FALSE,
-                                &current, &maximum, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS) {
-        jit_set_error(error_message, "vm_remap failed: %s (0x%x)", mach_error_string(kr), kr);
-        return false;
-    }
-    *rw = address;
-    if (mprotect((void *)address, size, PROT_READ | PROT_WRITE) != 0) {
-        jit_set_error(error_message, "mprotect(PROT_READ | PROT_WRITE) at %p failed: %s", (void *)address,
-                      strerror(errno));
-        return false;
-    }
-    return true;
-}
-
-static bool jit_extra_allocate(jit_extra_region *region, char **error_message) {
-    vm_address_t rx = 0;
-    kern_return_t kr = vm_allocate(mach_task_self(), &rx, region->size, VM_FLAGS_ANYWHERE);
-    if (kr != KERN_SUCCESS) {
-        jit_set_error(error_message, "vm_allocate of %zu MiB failed: %s (0x%x)", region->size >> 20,
-                      mach_error_string(kr), kr);
-        return false;
-    }
-    region->rx = (uint8_t *)rx;
-    if (mprotect(region->rx, region->size, PROT_READ | PROT_EXEC) != 0) {
-        jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s", (void *)region->rx,
-                      strerror(errno));
-        return false;
-    }
-    return true;
-}
-
-static void jit_extra_release(jit_extra_region *region) {
-    if (region->rw != nullptr) {
-        vm_deallocate(mach_task_self(), (vm_address_t)region->rw, region->size);
-        region->rw = nullptr;
-    }
-    if (region->rx != nullptr) {
-        vm_deallocate(mach_task_self(), (vm_address_t)region->rx, region->size);
-        region->rx = nullptr;
-    }
 }
 
 static bool jit_prepare_region(char **error_message) {
@@ -305,10 +248,6 @@ static bool jit_prepare_region(char **error_message) {
         if (ok && mprotect((void *)rx, size, PROT_READ | PROT_EXEC) != 0) {
             jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s", (void *)rx, strerror(errno));
             ok = false;
-        }
-        // Executable memory cannot be made after the debugger detaches, so requested regions are prepared with it.
-        for (uint32_t i = 0; ok && i < jit_region.extra_count; ++i) {
-            ok = jit_extra_allocate(&jit_region.extra[i], error_message);
         }
     } else if (ok) {
         // Before iOS 26 the RW side must be the original entry and the RX side its remap (QEMU split-wx does the same);
@@ -346,14 +285,6 @@ static bool jit_prepare_region(char **error_message) {
                 ok = false;
             }
         }
-        for (uint32_t i = 0; ok && i < jit_region.extra_count; ++i) {
-            jit_extra_region *extra = &jit_region.extra[i];
-            if (extra->rx != nullptr && jit_debugger_prepare(extra->rx, extra->size) != extra->rx) {
-                jit_set_error(error_message, "debugger refused to prepare %zu MiB region at %p", extra->size >> 20,
-                              (void *)extra->rx);
-                ok = false;
-            }
-        }
         jit_debugger_detach();
         sigaction(SIGTRAP, &saved, nullptr);
     } else if (ok) {
@@ -365,31 +296,25 @@ static bool jit_prepare_region(char **error_message) {
 #endif
     if (__builtin_available(iOS 26.0, *)) {
         if (ok) {
-            ok = jit_alias_writable(rx, size, &rw, error_message);
-            if (ok) {
+            vm_prot_t current, maximum;
+            kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), rx,
+                                        FALSE, &current, &maximum, VM_INHERIT_NONE);
+            if (kr != KERN_SUCCESS) {
+                jit_set_error(error_message, "vm_remap failed: %s (0x%x)", mach_error_string(kr), kr);
+                ok = false;
+            } else if (mprotect((void *)rw, size, PROT_READ | PROT_WRITE) != 0) {
+                jit_set_error(error_message, "mprotect(PROT_READ | PROT_WRITE) at %p failed: %s",
+                              (void *)rw, strerror(errno));
+                ok = false;
+            } else {
                 (void)mlock((void *)rw, size);
             }
         }
-        for (uint32_t i = 0; ok && i < jit_region.extra_count; ++i) {
-            jit_extra_region *extra = &jit_region.extra[i];
-            vm_address_t extra_rw = 0;
-            ok = jit_alias_writable((uintptr_t)extra->rx, extra->size, &extra_rw, error_message);
-            extra->rw = (uint8_t *)extra_rw;
-        }
     }
     if (ok) {
-        ok = jit_probe((uint8_t *)rx, (uint8_t *)rw, size, error_message);
-    }
-    for (uint32_t i = 0; ok && i < jit_region.extra_count; ++i) {
-        jit_extra_region *extra = &jit_region.extra[i];
-        if (extra->rx != nullptr) {
-            ok = jit_probe(extra->rx, extra->rw, extra->size, error_message);
-        }
+        ok = jit_probe((uint8_t *)rx, (uint8_t *)rw, error_message);
     }
     if (!ok) {
-        for (uint32_t i = 0; i < jit_region.extra_count; ++i) {
-            jit_extra_release(&jit_region.extra[i]);
-        }
         if (rw != 0) {
             (void)munlock((void *)rw, size);
             vm_deallocate(mach_task_self(), rw, size);
@@ -455,36 +380,6 @@ bool swipterm_jit_prepare(char **error_message) {
     }
     pthread_mutex_unlock(&jit_region.prepare_lock);
     return prepared;
-}
-
-int swipterm_jit_request_region(size_t size) {
-    if (size == 0 || size % JIT_PAGE_SIZE != 0) {
-        return -EINVAL;
-    }
-    pthread_mutex_lock(&jit_region.prepare_lock);
-    int index;
-    if (atomic_load_explicit(&jit_region.prepared, memory_order_relaxed)) {
-        index = -EBUSY;
-    } else if (jit_region.extra_count == JIT_EXTRA_REGION_MAX) {
-        index = -ENOSPC;
-    } else {
-        index = (int)jit_region.extra_count++;
-        jit_region.extra[index].size = size;
-    }
-    pthread_mutex_unlock(&jit_region.prepare_lock);
-    return index;
-}
-
-bool swipterm_jit_region(int index, void **rx_out, void **rw_out, size_t *size_out) {
-    // Requests are closed once prepared, after which the regions never change.
-    if (!swipterm_jit_is_prepared() || index < 0 || (uint32_t)index >= jit_region.extra_count ||
-        jit_region.extra[index].rx == nullptr) {
-        return false;
-    }
-    *rx_out = jit_region.extra[index].rx;
-    *rw_out = jit_region.extra[index].rw;
-    *size_out = jit_region.extra[index].size;
-    return true;
 }
 
 bool cpu_jit_arena_acquire(vmm_machine_t *vm, cpu_jit_arena_t *out) {

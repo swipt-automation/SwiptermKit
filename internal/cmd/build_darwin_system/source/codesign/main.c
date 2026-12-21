@@ -626,13 +626,13 @@ int main(int argc, char **argv) {
             continue_on_error = true;
             break;
         case OPTION_DEEP:
+            verify.deep = true;
+            break;
         case OPTION_IGNORE_RESOURCES:
         case OPTION_GENERATE_ENTITLEMENT_DER:
         case OPTION_SINGLE_THREADED_SIGNING:
         case OPTION_KEYCHAIN:
         case OPTION_NO_TSA_CERTS:
-            // Mach-O files have no nested code or resources, signatures always carry DER entitlements, signing
-            // runs on one thread, and ad-hoc signatures use no keychain or time stamp authority.
             break;
         case OPTION_DIGEST_ALGORITHM:
             sign.digests = parse_digests(optarg);

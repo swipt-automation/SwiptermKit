@@ -86,11 +86,13 @@ static NSData *read_all(int fd) {
 }
 
 + (instancetype)defaultCenter {
-    return process_object(@"NSDistributedNotificationCenter", ^id {
-        SwiptermDistributedNotificationCenter *center = [[SwiptermDistributedNotificationCenter alloc] init];
+    static dispatch_once_t once;
+    static SwiptermDistributedNotificationCenter *center;
+    dispatch_once(&once, ^{
+        center = [[SwiptermDistributedNotificationCenter alloc] init];
         center->_observers = [NSMutableArray array];
-        return center;
     });
+    return center;
 }
 
 + (SwiptermDistributedNotificationCenter *)notificationCenterForType:(NSString *)type {
@@ -261,6 +263,8 @@ static void *listen_main(void *argument) {
             continue;
         }
         if (connect(client, (struct sockaddr *)&address, sizeof(address)) == 0) {
+            int enabled = 1;
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
             write_all(client, data.bytes, data.length);
         } else if (errno == ECONNREFUSED) {
             unlink(address.sun_path);

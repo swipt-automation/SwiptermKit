@@ -1,10 +1,11 @@
-// The main bundle of a guest process describes its executable, and bundles whose executables are files of the
-// container load into the process rather than into the host.
 #include "corefoundation.h"
 
+#include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 // MARK: - Main bundle
 
@@ -31,40 +32,55 @@ static bool executable_path(char path[PATH_MAX]) {
     return _NSGetExecutablePath(path, &size) == 0;
 }
 
-static CFTypeRef create_main_bundle(void) {
+static CFBundleRef create_main_bundle(void) {
     char executable[PATH_MAX], bundle[PATH_MAX];
     if (!executable_path(executable)) {
         return nullptr;
     }
     main_bundle_path(executable, bundle);
     CFURLRef url = host_url(bundle, true);
+    if (url == nullptr) {
+        return nullptr;
+    }
     CFBundleRef created = CFBundleCreate(nullptr, url);
     CFRelease(url);
     return created;
 }
 
 static CFBundleRef main_bundle(void) {
-    return (CFBundleRef)process_object(CFSTR("CFBundle.main"), create_main_bundle);
+    static dispatch_once_t once;
+    static CFBundleRef main;
+    dispatch_once(&once, ^{
+        main = create_main_bundle();
+    });
+    return main;
 }
 
 // The Info.plist of the bundle, or the one the executable embeds when it is no bundle.
-static CFTypeRef create_main_info(void) {
+static CFDictionaryRef create_main_info(void) {
     char executable[PATH_MAX], bundle[PATH_MAX];
-    if (!executable_path(executable)) {
-        return CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                  &kCFTypeDictionaryValueCallBacks);
+    if (executable_path(executable)) {
+        bool is_bundle = main_bundle_path(executable, bundle);
+        CFURLRef url = host_url(is_bundle ? bundle : executable, is_bundle);
+        if (url != nullptr) {
+            CFDictionaryRef info = CFBundleCopyInfoDictionaryForURL(url);
+            CFRelease(url);
+            if (info != nullptr) {
+                return info;
+            }
+        }
     }
-    bool is_bundle = main_bundle_path(executable, bundle);
-    CFURLRef url = host_url(is_bundle ? bundle : executable, is_bundle);
-    CFDictionaryRef info = CFBundleCopyInfoDictionaryForURL(url);
-    CFRelease(url);
-    return info != nullptr ? info
-                           : CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
-                                                &kCFTypeDictionaryValueCallBacks);
+    return CFDictionaryCreate(nullptr, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks,
+                              &kCFTypeDictionaryValueCallBacks);
 }
 
 static CFDictionaryRef main_info(void) {
-    return (CFDictionaryRef)process_object(CFSTR("CFBundle.info"), create_main_info);
+    static dispatch_once_t once;
+    static CFDictionaryRef info;
+    dispatch_once(&once, ^{
+        info = create_main_info();
+    });
+    return info;
 }
 
 static bool is_main(CFBundleRef bundle) {
@@ -101,10 +117,38 @@ EXPORT CFStringRef CFBundleGetIdentifier(CFBundleRef bundle) {
     return identifier != nullptr && CFGetTypeID(identifier) == CFStringGetTypeID() ? identifier : nullptr;
 }
 
+// iOS looks for its own executable layout. macOS plug-ins put CFBundleExecutable in Contents/MacOS.
+static CFURLRef bundle_executable(CFBundleRef bundle) {
+    CFURLRef executable = HOST(CFBundleCopyExecutableURL)(bundle);
+    if (executable != nullptr) {
+        return executable;
+    }
+    CFStringRef name = HOST(CFBundleGetValueForInfoDictionaryKey)(bundle, kCFBundleExecutableKey);
+    char leaf[NAME_MAX + 1];
+    if (name == nullptr || CFGetTypeID(name) != CFStringGetTypeID() ||
+        !CFStringGetFileSystemRepresentation(name, leaf, sizeof(leaf)) || leaf[0] == '\0' || strchr(leaf, '/') != nullptr) {
+        return nullptr;
+    }
+    CFURLRef url = HOST(CFBundleCopyBundleURL)(bundle);
+    if (url == nullptr) {
+        return nullptr;
+    }
+    char host[PATH_MAX], path[PATH_MAX];
+    bool found = HOST(CFURLGetFileSystemRepresentation)(url, true, (UInt8 *)host, sizeof(host));
+    CFRelease(url);
+    if (!found || !swipterm_path_to_guest(host, path) ||
+        strlcat(path, "/Contents/MacOS/", sizeof(path)) >= sizeof(path) ||
+        strlcat(path, leaf, sizeof(path)) >= sizeof(path)) {
+        return nullptr;
+    }
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? host_url(path, false) : nullptr;
+}
+
 EXPORT CFURLRef CFBundleCopyExecutableURL(CFBundleRef bundle) {
     char executable[PATH_MAX];
     if (!is_main(bundle) || !executable_path(executable)) {
-        return HOST(CFBundleCopyExecutableURL)(bundle);
+        return bundle_executable(bundle);
     }
     return host_url(executable, false);
 }
@@ -119,14 +163,11 @@ CFStringRef current_application(void) {
 
 // MARK: - Loading
 
-// Handles of the bundles of the container that the process loaded, by the host paths of their executables.
-static CFTypeRef create_loaded(void) {
-    return CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, nullptr);
-}
+static pthread_mutex_t bundles_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // The host path of the executable of a bundle that is not the main bundle, when it is a file of the container.
 static bool container_executable(CFBundleRef bundle, char host[PATH_MAX]) {
-    CFURLRef url = HOST(CFBundleCopyExecutableURL)(bundle);
+    CFURLRef url = bundle_executable(bundle);
     bool found = url != nullptr && HOST(CFURLGetFileSystemRepresentation)(url, true, (UInt8 *)host, PATH_MAX);
     if (url != nullptr) {
         CFRelease(url);
@@ -134,22 +175,25 @@ static bool container_executable(CFBundleRef bundle, char host[PATH_MAX]) {
     return found && in_container(host);
 }
 
-// The handle of the executable of a bundle of the container, loading it when `load` is set.
-static void *container_handle(const char *host, bool load, CFErrorRef *error) {
-    CFMutableDictionaryRef loaded = (CFMutableDictionaryRef)process_object(CFSTR("CFBundle.loaded"), create_loaded);
+// Load a container bundle once per process.
+static void *container_handle(const char *host, CFErrorRef *error) {
+    static CFMutableDictionaryRef loaded;
     CFStringRef key = CFStringCreateWithFileSystemRepresentation(nullptr, host);
-    objects_lock();
-    void *handle = loaded == nullptr ? nullptr : (void *)CFDictionaryGetValue(loaded, key);
-    objects_unlock();
-    if (handle == nullptr && load) {
+    pthread_mutex_lock(&bundles_lock);
+    if (loaded == nullptr) {
+        loaded = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, nullptr);
+    }
+    void *handle = (void *)CFDictionaryGetValue(loaded, key);
+    pthread_mutex_unlock(&bundles_lock);
+    if (handle == nullptr) {
         char guest[PATH_MAX];
         swipterm_path_to_guest(host, guest);
         handle = dlopen(guest, RTLD_LAZY | RTLD_GLOBAL);
-        if (handle != nullptr && loaded != nullptr) {
-            objects_lock();
+        if (handle != nullptr) {
+            pthread_mutex_lock(&bundles_lock);
             CFDictionarySetValue(loaded, key, handle);
-            objects_unlock();
-        } else if (handle == nullptr && error != nullptr) {
+            pthread_mutex_unlock(&bundles_lock);
+        } else if (error != nullptr) {
             const char *reason = dlerror();
             CFStringRef path = CFStringCreateWithFileSystemRepresentation(nullptr, guest);
             CFStringRef description = CFStringCreateWithCString(
@@ -177,7 +221,7 @@ EXPORT Boolean CFBundleLoadExecutableAndReturnError(CFBundleRef bundle, CFErrorR
     if (!container_executable(bundle, host)) {
         return HOST(CFBundleLoadExecutableAndReturnError)(bundle, error);
     }
-    return container_handle(host, true, error) != nullptr;
+    return container_handle(host, error) != nullptr;
 }
 
 EXPORT Boolean CFBundleLoadExecutable(CFBundleRef bundle) {
@@ -192,7 +236,14 @@ EXPORT Boolean CFBundleIsExecutableLoaded(CFBundleRef bundle) {
     if (!container_executable(bundle, host)) {
         return HOST(CFBundleIsExecutableLoaded)(bundle);
     }
-    return container_handle(host, false, nullptr) != nullptr;
+    char guest[PATH_MAX];
+    swipterm_path_to_guest(host, guest);
+    void *handle = dlopen(guest, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == nullptr) {
+        return false;
+    }
+    dlclose(handle);
+    return true;
 }
 
 // The handle that finds the symbols of a bundle of the container, NULL for a host bundle (in `*container`).
@@ -206,7 +257,7 @@ static void *symbols_handle(CFBundleRef bundle, bool *container) {
         *container = false;
         return nullptr;
     }
-    return container_handle(host, true, nullptr);
+    return container_handle(host, nullptr);
 }
 
 static void *symbol(void *handle, CFStringRef name) {
@@ -267,10 +318,6 @@ static bool image_bundle(const char *image, char bundle[PATH_MAX]) {
     return false;
 }
 
-static CFTypeRef create_identified(void) {
-    return CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-}
-
 // The host finds the bundles it knows of; those of the images the process loaded it does not know of until they exist.
 EXPORT CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef identifier) {
     CFStringRef main = CFBundleGetIdentifier(main_bundle());
@@ -278,14 +325,16 @@ EXPORT CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef identifier) {
         return identifier == nullptr ? nullptr : main_bundle();
     }
     CFBundleRef found = HOST(CFBundleGetBundleWithIdentifier)(identifier);
-    CFMutableDictionaryRef identified =
-        (CFMutableDictionaryRef)process_object(CFSTR("CFBundle.identified"), create_identified);
-    if (found != nullptr || identified == nullptr) {
+    if (found != nullptr) {
         return found;
     }
-    objects_lock();
+    static CFMutableDictionaryRef identified;
+    pthread_mutex_lock(&bundles_lock);
+    if (identified == nullptr) {
+        identified = CFDictionaryCreateMutable(nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
     found = (CFBundleRef)CFDictionaryGetValue(identified, identifier);
-    objects_unlock();
+    pthread_mutex_unlock(&bundles_lock);
     if (found != nullptr) {
         return found;
     }
@@ -296,6 +345,9 @@ EXPORT CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef identifier) {
             continue;
         }
         CFURLRef url = host_url(bundle, true);
+        if (url == nullptr) {
+            continue;
+        }
         CFBundleRef candidate = CFBundleCreate(nullptr, url);
         CFRelease(url);
         if (candidate == nullptr) {
@@ -303,10 +355,10 @@ EXPORT CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef identifier) {
         }
         CFStringRef candidate_identifier = HOST(CFBundleGetIdentifier)(candidate);
         if (candidate_identifier != nullptr && CFEqual(candidate_identifier, identifier)) {
-            objects_lock();
+            pthread_mutex_lock(&bundles_lock);
             CFDictionarySetValue(identified, identifier, candidate);
             found = (CFBundleRef)CFDictionaryGetValue(identified, identifier);
-            objects_unlock();
+            pthread_mutex_unlock(&bundles_lock);
         }
         CFRelease(candidate);
     }

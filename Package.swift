@@ -31,12 +31,12 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("archive"),
                 .linkedLibrary("z"),
-                .linkedFramework("CoreFoundation"),
             ]
         ),
+        .target(name: "SwiptermSupport"),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm"]
+            dependencies: ["CSwiptermKit", "LibSwipterm", "SwiptermSupport"]
         ),
         .target(
             name: "SwiptermKernel",
@@ -44,14 +44,9 @@ let package = Package(
         ),
         .target(
             name: "SwiptermDarwin",
-            dependencies: ["SwiptermKit", "LibSwiptermDarwin"],
+            dependencies: ["LibSwiptermDarwin", "SwiptermSupport"],
             linkerSettings: [
-                .linkedFramework("Foundation"),
-                .linkedFramework("CoreGraphics"),
-                .linkedFramework("ImageIO"),
-                .linkedLibrary("objc"),
-                .linkedLibrary("c++"),
-                .linkedLibrary("xml2", .when(platforms: [.iOS])),
+                .linkedFramework("CoreFoundation"),
             ]
         ),
     ]

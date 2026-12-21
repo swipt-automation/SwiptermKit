@@ -1,8 +1,9 @@
 import CSwiptermKit
 import Foundation
 import LibSwipterm
+@_exported import SwiptermSupport
 
-public final class LinuxRuntime: @unchecked Sendable {
+public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     public struct Configuration: Sendable {
         public enum InitMode: Hashable, Sendable {
             case system
@@ -71,7 +72,7 @@ public final class LinuxRuntime: @unchecked Sendable {
     public enum HaltReason: Hashable, Sendable {
         case reboot
         case powerOff
-        case exited(LinuxProcess.Termination?)
+        case exited(ProcessTermination?)
 
         init(_ reason: swipterm_halt_reason, waitStatus: Int32) {
             switch reason {
@@ -80,7 +81,7 @@ public final class LinuxRuntime: @unchecked Sendable {
             case SWIPTERM_HALT_POWER_OFF:
                 self = .powerOff
             case SWIPTERM_HALT_EXIT:
-                self = .exited(LinuxProcess.Termination(status: waitStatus))
+                self = .exited(ProcessTermination(status: waitStatus))
             default:
                 self = .exited(nil)
             }
@@ -356,7 +357,7 @@ public final class LinuxRuntime: @unchecked Sendable {
         )
     }
 
-    public func makeTerminal(size: LinuxTerminal.Size) throws(LinuxError) -> LinuxTerminal {
+    public func makeTerminal(size: TerminalSize) throws(LinuxError) -> LinuxTerminal {
         try LinuxTerminal(runtime: self, size: size)
     }
 
@@ -484,5 +485,3 @@ public final class LinuxRuntime: @unchecked Sendable {
         }
     }
 }
-
-extension LinuxRuntime: HostCommandRegistry {}

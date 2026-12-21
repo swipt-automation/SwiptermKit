@@ -61,11 +61,7 @@
 
 #define TLB_BANK_SHIFT 16
 #define SOFTTLB_BANKS 4
-#if CPU_FLAT
-#define EXEC_BANK_SHIFT 15
-#else
 #define EXEC_BANK_SHIFT 19
-#endif
 #define SALT_MMU_OFF 2
 #define SALT_ALIGN 16
 #define SALT_FP_TRAP 17

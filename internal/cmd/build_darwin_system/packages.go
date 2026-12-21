@@ -36,11 +36,16 @@ var packages = []pkg{
 			if err != nil {
 				return err
 			}
-			return b.xcode(directory, root, "file_cmds", []string{
+			err = b.xcode(directory, root, "file_cmds", []string{
 				"chflags", "chgrp", "chmod", "chown", "cksum", "compress", "cp", "dd", "df", "du", "gzip",
 				"install", "link", "ln", "ls", "mkdir", "mkfifo", "mknod", "mv", "pathchk", "pax", "readlink",
 				"rm", "rmdir", "shar", "stat", "sum", "touch", "truncate", "uncompress", "unlink", "xattr",
 			})
+			if err != nil {
+				return err
+			}
+			// Xcode replaces the gzip inode when signing, after the project's link phase.
+			return hardlink(root, "usr/bin/gzip", "usr/bin/gunzip", "usr/bin/gzcat", "usr/bin/zcat")
 		},
 		ship: []string{"bin/*", "sbin/*", "usr/bin/*", "usr/sbin/*"},
 	},
@@ -205,6 +210,18 @@ var packages = []pkg{
 			}
 			if err == nil {
 				err = remove(root, "bin/zsh-5.9", "usr/share/zsh/5.9/scripts/newuser")
+			}
+			if err == nil {
+				// Native zsh always reads the host's /etc/zshenv, even with -f.
+				err = b.command(directory, []string{"HOME=" + directory, "ZDOTDIR=" + directory},
+					filepath.Join(root, "bin/zsh"), "--emulate", "sh", "-fc", `
+emulate -R zsh
+zmodload zsh/zle zsh/zutil || exit 1
+mkdir site-functions && print -r -- '#compdef swipterm' >site-functions/_swipterm || exit 1
+fpath=("$PWD/site-functions" "$1/$ZSH_VERSION/functions")
+autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
+    [[ -s $1/swipterm.zcompdump && $_comps[swipterm] == _swipterm && $_comps[git] == _git ]]
+`, "zsh", filepath.Join(root, "usr/share/zsh"))
 			}
 			if err != nil {
 				return err
@@ -549,45 +566,13 @@ var packages = []pkg{
 		},
 		ship: []string{"usr/bin/*"},
 	},
-	{
-		name: "sandbox-exec",
-		build: func(b *builder, directory string, root string) error {
-			source := filepath.Join(directory, "sandbox-exec.c")
-			err := os.WriteFile(source, sandboxExecSource, 0o644)
-			if err != nil {
-				return err
-			}
-			output := filepath.Join(root, "usr", "bin", "sandbox-exec")
-			err = os.MkdirAll(filepath.Dir(output), 0o755)
-			if err != nil {
-				return err
-			}
-			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-o", output, source,
-			})...)
-		},
-		ship: []string{"usr/bin/sandbox-exec"},
-	},
-	{
-		// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
-		name: "sw_vers",
-		build: func(b *builder, directory string, root string) error {
-			source := filepath.Join(directory, "sw_vers.c")
-			err := os.WriteFile(source, swVersSource, 0o644)
-			if err != nil {
-				return err
-			}
-			output := filepath.Join(root, "usr", "bin", "sw_vers")
-			err = os.MkdirAll(filepath.Dir(output), 0o755)
-			if err != nil {
-				return err
-			}
-			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-o", output, source,
-			})...)
-		},
-		ship: []string{"usr/bin/sw_vers"},
-	},
+	systemUtility("sandbox-exec", sandboxExecSource),
+	systemUtility("chsh", chshSource, "-framework", "CoreFoundation"),
+	// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
+	systemUtility("sw_vers", swVersSource, "-framework", "CoreFoundation"),
+	securityTool("codesign"),
+	securityTool("derq", "source/codesign/codesign.h", "source/codesign/entitlements.c", "source/codesign/util.c"),
+	securityTool("security"),
 	{
 		name:   "libc++",
 		source: libcxxSource,
@@ -607,6 +592,8 @@ var packages = []pkg{
 				"-framework", "CoreFoundation", "-lobjc",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermTask,_OBJC_CLASS_$_NSTask",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermTask,_OBJC_METACLASS_$_NSTask",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermAppleEventManager,_OBJC_CLASS_$_NSAppleEventManager",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAppleEventManager,_OBJC_METACLASS_$_NSAppleEventManager",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermDistributedNotificationCenter,_OBJC_CLASS_$_NSDistributedNotificationCenter",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermDistributedNotificationCenter,_OBJC_METACLASS_$_NSDistributedNotificationCenter",
 			},
@@ -622,16 +609,19 @@ var packages = []pkg{
 	wrapperPackage("CoreServices", wrapper{
 		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
 		source:      "CoreServices",
+		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
 	}),
-	{
-		name:   "libsqlite3",
-		source: sqliteSource,
-		build: func(b *builder, directory string, root string) error {
-			return b.buildSQLite(directory, root)
-		},
-		ship: []string{"usr/lib/libsqlite3.dylib"},
-	},
-	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore", ldflags: commandLineAliases}),
+	wrapperPackage("libsqlite3", wrapper{
+		installName: "/usr/lib/libsqlite3.dylib",
+		source:      "libsqlite3",
+		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("GRDBInternal", wrapper{
+		installName: "/System/Library/PrivateFrameworks/GRDBInternal.framework/Versions/A/GRDBInternal",
+		source:      "GRDBInternal",
+		ldflags:     []string{"-framework", "Foundation", "-lobjc", "-lswiftCore"},
+	}),
+	wrapperPackage("libswiftCore", wrapper{installName: "/usr/lib/swift/libswiftCore.dylib", source: "libswiftCore"}),
 	{
 		name:   "libxml2",
 		source: libxml2Source,
@@ -667,22 +657,6 @@ var packages = []pkg{
 	},
 }
 
-// The CommandLine accessors of source/wrappers/libswiftCore/process.swift, under the names of the standard library's.
-var commandLineAliases = func() []string {
-	flags := []string{"-unexported_symbol", "_$ss11CommandLineO9swiftCoreE*"}
-	alias := func(own string, standard string, types string, kinds ...string) {
-		for _, kind := range kinds {
-			flags = append(flags, "-alias", "_$ss11CommandLineO9swiftCoreE"+own+types+kind+"Z", "_$ss11CommandLineO"+standard+types+kind+"Z")
-		}
-	}
-	alias("11processArgc", "4argc", "s5Int32V", "vg")
-	alias("11processArgc", "5_argc", "s5Int32V", "vg", "vs", "vM")
-	alias("17processUnsafeArgv", "10unsafeArgv", "SpySpys4Int8VGSgG", "vg")
-	alias("17processUnsafeArgv", "11_unsafeArgv", "SpySpys4Int8VGSgG", "vg", "vs", "vM")
-	alias("16processArguments", "9arguments", "SaySSG", "vg", "vs", "vM")
-	return flags
-}()
-
 const quarantineStub = `#pragma once
 typedef struct _qtn_file_s *qtn_file_t;
 static inline qtn_file_t qtn_file_alloc(void) { return 0; }
@@ -717,4 +691,26 @@ func linkZshModules(path string) error {
 		lines[index] = line
 	}
 	return os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644)
+}
+
+func systemUtility(name string, source []byte, flags ...string) pkg {
+	return pkg{
+		name: name,
+		build: func(b *builder, directory string, root string) error {
+			path := filepath.Join(directory, name+".c")
+			err := os.WriteFile(path, source, 0o644)
+			if err != nil {
+				return err
+			}
+			output := filepath.Join(root, "usr", "bin", name)
+			err = os.MkdirAll(filepath.Dir(output), 0o755)
+			if err != nil {
+				return err
+			}
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
+				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-o", output, path,
+			}, flags)...)
+		},
+		ship: []string{"usr/bin/" + name},
+	}
 }
