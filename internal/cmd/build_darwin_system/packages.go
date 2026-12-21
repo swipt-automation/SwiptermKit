@@ -373,8 +373,7 @@ var packages = []pkg{
 			}
 			return remove(root,
 				"usr/bin/ncurses5.4-config", "usr/bin/tabs", "usr/share/man/man1/tabs.1", "usr/lib/libform.5.4.dylib",
-				"usr/lib/libform.dylib", "usr/lib/libmenu.5.4.dylib", "usr/lib/libmenu.dylib", "usr/lib/libpanel.5.4.dylib",
-				"usr/lib/libpanel.dylib",
+				"usr/lib/libform.dylib", "usr/lib/libmenu.5.4.dylib", "usr/lib/libmenu.dylib",
 			)
 		},
 		ship: []string{"usr/bin/*", "usr/lib/*", "usr/share/terminfo/", "usr/share/tabset/"},
