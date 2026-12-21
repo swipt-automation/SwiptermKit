@@ -12,6 +12,14 @@
 @end
 
 SWIPTERM_EXPORT
+@interface NSAppearance : NSObject <NSCopying, NSSecureCoding>
+@property(nonatomic, readonly, copy) NSString *name;
++ (instancetype)appearanceNamed:(NSString *)name;
++ (instancetype)_applicationAppearance;
++ (instancetype)currentDrawingAppearance;
+@end
+
+SWIPTERM_EXPORT
 @interface NSResponder : NSObject
 - (BOOL)acceptsFirstResponder;
 - (BOOL)becomeFirstResponder;

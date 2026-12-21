@@ -148,3 +148,26 @@ SWIPTERM_EXPORT
     [coder encodeBool:_userRemovable forKey:@"NSToolbarIsUserRemovable"];
 }
 @end
+
+SWIPTERM_EXPORT
+@interface NSSearchToolbarItem : NSToolbarItem
+@end
+@implementation NSSearchToolbarItem
++ (NSArray *)classFallbacksForKeyedArchiver {
+    return @[@"NSToolbarItem"];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSTouchBar : NSObject
+@property(nonatomic, copy) NSArray *defaultItemIdentifiers;
+@property(nonatomic, copy) NSSet *templateItems;
+@end
+@implementation NSTouchBar
+@end
+
+SWIPTERM_EXPORT
+@interface NSTouchBarView : NSView
+@end
+@implementation NSTouchBarView
+@end

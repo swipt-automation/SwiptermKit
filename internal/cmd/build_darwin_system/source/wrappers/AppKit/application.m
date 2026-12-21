@@ -2,6 +2,7 @@
 
 SWIPTERM_EXPORT
 @interface NSApplication : NSResponder
+@property(nonatomic, strong) NSAppearance *appearance;
 @end
 
 SWIPTERM_EXPORT NSApplication *NSApp;
@@ -15,22 +16,20 @@ SWIPTERM_EXPORT NSApplication *NSApp;
     return NSApp;
 }
 
-- (void)orderFrontColorPanel:(id)sender {
++ (NSInteger)_defaultUserInterfaceLayoutDirection {
+    NSString *language = NSBundle.mainBundle.preferredLocalizations.firstObject;
+    return language && [NSLocale characterDirectionForLanguage:language] == NSLocaleLanguageDirectionRightToLeft;
 }
-@end
 
-SWIPTERM_EXPORT
-@interface NSDocumentController : NSObject
-@end
+- (NSInteger)userInterfaceLayoutDirection {
+    return [self.class _defaultUserInterfaceLayoutDirection];
+}
 
-@implementation NSDocumentController
-+ (instancetype)sharedDocumentController {
-    static NSDocumentController *controller;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        controller = [self new];
-    });
-    return controller;
+- (NSAppearance *)effectiveAppearance {
+    return _appearance ?: [NSAppearance _applicationAppearance];
+}
+
+- (void)orderFrontColorPanel:(id)sender {
 }
 @end
 

@@ -1,69 +1,5 @@
 #import "appkit.h"
 
-enum : uint32_t {
-    view_autoresizing_mask = 0x3f,
-    view_autoresizes_subviews = 0x100,
-    view_hidden = 0x80000000,
-};
-
-@implementation NSView {
-    uint32_t _otherViewFlags;
-}
-
-- (instancetype)init {
-    return [self initWithFrame:(CGRect){}];
-}
-
-- (instancetype)initWithFrame:(CGRect)frame {
-    if ((self = [super init])) {
-        _frame = frame;
-        _autoresizesSubviews = YES;
-        _wantsBestResolutionOpenGLSurface = YES;
-    }
-    return self;
-}
-
-- (instancetype)initWithCoder:(NSCoder *)coder {
-    if ((self = [super init])) {
-        if ([coder containsValueForKey:@"NSFrame"]) {
-            _frame = [coder decodeCGRectForKey:@"NSFrame"];
-        } else {
-            _frame.size = [coder decodeCGSizeForKey:@"NSFrameSize"];
-        }
-        uint32_t flags = [coder decodeInt32ForKey:@"NSvFlags"];
-        _otherViewFlags = flags & ~(view_autoresizing_mask | view_autoresizes_subviews | view_hidden);
-        _autoresizingMask = flags & view_autoresizing_mask;
-        _autoresizesSubviews = (flags & view_autoresizes_subviews) != 0;
-        _hidden = (flags & view_hidden) != 0;
-        _wantsBestResolutionOpenGLSurface = [coder decodeBoolForKey:@"NSViewWantsBestResolutionOpenGLSurface"];
-        _touchBar = [coder decodeObjectForKey:@"NSNibTouchBar"];
-        _identifier = [coder decodeObjectForKey:@"NSReuseIdentifierKey"];
-        _subviews = [[coder decodeObjectForKey:@"NSSubviews"] copy];
-        for (NSView *child in _subviews) {
-            child.superview = self;
-        }
-    }
-    return self;
-}
-
-- (void)encodeWithCoder:(NSCoder *)coder {
-    if (_frame.origin.x == 0 && _frame.origin.y == 0) {
-        [coder encodeCGSize:_frame.size forKey:@"NSFrameSize"];
-    } else {
-        [coder encodeCGRect:_frame forKey:@"NSFrame"];
-    }
-    uint32_t flags = _otherViewFlags | (_autoresizingMask & view_autoresizing_mask) |
-                     (_autoresizesSubviews ? view_autoresizes_subviews : 0) | (_hidden ? view_hidden : 0);
-    [coder encodeInt32:flags forKey:@"NSvFlags"];
-    [coder encodeBool:_wantsBestResolutionOpenGLSurface forKey:@"NSViewWantsBestResolutionOpenGLSurface"];
-    [coder encodeObject:_touchBar forKey:@"NSNibTouchBar"];
-    [coder encodeObject:_identifier forKey:@"NSReuseIdentifierKey"];
-    [coder encodeObject:_subviews forKey:@"NSSubviews"];
-    [coder encodeConditionalObject:_superview forKey:@"NSSuperview"];
-    [coder encodeConditionalObject:_superview forKey:@"NSNextResponder"];
-}
-@end
-
 enum : NSUInteger {
     event_mask_left_mouse_up = 1 << 2,
     event_mask_periodic = 1 << 16,
@@ -189,6 +125,10 @@ static NSHashTable *active_wells;
 @end
 
 @implementation NSCell
+- (BOOL)_isAnimatingDefaultCell {
+    return NO;
+}
+
 - (NSString *)stringValue {
     id value = self.objectValue;
     if ([value isKindOfClass:NSAttributedString.class]) {
@@ -220,5 +160,80 @@ static NSHashTable *active_wells;
     } else {
         [self setStringValue:[editor string]];
     }
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSActionCell : NSCell
+@property(nonatomic, weak) id target;
+@property(nonatomic) SEL action;
+@property(nonatomic) NSInteger tag;
+@end
+@implementation NSActionCell
+@end
+
+SWIPTERM_EXPORT
+@interface NSButtonCell : NSActionCell
+@property(nonatomic) NSInteger state;
+@property(nonatomic, copy) NSString *title;
+@end
+@implementation NSButtonCell
+@end
+
+SWIPTERM_EXPORT
+@interface NSButton : NSControl
+@property(nonatomic) NSInteger state;
+@property(nonatomic, copy) NSString *title;
+@end
+@implementation NSButton
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) {
+        _title = [coder decodeObjectForKey:@"NSTitle"];
+        _state = [coder decodeIntegerForKey:@"NSState"];
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [super encodeWithCoder:coder];
+    if (_title) [coder encodeObject:_title forKey:@"NSTitle"];
+    if (_state) [coder encodeInteger:_state forKey:@"NSState"];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSComboButton : NSControl
+@property(nonatomic, strong) id menu;
+@property(nonatomic, copy) NSString *title;
+@end
+@implementation NSComboButton
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) {
+        _menu = [coder decodeObjectForKey:@"NSMenu"];
+        _title = [coder decodeObjectForKey:@"NSTitle"];
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [super encodeWithCoder:coder];
+    if (_menu) [coder encodeObject:_menu forKey:@"NSMenu"];
+    if (_title) [coder encodeObject:_title forKey:@"NSTitle"];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSImageView : NSControl
+@property(nonatomic, strong) id image;
+@end
+@implementation NSImageView
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) _image = [coder decodeObjectForKey:@"NSImage"];
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [super encodeWithCoder:coder];
+    if (_image) [coder encodeObject:_image forKey:@"NSImage"];
 }
 @end

@@ -187,3 +187,40 @@ SWIPTERM_EXPORT
     }
 }
 @end
+
+SWIPTERM_EXPORT
+@interface NSController : NSObject
+@end
+@implementation NSController
+@end
+
+SWIPTERM_EXPORT
+@interface NSUserDefaultsController : NSController
+@end
+@implementation NSUserDefaultsController
++ (instancetype)sharedUserDefaultsController {
+    static NSUserDefaultsController *controller;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ controller = [self new]; });
+    return controller;
+}
+
+- (id)awakeAfterUsingCoder:(NSCoder *)coder {
+    return [self.class sharedUserDefaultsController];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSNibExternalObjectPlaceholder : NSObject <NSCoding>
+@property(nonatomic, copy) NSString *identifier;
+@end
+@implementation NSNibExternalObjectPlaceholder
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super init])) _identifier = [coder decodeObjectForKey:@"NSIdentifier"];
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:_identifier forKey:@"NSIdentifier"];
+}
+@end

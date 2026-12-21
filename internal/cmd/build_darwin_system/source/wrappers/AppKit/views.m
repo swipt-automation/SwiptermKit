@@ -145,3 +145,67 @@ static void install_view_routes(const struct mach_header *, intptr_t) {
 __attribute__((constructor)) static void install_view_integrators(void) {
     _dyld_register_func_for_add_image(install_view_routes);
 }
+
+SWIPTERM_EXPORT
+@interface NSBox : NSView
+@property(nonatomic) NSUInteger borderType;
+@property(nonatomic) NSUInteger boxType;
+@property(nonatomic, strong) id titleCell;
+@end
+@implementation NSBox
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) {
+        _borderType = [coder decodeIntegerForKey:@"NSBox borderType"];
+        _boxType = [coder decodeIntegerForKey:@"NSBox boxType"];
+        _titleCell = [coder decodeObjectForKey:@"NSTitleCell"];
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [super encodeWithCoder:coder];
+    [coder encodeInteger:_borderType forKey:@"NSBox borderType"];
+    [coder encodeInteger:_boxType forKey:@"NSBox boxType"];
+    if (_titleCell) [coder encodeObject:_titleCell forKey:@"NSTitleCell"];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSVisualEffectView : NSView
+@property(nonatomic) NSInteger material;
+@property(nonatomic) NSInteger blendingMode;
+@property(nonatomic) NSInteger state;
+@end
+@implementation NSVisualEffectView
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if ((self = [super initWithCoder:coder])) {
+        _material = [coder decodeIntegerForKey:@"NSMaterial"];
+        _blendingMode = [coder decodeIntegerForKey:@"NSBlendingMode"];
+        _state = [coder decodeIntegerForKey:@"NSState"];
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    [super encodeWithCoder:coder];
+    [coder encodeInteger:_material forKey:@"NSMaterial"];
+    [coder encodeInteger:_blendingMode forKey:@"NSBlendingMode"];
+    [coder encodeInteger:_state forKey:@"NSState"];
+}
+@end
+
+SWIPTERM_EXPORT
+@interface NSText : NSView
+@property(nonatomic, copy) NSString *string;
+@end
+@implementation NSText
+@end
+
+SWIPTERM_EXPORT
+@interface NSTextView : NSText
+@end
+@implementation NSTextView
+- (id)replacementObjectForKeyedArchiver:(NSKeyedArchiver *)coder {
+    return self;
+}
+@end
