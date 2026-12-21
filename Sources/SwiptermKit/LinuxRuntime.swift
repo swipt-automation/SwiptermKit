@@ -361,7 +361,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         try LinuxTerminal(runtime: self, size: size)
     }
 
-    private func beginOperation() throws(LinuxError) {
+    func beginOperation() throws(LinuxError) {
         stateCondition.lock()
         if isShutDown {
             stateCondition.unlock()
@@ -371,7 +371,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         stateCondition.unlock()
     }
 
-    private func endOperation() {
+    func endOperation() {
         stateCondition.withLock {
             activeOperations -= 1
             if activeOperations == 0 {
@@ -412,6 +412,27 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
 
     public func attachDisk(root: URL, readOnly: Bool) async throws -> LinuxDisk {
         try await LinuxDisk(runtime: self, root: root, readOnly: readOnly)
+    }
+
+    /// Takes ownership of `fileDescriptor`, a USB/IP connection past the import handshake, even when attaching fails.
+    /// The descriptor is closed once the guest releases the device.
+    ///
+    /// `disconnectHandler` runs once on a background queue when an attached device goes away without
+    /// ``LinuxUSBDevice/detach()`` having been called: the peer disconnected, the guest released the port,
+    /// or the runtime stopped.
+    public func attachUSBDevice(
+        fileDescriptor: Int32,
+        devid: UInt32,
+        speed: UInt32,
+        disconnectHandler: @escaping @Sendable () -> Void
+    ) async throws -> LinuxUSBDevice {
+        try await LinuxUSBDevice(
+            runtime: self,
+            fileDescriptor: fileDescriptor,
+            devid: devid,
+            speed: speed,
+            disconnectHandler: disconnectHandler
+        )
     }
 
     public func registerCommand(named name: String, handler: @escaping HostCommandHandler) async throws {

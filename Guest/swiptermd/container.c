@@ -72,13 +72,17 @@ static int device_allow(const device_key_t *key) {
     return syscall(SYS_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) < 0 ? -errno : 0;
 }
 
-int device_permit(unsigned major_number, unsigned minor_number) {
-    device_key_t key = {BPF_DEVCG_DEV_CHAR, major_number, minor_number};
+static uint32_t device_key_type(mode_t type) {
+    return S_ISBLK(type) ? BPF_DEVCG_DEV_BLOCK : BPF_DEVCG_DEV_CHAR;
+}
+
+int device_permit(mode_t type, unsigned major_number, unsigned minor_number) {
+    device_key_t key = {device_key_type(type), major_number, minor_number};
     return device_allow(&key);
 }
 
-void device_revoke(unsigned major_number, unsigned minor_number) {
-    device_key_t key = {BPF_DEVCG_DEV_CHAR, major_number, minor_number};
+void device_revoke(mode_t type, unsigned major_number, unsigned minor_number) {
+    device_key_t key = {device_key_type(type), major_number, minor_number};
     union bpf_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.map_fd = (uint32_t)g_device_map;
@@ -115,7 +119,7 @@ static int device_policy_attach(void) {
             return rc;
     }
     for (unsigned major_number = PTS_MAJOR_FIRST; major_number <= PTS_MAJOR_LAST; major_number++) {
-        int rc = device_permit(major_number, DEVICE_ANY_MINOR);
+        int rc = device_permit(S_IFCHR, major_number, DEVICE_ANY_MINOR);
         if (rc < 0)
             return rc;
     }

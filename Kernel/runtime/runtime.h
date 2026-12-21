@@ -8,8 +8,14 @@
 
 // Image
 
-extern uint8_t image_text_start[] __asm("section$start$__TEXT$__kernel_text");
-extern uint8_t image_text_end[] __asm("section$end$__TEXT$__kernel_text");
+#ifdef __APPLE__
+#define IMAGE_SYMBOL(macho, elf) __asm("_" #macho)
+#else
+#define IMAGE_SYMBOL(macho, elf) __asm(#elf) __attribute__((visibility("hidden")))
+#endif
+
+extern const uint8_t image_text_start[] IMAGE_SYMBOL(swipterm_kernel_text_start, __start__kernel_text);
+extern const uint8_t image_text_end[] IMAGE_SYMBOL(swipterm_kernel_text_end, __stop__kernel_text);
 
 int image_reset(void);
 

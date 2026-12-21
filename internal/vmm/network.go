@@ -7,15 +7,16 @@ package vmm
 #cgo macos LDFLAGS: -L${SRCDIR}/../../build/macosx
 #cgo darwin,!ios,!macos LDFLAGS: -L${SRCDIR}/../../build/macosx
 #cgo LDFLAGS: -lvmm -larchive -lz
-#include <errno.h>
 #include "network.h"
 */
 import "C"
 
 import (
 	"bytes"
+	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -27,21 +28,12 @@ import (
 const (
 	MTU        = C.SWIPTERM_NETWORK_MTU
 	HeaderSize = C.SWIPTERM_NETWORK_HEADER_SIZE
-	MaxFrame   = C.SWIPTERM_NETWORK_MAX_FRAME
 
 	FeatureGuestChecksum = uint64(C.SWIPTERM_NETWORK_F_GUEST_CSUM)
 	FeatureGuestTSO4     = uint64(C.SWIPTERM_NETWORK_F_GUEST_TSO4)
 	FeatureGuestTSO6     = uint64(C.SWIPTERM_NETWORK_F_GUEST_TSO6)
 	FeatureGuestUSO4     = uint64(C.SWIPTERM_NETWORK_F_GUEST_USO4)
 	FeatureGuestUSO6     = uint64(C.SWIPTERM_NETWORK_F_GUEST_USO6)
-)
-
-type Wake int
-
-const (
-	WakeTX    Wake = C.SWIPTERM_NETWORK_WAKE_TX
-	WakeRX    Wake = C.SWIPTERM_NETWORK_WAKE_RX
-	WakeEvent Wake = C.SWIPTERM_NETWORK_WAKE_EVENT
 )
 
 type Listener struct {
@@ -55,8 +47,7 @@ type Listener struct {
 
 type Network struct {
 	handle *C.swipterm_network
-	wakes  [C.SWIPTERM_NETWORK_WAKE_COUNT]*os.File
-	raws   [C.SWIPTERM_NETWORK_WAKE_COUNT]syscall.RawConn
+	wake   *os.File
 }
 
 func NewNetwork() (*Network, error) {
@@ -64,60 +55,104 @@ func NewNetwork() (*Network, error) {
 	if handle == nil {
 		return nil, E.Cause(err, "create network")
 	}
-	network := &Network{handle: handle}
-	for wake := range network.wakes {
-		fd, err := unix.Dup(int(C.swipterm_network_wake_fd(handle, C.swipterm_network_wake(wake))))
-		if err != nil {
-			network.Close()
-			return nil, E.Cause(err, "duplicate network wake descriptor")
-		}
-		unix.CloseOnExec(fd)
-		network.wakes[wake] = os.NewFile(uintptr(fd), "swipterm-network")
-		network.raws[wake], err = network.wakes[wake].SyscallConn()
-		if err != nil {
-			network.Close()
-			return nil, E.Cause(err, "access network wake descriptor")
-		}
+	fd, err := unix.Dup(int(C.swipterm_network_wake_fd(handle, C.SWIPTERM_NETWORK_WAKE_EVENT)))
+	if err != nil {
+		C.swipterm_network_release(handle)
+		return nil, E.Cause(err, "duplicate network wake descriptor")
 	}
-	return network, nil
+	unix.CloseOnExec(fd)
+	return &Network{
+		handle: handle,
+		wake:   os.NewFile(uintptr(fd), "swipterm-network"),
+	}, nil
 }
 
 func (n *Network) Handle() uintptr {
 	return uintptr(unsafe.Pointer(n.handle))
 }
 
-func (n *Network) Wait(wake Wake) error {
-	var readErr error
-	err := n.raws[wake].Read(func(fd uintptr) bool {
-		var buffer [64]byte
-		drained := false
-		for {
-			count, err := unix.Read(int(fd), buffer[:])
-			switch {
-			case count > 0:
-				drained = true
-			case err == unix.EINTR:
-			case err == unix.EAGAIN:
-				return drained
-			default:
-				readErr = err
-				return true
+func (n *Network) Wait() error {
+	var buffer [64]byte
+	_, err := n.wake.Read(buffer[:])
+	return err
+}
+
+func (n *Network) ReadableEventDescriptor() int {
+	return int(C.swipterm_network_wake_fd(n.handle, C.SWIPTERM_NETWORK_WAKE_TX))
+}
+
+func (n *Network) WritableEventDescriptor() int {
+	return int(C.swipterm_network_wake_fd(n.handle, C.SWIPTERM_NETWORK_WAKE_RX))
+}
+
+func (n *Network) ReadFrames(buffer []byte, lengths []uint32) (int, bool, error) {
+	var drained C.bool
+	count := int(C.swipterm_network_read_frames(
+		n.handle,
+		(*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(buffer))),
+		C.size_t(len(buffer)),
+		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(lengths))),
+		C.size_t(len(lengths)),
+		&drained,
+	))
+	return count, bool(drained), nil
+}
+
+func (n *Network) WriteFrames(frames []net.Buffers) (int, error) {
+	const (
+		maxBatchFrames = 64
+		maxBatchIovecs = 512
+	)
+	var (
+		stackIovs [maxBatchIovecs]C.struct_iovec
+		counts    [maxBatchFrames]C.uint32_t
+		pinner    runtime.Pinner
+	)
+	totalWritten := 0
+	for totalWritten < len(frames) {
+		iovs := stackIovs[:]
+		iovUsed := 0
+		frameN := 0
+		for _, frame := range frames[totalWritten:] {
+			segCount := 0
+			for _, segment := range frame {
+				if len(segment) > 0 {
+					segCount++
+				}
 			}
+			if frameN == maxBatchFrames || (frameN > 0 && iovUsed+segCount > len(iovs)) {
+				break
+			}
+			if iovUsed+segCount > len(iovs) {
+				iovs = make([]C.struct_iovec, segCount)
+			}
+			for _, segment := range frame {
+				if len(segment) == 0 {
+					continue
+				}
+				ptr := unsafe.SliceData(segment)
+				pinner.Pin(ptr)
+				iovs[iovUsed] = C.struct_iovec{
+					iov_base: unsafe.Pointer(ptr),
+					iov_len:  C.size_t(len(segment)),
+				}
+				iovUsed++
+			}
+			counts[frameN] = C.uint32_t(segCount)
+			frameN++
 		}
-	})
-	if err != nil {
-		return err
+		if frameN == 0 {
+			break
+		}
+		written := int(C.swipterm_network_write_frames(n.handle, &iovs[0], &counts[0], C.size_t(frameN)))
+		clear(iovs[:iovUsed])
+		pinner.Unpin()
+		totalWritten += written
+		if written < frameN {
+			break
+		}
 	}
-	return readErr
-}
-
-func (n *Network) PopTX(arena []byte, lengths []uint32) int {
-	return int(C.swipterm_network_pop_tx(n.handle, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(arena))), C.size_t(len(arena)),
-		(*C.uint32_t)(unsafe.Pointer(unsafe.SliceData(lengths))), C.size_t(len(lengths))))
-}
-
-func (n *Network) PushRX(frame []byte, flush bool) bool {
-	return C.swipterm_network_push_rx(n.handle, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(frame))), C.size_t(len(frame)), C.bool(flush)) != -C.EAGAIN
+	return totalWritten, nil
 }
 
 func (n *Network) Features() uint64 {
@@ -177,11 +212,7 @@ func (n *Network) Bridge(udp bool, inet6 bool, fd int, port uint16) error {
 }
 
 func (n *Network) CloseWakes() {
-	for _, file := range n.wakes {
-		if file != nil {
-			file.Close()
-		}
-	}
+	n.wake.Close()
 }
 
 func (n *Network) Release() {

@@ -77,7 +77,7 @@ static int probe(const char *device, root_info_t *info) {
     return rc;
 }
 
-static int run_program(char *const argv[]) {
+int run_program(char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0)
         return -errno;

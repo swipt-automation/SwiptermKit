@@ -1,7 +1,6 @@
 #include "virtio_internal.h"
 #include "../host/network.h"
 
-#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -40,27 +39,112 @@ typedef struct virtio_net {
     virtio_iov_t tx_iov[VIRTIO_NET_MAX_IOV];
 
     pthread_mutex_t rx_lock;
-    uint16_t rx_old_used;
-    bool rx_batch_open;
     virtio_net_rx_buf_t rx_bufs[VIRTIO_NET_MAX_MRG_BUFS];
     virtio_iov_t rx_iov[VIRTIO_NET_QUEUE_SIZE];
 } virtio_net_t;
 
-size_t virtio_net_pop_tx(virtio_dev_t *dev, uint8_t *arena, size_t capacity, uint32_t *lengths, size_t max_frames) {
+static size_t src_iov_total(const struct iovec *iov, size_t count) {
+    size_t total = 0;
+    for (size_t i = 0; i < count; i++) {
+        total += iov[i].iov_len;
+    }
+    return total;
+}
+
+static void src_iov_copy_out(const struct iovec *iov, size_t count, void *dst, size_t len) {
+    uint8_t *out = dst;
+    size_t copied = 0;
+    for (size_t i = 0; i < count && copied < len; i++) {
+        size_t take = iov[i].iov_len;
+        if (take > len - copied) {
+            take = len - copied;
+        }
+        memcpy(out + copied, iov[i].iov_base, take);
+        copied += take;
+    }
+}
+
+static size_t virtio_iov_write_from_iov(const virtio_iov_t *dst, size_t dst_cnt, size_t dst_skip,
+                                        const struct iovec *src, size_t src_cnt, size_t src_skip,
+                                        size_t len) {
+    size_t copied = 0;
+    size_t di = 0;
+    size_t si = 0;
+    size_t doff = 0;
+    size_t soff = 0;
+    while (di < dst_cnt) {
+        if (!dst[di].write) {
+            di++;
+            continue;
+        }
+        if (dst_skip < dst[di].len) {
+            doff = dst_skip;
+            break;
+        }
+        dst_skip -= dst[di].len;
+        di++;
+    }
+    while (si < src_cnt) {
+        if (src_skip < src[si].iov_len) {
+            soff = src_skip;
+            break;
+        }
+        src_skip -= src[si].iov_len;
+        si++;
+    }
+    while (copied < len && di < dst_cnt && si < src_cnt) {
+        if (!dst[di].write || doff >= dst[di].len) {
+            di++;
+            doff = 0;
+            continue;
+        }
+        if (soff >= src[si].iov_len) {
+            si++;
+            soff = 0;
+            continue;
+        }
+        size_t drem = dst[di].len - doff;
+        size_t srem = src[si].iov_len - soff;
+        size_t take = len - copied;
+        if (drem < take) {
+            take = drem;
+        }
+        if (srem < take) {
+            take = srem;
+        }
+        memcpy((uint8_t *)dst[di].base + doff, (const uint8_t *)src[si].iov_base + soff, take);
+        doff += take;
+        soff += take;
+        copied += take;
+    }
+    return copied;
+}
+
+size_t virtio_net_pop_tx(virtio_dev_t *dev, uint8_t *arena, size_t capacity, uint32_t *lengths,
+                         size_t max_frames, bool *drained_out) {
     virtio_net_t *net = dev->priv;
     virtqueue_t *vq = &dev->queues[VIRTIO_NET_VQ_TX];
     pthread_mutex_lock(&net->tx_lock);
     if (!virtqueue_active(dev, vq)) {
+        swipterm_network_arm(net->network, SWIPTERM_NETWORK_WAKE_TX);
         pthread_mutex_unlock(&net->tx_lock);
+        *drained_out = true;
         return 0;
     }
     uint16_t old_used = vq->used_idx;
     size_t count = 0;
     size_t offset = 0;
+    bool drained = false;
     while (count < max_frames && capacity - offset >= SWIPTERM_NETWORK_MAX_FRAME) {
         uint16_t head = 0;
         size_t iov_count = 0;
-        if (virtqueue_pop(dev, vq, net->tx_iov, VIRTIO_NET_MAX_IOV, &head, &iov_count) <= 0) {
+        int popped = virtqueue_pop(dev, vq, net->tx_iov, VIRTIO_NET_MAX_IOV, &head, &iov_count);
+        if (popped == 0) {
+            swipterm_network_arm(net->network, SWIPTERM_NETWORK_WAKE_TX);
+            popped = virtqueue_pop(dev, vq, net->tx_iov, VIRTIO_NET_MAX_IOV, &head, &iov_count);
+        }
+        if (popped <= 0) {
+            drained = true;
             break;
         }
         size_t length = virtio_iov_total(net->tx_iov, iov_count, false);
@@ -69,60 +153,70 @@ size_t virtio_net_pop_tx(virtio_dev_t *dev, uint8_t *arena, size_t capacity, uin
             lengths[count++] = (uint32_t)length;
             offset += length;
         }
-        virtqueue_push(dev, vq, head, 0);
+        virtqueue_stage(dev, vq, head, 0);
     }
-    if (vq->used_idx != old_used && virtqueue_should_notify(dev, vq, old_used)) {
-        virtio_raise_irq(dev, VIRTIO_MMIO_INT_VRING);
+    if (vq->used_idx != old_used) {
+        virtqueue_flush(dev, vq);
+        if (virtqueue_should_notify(dev, vq, old_used)) {
+            virtio_raise_irq(dev, VIRTIO_MMIO_INT_VRING);
+        }
     }
     pthread_mutex_unlock(&net->tx_lock);
+    *drained_out = drained;
     return count;
 }
 
-static void net_notify_rx_locked(virtio_net_t *net) {
+static int net_pop_rx(virtio_net_t *net, virtio_iov_t *iov, size_t max_iov, uint16_t *head, size_t *iov_count) {
     virtio_dev_t *dev = net->dev;
     virtqueue_t *vq = &dev->queues[VIRTIO_NET_VQ_RX];
-    if (net->rx_batch_open && net->rx_old_used != vq->used_idx &&
-        virtqueue_should_notify(dev, vq, net->rx_old_used)) {
-        virtio_raise_irq(dev, VIRTIO_MMIO_INT_VRING);
+    int popped = virtqueue_pop(dev, vq, iov, max_iov, head, iov_count);
+    if (popped == 0) {
+        swipterm_network_arm(net->network, SWIPTERM_NETWORK_WAKE_RX);
+        popped = virtqueue_pop(dev, vq, iov, max_iov, head, iov_count);
     }
-    net->rx_batch_open = false;
+    return popped;
 }
 
-static int net_deliver_single_locked(virtio_net_t *net, const uint8_t *frame, size_t length) {
+static bool net_deliver_single_locked(virtio_net_t *net, const struct iovec *src_iov, size_t src_cnt,
+                                      size_t length) {
     virtio_dev_t *dev = net->dev;
     virtqueue_t *vq = &dev->queues[VIRTIO_NET_VQ_RX];
     uint16_t saved_avail = vq->last_avail_idx;
     uint16_t head = 0;
     size_t iov_count = 0;
-    int popped = virtqueue_pop(dev, vq, net->rx_iov, VIRTIO_NET_QUEUE_SIZE, &head, &iov_count);
+    int popped = net_pop_rx(net, net->rx_iov, VIRTIO_NET_QUEUE_SIZE, &head, &iov_count);
     if (popped == 0) {
-        return -EAGAIN;
+        return false;
     }
     if (popped < 0) {
-        return 0;
+        return true;
     }
     if (virtio_iov_total(net->rx_iov, iov_count, true) < length) {
         virtqueue_rewind(dev, vq, saved_avail);
-        return 0;
+        return true;
     }
-    virtio_iov_write(net->rx_iov, iov_count, 0, frame, length);
-    virtqueue_push(dev, vq, head, (uint32_t)length);
-    return 0;
+    virtio_iov_write_from_iov(net->rx_iov, iov_count, 0, src_iov, src_cnt, 0, length);
+    virtqueue_stage(dev, vq, head, (uint32_t)length);
+    return true;
 }
 
-static int net_deliver_mergeable_locked(virtio_net_t *net, const uint8_t *frame, size_t length) {
+static bool net_deliver_mergeable_locked(virtio_net_t *net, const struct iovec *src_iov, size_t src_cnt,
+                                         size_t length) {
     virtio_dev_t *dev = net->dev;
     virtqueue_t *vq = &dev->queues[VIRTIO_NET_VQ_RX];
     uint16_t saved_avail = vq->last_avail_idx;
     size_t buffer_count = 0;
     size_t iov_used = 0;
     size_t capacity = 0;
-    int popped = 1;
     while (capacity < length && buffer_count < VIRTIO_NET_MAX_MRG_BUFS && iov_used < VIRTIO_NET_QUEUE_SIZE) {
         virtio_net_rx_buf_t *buffer = &net->rx_bufs[buffer_count];
-        popped = virtqueue_pop(dev, vq, net->rx_iov + iov_used, VIRTIO_NET_QUEUE_SIZE - iov_used, &buffer->head,
-                               &buffer->iov_count);
-        if (popped <= 0) {
+        int popped = net_pop_rx(net, net->rx_iov + iov_used, VIRTIO_NET_QUEUE_SIZE - iov_used, &buffer->head,
+                                &buffer->iov_count);
+        if (popped == 0) {
+            vq->last_avail_idx = saved_avail;
+            return false;
+        }
+        if (popped < 0) {
             break;
         }
         buffer->iov_offset = iov_used;
@@ -134,11 +228,11 @@ static int net_deliver_mergeable_locked(virtio_net_t *net, const uint8_t *frame,
     if (capacity < length || buffer_count == 0 ||
         net->rx_bufs[0].capacity < SWIPTERM_NETWORK_HEADER_SIZE) {
         virtqueue_rewind(dev, vq, saved_avail);
-        return popped == 0 ? -EAGAIN : 0;
+        return true;
     }
 
     uint8_t header[SWIPTERM_NETWORK_HEADER_SIZE];
-    memcpy(header, frame, sizeof(header));
+    src_iov_copy_out(src_iov, src_cnt, header, sizeof(header));
     header[VIRTIO_NET_NUM_BUFFERS_OFFSET] = (uint8_t)buffer_count;
     header[VIRTIO_NET_NUM_BUFFERS_OFFSET + 1] = (uint8_t)(buffer_count >> 8);
 
@@ -155,39 +249,46 @@ static int net_deliver_mergeable_locked(virtio_net_t *net, const uint8_t *frame,
         if (chunk > length - source_offset) {
             chunk = length - source_offset;
         }
-        written += virtio_iov_write(iov, buffer->iov_count, written, frame + source_offset, chunk);
+        written += virtio_iov_write_from_iov(iov, buffer->iov_count, written,
+                                             src_iov, src_cnt, source_offset, chunk);
         source_offset += chunk;
-        virtqueue_push(dev, vq, buffer->head, (uint32_t)written);
+        virtqueue_stage(dev, vq, buffer->head, (uint32_t)written);
     }
-    return 0;
+    return true;
 }
 
-int virtio_net_push_rx(virtio_dev_t *dev, const uint8_t *frame, size_t length, bool flush) {
+size_t virtio_net_push_rx(virtio_dev_t *dev, const struct iovec *iovs, const uint32_t *iov_counts, size_t count) {
     virtio_net_t *net = dev->priv;
     virtqueue_t *vq = &dev->queues[VIRTIO_NET_VQ_RX];
     pthread_mutex_lock(&net->rx_lock);
     if (!virtqueue_active(dev, vq)) {
-        net->rx_batch_open = false;
         pthread_mutex_unlock(&net->rx_lock);
-        return 0;
+        return count;
     }
-    if (!net->rx_batch_open) {
-        net->rx_old_used = vq->used_idx;
-        net->rx_batch_open = true;
+    uint16_t old_used = vq->used_idx;
+    bool mergeable = (dev->driver_features & SWIPTERM_NETWORK_F_MRG_RXBUF) != 0;
+    size_t written = 0;
+    for (; written < count; written++) {
+        size_t iov_cnt = iov_counts[written];
+        const struct iovec *frame_iovs = iovs;
+        iovs += iov_cnt;
+        size_t length = src_iov_total(frame_iovs, iov_cnt);
+        if (length >= SWIPTERM_NETWORK_HEADER_SIZE && length <= SWIPTERM_NETWORK_MAX_FRAME) {
+            bool consumed = mergeable ? net_deliver_mergeable_locked(net, frame_iovs, iov_cnt, length)
+                                      : net_deliver_single_locked(net, frame_iovs, iov_cnt, length);
+            if (!consumed) {
+                break;
+            }
+        }
     }
-    int rc = 0;
-    if (length >= SWIPTERM_NETWORK_HEADER_SIZE && length <= SWIPTERM_NETWORK_MAX_FRAME) {
-        bool mergeable = (dev->driver_features & SWIPTERM_NETWORK_F_MRG_RXBUF) != 0;
-        do {
-            rc = mergeable ? net_deliver_mergeable_locked(net, frame, length)
-                           : net_deliver_single_locked(net, frame, length);
-        } while (rc == -EAGAIN && virtqueue_request_avail(dev, vq));
-    }
-    if (flush || rc == -EAGAIN) {
-        net_notify_rx_locked(net);
+    if (vq->used_idx != old_used) {
+        virtqueue_flush(dev, vq);
+        if (virtqueue_should_notify(dev, vq, old_used)) {
+            virtio_raise_irq(dev, VIRTIO_MMIO_INT_VRING);
+        }
     }
     pthread_mutex_unlock(&net->rx_lock);
-    return rc;
+    return written;
 }
 
 uint64_t virtio_net_features(virtio_dev_t *dev) {
@@ -230,7 +331,6 @@ static void virtio_net_reset(virtio_dev_t *dev) {
     virtio_net_t *net = dev->priv;
     pthread_mutex_lock(&net->tx_lock);
     pthread_mutex_lock(&net->rx_lock);
-    net->rx_batch_open = false;
     pthread_mutex_unlock(&net->rx_lock);
     pthread_mutex_unlock(&net->tx_lock);
     swipterm_network_signal(net->network, SWIPTERM_NETWORK_WAKE_RX);

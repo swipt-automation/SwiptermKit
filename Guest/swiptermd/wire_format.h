@@ -29,6 +29,7 @@ enum {
     SWIPTERMD_DEV_WRITE_REPLY_SIZE = 8,
     SWIPTERMD_DEV_CLOSE_REQ_SIZE = 12,
     SWIPTERMD_DISK_ATTACH_REQ_SIZE = 9,
+    SWIPTERMD_USB_ATTACH_REQ_SIZE = 12,
 };
 
 enum {
@@ -365,6 +366,24 @@ static inline bool swiptermd_dec_disk_attach_req(const uint8_t *in, size_t len, 
     *slot = swiptermd_r_u32(&r);
     *read_only = swiptermd_r_u8(&r) != 0;
     return true;
+}
+
+static inline size_t swiptermd_enc_usb_attach_req(uint8_t out[SWIPTERMD_USB_ATTACH_REQ_SIZE], uint32_t usb_id,
+                                                  uint32_t devid, uint32_t speed) {
+    swiptermd_buf_w_t w = {.data = out, .cap = SWIPTERMD_USB_ATTACH_REQ_SIZE};
+    swiptermd_w_u32(&w, usb_id);
+    swiptermd_w_u32(&w, devid);
+    swiptermd_w_u32(&w, speed);
+    return w.len;
+}
+
+static inline bool swiptermd_dec_usb_attach_req(const uint8_t *in, size_t len, uint32_t *usb_id, uint32_t *devid,
+                                                uint32_t *speed) {
+    swiptermd_buf_r_t r = {.data = in, .len = len};
+    *usb_id = swiptermd_r_u32(&r);
+    *devid = swiptermd_r_u32(&r);
+    *speed = swiptermd_r_u32(&r);
+    return !r.underflow;
 }
 
 static inline bool swiptermd_enc_disk_path_req(swiptermd_buf_w_t *w, uint32_t disk_id, const char *guest_path) {

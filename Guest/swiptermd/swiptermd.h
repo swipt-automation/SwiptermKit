@@ -110,10 +110,12 @@ void shutdown_check_done(void);
 
 int storage_mount_root(void);
 int storage_check(const char *device);
+int run_program(char *const argv[]);
 void storage_teardown(void);
 
 int network_setup(void);
 int network_guest_fd(void);
+int network_adopt_link(unsigned ifindex);
 int network_enter_guest(void);
 void network_leave_guest(void);
 int guest_socket(int family, int type, int protocol);
@@ -135,8 +137,8 @@ int sessions_procs_fd(void);
 void sessions_register(pid_t sender);
 void sessions_shutdown(void);
 bool sessions_contains(pid_t pid);
-int device_permit(unsigned major_number, unsigned minor_number);
-void device_revoke(unsigned major_number, unsigned minor_number);
+int device_permit(mode_t type, unsigned major_number, unsigned minor_number);
+void device_revoke(mode_t type, unsigned major_number, unsigned minor_number);
 
 int notify_setup(void);
 void notify_close(void);
@@ -214,6 +216,11 @@ void disk_handle_unmount(uint32_t req_id, const uint8_t *body, uint32_t len);
 int disk_sandbox_open(uint32_t disk_id, const char *hostname, launch_target_t *target, disk_sandbox_t **sandbox_out);
 void disk_sandbox_close(disk_sandbox_t *sandbox);
 void disk_shutdown(void);
+
+void usb_handle_attach(uint32_t req_id, const uint8_t *body, uint32_t len);
+void usb_handle_detach(uint32_t req_id, const uint8_t *body, uint32_t len);
+void usb_handle_stream(int vsock_fd, uint32_t usb_id);
+void usb_shutdown(void);
 
 void usage_setup(void);
 void usage_shutdown(void);

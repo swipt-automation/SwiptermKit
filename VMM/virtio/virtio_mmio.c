@@ -454,7 +454,7 @@ int virtqueue_pop(virtio_dev_t *dev, virtqueue_t *vq, virtio_iov_t *iov, size_t 
     return 1;
 }
 
-void virtqueue_push(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t len) {
+void virtqueue_stage(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t len) {
     if (!atomic_load_explicit(&vq->ready, memory_order_acquire) || vq->num == 0) {
         return;
     }
@@ -468,7 +468,23 @@ void virtqueue_push(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t 
         .len = len,
     };
     vq->used_idx++;
+}
+
+void virtqueue_flush(virtio_dev_t *dev, virtqueue_t *vq) {
+    if (!atomic_load_explicit(&vq->ready, memory_order_acquire) || vq->num == 0) {
+        return;
+    }
+    size_t used_sz = sizeof(vring_used_t) + (size_t)vq->num * sizeof(vring_used_elem_t);
+    vring_used_t *used = mmu_gpa_to_hva(dev->vm, vq->used_gpa, used_sz);
+    if (!used) {
+        return;
+    }
     atomic_store_explicit((_Atomic uint16_t *)&used->idx, vq->used_idx, memory_order_release);
+}
+
+void virtqueue_push(virtio_dev_t *dev, virtqueue_t *vq, uint16_t head, uint32_t len) {
+    virtqueue_stage(dev, vq, head, len);
+    virtqueue_flush(dev, vq);
 }
 
 bool virtqueue_should_notify(virtio_dev_t *dev, virtqueue_t *vq, uint16_t old_used) {
@@ -505,23 +521,6 @@ void virtqueue_rewind(virtio_dev_t *dev, virtqueue_t *vq, uint16_t saved_avail) 
             atomic_store_explicit((_Atomic uint16_t *)avail_event, saved_avail, memory_order_release);
         }
     }
-}
-
-bool virtqueue_request_avail(virtio_dev_t *dev, virtqueue_t *vq) {
-    if (!(dev->driver_features & VIRTIO_F_RING_EVENT_IDX)) {
-        return false;
-    }
-    size_t avail_sz = sizeof(vring_avail_t) + (size_t)vq->num * sizeof(uint16_t);
-    const vring_avail_t *avail = mmu_gpa_to_hva(dev->vm, vq->avail_gpa, avail_sz);
-    size_t off = sizeof(vring_used_t) + (size_t)vq->num * sizeof(vring_used_elem_t);
-    uint16_t *avail_event = mmu_gpa_to_hva(dev->vm, vq->used_gpa + off, sizeof(uint16_t));
-    if (!avail || !avail_event) {
-        return false;
-    }
-    uint16_t idx = atomic_load_explicit((_Atomic uint16_t *)&avail->idx, memory_order_acquire);
-    atomic_store_explicit((_Atomic uint16_t *)avail_event, idx, memory_order_seq_cst);
-    atomic_thread_fence(memory_order_seq_cst);
-    return atomic_load_explicit((_Atomic uint16_t *)&avail->idx, memory_order_acquire) != idx;
 }
 
 bool virtqueue_has_avail(virtio_dev_t *dev, virtqueue_t *vq) {

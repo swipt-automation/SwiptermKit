@@ -45,6 +45,7 @@ static const boot_requirement_t BOOT_MODULES[] = {
     {"virtiofs", false},
     {"cuse", false},
     {"rtc_pl031", false},
+    {"vhci_hcd", false},
 };
 
 typedef struct kernel_candidate {

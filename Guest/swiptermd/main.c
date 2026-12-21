@@ -708,6 +708,7 @@ static void finish(void) {
     notify_close();
     sessions_shutdown();
     disk_shutdown();
+    usb_shutdown();
     usage_shutdown();
     reclaim_shutdown();
     reap_children(REAP_GRACE_MS);
@@ -856,6 +857,12 @@ static void dispatch_ctrl_frame(const swiptermd_frame_hdr_t *hdr, const uint8_t 
     case SWIPTERMD_OP_READ_USAGE:
         usage_handle_read(hdr->req_id);
         break;
+    case SWIPTERMD_OP_USB_ATTACH:
+        usb_handle_attach(hdr->req_id, body, hdr->body_len);
+        break;
+    case SWIPTERMD_OP_USB_DETACH:
+        usb_handle_detach(hdr->req_id, body, hdr->body_len);
+        break;
     default:
         ctrl_send_err_reply(hdr->opcode, hdr->req_id, -ENOSYS);
         break;
@@ -968,6 +975,8 @@ static void on_data_accept(ev_node_t *node, uint32_t events) {
                 continue;
             }
             sock_mirror_handle_incoming(cfd, ah.role, ah.resource_id);
+        } else if (ah.role == SWIPTERMD_STREAM_USBIP) {
+            usb_handle_stream(cfd, ah.resource_id);
         } else {
             close(cfd);
         }

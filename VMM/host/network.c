@@ -93,6 +93,10 @@ int swipterm_network_wake_fd(swipterm_network *network, swipterm_network_wake wa
     return network->wake_pipes[wake][0];
 }
 
+void swipterm_network_arm(swipterm_network *network, swipterm_network_wake wake) {
+    atomic_store_explicit(&network->armed[wake], true, memory_order_seq_cst);
+}
+
 void swipterm_network_signal(swipterm_network *network, swipterm_network_wake wake) {
     if (!atomic_exchange_explicit(&network->armed[wake], false, memory_order_seq_cst)) {
         return;
@@ -108,6 +112,7 @@ void swipterm_network_attach_device(swipterm_network *network, virtio_dev_t *net
     pthread_rwlock_wrlock(&network->device_lock);
     network->device = net;
     pthread_rwlock_unlock(&network->device_lock);
+    swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_TX);
     swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);
 }
 
@@ -121,27 +126,26 @@ void swipterm_network_detach_device(swipterm_network *network, virtio_dev_t *net
     swipterm_network_signal(network, SWIPTERM_NETWORK_WAKE_EVENT);
 }
 
-size_t swipterm_network_pop_tx(swipterm_network *network, uint8_t *arena, size_t capacity,
-                               uint32_t *lengths, size_t max_frames) {
-    atomic_store_explicit(&network->armed[SWIPTERM_NETWORK_WAKE_TX], true, memory_order_seq_cst);
+size_t swipterm_network_read_frames(swipterm_network *network, uint8_t *arena, size_t capacity,
+                                    uint32_t *lengths, size_t max_frames, bool *drained) {
     pthread_rwlock_rdlock(&network->device_lock);
-    size_t count = network->device ? virtio_net_pop_tx(network->device, arena, capacity, lengths, max_frames) : 0;
+    size_t count = 0;
+    if (network->device) {
+        count = virtio_net_pop_tx(network->device, arena, capacity, lengths, max_frames, drained);
+    } else {
+        swipterm_network_arm(network, SWIPTERM_NETWORK_WAKE_TX);
+        *drained = true;
+    }
     pthread_rwlock_unlock(&network->device_lock);
     return count;
 }
 
-int swipterm_network_push_rx(swipterm_network *network, const uint8_t *frame, size_t length, bool flush) {
+size_t swipterm_network_write_frames(swipterm_network *network, const struct iovec *iovs,
+                                     const uint32_t *iov_counts, size_t count) {
     pthread_rwlock_rdlock(&network->device_lock);
-    int rc = 0;
-    if (network->device) {
-        rc = virtio_net_push_rx(network->device, frame, length, flush);
-        if (rc == -EAGAIN) {
-            atomic_store_explicit(&network->armed[SWIPTERM_NETWORK_WAKE_RX], true, memory_order_seq_cst);
-            rc = virtio_net_push_rx(network->device, frame, length, flush);
-        }
-    }
+    size_t written = network->device ? virtio_net_push_rx(network->device, iovs, iov_counts, count) : count;
     pthread_rwlock_unlock(&network->device_lock);
-    return rc;
+    return written;
 }
 
 uint64_t swipterm_network_features(swipterm_network *network) {

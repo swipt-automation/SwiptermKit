@@ -173,6 +173,15 @@ static void configure_guest_links(void) {
     close(nl);
 }
 
+int network_adopt_link(unsigned ifindex) {
+    int nl = netlink_open();
+    if (nl < 0)
+        return nl;
+    int rc = net_move_link(nl, ifindex, g_guest_net);
+    close(nl);
+    return rc;
+}
+
 int network_guest_fd(void) {
     return g_guest_net;
 }

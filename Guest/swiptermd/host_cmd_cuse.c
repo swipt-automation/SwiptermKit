@@ -1087,7 +1087,7 @@ void cuse_handle_register_device(uint32_t req_id, const uint8_t *body, uint32_t 
     bool permitted = false;
     bool created = false;
     if (err == 0) {
-        err = device_permit(major(rdev), minor(rdev));
+        err = device_permit(S_IFCHR, major(rdev), minor(rdev));
         permitted = err == 0;
     }
     if (err == 0) {
@@ -1108,7 +1108,7 @@ void cuse_handle_register_device(uint32_t req_id, const uint8_t *body, uint32_t 
         if (created)
             (void)unlinkat(dev->parent_fd, dev->leaf, 0);
         if (permitted)
-            device_revoke(major(rdev), minor(rdev));
+            device_revoke(S_IFCHR, major(rdev), minor(rdev));
         if (dev->parent_fd >= 0)
             close(dev->parent_fd);
         close(cuse_fd);
@@ -1148,7 +1148,7 @@ void host_cmd_cuse_shutdown(void) {
                 (void)unlinkat(dev->parent_fd, dev->leaf, 0);
             close(dev->parent_fd);
             dev->parent_fd = -1;
-            device_revoke(major(dev->rdev), minor(dev->rdev));
+            device_revoke(S_IFCHR, major(dev->rdev), minor(dev->rdev));
         }
         if (dev->cuse_fd >= 0) {
             close(dev->cuse_fd);
