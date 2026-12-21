@@ -2,14 +2,12 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
-
-extern xpc_connection_t host_mach_service(const char *, dispatch_queue_t, uint64_t)
-    __asm__("_xpc_connection_create_mach_service");
 
 static char **bundles;
 static size_t bundle_count;
@@ -239,7 +237,7 @@ static bool search_jobs(job_search *search, const char *directory, job_domain do
     return found;
 }
 
-static bool find_job(job_search *search, bool bundle, bool privileged) {
+static void find_job(job_search *search, bool privileged) {
     if (!privileged) {
         shim_xpc_init_services();
         pthread_mutex_lock(&darwin_locks.bundles);
@@ -254,48 +252,57 @@ static bool find_job(job_search *search, bool bundle, bool privileged) {
             }
         }
         pthread_mutex_unlock(&darwin_locks.bundles);
-        if (found || bundle) {
-            return found;
+        if (found) {
+            return;
         }
         char home[DARWIN_PATH_MAX];
         if (darwin_users_home(&darwin_runtime, search->uid, home, nullptr)) {
             char agents[DARWIN_PATH_MAX];
             snprintf(agents, sizeof(agents), "%s/Library/LaunchAgents", home);
             if (search_jobs(search, agents, USER)) {
-                return true;
+                return;
             }
         }
         if (search_jobs(search, "/Library/LaunchAgents", USER) ||
             search_jobs(search, "/System/Library/LaunchAgents", USER)) {
-            return true;
+            return;
         }
     }
-    return search_jobs(search, "/Library/LaunchDaemons", SYSTEM) ||
-           search_jobs(search, "/System/Library/LaunchDaemons", SYSTEM);
+    if (!search_jobs(search, "/Library/LaunchDaemons", SYSTEM)) {
+        search_jobs(search, "/System/Library/LaunchDaemons", SYSTEM);
+    }
 }
 
-xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool bundle, bool privileged, bool non_launching,
+xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool privileged, bool non_launching,
                             const unsigned char *instance) {
     xpc_object_t request = xpc_dictionary_create_empty();
     job_search search = {name, uid, instance, request};
-    if (!find_job(&search, bundle, privileged) && bundle) {
-        xpc_release(request);
-        return nullptr;
-    }
+    find_job(&search, privileged);
     xpc_dictionary_set_string(request, "lookup", name);
     xpc_dictionary_set_bool(request, "non_launching", non_launching);
     return request;
 }
 
 xpc_connection_t darwin_xpc_broker(void) {
-    return host_mach_service(darwin_runtime.registry->broker_name, nullptr, 0);
+    xpc_connection_t broker = host_mach_service(darwin_runtime.registry->broker_name, nullptr, 0);
+    xpc_connection_set_event_handler(broker, ^(xpc_object_t event) {
+        (void)event;
+    });
+    return broker;
+}
+
+xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request) {
+    xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
+    if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && !xpc_dictionary_get_value(reply, "endpoint") &&
+        !xpc_dictionary_get_string(request, "key")) {
+        xpc_release(reply);
+        return nullptr;
+    }
+    return reply;
 }
 
 static char *shim_launch_version_for_user_service_4coresim(const char *name) {
     xpc_connection_t broker = darwin_xpc_broker();
-    xpc_connection_set_event_handler(broker, ^(xpc_object_t event) {
-        (void)event;
-    });
     xpc_connection_activate(broker);
     xpc_object_t request = xpc_dictionary_create_empty();
     xpc_dictionary_set_string(request, "version", name);
@@ -311,3 +318,76 @@ static char *shim_launch_version_for_user_service_4coresim(const char *name) {
     return result;
 }
 DARWIN_SHIM(launch_version_for_user_service_4coresim)
+
+// MARK: - Bootstrap service lookup
+
+extern mach_port_t xpc_endpoint_copy_listener_port_4sim(xpc_endpoint_t);
+extern kern_return_t bootstrap_look_up(mach_port_t, const char *, mach_port_t *);
+extern kern_return_t bootstrap_look_up2(mach_port_t, const char *, mach_port_t *, pid_t, uint64_t);
+extern kern_return_t bootstrap_look_up3(mach_port_t, const char *, mach_port_t *, pid_t, const uuid_t, uint64_t);
+extern kern_return_t bootstrap_look_up_per_user(mach_port_t, const char *, uid_t, mach_port_t *);
+
+enum {
+    BOOTSTRAP_UNKNOWN_SERVICE = 1102,
+    BOOTSTRAP_PER_PID_SERVICE = 1 << 0,
+    BOOTSTRAP_PRIVILEGED_SERVER = 1 << 3,
+    BOOTSTRAP_SPECIFIC_INSTANCE = 1 << 5,
+};
+
+static bool guest_service(const char *name, mach_port_t *port, uid_t uid, pid_t pid, const uuid_t instance,
+                          uint64_t flags) {
+    if ((flags & BOOTSTRAP_PER_PID_SERVICE) && pid != getpid()) {
+        return false;
+    }
+    xpc_object_t request = darwin_xpc_job(name, uid, flags & BOOTSTRAP_PRIVILEGED_SERVER, false,
+                                          flags & BOOTSTRAP_SPECIFIC_INSTANCE ? instance : nullptr);
+    xpc_connection_t broker = darwin_xpc_broker();
+    xpc_connection_activate(broker);
+    xpc_object_t reply = darwin_xpc_lookup(broker, request);
+    xpc_release(request);
+    xpc_connection_cancel(broker);
+    xpc_release(broker);
+    if (!reply) {
+        return false;
+    }
+    xpc_object_t endpoint = xpc_get_type(reply) == XPC_TYPE_DICTIONARY
+                                ? xpc_dictionary_get_value(reply, "endpoint")
+                                : nullptr;
+    *port = endpoint ? xpc_endpoint_copy_listener_port_4sim(endpoint) : MACH_PORT_NULL;
+    xpc_release(reply);
+    return true;
+}
+
+static kern_return_t shim_bootstrap_look_up(mach_port_t bp, const char *name, mach_port_t *port) {
+    if (guest_service(name, port, darwin_cred_current()->uid, 0, nullptr, 0)) {
+        return MACH_PORT_VALID(*port) ? KERN_SUCCESS : BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+    return bootstrap_look_up(bp, name, port);
+}
+DARWIN_SHIM(bootstrap_look_up)
+
+static kern_return_t shim_bootstrap_look_up2(mach_port_t bp, const char *name, mach_port_t *port, pid_t pid,
+                                             uint64_t flags) {
+    if (guest_service(name, port, darwin_cred_current()->uid, pid, nullptr, flags)) {
+        return MACH_PORT_VALID(*port) ? KERN_SUCCESS : BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+    return bootstrap_look_up2(bp, name, port, pid, flags);
+}
+DARWIN_SHIM(bootstrap_look_up2)
+
+static kern_return_t shim_bootstrap_look_up3(mach_port_t bp, const char *name, mach_port_t *port, pid_t pid,
+                                             const uuid_t instance, uint64_t flags) {
+    if (guest_service(name, port, darwin_cred_current()->uid, pid, instance, flags)) {
+        return MACH_PORT_VALID(*port) ? KERN_SUCCESS : BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+    return bootstrap_look_up3(bp, name, port, pid, instance, flags);
+}
+DARWIN_SHIM(bootstrap_look_up3)
+
+static kern_return_t shim_bootstrap_look_up_per_user(mach_port_t bp, const char *name, uid_t uid, mach_port_t *port) {
+    if (name && guest_service(name, port, uid, 0, nullptr, 0)) {
+        return MACH_PORT_VALID(*port) ? KERN_SUCCESS : BOOTSTRAP_UNKNOWN_SERVICE;
+    }
+    return bootstrap_look_up_per_user(bp, name, uid, port);
+}
+DARWIN_SHIM(bootstrap_look_up_per_user)

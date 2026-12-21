@@ -21,6 +21,11 @@ typedef void (*event_handler_f)(xpc_object_t event, void *context);
 extern void native_qos_floor(xpc_connection_t, qos_class_t, int) __asm__("_xpc_connection_set_qos_class_floor");
 extern void native_qos_fallback(xpc_connection_t, qos_class_t) __asm__("_xpc_connection_set_qos_class_fallback");
 extern void dispatch_set_qos_class_fallback(dispatch_object_t object, qos_class_t qos_class);
+extern void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *);
+extern void xpc_connection_set_non_launching(xpc_connection_t, bool);
+extern void xpc_connection_set_instance(xpc_connection_t, const uuid_t);
+extern void xpc_connection_set_target_uid(xpc_connection_t, uid_t);
+extern void xpc_connection_set_privileged(xpc_connection_t);
 extern pid_t native_pid(xpc_connection_t) __asm__("_xpc_connection_get_pid");
 extern void native_token(xpc_object_t, audit_token_t *) __asm__("_xpc_dictionary_get_audit_token");
 extern char *native_invalidation_reason(xpc_connection_t) __asm__("_xpc_connection_copy_invalidation_reason");
@@ -184,7 +189,9 @@ typedef struct {
     bool activated;
     unsigned suspends;
     bool bundle;
-    bool privileged;
+    uint64_t flags;
+    bool target_uid;
+    bool host;
     bool non_launching;
     bool has_instance;
     uint8_t bs_type;
@@ -301,15 +308,26 @@ static void post_locked(conn *c, xpc_object_t event) {
     });
 }
 
-static void invalidate(conn *c, const char *reason) {
+static void disconnect_service(conn *c, xpc_connection_t service, const char *reason) {
     pthread_mutex_lock(&darwin_locks.xpc);
-    xpc_connection_t service = c->service;
+    if (c->invalidation || (service && service != c->service)) {
+        pthread_mutex_unlock(&darwin_locks.xpc);
+        return;
+    }
+    // An anonymous guest endpoint dies on every restart. A named host
+    // connection distinguishes a restart from a permanently invalid name.
+    bool terminal = reason && (!service || c->host);
+    service = c->service;
     c->service = nullptr;
-    xpc_handler_t handler = c->handler;
-    if (!c->invalidation) {
+    c->remote = (identity){.euid = (uid_t)-1, .egid = (gid_t)-1};
+    xpc_handler_t handler = nullptr;
+    if (terminal) {
         c->invalidation = reason;
         post_locked(c, ERROR_INVALID);
+        handler = c->handler;
         c->handler = nullptr;
+    } else {
+        post_locked(c, ERROR_INTERRUPTED);
     }
     pthread_mutex_unlock(&darwin_locks.xpc);
     close_connection(service);
@@ -318,23 +336,30 @@ static void invalidate(conn *c, const char *reason) {
     }
 }
 
-static void disconnected(conn *c, xpc_connection_t service) {
-    pthread_mutex_lock(&darwin_locks.xpc);
-    bool current = c->service == service;
-    if (current) {
-        c->service = nullptr;
-        c->remote = (identity){.euid = (uid_t)-1, .egid = (gid_t)-1};
-        post_locked(c, ERROR_INTERRUPTED);
+static xpc_connection_t host_service(conn *c) {
+    xpc_connection_t service = c->bundle ? xpc_connection_create(c->name, nullptr)
+                                         : host_mach_service(c->name, nullptr, c->flags);
+    if (!service) {
+        return nullptr;
     }
-    pthread_mutex_unlock(&darwin_locks.xpc);
-    if (current) {
-        close_connection(service);
+    if (c->bundle && (c->flags & MACH_SERVICE_PRIVILEGED)) {
+        xpc_connection_set_privileged(service);
     }
+    if (c->target_uid) {
+        xpc_connection_set_target_uid(service, c->uid);
+    }
+    if (c->has_instance) {
+        xpc_connection_set_instance(service, c->instance);
+    }
+    if (c->non_launching) {
+        xpc_connection_set_non_launching(service, true);
+    }
+    return service;
 }
 
 // Only the send queue performs lookup. A dead peer fails its own outstanding
 // replies. The next send looks up a new endpoint without replaying a message.
-static xpc_connection_t service_for_send(conn *c, xpc_connection_t broker) {
+static xpc_connection_t connect_service(conn *c, xpc_connection_t broker) {
     pthread_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t service = c->service ? xpc_retain(c->service) : nullptr;
     bool ended = c->invalidation != nullptr;
@@ -342,26 +367,34 @@ static xpc_connection_t service_for_send(conn *c, xpc_connection_t broker) {
     if (service || ended) {
         return service;
     }
-    xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, c->job);
-    identity remote = {};
-    bool answered = xpc_get_type(reply) == XPC_TYPE_DICTIONARY;
-    if (answered && xpc_dictionary_get_value(reply, "endpoint")) {
+    xpc_object_t reply = darwin_xpc_lookup(broker, c->job);
+    identity remote = {.euid = (uid_t)-1, .egid = (gid_t)-1};
+    bool host = !reply;
+    if (host) {
+        service = host_service(c);
+    } else if (xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
+        xpc_release(reply);
+        disconnect_service(c, nullptr, "Broker unavailable");
+        return nullptr;
+    } else if (xpc_dictionary_get_value(reply, "endpoint")) {
         pid_t pid = (pid_t)xpc_dictionary_get_int64(reply, "pid");
         identity_of(pid, &remote);
         if (remote.serial && remote.serial == xpc_dictionary_get_uint64(reply, "serial")) {
             service = xpc_dictionary_create_connection(reply, "endpoint");
         }
     }
-    xpc_release(reply);
+    if (reply) {
+        xpc_release(reply);
+    }
     if (!service) {
-        invalidate(c, answered ? "Service not found" : "Broker unavailable");
+        disconnect_service(c, nullptr, "Service not found");
         return nullptr;
     }
     atomic_fetch_add(&c->refs, 1);
     attach(service, &service_key, c, conn_release);
     xpc_connection_set_event_handler(service, ^(xpc_object_t event) {
         if (event == ERROR_INVALID || event == ERROR_INTERRUPTED) {
-            disconnected(c, service);
+            disconnect_service(c, service, event == ERROR_INVALID ? "Host service unavailable" : nullptr);
         } else {
             pthread_mutex_lock(&darwin_locks.xpc);
             if (service == c->service) {
@@ -373,6 +406,7 @@ static xpc_connection_t service_for_send(conn *c, xpc_connection_t broker) {
     pthread_mutex_lock(&darwin_locks.xpc);
     ended = c->invalidation != nullptr;
     if (!ended) {
+        c->host = host;
         c->service = xpc_retain(service);
         c->remote = remote;
     }
@@ -389,7 +423,7 @@ static xpc_object_t reply_result(conn *c, xpc_connection_t service, xpc_object_t
     if (reply != ERROR_INVALID && reply != ERROR_INTERRUPTED) {
         return reply;
     }
-    disconnected(c, service);
+    disconnect_service(c, service, reply == ERROR_INVALID ? "Host service unavailable" : nullptr);
     pthread_mutex_lock(&darwin_locks.xpc);
     xpc_object_t result = c->invalidation ? ERROR_INVALID : ERROR_INTERRUPTED;
     pthread_mutex_unlock(&darwin_locks.xpc);
@@ -398,21 +432,18 @@ static xpc_object_t reply_result(conn *c, xpc_connection_t service, xpc_object_t
 
 // MARK: - Creation and activation
 
-static xpc_connection_t named_client(const char *name, dispatch_queue_t target, bool bundle, bool privileged) {
+static xpc_connection_t named_client(const char *name, dispatch_queue_t target, bool bundle, uint64_t flags) {
     xpc_connection_t object = darwin_xpc_broker();
     conn *c = configure(object, ROLE_CLIENT, name);
     objc_storeWeak(&c->client, (id)object);
     c->bundle = bundle;
-    c->privileged = privileged;
+    c->flags = flags;
     dispatch_queue_attr_t inactive = dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL);
     c->queue = dispatch_queue_create("swipterm.darwin.xpc", inactive);
     if (target) {
         dispatch_set_target_queue(c->queue, target);
     }
     c->send_queue = dispatch_queue_create("swipterm.darwin.xpc.send", inactive);
-    xpc_connection_set_event_handler(object, ^(xpc_object_t event) {
-        (void)event;
-    });
     return object;
 }
 
@@ -425,7 +456,7 @@ DARWIN_SHIM(xpc_connection_create_listener)
 DARWIN_SHIM_AS(_xpc_connection_create_internal_listener, shim_xpc_connection_create_listener)
 
 xpc_connection_t shim_xpc_connection_create(const char *name, dispatch_queue_t queue) {
-    return name ? named_client(name, queue, true, false) : shim_xpc_connection_create_listener(nullptr, queue);
+    return name ? named_client(name, queue, true, 0) : shim_xpc_connection_create_listener(nullptr, queue);
 }
 DARWIN_SHIM(xpc_connection_create)
 
@@ -433,7 +464,7 @@ xpc_connection_t shim_xpc_connection_create_mach_service(const char *name, dispa
     if (flags & MACH_SERVICE_LISTENER) {
         return shim_xpc_connection_create_listener(name, queue);
     }
-    return named_client(name, queue, false, (flags & MACH_SERVICE_PRIVILEGED) != 0);
+    return named_client(name, queue, false, flags);
 }
 DARWIN_SHIM(xpc_connection_create_mach_service)
 
@@ -490,9 +521,6 @@ DARWIN_SHIM(_xpc_connection_set_event_handler_f)
 
 static bool register_service(conn *c, xpc_connection_t listener) {
     xpc_connection_t broker = darwin_xpc_broker();
-    xpc_connection_set_event_handler(broker, ^(xpc_object_t event) {
-        (void)event;
-    });
     xpc_connection_activate(broker);
     xpc_object_t request = xpc_dictionary_create(nullptr, nullptr, 0);
     xpc_dictionary_set_string(request, "register", c->name);
@@ -522,10 +550,19 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
     }
     xpc_connection_activate(connection);
     if (c->send_queue) {
-        c->job = darwin_xpc_job(c->name, c->uid, c->bundle, c->privileged, c->non_launching,
+        c->job = darwin_xpc_job(c->name, c->uid, c->flags & MACH_SERVICE_PRIVILEGED, c->non_launching,
                                 c->has_instance ? c->instance : nullptr);
-        if (!c->job) {
-            invalidate(c, "Service not found");
+        // Native clients report unknown names on activation, even without a
+        // first send. Leave declared guest jobs cold until a message arrives.
+        if (!xpc_dictionary_get_string(c->job, "key")) {
+            xpc_retain(connection);
+            dispatch_async(c->send_queue, ^{
+                xpc_connection_t service = connect_service(c, connection);
+                if (service) {
+                    xpc_release(service);
+                }
+                xpc_release(connection);
+            });
         }
         dispatch_activate(c->queue);
         dispatch_activate(c->send_queue);
@@ -583,7 +620,7 @@ void shim_xpc_connection_send_message(xpc_connection_t connection, xpc_object_t 
     xpc_retain(connection);
     xpc_retain(message);
     dispatch_async(c->send_queue, ^{
-        xpc_connection_t service = service_for_send(c, connection);
+        xpc_connection_t service = connect_service(c, connection);
         if (service) {
             xpc_connection_send_message(service, message);
             xpc_release(service);
@@ -629,7 +666,7 @@ void shim_xpc_connection_send_message_with_reply(xpc_connection_t connection, xp
     xpc_retain(connection);
     xpc_retain(message);
     dispatch_async(c->send_queue, ^{
-        xpc_connection_t service = service_for_send(c, connection);
+        xpc_connection_t service = connect_service(c, connection);
         if (service) {
             xpc_connection_send_message_with_reply(service, message, target, ^(xpc_object_t reply) {
                 handler(reply_result(c, service, reply));
@@ -655,7 +692,7 @@ xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connection_t c
     }
     __block xpc_connection_t service;
     dispatch_sync(c->send_queue, ^{
-        service = service_for_send(c, connection);
+        service = connect_service(c, connection);
     });
     if (!service) {
         return xpc_retain(ERROR_INVALID);
@@ -680,7 +717,7 @@ void shim_xpc_connection_cancel(xpc_connection_t connection) {
     pthread_mutex_unlock(&darwin_locks.xpc);
     close_connection(registration);
     if (c->send_queue) {
-        invalidate(c, "Connection cancelled");
+        disconnect_service(c, nullptr, "Connection cancelled");
     }
     xpc_connection_cancel(connection);
     if (inactive) {
@@ -711,6 +748,14 @@ static identity remote_of(xpc_connection_t connection) {
     }
     pthread_mutex_lock(&darwin_locks.xpc);
     identity remote = c->remote;
+    if (c->host && c->service && native_pid(c->service) > 0) {
+        audit_token_t token = {};
+        xpc_connection_get_audit_token(c->service, &token);
+        remote = (identity){
+            .auid = token.val[0], .euid = token.val[1], .egid = token.val[2], .ruid = token.val[3],
+            .rgid = token.val[4], .pid = (pid_t)token.val[5], .asid = (au_asid_t)token.val[6], .serial = token.val[7],
+        };
+    }
     pthread_mutex_unlock(&darwin_locks.xpc);
     return remote;
 }
@@ -779,7 +824,9 @@ void shim_xpc_dictionary_get_audit_token(xpc_object_t dictionary, audit_token_t 
     }
     identity remote;
     identity_of((pid_t)token->val[5], &remote);
-    audit_token_fill(&remote, token);
+    if (remote.serial) {
+        audit_token_fill(&remote, token);
+    }
 }
 DARWIN_SHIM(xpc_dictionary_get_audit_token)
 
@@ -818,6 +865,7 @@ DARWIN_SHIM(xpc_connection_copy_invalidation_reason)
 
 void shim_xpc_connection_set_target_uid(xpc_connection_t connection, uid_t uid) {
     conn *c = inactive_conn(connection, "Attempt to set target UID on an activated connection.");
+    c->target_uid = true;
     c->uid = uid;
 }
 DARWIN_SHIM(xpc_connection_set_target_uid)
@@ -825,7 +873,7 @@ DARWIN_SHIM_AS(xpc_connection_set_target_user_session_uid, shim_xpc_connection_s
 
 void shim_xpc_connection_set_privileged(xpc_connection_t connection) {
     conn *c = inactive_conn(connection, "Attempt to set privileged flag on an activated connection.");
-    c->privileged = true;
+    c->flags |= MACH_SERVICE_PRIVILEGED;
 }
 DARWIN_SHIM(xpc_connection_set_privileged)
 
