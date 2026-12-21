@@ -1,22 +1,12 @@
-#import "darwin_appkit.h"
+#import "appkit.h"
 
-#include "darwin_internal.h"
-
-#if TARGET_OS_IOS
-#import <objc/runtime.h>
-
-#define KEY(name) [objc_lookUpClass("NSString") stringWithUTF8String:#name]
-
+SWIPTERM_EXPORT
 @interface NSApplication : NSResponder
 @end
 
-static NSApplication *NSApp;
-DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", "_NSApp", .address = &NSApp)
+SWIPTERM_EXPORT NSApplication *NSApp;
 
 @implementation NSApplication
-+ (void)load {
-}
-
 + (instancetype)sharedApplication {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -29,6 +19,7 @@ DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
 }
 @end
 
+SWIPTERM_EXPORT
 @interface NSDocumentController : NSObject
 @end
 
@@ -45,6 +36,7 @@ DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
 
 @class NSButtonCell, NSToolbar;
 
+SWIPTERM_EXPORT
 @interface NSWindow : NSResponder <NSCoding>
 @property(nonatomic, weak, readonly) NSResponder *firstResponder;
 @property(nonatomic, strong) NSButtonCell *defaultButtonCell;
@@ -92,18 +84,19 @@ DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
 }
 
 - (instancetype)initWithCoder:(NSCoder *)coder {
-    [objc_lookUpClass("NSException") raise:KEY(NSInvalidArgumentException)
-                                   format:[objc_lookUpClass("NSString") stringWithUTF8String:"%s does not support unarchiving"],
+    [NSException raise:@"NSInvalidArgumentException"
+                                   format:@"%s does not support unarchiving",
                                           class_getName(self.class)];
     return nil;
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder {
-    [objc_lookUpClass("NSException") raise:KEY(NSInvalidArgumentException)
-                                   format:[objc_lookUpClass("NSString") stringWithUTF8String:"%@ does not support archiving"], self];
+    [NSException raise:@"NSInvalidArgumentException"
+                                   format:@"%@ does not support archiving", self];
 }
 @end
 
+SWIPTERM_EXPORT
 @interface NSWindowTemplate : NSObject <NSCoding>
 @property(nonatomic, copy) NSString *className;
 @property(nonatomic, copy) NSString *title;
@@ -133,41 +126,41 @@ DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
 
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [self init])) {
-        _className = [coder decodeObjectForKey:KEY(NSWindowClass)];
-        _title = [coder decodeObjectForKey:KEY(NSWindowTitle)];
-        _subtitle = [coder decodeObjectForKey:KEY(NSWindowSubtitle)];
-        _userInterfaceItemIdentifier = [coder decodeObjectForKey:KEY(NSUserInterfaceItemIdentifier)];
-        _frameAutosaveName = [coder decodeObjectForKey:KEY(NSFrameAutosaveName)];
-        _toolbar = [coder decodeObjectForKey:KEY(NSViewClass)];
-        _view = [coder decodeObjectForKey:KEY(NSWindowView)];
-        _styleMask = [coder decodeIntegerForKey:KEY(NSWindowStyleMask)];
-        if ([coder containsValueForKey:KEY(NSWindowBacking)]) {
-            _backingType = [coder decodeIntegerForKey:KEY(NSWindowBacking)];
+        _className = [coder decodeObjectForKey:@"NSWindowClass"];
+        _title = [coder decodeObjectForKey:@"NSWindowTitle"];
+        _subtitle = [coder decodeObjectForKey:@"NSWindowSubtitle"];
+        _userInterfaceItemIdentifier = [coder decodeObjectForKey:@"NSUserInterfaceItemIdentifier"];
+        _frameAutosaveName = [coder decodeObjectForKey:@"NSFrameAutosaveName"];
+        _toolbar = [coder decodeObjectForKey:@"NSViewClass"];
+        _view = [coder decodeObjectForKey:@"NSWindowView"];
+        _styleMask = [coder decodeIntegerForKey:@"NSWindowStyleMask"];
+        if ([coder containsValueForKey:@"NSWindowBacking"]) {
+            _backingType = [coder decodeIntegerForKey:@"NSWindowBacking"];
         }
-        _restorable = [coder decodeBoolForKey:KEY(NSWindowIsRestorable)];
-        _flags = [coder decodeInt32ForKey:KEY(NSWTFlags)];
-        _windowRect = [coder decodeCGRectForKey:KEY(NSWindowRect)];
-        _screenRect = [coder decodeCGRectForKey:KEY(NSScreenRect)];
+        _restorable = [coder decodeBoolForKey:@"NSWindowIsRestorable"];
+        _flags = [coder decodeInt32ForKey:@"NSWTFlags"];
+        _windowRect = [coder decodeCGRectForKey:@"NSWindowRect"];
+        _screenRect = [coder decodeCGRectForKey:@"NSScreenRect"];
     }
     return self;
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder {
-    [coder encodeObject:_className forKey:KEY(NSWindowClass)];
-    [coder encodeObject:_title forKey:KEY(NSWindowTitle)];
-    [coder encodeObject:_subtitle forKey:KEY(NSWindowSubtitle)];
-    [coder encodeObject:_userInterfaceItemIdentifier forKey:KEY(NSUserInterfaceItemIdentifier)];
+    [coder encodeObject:_className forKey:@"NSWindowClass"];
+    [coder encodeObject:_title forKey:@"NSWindowTitle"];
+    [coder encodeObject:_subtitle forKey:@"NSWindowSubtitle"];
+    [coder encodeObject:_userInterfaceItemIdentifier forKey:@"NSUserInterfaceItemIdentifier"];
     if (_frameAutosaveName) {
-        [coder encodeObject:_frameAutosaveName forKey:KEY(NSFrameAutosaveName)];
+        [coder encodeObject:_frameAutosaveName forKey:@"NSFrameAutosaveName"];
     }
-    [coder encodeObject:_toolbar forKey:KEY(NSViewClass)];
-    [coder encodeObject:_view forKey:KEY(NSWindowView)];
-    [coder encodeInteger:_styleMask forKey:KEY(NSWindowStyleMask)];
-    [coder encodeInteger:_backingType forKey:KEY(NSWindowBacking)];
-    [coder encodeBool:_restorable forKey:KEY(NSWindowIsRestorable)];
-    [coder encodeInt32:_flags forKey:KEY(NSWTFlags)];
-    [coder encodeCGRect:_windowRect forKey:KEY(NSWindowRect)];
-    [coder encodeCGRect:_screenRect forKey:KEY(NSScreenRect)];
+    [coder encodeObject:_toolbar forKey:@"NSViewClass"];
+    [coder encodeObject:_view forKey:@"NSWindowView"];
+    [coder encodeInteger:_styleMask forKey:@"NSWindowStyleMask"];
+    [coder encodeInteger:_backingType forKey:@"NSWindowBacking"];
+    [coder encodeBool:_restorable forKey:@"NSWindowIsRestorable"];
+    [coder encodeInt32:_flags forKey:@"NSWTFlags"];
+    [coder encodeCGRect:_windowRect forKey:@"NSWindowRect"];
+    [coder encodeCGRect:_screenRect forKey:@"NSScreenRect"];
 }
 
 - (Class)windowClassForNibInstantiate {
@@ -191,5 +184,3 @@ DARWIN_OVERRIDE("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
     return _window;
 }
 @end
-
-#endif

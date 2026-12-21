@@ -1,25 +1,24 @@
 #pragma once
 
-#include <TargetConditionals.h>
-#include <objc/objc.h>
-#include <stdbool.h>
-#include <stdint.h>
-
-#if TARGET_OS_IOS
-
-#ifdef __OBJC__
 #import <Foundation/Foundation.h>
-#import <UIKit/UIGeometry.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import "swipterm.h"
 
+@interface NSCoder (UIGeometry)
+- (CGRect)decodeCGRectForKey:(NSString *)key;
+- (CGSize)decodeCGSizeForKey:(NSString *)key;
+- (void)encodeCGRect:(CGRect)value forKey:(NSString *)key;
+- (void)encodeCGSize:(CGSize)value forKey:(NSString *)key;
+@end
+
+SWIPTERM_EXPORT
 @interface NSResponder : NSObject
 - (BOOL)acceptsFirstResponder;
 - (BOOL)becomeFirstResponder;
 - (BOOL)resignFirstResponder;
 @end
 
-@interface NSViewController : NSResponder
-@end
-
+SWIPTERM_EXPORT
 @interface NSView : NSResponder <NSCoding>
 - (instancetype)initWithFrame:(CGRect)frame;
 @property(nonatomic) CGRect frame;
@@ -33,6 +32,7 @@
 @property(nonatomic, copy) NSArray<NSView *> *subviews;
 @end
 
+SWIPTERM_EXPORT
 @interface NSControl : NSView
 @property(nonatomic, weak) id target;
 @property(nonatomic) SEL action;
@@ -53,16 +53,10 @@
 - (NSInteger)sendActionOn:(NSUInteger)mask;
 @end
 
+SWIPTERM_EXPORT
 @interface NSCell : NSObject
 @property(nonatomic) BOOL allowsEditingTextAttributes;
 @property(nonatomic, copy) id objectValue;
 @property(nonatomic, copy) NSString *stringValue;
 @property(nonatomic, copy) NSAttributedString *attributedStringValue;
 @end
-#endif
-
-bool darwin_appkit_resolve(const char *library, const char *symbol, uintptr_t *address);
-Class darwin_appkit_class(const char *library, const char *name);
-void darwin_appkit_color_init(void);
-
-#endif

@@ -1,5 +1,4 @@
 #include "darwin_internal.h"
-#include "darwin_appkit.h"
 
 #include <crt_externs.h>
 #include <dlfcn.h>
@@ -35,20 +34,102 @@ typedef struct missing_class {
     struct missing_class *next;
 } missing_class;
 
-static missing_class *missing_classes;
+static _Atomic(missing_class *) missing_classes;
 
-static Class missing_class_for(const char *library, const char *name) {
+static Class available_class(Class cls) {
+    if (!cls) return Nil;
     for (missing_class *entry = missing_classes; entry; entry = entry->next) {
-        if (strcmp(entry->name, name) == 0 && strcmp(entry->library, library) == 0) return entry->cls;
+        if (entry->cls == cls) return Nil;
+    }
+    return cls;
+}
+
+static Class guest_objc_getClass(const char *name) {
+    return available_class(objc_getClass(name));
+}
+DARWIN_OVERRIDE(DARWIN_LIBOBJC, "_objc_getClass", .address = guest_objc_getClass)
+
+static Class guest_objc_lookUpClass(const char *name) {
+    return available_class(objc_lookUpClass(name));
+}
+DARWIN_OVERRIDE(DARWIN_LIBOBJC, "_objc_lookUpClass", .address = guest_objc_lookUpClass)
+
+static Class guest_objc_getMetaClass(const char *name) {
+    return object_getClass((id)guest_objc_getClass(name));
+}
+DARWIN_OVERRIDE(DARWIN_LIBOBJC, "_objc_getMetaClass", .address = guest_objc_getMetaClass)
+
+static Class guest_NSClassFromString(id name) {
+    Class (*lookup)(id) = dlsym(RTLD_DEFAULT, "NSClassFromString");
+    return available_class(lookup(name));
+}
+DARWIN_OVERRIDE("/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+                "_NSClassFromString", .address = guest_NSClassFromString)
+
+typedef struct {
+    uint32_t name;
+    uint32_t library;
+    uint32_t parent;
+} class_record;
+
+typedef struct {
+    uint32_t count;
+    class_record records[];
+} class_hierarchy;
+
+static const class_hierarchy *hierarchy;
+
+static const char *class_string(uint32_t offset) {
+    return (const char *)hierarchy + offset;
+}
+
+static const class_record *class_definition(const char *library, const char *name) {
+    if (!hierarchy) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/usr/share/objc-classes", darwin_runtime.system_path);
+        void *data;
+        size_t size;
+        int error = darwin_map_file(path, &data, &size);
+        if (error) {
+            darwin_log("dyld: cannot read %s: %s\n", path, strerror(error));
+            _exit(127);
+        }
+        hierarchy = data;
+    }
+    size_t low = 0, high = hierarchy->count;
+    while (low < high) {
+        size_t mid = low + (high - low) / 2;
+        if (strcmp(class_string(hierarchy->records[mid].name), name) < 0) low = mid + 1;
+        else high = mid;
+    }
+    const class_record *unique = nullptr;
+    for (size_t i = low; i < hierarchy->count; ++i) {
+        const class_record *record = &hierarchy->records[i];
+        if (strcmp(class_string(record->name), name)) break;
+        if (!strcmp(class_string(record->library), library)) return record;
+        unique = i == low ? record : nullptr;
+    }
+    return unique;
+}
+
+static Class missing_class_for(const char *library, const char *name, const class_record *definition) {
+    for (missing_class *entry = missing_classes; entry; entry = entry->next) {
+        if (strcmp(entry->name, name) == 0) return entry->cls;
     }
     missing_class *entry = calloc(1, sizeof(*entry));
     entry->name = strdup(name);
     entry->library = strdup(library);
-    // The public name must stay absent for availability probes, even when a strong import needs a class object.
-    char *label;
-    if (asprintf(&label, "__SwiptermMissing_%p_%s", (void *)entry, name) < 0) abort();
-    Class cls = objc_allocateClassPair(objc_lookUpClass("NSObject"), label, 0);
-    free(label);
+    Class superclass;
+    if (definition && definition->parent) {
+        const class_record *parent = &hierarchy->records[definition->parent - 1];
+        const char *owner = class_string(parent->library);
+        const char *parent_name = class_string(parent->name);
+        superclass = darwin_superclass(owner, parent_name);
+        if (!superclass) superclass = missing_class_for(owner, parent_name, parent);
+    } else {
+        superclass = objc_lookUpClass("NSObject");
+    }
+    Class cls = objc_allocateClassPair(superclass, name, 0);
     IMP fail = imp_implementationWithBlock((id)^(id receiver, SEL selector) {
         darwin_log("dyld: method not provided: %c[%s %s] (from %s)\n", object_isClass(receiver) ? '+' : '-',
                    entry->name, sel_getName(selector), entry->library);
@@ -60,10 +141,10 @@ static Class missing_class_for(const char *library, const char *name) {
         darwin_log("dyld: cannot create class for missing %s (from %s)\n", name, library);
         abort();
     }
-    objc_registerClassPair(cls);
     entry->cls = cls;
     entry->next = missing_classes;
     missing_classes = entry;
+    objc_registerClassPair(cls);
     return cls;
 }
 
@@ -71,12 +152,15 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
     static const char class_prefix[] = "_OBJC_CLASS_$_";
     static const char meta_prefix[] = "_OBJC_METACLASS_$_";
     bool meta = strncmp(name, meta_prefix, sizeof(meta_prefix) - 1) == 0;
-    pthread_mutex_lock(&darwin_locks.missing);
     if (meta || strncmp(name, class_prefix, sizeof(class_prefix) - 1) == 0) {
-        Class cls = missing_class_for(library, name + (meta ? sizeof(meta_prefix) : sizeof(class_prefix)) - 1);
-        pthread_mutex_unlock(&darwin_locks.missing);
+        const char *class_name = name + (meta ? sizeof(meta_prefix) : sizeof(class_prefix)) - 1;
+        darwin_loader_lock();
+        const class_record *definition = class_definition(library, class_name);
+        Class cls = missing_class_for(library, class_name, definition);
+        darwin_loader_unlock();
         return (uintptr_t)(meta ? object_getClass((id)cls) : cls);
     }
+    pthread_mutex_lock(&darwin_locks.missing);
     size_t index = 0;
     for (; index < missing_count; ++index) {
         if (strcmp(missing[index].name, name) == 0 && strcmp(missing[index].library, library) == 0) {
@@ -214,13 +298,6 @@ bool darwin_override_resolve(const char *library, const char *name, bool flat, u
         *address = (uintptr_t)(found->resolve ? found->resolve() : found->address);
         return true;
     }
-#if TARGET_OS_IOS
-    if (library != nullptr) {
-        return darwin_appkit_resolve(library, name, address);
-    }
-#else
-    (void)library;
-#endif
     return false;
 }
 

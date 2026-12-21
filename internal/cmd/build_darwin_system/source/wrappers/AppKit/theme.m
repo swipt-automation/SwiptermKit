@@ -1,8 +1,6 @@
-#import "darwin_appkit.h"
+#import "appkit.h"
 
-#if TARGET_OS_IOS
-#import <objc/runtime.h>
-
+SWIPTERM_EXPORT
 @interface NSUserInterfaceTheme : NSObject
 @end
 
@@ -72,9 +70,9 @@
         {"View", "View", {8, 8, 8, 8}},
         {"View", "container", {20, 20, 20, 20}},
     };
-    Class string = objc_lookUpClass("NSString");
-    Class dictionary = objc_lookUpClass("NSMutableDictionary");
-    Class number = objc_lookUpClass("NSNumber");
+    Class string = NSString.class;
+    Class dictionary = NSMutableDictionary.class;
+    Class number = NSNumber.class;
     NSMutableDictionary *result = [dictionary dictionary];
     result[[string stringWithUTF8String:"Placard"]] = [dictionary dictionary];
     for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); ++i) {
@@ -95,4 +93,3 @@
     return result;
 }
 @end
-#endif

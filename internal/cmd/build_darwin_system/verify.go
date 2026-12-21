@@ -413,9 +413,6 @@ func (s *system) image(library string) (*image, error) {
 //go:embed source/ios15
 var oldestHostStubs embed.FS
 
-// DARWIN_OVERRIDE entries and the class groups in darwin_appkit_classes.m augment the host framework
-// with these symbols. Some frameworks, including AppKit, have no corresponding image on iOS.
-//
 //go:embed source/runner.tbd
 var runnerStubs []byte
 

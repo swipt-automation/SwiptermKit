@@ -808,6 +808,7 @@ static int load_dependencies(darwin_image *image, const load_chain *previous, ch
             return error;
         }
     }
+    image->visiting = false;
     return 0;
 }
 
@@ -894,6 +895,16 @@ bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *addre
         }
     }
     return false;
+}
+
+Class darwin_superclass(const char *library, const char *name) {
+    darwin_image *image = image_loaded(library, images.count);
+    if (!image) return objc_lookUpClass(name);
+    char symbol[strlen(name) + sizeof("_OBJC_CLASS_$_")];
+    snprintf(symbol, sizeof(symbol), "_OBJC_CLASS_$_%s", name);
+    uintptr_t address;
+    if (!darwin_image_lookup(image, symbol, &address)) return Nil;
+    return (Class)address;
 }
 
 bool darwin_host_library_lookup(darwin_host_library *library, const char *name, uintptr_t *address) {
@@ -1477,15 +1488,26 @@ static void shim__dyld_register_for_bulk_image_loads(bulk_callback callback) {
 }
 DARWIN_SHIM(_dyld_register_for_bulk_image_loads)
 
+// objc_allocateClassPair realizes its superclass immediately. Bind the dependencies that may
+// define that superclass before fixing up an image with missing class imports.
+static bool link_image(darwin_image *image, char **error_message) {
+    if (image->linked || image->visiting) return true;
+    image->visiting = true;
+    for (uint32_t i = 0; i < image->dep_count; ++i) {
+        darwin_dep *dep = &image->deps[i];
+        if (dep->kind == DARWIN_DEP_IMAGE && !link_image(dep->image, error_message)) return false;
+    }
+    if (!apply_fixups(image, error_message)) return false;
+    prepare_runtime_sections(image);
+    image->linked = true;
+    image->visiting = false;
+    return true;
+}
+
 static int link_images(size_t first, char **error_message) {
     size_t end = images.count;
     for (size_t i = first; i < end; ++i) {
-        darwin_image *image = images.items[i];
-        if (!apply_fixups(image, error_message)) {
-            return ENOEXEC;
-        }
-        prepare_runtime_sections(image);
-        image->linked = true;
+        if (!link_image(images.items[i], error_message)) return ENOEXEC;
     }
     pthread_mutex_lock(&darwin_locks.images);
     published = end;

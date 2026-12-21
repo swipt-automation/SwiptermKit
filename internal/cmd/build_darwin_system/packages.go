@@ -602,6 +602,31 @@ var packages = []pkg{
 			reexports:   []string{"System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"},
 		},
 	),
+	wrapperPackage("AppKit",
+		wrapper{
+			installName: "/System/Library/PrivateFrameworks/CollectionViewCore.framework/Versions/A/CollectionViewCore",
+			from:        "/System/Library/Frameworks/UIKit.framework/UIKit",
+		},
+		wrapper{
+			installName: "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+			source:      "AppKit",
+			standalone:  true,
+			hosts:       []string{"/System/Library/PrivateFrameworks/UIFoundation.framework/Versions/A/UIFoundation"},
+			reexports:   []string{"/System/Library/PrivateFrameworks/CollectionViewCore.framework/Versions/A/CollectionViewCore"},
+			cflags:      []string{"-Wno-unused-parameter"},
+			ldflags: []string{
+				"-Wl,-reexport_framework,Foundation", "-Wl,-reexport_framework,ApplicationServices",
+				"-framework", "CoreFoundation", "-framework", "CoreGraphics",
+				"-framework", "CoreServices", "-lobjc", "UIKit.tbd", "-Wl,-reexported_symbols_list,UIKit.exp",
+			},
+		},
+		wrapper{
+			installName: "/System/Library/Frameworks/Quartz.framework/Versions/A/Frameworks/ImageKit.framework/Versions/A/ImageKit",
+			source:      "ImageKit",
+			standalone:  true,
+			ldflags:     []string{"-framework", "AppKit", "-framework", "Foundation", "-lobjc"},
+		},
+	),
 	wrapperPackage("CoreGraphics", wrapper{
 		installName: "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
 		hosts:       []string{"/usr/lib/swift/libswiftCoreGraphics.dylib"},

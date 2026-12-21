@@ -47,7 +47,13 @@ var systemFileMounts = []string{
 	"System/Library/CoreServices/SystemVersionCompat.plist",
 }
 
+const browserContents = "System/Applications/Swipterm Browser.app/Contents/"
+
+//go:embed source/browser.plist
+var browserInfo []byte
+
 var systemSymlinks = map[string]string{
+	browserContents + "MacOS/open": "/usr/local/bin/open",
 	// Xcode's optional system components live on the writable data volume.
 	"System/Library/CoreServices/CoreTypes.bundle": "../../../Library/Apple/System/Library/CoreServices/CoreTypes.bundle",
 	"usr/bin/rvictl":     "../../Library/Apple/usr/bin/rvictl",
@@ -144,6 +150,18 @@ func (b *builder) writeSystem() error {
 			return err
 		}
 	}
+	hierarchy, err := b.classHierarchy()
+	if err != nil {
+		return err
+	}
+	err = s.file("usr/share/objc-classes", 0o644, hierarchy.encode())
+	if err != nil {
+		return err
+	}
+	err = s.file(browserContents+"Info.plist", 0o644, browserInfo)
+	if err != nil {
+		return err
+	}
 	for name, target := range systemSymlinks {
 		err = s.add(name, &entry{header: tar.Header{Typeflag: tar.TypeSymlink, Linkname: target, Mode: 0o755}})
 		if err != nil {
@@ -184,6 +202,9 @@ func (b *builder) writeSystem() error {
 	}
 	err = s.verify()
 	if err != nil {
+		return err
+	}
+	if err := s.reportClassCollisions(hierarchy); err != nil {
 		return err
 	}
 	return s.write(b.epoch)

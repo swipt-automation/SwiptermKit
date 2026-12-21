@@ -87,6 +87,7 @@ darwin_image *darwin_image_at(size_t index);
 size_t darwin_image_count(void);
 darwin_image *darwin_image_containing(uintptr_t address);
 bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address);
+Class darwin_superclass(const char *library, const char *name);
 void *darwin_lookup_default(const char *mangled);
 bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address);
 void *darwin_open_library(const char *path, darwin_image *caller, int mode, char **error_message);
