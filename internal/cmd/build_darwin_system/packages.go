@@ -555,7 +555,7 @@ var packages = []pkg{
 	systemUtility("chsh", chshSource, "-framework", "CoreFoundation"),
 	// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
 	systemUtility("sw_vers", swVersSource, "-framework", "CoreFoundation"),
-	securityTool("codesign"),
+	securityTool("codesign", "source/wrappers/Security/codesign_settings.h"),
 	securityTool("derq", "source/codesign/tool.h", "source/codesign/tool.m"),
 	securityFramework(),
 	{name: "security", source: securitySource, build: (*builder).buildSecurityTool, ship: []string{"usr/bin/security"}},

@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-//go:embed source/codesign source/derq
+//go:embed source/codesign source/derq source/wrappers/Security/codesign_settings.h
 var securitySources embed.FS
 
 func securityTool(name string, shared ...string) pkg {

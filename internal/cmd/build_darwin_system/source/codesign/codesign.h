@@ -22,5 +22,7 @@ NSString *hex_string(NSData *data);
 NSData *encode_constraint(NSDictionary *requirements, int category);
 OSStatus display(SecStaticCodeRef code, const display_options *options);
 OSStatus check_other_architectures(NSDictionary *info, const char *path, OSStatus (^check)(SecStaticCodeRef));
+OSStatus verify_trust(CFArrayRef certificates, CFDateRef timestamp, SecCSFlags flags,
+                      uint32_t signatureFlags, CFStringRef teamID);
 OSStatus verify_code(SecStaticCodeRef code, const char *path, SecCSFlags flags, SecRequirementRef requested,
                      int verbose, NSData *detached, CFErrorRef *errors);

@@ -2,7 +2,6 @@
 #import "timestamp.h"
 
 #import <Security/SecRequirementPriv.h>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/utils.h>
 #include <unistd.h>
@@ -65,11 +64,6 @@ static OSStatus check_signature(SecStaticCodeRef code, SecCSFlags flags, SecRequ
         status = signing_timestamp(cms, certificates, &timestamp);
         if (status) {
             return status;
-        }
-        OSStatus (*verify_trust)(CFArrayRef, CFDateRef, SecCSFlags, uint32_t, CFStringRef) =
-            dlsym(RTLD_DEFAULT, "swipterm_codesign_verify_trust");
-        if (!verify_trust) {
-            return errSecCSUnimplemented;
         }
         status = verify_trust((__bridge CFArrayRef)certificates, (__bridge CFDateRef)timestamp, flags,
                               signature_flags.unsignedIntValue, (__bridge CFStringRef)info[KEY(kSecCodeInfoTeamIdentifier)]);
