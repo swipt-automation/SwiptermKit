@@ -2,7 +2,19 @@
 #import "swipterm.h"
 #include <dlfcn.h>
 
-void metal_device_storage(id device);
+void metal_device_storage(Class cls);
+void metal_device_libraries(Class cls);
+
+static void prepare_device(id device) {
+    if (!device) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = object_getClass(device);
+        metal_device_storage(cls);
+        metal_device_libraries(cls);
+    });
+}
+
 static id (*create_device)(void) NS_RETURNS_RETAINED;
 typedef void (^DeviceHandler)(id device, NSString *notification);
 
@@ -34,12 +46,12 @@ static void load_devices(void) {
 SWIPTERM_EXPORT id MTLCreateSystemDefaultDevice(void) NS_RETURNS_RETAINED {
     load_devices();
     id device = create_device();
-    metal_device_storage(device);
+    prepare_device(device);
     return device;
 }
 
 static NSArray *prepare_devices(NSArray *devices) {
-    for (id device in devices) metal_device_storage(device);
+    for (id device in devices) prepare_device(device);
     return devices;
 }
 

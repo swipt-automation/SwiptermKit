@@ -149,23 +149,18 @@ static MTLSizeAndAlign texture_size(id object, SEL cmd, MTLTextureDescriptor *de
     return original_texture_size(object, cmd, host_descriptor(desc));
 }
 
-void metal_device_storage(id device) {
-    if (!device) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        Class cls = object_getClass(device);
-        route_resource(objc_lookUpClass("IOGPUMetalIndirectCommandBuffer"));
-        route_resource(objc_lookUpClass("IOGPUMetalResource"));
+void metal_device_storage(Class cls) {
+    route_resource(objc_lookUpClass("IOGPUMetalIndirectCommandBuffer"));
+    route_resource(objc_lookUpClass("IOGPUMetalResource"));
 #define ROUTE(method, name) original_##name = (void *)swipterm_objc_route(cls, @selector(method), (IMP)name)
-        ROUTE(newBufferWithLength:options:, new_buffer);
-        ROUTE(newBufferWithBytes:length:options:, copy_buffer);
-        ROUTE(newBufferWithBytesNoCopy:length:options:deallocator:, external_buffer);
-        ROUTE(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:, indirect_buffer);
-        ROUTE(newCounterSampleBufferWithDescriptor:error:, counter_buffer);
-        ROUTE(newTextureWithDescriptor:, new_texture);
-        ROUTE(newTextureWithDescriptor:iosurface:plane:, surface_texture);
-        ROUTE(newSharedTextureWithDescriptor:, shared_texture);
-        ROUTE(heapBufferSizeAndAlignWithLength:options:, buffer_size);
-        ROUTE(heapTextureSizeAndAlignWithDescriptor:, texture_size);
-    });
+    ROUTE(newBufferWithLength:options:, new_buffer);
+    ROUTE(newBufferWithBytes:length:options:, copy_buffer);
+    ROUTE(newBufferWithBytesNoCopy:length:options:deallocator:, external_buffer);
+    ROUTE(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:, indirect_buffer);
+    ROUTE(newCounterSampleBufferWithDescriptor:error:, counter_buffer);
+    ROUTE(newTextureWithDescriptor:, new_texture);
+    ROUTE(newTextureWithDescriptor:iosurface:plane:, surface_texture);
+    ROUTE(newSharedTextureWithDescriptor:, shared_texture);
+    ROUTE(heapBufferSizeAndAlignWithLength:options:, buffer_size);
+    ROUTE(heapTextureSizeAndAlignWithDescriptor:, texture_size);
 }
