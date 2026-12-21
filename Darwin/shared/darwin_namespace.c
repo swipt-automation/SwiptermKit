@@ -36,6 +36,7 @@ static const char *darwin_mount_relative(const darwin_mount *mount, const char *
 
 typedef enum {
     LOOKUP_NOFOLLOW,
+    LOOKUP_NOFOLLOW_ANY,
     LOOKUP_FOLLOW,
     LOOKUP_EXCLUSIVE,
 } lookup_mode;
@@ -338,6 +339,10 @@ static bool resolve_with(darwin_mounts *mounts, const darwin_cred *cred, int dir
         }
         node->has_parent = true;
         node->parent = parent;
+        if (walk->link && walk->mode == LOOKUP_NOFOLLOW_ANY) {
+            errno = ELOOP;
+            return false;
+        }
         if (!walk->link || (last && walk->mode != LOOKUP_FOLLOW && !trailing_slash)) {
             if (trailing_slash && node->exists && !S_ISDIR(node->host.st_mode)) {
                 errno = ENOTDIR;
@@ -446,6 +451,22 @@ static bool resolve_at(int dirfd, const char *path, lookup_mode mode, darwin_nod
 
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node) {
     return resolve_at(dirfd, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
+}
+
+dev_t darwin_mount_device(const char *path, int flags) {
+    DARWIN_NODE(node);
+    if (!resolve_at(AT_FDCWD, path, (flags & MNT_NOFOLLOW) ? LOOKUP_NOFOLLOW_ANY : LOOKUP_FOLLOW, &node)) {
+        return -1;
+    }
+    if (!node.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strcmp(node.guest, node.mount->volume->guest) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return node.mount->device;
 }
 
 bool darwin_node_resolve_open_at(int dirfd, const char *path, int flags, darwin_node *node) {

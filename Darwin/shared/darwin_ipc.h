@@ -15,6 +15,7 @@ typedef enum : uint32_t {
     IPC_VERSION,
     IPC_MESSAGE,
     IPC_REPLY,
+    IPC_UNMOUNT,
 } ipc_kind;
 
 typedef struct {

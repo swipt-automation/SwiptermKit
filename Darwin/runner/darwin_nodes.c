@@ -1,4 +1,5 @@
 #include "darwin_namespace.h"
+#include "darwin_ipc.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -253,6 +254,34 @@ static int shim_open_dprotected_np(const char *path, int flags, int protection_c
 DARWIN_SHIM(open_dprotected_np)
 
 // MARK: - File systems
+
+static int shim_unmount(const char *path, int flags) {
+    dev_t device = darwin_mount_device(path, flags);
+    if (device == -1) {
+        return -1;
+    }
+    // The controller owns the mount table. A replacement at the same path has a different device.
+    int fd = ipc_socket(&darwin_runtime, "control.sock", false);
+    if (fd < 0) {
+        return -1;
+    }
+    ipc_packet request = {.header = {.kind = IPC_UNMOUNT, .id = device}};
+    ipc_packet reply;
+    int error;
+    if (ipc_send(fd, &request) && ipc_receive(fd, &reply)) {
+        error = (int)reply.header.id;
+        ipc_dispose(&reply);
+    } else {
+        error = errno;
+    }
+    close(fd);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+DARWIN_SHIM(unmount)
 
 // Describes the host file system statistics in `info` as the mount that holds a file.
 static void statfs_place(const darwin_mount *mount, struct statfs *info) {

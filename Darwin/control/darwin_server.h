@@ -33,6 +33,7 @@ struct client {
 };
 
 void client_close(client *peer);
+int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid);
 bool command_receive(client *peer, ipc_packet *packet);
 void command_disconnect(client *peer);
 int commands_publish(darwin_services *server);

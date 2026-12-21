@@ -20,6 +20,24 @@ void client_close(client *peer) {
     dispatch_source_cancel(peer->reader);
 }
 
+static bool client_receive(client *peer, ipc_packet *packet) {
+    if (peer->invocation || packet->header.kind == IPC_COMMAND) {
+        return command_receive(peer, packet);
+    }
+    if (packet->header.kind == IPC_UNMOUNT) {
+        darwin_container *container = peer->server->container;
+        darwin_slot *slot = darwin_member(container->registry, peer->pid);
+        darwin_cred cred;
+        int error = EPERM;
+        if (slot && darwin_slot_read(slot, peer->pid, &cred)) {
+            error = darwin_unmount_device(container, (dev_t)packet->header.id, cred.uid);
+        }
+        ipc_send(peer->fd, &(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = error}});
+        return false;
+    }
+    return broker_receive(peer, packet);
+}
+
 static void client_open(darwin_services *server, int fd) {
     client *peer = calloc(1, sizeof(*peer));
     peer->server = server;
@@ -37,10 +55,7 @@ static void client_open(darwin_services *server, int fd) {
             if (dispatch_source_testcancel(peer->reader)) {
                 return;
             }
-            bool keep = read && (peer->invocation || packet.header.kind == IPC_COMMAND
-                                     ? command_receive(peer, &packet)
-                                     : broker_receive(peer, &packet));
-            if (!keep) {
+            if (!read || !client_receive(peer, &packet)) {
                 client_close(peer);
             }
         });

@@ -1,4 +1,5 @@
 #include "darwin_namespace.h"
+#include "darwin_server.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -194,8 +195,49 @@ int swipterm_darwin_mount(darwin_container *container, const char *host_path, co
         .metadata = DARWIN_METADATA_NONE,
         .owner = owner,
         .group = group,
+        .removable = true,
     };
     return darwin_mount_add(container, host_path, guest_path, &options);
+}
+
+static int unmount_locked(darwin_container *container, darwin_mount *mount) {
+    int error = darwin_mount_replace(container, mount->guest, nullptr);
+    if (!error) {
+        mount_point_remove(mount);
+    }
+    return error;
+}
+
+static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid) {
+    for (size_t i = 0; i < mounts->count; ++i) {
+        darwin_mount *mount = mounts->entries[i];
+        if (mount->device != device) {
+            continue;
+        }
+        if (!mount->options.removable) {
+            return EBUSY;
+        }
+        if (uid != 0 && uid != mount->options.owner) {
+            return EPERM;
+        }
+        for (size_t j = 0; j < mounts->count; ++j) {
+            darwin_mount *other = mounts->entries[j];
+            if (other != mount && path_within(other->guest, mount->guest, mount->guest_length)) {
+                return EBUSY;
+            }
+        }
+        return unmount_locked(container, mount);
+    }
+    return EINVAL;
+}
+
+int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid) {
+    pthread_mutex_lock(&container->vfs.lock);
+    darwin_mounts *mounts = darwin_mounts_acquire(container);
+    int error = unmount_device_locked(container, mounts, device, uid);
+    darwin_mounts_release(mounts);
+    pthread_mutex_unlock(&container->vfs.lock);
+    return error;
 }
 
 int swipterm_darwin_unmount(darwin_container *container, const char *guest_path) {
@@ -205,10 +247,7 @@ int swipterm_darwin_unmount(darwin_container *container, const char *guest_path)
     if (!darwin_namespace_resolve(container, guest_path, false, &node)) {
         error = errno;
     } else if (node.guest[0] != '\0' && strcmp(node.mount->guest, node.guest) == 0) {
-        error = darwin_mount_replace(container, node.guest, nullptr);
-        if (error == 0) {
-            mount_point_remove(node.mount);
-        }
+        error = unmount_locked(container, node.mount);
     }
     pthread_mutex_unlock(&container->vfs.lock);
     return error;
