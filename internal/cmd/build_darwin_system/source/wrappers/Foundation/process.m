@@ -1,7 +1,7 @@
 #import "foundation.h"
 
+#include "bundle_path.h"
 #include <crt_externs.h>
-#include <mach-o/dyld.h>
 #import <objc/runtime.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -150,6 +150,20 @@ static void bundle_hook_path(SEL selector) {
     });
 }
 
+// NSBundle takes one initial snapshot for both lists. Subsequent lookups and explicit opens add entries to
+// the host registry, including bundles whose executable has not yet loaded.
+static void register_image_bundles(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t index = 0, count = _dyld_image_count(); index < count; ++index) {
+            char path[PATH_MAX];
+            if (image_bundle(index, path)) {
+                [NSBundle bundleWithPath:@(path)];
+            }
+        }
+    });
+}
+
 void bundles_init(void) {
     Class bundle = NSBundle.class;
     bundle_executable_path = method_getImplementation(class_getInstanceMethod(bundle, @selector(executablePath)));
@@ -157,14 +171,8 @@ void bundles_init(void) {
         SEL selector = NSSelectorFromString(name);
         hook(bundle, selector, true, ^id(IMP original) {
             return ^NSArray *(id self) {
-                NSArray *bundles = ((NSArray * (*)(id, SEL)) original)(self, selector);
-                NSMutableArray *visible = [NSMutableArray arrayWithCapacity:bundles.count];
-                for (NSBundle *candidate in bundles) {
-                    if (!in_container(host_executable_of(candidate)) || candidate.isLoaded) {
-                        [visible addObject:candidate];
-                    }
-                }
-                return [visible copy];
+                register_image_bundles();
+                return ((NSArray * (*)(id, SEL)) original)(self, selector);
             };
         });
     }

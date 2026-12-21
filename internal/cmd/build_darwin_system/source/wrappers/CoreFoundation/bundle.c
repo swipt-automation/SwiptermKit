@@ -1,7 +1,7 @@
 #include "corefoundation.h"
 
+#include "bundle_path.h"
 #include <dispatch/dispatch.h>
-#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -295,27 +295,36 @@ EXPORT void CFBundleGetDataPointersForNames(CFBundleRef bundle, CFArrayRef names
     CFBundleGetFunctionPointersForNames(bundle, names, pointers);
 }
 
-// MARK: - Identifiers
+// MARK: - Loaded images
 
-static const char *const bundle_extensions[] = {
-    ".framework", ".bundle", ".app", ".xpc", ".appex", ".plugin", ".xcplugin", ".ideplugin", ".dvtplugin",
-    ".xctest", ".kext", ".spplugin", ".mdimporter", ".qlgenerator",
-};
+static CFBundleRef copy_image_bundle(uint32_t index) {
+    char path[PATH_MAX];
+    if (!image_bundle(index, path)) {
+        return nullptr;
+    }
+    CFURLRef url = host_url(path, true);
+    if (url == nullptr) {
+        return nullptr;
+    }
+    CFBundleRef bundle = CFBundleCreate(nullptr, url);
+    CFRelease(url);
+    return bundle;
+}
 
-// The guest path of the innermost bundle that holds the image at the guest path `image`.
-static bool image_bundle(const char *image, char bundle[PATH_MAX]) {
-    strlcpy(bundle, image, PATH_MAX);
-    for (char *slash = strrchr(bundle, '/'); slash != nullptr && slash != bundle; slash = strrchr(bundle, '/')) {
-        *slash = '\0';
-        size_t length = strlen(bundle);
-        for (size_t index = 0; index < sizeof(bundle_extensions) / sizeof(bundle_extensions[0]); ++index) {
-            size_t extension = strlen(bundle_extensions[index]);
-            if (length > extension && strcmp(bundle + length - extension, bundle_extensions[index]) == 0) {
-                return true;
-            }
+// CFBundle includes the bundles of newly loaded images on each enumeration. Keep them alive until the host takes
+// its snapshot, so explicitly opened bundles and bundles discovered through dyld share the same registry.
+EXPORT CFArrayRef CFBundleGetAllBundles(void) {
+    CFMutableArrayRef images = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
+    for (uint32_t index = 0, count = _dyld_image_count(); index < count; ++index) {
+        CFBundleRef bundle = copy_image_bundle(index);
+        if (bundle != nullptr) {
+            CFArrayAppendValue(images, bundle);
+            CFRelease(bundle);
         }
     }
-    return false;
+    CFArrayRef result = CFArrayCreateCopy(nullptr, HOST(CFBundleGetAllBundles)());
+    CFRelease(images);
+    return CFAutorelease(result);
 }
 
 // The host finds the bundles it knows of; those of the images the process loaded it does not know of until they exist.
@@ -339,17 +348,7 @@ EXPORT CFBundleRef CFBundleGetBundleWithIdentifier(CFStringRef identifier) {
         return found;
     }
     for (uint32_t index = 0, count = _dyld_image_count(); index < count && found == nullptr; ++index) {
-        char bundle[PATH_MAX];
-        const char *image = _dyld_get_image_name(index);
-        if (image == nullptr || !image_bundle(image, bundle)) {
-            continue;
-        }
-        CFURLRef url = host_url(bundle, true);
-        if (url == nullptr) {
-            continue;
-        }
-        CFBundleRef candidate = CFBundleCreate(nullptr, url);
-        CFRelease(url);
+        CFBundleRef candidate = copy_image_bundle(index);
         if (candidate == nullptr) {
             continue;
         }
