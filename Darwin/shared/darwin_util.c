@@ -59,3 +59,10 @@ void darwin_log(const char *format, ...) {
     vdprintf(STDERR_FILENO, format, arguments);
     va_end(arguments);
 }
+
+char *darwin_notify_name(darwin_container *container, const char *name) {
+    char *prefixed = nullptr;
+    const struct timespec *boot = &container->registry->boot_time;
+    asprintf(&prefixed, "swipterm.%lld.%ld.%s", (long long)boot->tv_sec, boot->tv_nsec, name);
+    return prefixed;
+}

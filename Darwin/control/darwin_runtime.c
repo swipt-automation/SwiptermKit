@@ -154,6 +154,9 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, darwin_contai
     darwin_users_init(container);
     code = darwin_system_mount(container, error_message);
     if (code == 0) {
+        code = darwin_utmpx_boot(container);
+    }
+    if (code == 0) {
         code = darwin_services_start(container);
     }
     if (!code) {
@@ -228,6 +231,9 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         posix_spawnattr_destroy(&attributes);
         if (!code) {
             code = darwin_slot_publish(slot, *pid_out);
+            if (!code && options->session) {
+                code = darwin_login_start(container, options, *pid_out);
+            }
             if (!code && kill(*pid_out, SIGCONT) != 0) {
                 code = errno;
             }

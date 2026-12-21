@@ -4,59 +4,6 @@
 #include <mach/mach.h>
 #include <stdlib.h>
 #include <string.h>
-#include <utmpx.h>
-
-void shim_setutxent(void) {
-}
-DARWIN_SHIM(setutxent)
-
-void shim_endutxent(void) {
-}
-DARWIN_SHIM(endutxent)
-
-struct utmpx *shim_getutxent(void) {
-    return nullptr;
-}
-DARWIN_SHIM(getutxent)
-
-int shim_utmpxname(const char *path) {
-    (void)path;
-    return 1;
-}
-DARWIN_SHIM(utmpxname)
-
-struct utmpx *shim_getutxline(const struct utmpx *line) {
-    (void)line;
-    return nullptr;
-}
-DARWIN_SHIM(getutxline)
-
-struct utmpx *shim_pututxline(const struct utmpx *record) {
-    (void)record;
-    errno = EPERM;
-    return nullptr;
-}
-DARWIN_SHIM(pututxline)
-
-void shim_setutxent_wtmp(int forward) {
-    (void)forward;
-}
-DARWIN_SHIM(setutxent_wtmp)
-
-void shim_endutxent_wtmp(void) {
-}
-DARWIN_SHIM(endutxent_wtmp)
-
-struct utmpx *shim_getutxent_wtmp(void) {
-    return nullptr;
-}
-DARWIN_SHIM(getutxent_wtmp)
-
-int shim_wtmpxname(const char *path) {
-    (void)path;
-    return 1;
-}
-DARWIN_SHIM(wtmpxname)
 
 struct ttyent *shim_getttynam(const char *name) {
     (void)name;
