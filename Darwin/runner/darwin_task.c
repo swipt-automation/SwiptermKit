@@ -143,7 +143,28 @@ int shim_kpersona_pidinfo(pid_t pid, void *info) {
 }
 DARWIN_SHIM(kpersona_pidinfo)
 
-enum { CS_OPS_ENTITLEMENTS_BLOB = 7, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+enum { CS_OPS_STATUS = 0, CS_OPS_ENTITLEMENTS_BLOB = 7, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+enum { CS_INSTALLER = 0x00000008 };
+
+static int guest_csops_result(pid_t pid, unsigned int operation, void *buffer, int result) {
+    if (result != 0 || operation != CS_OPS_STATUS || !buffer || (pid != 0 && pid != getpid())) {
+        return result;
+    }
+    uint32_t status;
+    memcpy(&status, buffer, sizeof(status));
+    if ((status & CS_INSTALLER) != 0) {
+        xpc_object_t values = darwin_image_entitlements(darwin_main_image);
+        if (!values || (!xpc_dictionary_get_bool(values, "com.apple.rootless.install") &&
+                        !xpc_dictionary_get_bool(values, "com.apple.rootless.install.heritable"))) {
+            status &= ~CS_INSTALLER;
+            memcpy(buffer, &status, sizeof(status));
+        }
+        if (values) {
+            xpc_release(values);
+        }
+    }
+    return result;
+}
 
 static bool self_entitlement_query(pid_t pid, unsigned int operation) {
     return (pid == 0 || pid == getpid()) &&
@@ -154,7 +175,11 @@ int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
     if (self_entitlement_query(pid, operation)) {
         return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
     }
-    return pid == 0 || member(pid) ? csops(pid, operation, buffer, size) : fail(ESRCH);
+    if (pid != 0 && !member(pid)) {
+        return fail(ESRCH);
+    }
+    int result = csops(pid, operation, buffer, size);
+    return guest_csops_result(pid, operation, buffer, result);
 }
 DARWIN_SHIM(csops)
 
@@ -222,7 +247,11 @@ static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer
         }
         return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
     }
-    return pid == 0 || member(pid) ? csops_audittoken(pid, operation, buffer, size, token) : fail(ESRCH);
+    if (pid != 0 && !member(pid)) {
+        return fail(ESRCH);
+    }
+    int result = csops_audittoken(pid, operation, buffer, size, token);
+    return guest_csops_result(pid, operation, buffer, result);
 }
 DARWIN_SHIM(csops_audittoken)
 
