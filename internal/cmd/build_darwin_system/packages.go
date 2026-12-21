@@ -66,7 +66,7 @@ var packages = slices.Concat([]pkg{
 			}
 			return b.script(directory, root, "xcodescripts/install-files.sh", "TARGET_NAME=All_OSX")
 		},
-		ship: []string{"bin/*", "usr/bin/*", "usr/libexec/path_helper", "usr/libexec/locate.*", "private/etc/locate.rc"},
+		ship: []string{"bin/*", "usr/bin/*", "usr/libexec/path_helper", "usr/libexec/locate.*", "private/etc/locate.rc", "usr/share/man/man1/builtin.1"},
 	},
 	{
 		name:   "text_cmds",
@@ -297,7 +297,7 @@ var packages = slices.Concat([]pkg{
 	{
 		// macOS has the sbuf library of FreeBSD with an usbuf_ prefix, which iOS hosts before 17 lack.
 		name:   "libsbuf",
-		source: gitSource("freebsd-src-13.2.0", "https://github.com/freebsd/freebsd-src.git", "release/13.2.0", "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c", "sys/sys/ctype.h"),
+		source: freebsdSource,
 		build: func(b *builder, directory string, root string) error {
 			include := filepath.Join(directory, "include")
 			err := copyFiles(include, map[string]string{
@@ -766,7 +766,7 @@ var packages = slices.Concat([]pkg{
 		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
 	umbrellasPackage(),
-}, unixTools, buildTools, archiveTools)
+}, unixTools, buildTools, archiveTools, plistTools, clientTools, networkTools, terminalTools, hostTools, directoryTools)
 
 const quarantineStub = `#pragma once
 typedef struct _qtn_file_s *qtn_file_t;
