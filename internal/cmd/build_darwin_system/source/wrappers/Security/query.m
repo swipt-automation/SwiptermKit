@@ -121,6 +121,18 @@ static OSStatus queryItems(NSDictionary *query, NSMutableArray *refs) {
     return refs.count ? 0 : errSecItemNotFound;
 }
 
+extern const CFStringRef kSecAttrCanSignRecover;
+extern const CFStringRef kSecAttrCanVerifyRecover;
+extern CFDataRef SecCertificateCopyPublicKeySHA1Digest(SecCertificateRef);
+
+static NSDictionary *keyOperations(void) {
+    return @{Obj(kSecAttrCanSign): @(CSSM_KEYUSE_SIGN), Obj(kSecAttrCanVerify): @(CSSM_KEYUSE_VERIFY),
+             Obj(kSecAttrCanDecrypt): @(CSSM_KEYUSE_DECRYPT), Obj(kSecAttrCanEncrypt): @(CSSM_KEYUSE_ENCRYPT),
+             Obj(kSecAttrCanWrap): @(CSSM_KEYUSE_WRAP), Obj(kSecAttrCanUnwrap): @(CSSM_KEYUSE_UNWRAP),
+             Obj(kSecAttrCanSignRecover): @(CSSM_KEYUSE_SIGN_RECOVER), Obj(kSecAttrCanVerifyRecover): @(CSSM_KEYUSE_VERIFY_RECOVER),
+             Obj(kSecAttrCanDerive): @(CSSM_KEYUSE_DERIVE)};
+}
+
 static OSStatus queryResult(NSDictionary *query, id ref, id *result) {
     __block id value;
     __block NSDictionary *attrs;
@@ -138,10 +150,7 @@ static OSStatus queryResult(NSDictionary *query, id ref, id *result) {
             if (record[@"attrs"][@"usage"]) {
                 CSSM_KEYUSE usage;
                 [record[@"attrs"][@"usage"] getBytes:&usage length:sizeof(usage)];
-                NSDictionary *ops = @{Obj(kSecAttrCanSign): @(CSSM_KEYUSE_SIGN), Obj(kSecAttrCanVerify): @(CSSM_KEYUSE_VERIFY),
-                                      Obj(kSecAttrCanDecrypt): @(CSSM_KEYUSE_DECRYPT), Obj(kSecAttrCanEncrypt): @(CSSM_KEYUSE_ENCRYPT),
-                                      Obj(kSecAttrCanWrap): @(CSSM_KEYUSE_WRAP), Obj(kSecAttrCanUnwrap): @(CSSM_KEYUSE_UNWRAP),
-                                      Obj(kSecAttrCanDerive): @(CSSM_KEYUSE_DERIVE)};
+                NSDictionary *ops = keyOperations();
                 for (id op in ops) {
                     if (!(usage & (CSSM_KEYUSE_ANY | [ops[op] unsignedIntValue]))) keyAttrs[op] = @NO;
                 }
@@ -294,35 +303,60 @@ SEC OSStatus SecIdentityCreateWithCertificate(CFTypeRef refs, SecCertificateRef 
     return errSecItemNotFound;
 }
 
+extern CFArrayRef copyPolicyIdentities(CFTypeRef, CFArrayRef, SecPolicyRef, CFStringRef, bool) CF_RETURNS_RETAINED;
+
+static BOOL matchesUsage(NSDictionary *attrs, CSSM_KEYUSE usage) {
+    NSDictionary *ops = keyOperations();
+    for (id op in ops) {
+        if ((usage & (CSSM_KEYUSE_ANY | [ops[op] unsignedIntValue])) && ![attrs[op] boolValue]) return NO;
+    }
+    return YES;
+}
+
+static NSData *publicKeyHash(id certificate) {
+    return CFBridgingRelease(SecCertificateCopyPublicKeySHA1Digest(Ref(SecCertificateRef, certificate)));
+}
+
 SEC OSStatus SecIdentitySearchCreateWithPolicy(SecPolicyRef policy, CFStringRef name, uint32 usage, CFTypeRef refs,
                                              Boolean valid, SecIdentitySearchRef *out) {
-    NSMutableDictionary *query = [@{Obj(kSecClass): Obj(kSecClassIdentity), Obj(kSecMatchLimit): Obj(kSecMatchLimitAll),
-                                     Obj(kSecReturnRef): @YES} mutableCopy];
-    if (refs) query[Obj(kSecMatchSearchList)] = Obj(refs);
-    if (name) query[Obj(kSecMatchSubjectContains)] = Obj(name);
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching(Ref(CFDictionaryRef, query), &result);
+    if (!out) return errSecParam;
+    NSMutableArray *certs = [NSMutableArray array], *keys = [NSMutableArray array];
+    OSStatus status = itemSearch(refs, kSecCertificateItemClass, @{}, certs);
     if (status && status != errSecItemNotFound) return status;
-    NSMutableArray *identities = [NSMutableArray array];
-    for (id identity in CFBridgingRelease(result)) {
-        SecKeyRef key = NULL;
-        if (SecIdentityCopyPrivateKey(Ref(SecIdentityRef, identity), &key)) continue;
-        NSDictionary *attrs = CFBridgingRelease(SecKeyCopyAttributes(key));
-        CFRelease(key);
-        if (usage != CSSM_KEYUSE_ANY && (((usage & CSSM_KEYUSE_SIGN) && ![attrs[Obj(kSecAttrCanSign)] boolValue]) ||
-            ((usage & CSSM_KEYUSE_DECRYPT) && ![attrs[Obj(kSecAttrCanDecrypt)] boolValue]))) continue;
-        if (valid) {
-            SecCertificateRef cert = NULL;
-            if (SecIdentityCopyCertificate(Ref(SecIdentityRef, identity), &cert)) continue;
-            SecTrustRef trust = NULL;
-            bool trusted = !SecTrustCreateWithCertificates(cert, policy, &trust) && SecTrustEvaluateWithError(trust, NULL);
-            CFRelease(cert);
-            if (trust) CFRelease(trust);
-            if (!trusted) continue;
-        }
-        [identities addObject:identity];
+    status = itemSearch(refs, kSecPrivateKeyItemClass, @{}, keys);
+    if (status && status != errSecItemNotFound) return status;
+
+    NSDictionary *returnRef = @{Obj(kSecReturnRef): @YES};
+    NSMutableDictionary *byHash = [NSMutableDictionary dictionary];
+    for (id ref in certs) {
+        id cert;
+        if (queryResult(returnRef, ref, &cert)) continue;
+        NSData *hash = publicKeyHash(cert);
+        if (!hash) continue;
+        if (!byHash[hash]) byHash[hash] = [NSMutableArray array];
+        [byHash[hash] addObject:cert];
     }
-    *out = CopyRef(SecIdentitySearchRef, identities.objectEnumerator);
+    NSDictionary *system = decodeStore(storeRead([storeDirectory(true) stringByAppendingPathComponent:@"identities.plist"]));
+    for (id domain in @[Obj(kSecIdentityDomainDefault), Obj(kSecIdentityDomainKerberosKDC)]) {
+        if (!system[domain]) continue;
+        id cert = CFBridgingRelease(certificateFromData(system[domain]));
+        NSData *hash = cert ? publicKeyHash(cert) : nil;
+        if (hash) [byHash removeObjectForKey:hash];
+    }
+    NSMutableArray *candidates = [NSMutableArray array];
+    NSDictionary *returnKey = @{Obj(kSecReturnRef): @YES, Obj(kSecReturnAttributes): @YES};
+    for (id ref in keys) {
+        id attrs;
+        if (queryResult(returnKey, ref, &attrs) || !matchesUsage(attrs, usage)) continue;
+        for (id cert in byHash[attrs[Obj(kSecAttrApplicationLabel)]]) {
+            id identity = CFBridgingRelease(SecIdentityCreate(NULL, Ref(SecCertificateRef, cert),
+                                                             Ref(SecKeyRef, attrs[Obj(kSecValueRef)])));
+            if (identity) [candidates addObject:identity];
+        }
+    }
+    NSArray *matches = CFBridgingRelease(copyPolicyIdentities(refs, Ref(CFArrayRef, candidates), policy, name, valid));
+    if (!matches) return errSecAllocate;
+    *out = CopyRef(SecIdentitySearchRef, matches.objectEnumerator);
     return 0;
 }
 

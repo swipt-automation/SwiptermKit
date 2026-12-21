@@ -74,9 +74,15 @@ OSStatus itemSearch(CFTypeRef refs, SecItemClass type, NSDictionary *attrs, NSMu
     for (NSString *path in keychains(refs)) {
         if (![path isKindOfClass:NSString.class]) return errSecInvalidKeychain;
         OSStatus status = keychainRead(path, false, ^OSStatus(NSMutableDictionary *db) {
-            for (NSString *key in db[@"items"]) {
-                NSDictionary *record = db[@"items"][key];
-                if (matches(record, type, attrs)) [results addObject:reference(path, key)];
+            NSDictionary *items = db[@"items"];
+            NSArray *identifiers = items.allKeys;
+            if (type == kSecPrivateKeyItemClass || type == kSecCertificateItemClass) {
+                identifiers = [items keysSortedByValueUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                    return [a[@"created"] compare:b[@"created"]];
+                }];
+            }
+            for (NSString *key in identifiers) {
+                if (matches(items[key], type, attrs)) [results addObject:reference(path, key)];
             }
             return 0;
         });

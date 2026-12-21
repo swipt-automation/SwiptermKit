@@ -64,7 +64,7 @@ SEC OSStatus SecPolicySetValue(SecPolicyRef policy, const CSSM_DATA *value) {
         if (smime->SenderEmail && smime->SenderEmailLen) {
             NSString *email = [[NSString alloc] initWithBytes:smime->SenderEmail length:smime->SenderEmailLen encoding:NSUTF8StringEncoding];
             if (!email) return errSecParam;
-            SecPolicySetOptionsValue(policy, CFSTR("Email"), Ref(CFStringRef, email));
+            SecPolicySetOptionsValue(policy, CFSTR("email"), Ref(CFStringRef, email));
         }
     } else return errSecParam;
     return 0;
