@@ -1,0 +1,150 @@
+--- a/dscacheutil/dscacheutil.m
++++ b/dscacheutil/dscacheutil.m
+@@ -23,0 +24 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -26,0 +28,8 @@
++#else
++#import <err.h>
++#import <objc/objc.h>
++#import <stdlib.h>
++#import <stdio.h>
++#import <string.h>
++#import <sys/mount.h>
++#endif
+@@ -37,0 +47 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -78,0 +89 @@
++#endif
+@@ -100 +111 @@
+-			printf( "password: %s\n", entry->pw_passwd );
++			printf("password: %s\n", strcmp(entry->pw_passwd, "*") == 0 ? "*" : "********");
+@@ -391,0 +403 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -410,0 +423,11 @@
++#else
++		struct statfs root;
++		if (statfs("/", &root) != 0)
++			err(EX_OSERR, "statfs");
++		if (inQueryKey == NULL || (strcasecmp(inQueryKey, "name") == 0 &&
++		    inQueryValue != NULL && strcmp(root.f_mntfromname, inQueryValue) == 0)) {
++			struct fstab entry = { root.f_mntfromname, root.f_mntonname,
++			    root.f_fstypename, FSTAB_RW, FSTAB_RW, 0, 1 };
++			print_mount(&entry);
++		}
++#endif
+@@ -415,0 +439 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -648,0 +673 @@
++#endif
+@@ -652,0 +678 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -656 +682,3 @@
+-			"       dscacheutil -statistics\n" );
++			"       dscacheutil -statistics\n"
++#endif
++	);
+@@ -693,0 +722 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -732,0 +762,8 @@
++#else
++			case 'e':
++			case 'b':
++			case 'c':
++			case 'f':
++			case 's':
++				errx(EX_UNAVAILABLE, "cache management requires Open Directory");
++#endif
+@@ -746,0 +784 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -753,0 +792 @@
++#endif
+@@ -765,0 +805 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -784,0 +825 @@
++#endif
+--- a/dsmbrutil/dsmbrutil.c
++++ b/dsmbrutil/dsmbrutil.c
+@@ -8,0 +9 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -12 +13,3 @@
+-
++#endif
++#include <err.h>
++#include <sysexits.h>
+@@ -62,7 +65,3 @@
+-	fprintf(stderr, "    getuuid          [-ugUGsS] value\n");
+-	fprintf(stderr, "    getid            [-UGsSX] value\n");
+-	fprintf(stderr, "    getsid           [-ugUGX] value\n");
+-	fprintf(stderr, "    checkmembership  [-uUxs] value [-gGXS] value\n");
+-	fprintf(stderr, "    flushcache\n");
+-	fprintf(stderr, "    dumpstate\n");
+-	fprintf(stderr, "    statistics       [-f]\n");
++	fprintf(stderr, "    getuuid          [-ugUG] value\n");
++	fprintf(stderr, "    getid            [-UGxX] value\n");
++	fprintf(stderr, "    checkmembership  [-uUx] value [-gGX] value\n");
+@@ -134,0 +134 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -146,0 +147 @@
++#endif
+@@ -195,4 +196,2 @@
+-				(*outType) = kUserSID;
+-				(*outvalue) = optarg;
+-				break;
+-
++			case 'S':
++				errx(EX_UNAVAILABLE, "SID lookup requires Open Directory");
+@@ -217,4 +215,0 @@
+-			case 'S':
+-				(*outType) = kGroupSID;
+-				(*outvalue) = optarg;
+-				break;
+@@ -244,9 +239 @@
+-	int err = mbr_uuid_to_string(uuid, string);
+-	if(err == ENOENT)
+-	{
+-		return unknownerror();
+-	}
+-	else if(err == EIO)
+-	{
+-		return notreachable();
+-	}
++	uuid_unparse_upper(uuid, string);
+@@ -318,0 +306 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -344,0 +333 @@
++#endif
+@@ -442,2 +430,0 @@
+-		case kUserSID:
+-			return sidprint( strValue, 1 );
+@@ -448,2 +434,0 @@
+-		case kGroupSID:
+-			return sidprint( strValue, 0 );
+@@ -505,0 +491 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -561,0 +548 @@
++#endif
+@@ -625,0 +613 @@
++#ifdef HAVE_OPENDIRECTORY
+@@ -716,0 +705 @@
++#endif
+@@ -723 +712 @@
+-	strcpy( myname, argv[0] );
++	strlcpy( myname, argv[0], sizeof(myname) );
+@@ -753,0 +743,4 @@
++	if (argc == 0) {
++		printfullusage();
++		return USAGE;
++	}
+@@ -764,2 +756,0 @@
+-	else if (strcasecmp(command, "getsid") == 0 )
+-		return getSID( argc, argv );
+@@ -768,6 +759,3 @@
+-	else if ( strcasecmp(command, "flushcache") == 0 )
+-		return flushcache();
+-	else if ( strcasecmp(command, "dumpstate") == 0 )
+-		return dumpstate();
+-	else if ( strcasecmp(command, "statistics") == 0 )
+-		return statistics( argc, argv );
++	else if (!strcasecmp(command, "getsid") || !strcasecmp(command, "flushcache") ||
++	    !strcasecmp(command, "dumpstate") || !strcasecmp(command, "statistics"))
++		errx(EX_UNAVAILABLE, "%s requires Open Directory", command);
