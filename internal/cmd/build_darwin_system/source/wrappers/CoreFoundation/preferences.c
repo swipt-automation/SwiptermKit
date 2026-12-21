@@ -113,9 +113,6 @@ static void make_directories(char *path) {
 }
 
 static bool file_write(const char *path, CFDictionaryRef values) {
-    if (CFDictionaryGetCount(values) == 0) {
-        return unlink(path) == 0 || errno == ENOENT;
-    }
     CFDataRef data = CFPropertyListCreateData(nullptr, values, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
     if (data == nullptr) {
         return false;
@@ -684,9 +681,14 @@ EXPORT CFArrayRef CFPreferencesCopyApplicationList(CFStringRef user, CFStringRef
     if (listing == nullptr) {
         return names;
     }
+    const char *global = by_host ? GLOBAL_DOMAIN BY_HOST_SUFFIX : GLOBAL_DOMAIN ".plist";
     const char *suffix = by_host ? BY_HOST_SUFFIX : ".plist";
     size_t suffix_length = strlen(suffix);
     for (struct dirent *entry = readdir(listing); entry != nullptr; entry = readdir(listing)) {
+        if (strcmp(entry->d_name, global) == 0) {
+            CFArrayAppendValue(names, kCFPreferencesAnyApplication);
+            continue;
+        }
         size_t length = strlen(entry->d_name);
         if (entry->d_name[0] == '.' || length <= suffix_length ||
             strcmp(entry->d_name + length - suffix_length, suffix) != 0) {
