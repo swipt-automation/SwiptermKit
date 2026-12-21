@@ -24,11 +24,11 @@ type wrapper struct {
 	source string
 	// A framework supplied entirely by the guest has no corresponding host image.
 	standalone bool
+	from       string
 	// Compiler and linker arguments beyond those of every wrapper.
-	cflags  []string
-	ldflags []string
-	// Wrappers of the same package that it re-exports ahead of the host library, as an umbrella framework re-exports
-	// its subframeworks.
+	cflags    []string
+	ldflags   []string
+	links     []string
 	reexports []string
 	// Host libraries that it re-exports after the one it stands for, which have what that one has on some hosts.
 	hosts []string
@@ -63,7 +63,8 @@ func wrapperPackage(name string, wrappers ...wrapper) pkg {
 		}
 	}
 	return pkg{
-		name: name,
+		name:     name,
+		wrappers: true,
 		build: func(b *builder, directory string, root string) error {
 			for _, w := range wrappers {
 				source := w.source
@@ -79,6 +80,58 @@ func wrapperPackage(name string, wrappers ...wrapper) pkg {
 		},
 		ship: ship,
 	}
+}
+
+func coreServicesPackage() pkg {
+	const base = "/System/Library/Frameworks/CoreServices.framework/Versions/A/"
+	const library = base + "CoreServices"
+	var children []wrapper
+	parent := wrapper{
+		installName: library,
+		source:      "CoreServices",
+		standalone:  true,
+		ldflags:     []string{"-Wl,-reexport_framework,CoreFoundation", "-Wl,-reexported_symbols_list,math.exp"},
+		hosts:       []string{"/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork"},
+	}
+	for _, name := range []string{"FSEvents", "CarbonCore", "Metadata", "OSServices", "AE", "LaunchServices"} {
+		child := wrapper{
+			installName: base + "Frameworks/" + name + ".framework/Versions/A/" + name,
+			from:        library,
+			source:      name,
+			ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
+		}
+		if name == "LaunchServices" {
+			child.links = []string{base + "Frameworks/CarbonCore.framework/Versions/A/CarbonCore"}
+		}
+		if name == "OSServices" {
+			child.source = ""
+		}
+		children = append(children, child)
+		parent.reexports = append(parent.reexports, child.installName)
+	}
+	return wrapperPackage("CoreServices", append(children, parent)...)
+}
+
+func sharedExports(installName, host string) ([]string, error) {
+	exports, err := macOSExports(installName)
+	if err != nil {
+		return nil, err
+	}
+	var symbols []string
+	for _, version := range []string{"ios15", "ios16", "ios17"} {
+		content, err := hostStubContents(path.Join("source", version, path.Base(host)+".tbd.gz"))
+		if err != nil {
+			return nil, err
+		}
+		available, _ := tbdExports(content, platformHost)
+		for name := range available {
+			if exports[name] {
+				symbols = append(symbols, name)
+			}
+		}
+	}
+	slices.Sort(symbols)
+	return slices.Compact(symbols), nil
 }
 
 // The .framework directory of a framework's install name, or "" for a library.
@@ -170,10 +223,24 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	// of the dyld shared cache, which "@host" names break.
 	link := []string{"-install_name", w.installName, "-not_for_dyld_shared_cache"}
 	link = append(link, versions...)
+	for _, library := range w.links {
+		link = append(link, filepath.Join(root, library))
+	}
 	for _, reexport := range w.reexports {
 		link = append(link, "-reexport_library", filepath.Join(root, reexport))
 	}
-	if !w.standalone {
+	if w.from != "" {
+		symbols, err := sharedExports(w.installName, w.from)
+		if err != nil {
+			return err
+		}
+		if len(symbols) > 0 {
+			link, err = reexportSymbols(directory, link, "@host"+w.from, symbols)
+			if err != nil {
+				return err
+			}
+		}
+	} else if !w.standalone {
 		link = append(link, "-reexport_library", host)
 	}
 	for _, stub := range hosts {
@@ -205,7 +272,16 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		leaf := path.Base(w.installName)
 		err = os.Symlink(filepath.Join("Versions", "Current", leaf), filepath.Join(root, framework, leaf))
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	for _, subframework := range w.reexports {
+		err = b.linkParentSubframeworkDirectory(root, subframework)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sdkStub(sdk string, installName string) string {

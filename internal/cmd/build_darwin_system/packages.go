@@ -11,10 +11,11 @@ import (
 )
 
 type pkg struct {
-	name   string
-	source source
-	extra  []source
-	build  func(b *builder, directory string, root string) error
+	name     string
+	source   source
+	extra    []source
+	build    func(b *builder, directory string, root string) error
+	wrappers bool
 	// The installed paths that go into the system, as path.Match patterns over the installed tree; a pattern ending in
 	// "/" takes the directory with everything below it, and a pattern starting with "!" drops matches of the earlier
 	// ones. Files under private/ are defaults of the data volume and go into its template.
@@ -632,12 +633,7 @@ var packages = []pkg{
 		standalone:  true,
 		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc", "-lz", "-lcompression"},
 	}),
-	wrapperPackage("CoreServices", wrapper{
-		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
-		source:      "CoreServices",
-		ldflags:     []string{"-framework", "CoreFoundation", "-Wl,-reexport_framework,CoreFoundation", "-framework", "Foundation", "-lobjc", "-Wl,-reexported_symbols_list,math.exp"},
-		hosts:       []string{"/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork"},
-	}),
+	coreServicesPackage(),
 	wrapperPackage("libsqlite3", wrapper{
 		installName: "/usr/lib/libsqlite3.dylib",
 		source:      "libsqlite3",

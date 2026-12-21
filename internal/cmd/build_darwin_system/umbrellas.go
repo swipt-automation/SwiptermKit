@@ -26,14 +26,9 @@ var umbrellaStubs = []umbrellaStub{
 		installName: "/System/Library/Frameworks/System.framework/Versions/B/System",
 		reexports:   []string{"/usr/lib/libSystem.B.dylib"},
 	},
-	subframeworkStub("CoreServices", "A", "AE", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "CarbonCore", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "FSEvents", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "LaunchServices", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "Metadata", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "OSServices", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	{
 		installName: hiServices,
+		source:      `__attribute__((visibility("default"))) int SetApplicationIsDaemon(unsigned char daemon) { return daemon ? 0 : -4; }`,
 		from:        "@host/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",
 		symbols: []string{
 			"_AXObserverAddNotification", "_AXObserverCreate", "_AXObserverGetRunLoopSource", "_AXObserverRemoveNotification",
@@ -59,7 +54,6 @@ var umbrellaStubs = []umbrellaStub{
 			hiServices,
 		},
 		source: `
-__attribute__((visibility("default"))) int SetApplicationIsDaemon(unsigned char daemon) { return daemon ? 0 : -4; }
 __attribute__((visibility("default"))) const double ApplicationServicesVersionNumber = 66.0;
 __attribute__((visibility("default"))) const unsigned char ApplicationServicesVersionString[] = "@(#)PROGRAM:ApplicationServices  PROJECT:ApplicationServices-66\n";
 `,
@@ -123,7 +117,8 @@ func subframeworkStub(umbrella string, umbrellaVersion string, name string, vers
 
 func umbrellasPackage() pkg {
 	return pkg{
-		name: "umbrellas",
+		name:     "umbrellas",
+		wrappers: true,
 		build: func(b *builder, directory string, root string) error {
 			for index, u := range umbrellaStubs {
 				err := b.buildUmbrella(filepath.Join(directory, strconv.Itoa(index)), root, u)
@@ -178,6 +173,20 @@ func writeReexportStub(file string, target string, symbols []string) error {
 	return os.WriteFile(file, []byte(tbd+"...\n"), 0o644)
 }
 
+func reexportSymbols(directory string, link []string, from string, symbols []string) ([]string, error) {
+	stub := filepath.Join(directory, "symbols.tbd")
+	err := writeReexportStub(stub, from, symbols)
+	if err != nil {
+		return nil, err
+	}
+	list := filepath.Join(directory, "symbols.exp")
+	err = os.WriteFile(list, []byte(strings.Join(symbols, "\n")+"\n"), 0o644)
+	if err != nil {
+		return nil, err
+	}
+	return append(link, "-weak_library", stub, "-reexported_symbols_list", list), nil
+}
+
 func (b *builder) buildUmbrella(directory string, root string, u umbrellaStub) error {
 	if b.earlierPackageHas(u.installName) {
 		return b.linkParentSubframeworkDirectory(root, u.installName)
@@ -206,17 +215,10 @@ func (b *builder) buildUmbrella(directory string, root string, u umbrellaStub) e
 		link = append(link, "-reexport_library", stub)
 	}
 	if u.from != "" {
-		stub := filepath.Join(directory, "symbols.tbd")
-		err = writeReexportStub(stub, u.from, u.symbols)
+		link, err = reexportSymbols(directory, link, u.from, u.symbols)
 		if err != nil {
 			return err
 		}
-		list := filepath.Join(directory, "symbols.exp")
-		err = os.WriteFile(list, []byte(strings.Join(u.symbols, "\n")+"\n"), 0o644)
-		if err != nil {
-			return err
-		}
-		link = append(link, "-weak_library", stub, "-reexported_symbols_list", list)
 	}
 	output := filepath.Join(root, u.installName)
 	err = os.MkdirAll(filepath.Dir(output), 0o755)

@@ -12,12 +12,14 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
 const (
@@ -31,6 +33,7 @@ const (
 	dyldInfo            = 0x22
 	dyldInfoOnly        = 0x80000022
 	dyldExportsTrie     = 0x80000033
+	exportReexport      = 0x08
 	dyldChainedFixups   = 0x80000034
 	buildVersion        = 0x32
 	platformMacOS       = 1
@@ -125,7 +128,7 @@ func (s *system) verify() error {
 		if e.source == "" {
 			continue
 		}
-		problem, err := s.verifyFile(name, e.source)
+		problem, err := s.verifyFile(name, e)
 		if err != nil {
 			return E.Cause(err, "verify ", name)
 		}
@@ -168,8 +171,44 @@ func openMachO(source string) (*os.File, *macho.File, string, error) {
 	return file, f, "", nil
 }
 
-func (s *system) verifyFile(name string, source string) (string, error) {
-	file, f, problem, err := openMachO(source)
+func macOSExports(installName string) (map[string]bool, error) {
+	output, err := tool.Output(exec.Command("xcrun", "dyld_info", "-exports", installName))
+	if err != nil {
+		return nil, err
+	}
+	exports := make(map[string]bool)
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && (strings.HasPrefix(fields[0], "0x") || fields[0] == "[re-export]") {
+			exports[fields[1]] = true
+		}
+	}
+	return exports, nil
+}
+
+func directExports(file *os.File, f *macho.File) (map[string]symbolImport, error) {
+	for _, load := range f.Loads {
+		raw := load.Raw()
+		var field int
+		switch binary.LittleEndian.Uint32(raw) {
+		case dyldExportsTrie:
+			field = 8
+		case dyldInfo, dyldInfoOnly:
+			field = 40
+		default:
+			continue
+		}
+		data, err := linkedit(file, raw, field)
+		if err != nil {
+			return nil, err
+		}
+		return exportTrie(data)
+	}
+	return nil, nil
+}
+
+func (s *system) verifyFile(name string, e *entry) (string, error) {
+	file, f, problem, err := openMachO(e.source)
 	if err != nil {
 		return "", err
 	}
@@ -188,11 +227,34 @@ func (s *system) verifyFile(name string, source string) (string, error) {
 		dependencies []dependency
 		imports      []symbolImport
 	)
+	if e.wrapper {
+		exports, err := directExports(file, f)
+		if err != nil {
+			return "", err
+		}
+		if len(exports) > 0 {
+			native, err := macOSExports("/" + name)
+			if err != nil {
+				return "", err
+			}
+			for symbol := range exports {
+				if !native[symbol] {
+					problems = append(problems, "not exported here on macOS: "+symbol)
+				}
+			}
+		}
+	}
 	platform, signed := false, false
 	for _, load := range f.Loads {
 		raw := load.Raw()
 		command := binary.LittleEndian.Uint32(raw)
 		switch command {
+		case identityDylib:
+			offset := binary.LittleEndian.Uint32(raw[8:])
+			library, _, _ := bytes.Cut(raw[offset:], []byte{0})
+			if e.wrapper && string(library) != "/"+name {
+				problems = append(problems, "unexpected install name "+string(library))
+			}
 		case codeSignature:
 			signed = binary.LittleEndian.Uint32(raw[12:]) != 0
 		case buildVersion:
@@ -297,14 +359,19 @@ func (s *system) image(library string) (*image, error) {
 	loaded = &image{}
 	s.images[e.source] = loaded
 	var reexports []*image
+	var libraries []string
 	for _, load := range f.Loads {
 		raw := load.Raw()
 		switch binary.LittleEndian.Uint32(raw) {
 		case identityDylib:
 			loaded.compatibility = binary.LittleEndian.Uint32(raw[20:])
-		case reexportDylib:
+		case loadDylib, loadWeakDylib, reexportDylib, lazyLoadDylib, loadUpwardDylib:
 			offset := binary.LittleEndian.Uint32(raw[8:])
 			library, _, _ := bytes.Cut(raw[offset:], []byte{0})
+			libraries = append(libraries, string(library))
+			if binary.LittleEndian.Uint32(raw) != reexportDylib {
+				continue
+			}
 			reexported, err := s.image(string(library))
 			if err != nil {
 				return nil, err
@@ -312,28 +379,28 @@ func (s *system) image(library string) (*image, error) {
 			if reexported != nil {
 				reexports = append(reexports, reexported)
 			}
-		case dyldExportsTrie:
-			trie, err := linkedit(file, raw, 8)
-			if err == nil {
-				loaded.exports, err = exportTrie(trie)
-			}
-			if err != nil {
-				return nil, err
-			}
-		case dyldInfo, dyldInfoOnly:
-			trie, err := linkedit(file, raw, 40)
-			if err == nil {
-				loaded.exports, err = exportTrie(trie)
-			}
-			if err != nil {
-				return nil, err
-			}
 		}
 	}
-	if loaded.exports == nil {
-		loaded.exports = make(map[string]bool)
+	direct, err := directExports(file, f)
+	if err != nil {
+		return nil, err
 	}
-	loaded.oldest = maps.Clone(loaded.exports)
+	loaded.exports = make(map[string]bool, len(direct))
+	loaded.oldest = make(map[string]bool, len(direct))
+	for name, target := range direct {
+		loaded.exports[name] = true
+		if target.ordinal > len(libraries) {
+			return nil, E.New("invalid re-export ordinal for ", name)
+		}
+		if target.ordinal > 0 {
+			if host, ok := strings.CutPrefix(libraries[target.ordinal-1], "@host"); ok {
+				if available := s.oldest[hostInstallName(host)]; available != nil && !available[target.name] {
+					continue
+				}
+			}
+		}
+		loaded.oldest[name] = true
+	}
 	for _, reexported := range reexports {
 		maps.Copy(loaded.exports, reexported.exports)
 		maps.Copy(loaded.oldest, reexported.oldest)
@@ -341,10 +408,11 @@ func (s *system) image(library string) (*image, error) {
 	return loaded, nil
 }
 
-// The iOS 15.8.4 (19H390) arm64 shared cache, including private symbols omitted by the SDK.
+// CoreServices combines several macOS subframeworks on iOS. Its private exports differ
+// between the 19H390, 20H392 and 21D61 shared caches and are absent from SDK stubs.
 //
-//go:embed source/ios15
-var oldestHostStubs embed.FS
+//go:embed source/ios15 source/ios16 source/ios17
+var hostStubs embed.FS
 
 // DARWIN_OVERRIDE entries and the class groups in darwin_appkit_classes.m augment the host framework
 // with these symbols. Some frameworks, including AppKit, have no corresponding image on iOS.
@@ -364,23 +432,27 @@ func runnerExports() (map[string]map[string]bool, error) {
 	return exports, nil
 }
 
+func hostStubContents(name string) ([]byte, error) {
+	compressed, err := hostStubs.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	return io.ReadAll(reader)
+}
+
 func oldestHostExports() (map[string]map[string]bool, error) {
 	exports := make(map[string]map[string]bool)
 	reexports := make(map[string][]string)
-	err := fs.WalkDir(oldestHostStubs, "source/ios15", func(name string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(hostStubs, "source/ios15", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
 		}
-		compressed, err := oldestHostStubs.ReadFile(name)
-		if err != nil {
-			return err
-		}
-		reader, err := gzip.NewReader(bytes.NewReader(compressed))
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-		content, err := io.ReadAll(reader)
+		content, err := hostStubContents(name)
 		if err != nil {
 			return err
 		}
@@ -477,8 +549,8 @@ func linkedit(file *os.File, raw []byte, field int) ([]byte, error) {
 	return data, err
 }
 
-func exportTrie(data []byte) (map[string]bool, error) {
-	exports := make(map[string]bool)
+func exportTrie(data []byte) (map[string]symbolImport, error) {
+	exports := make(map[string]symbolImport)
 	var walk func(offset uint64, prefix string) error
 	walk = func(offset uint64, prefix string) error {
 		if offset >= uint64(len(data)) {
@@ -488,13 +560,35 @@ func exportTrie(data []byte) (map[string]bool, error) {
 		if n <= 0 {
 			return E.New("malformed export trie")
 		}
-		if size > 0 {
-			exports[prefix] = true
-		}
-		offset += uint64(n) + size
-		if offset >= uint64(len(data)) {
+		offset += uint64(n)
+		if size >= uint64(len(data))-offset {
 			return E.New("malformed export trie")
 		}
+		if size > 0 {
+			terminal := data[offset : offset+size]
+			flags, n := binary.Uvarint(terminal)
+			if n <= 0 {
+				return E.New("malformed export trie")
+			}
+			var target symbolImport
+			if flags&exportReexport != 0 {
+				ordinal, m := binary.Uvarint(terminal[n:])
+				if m <= 0 || ordinal == 0 || ordinal > 0xffff {
+					return E.New("malformed re-export")
+				}
+				name, _, found := bytes.Cut(terminal[n+m:], []byte{0})
+				if !found {
+					return E.New("malformed re-export")
+				}
+				target.ordinal = int(ordinal)
+				target.name = string(name)
+				if target.name == "" {
+					target.name = prefix
+				}
+			}
+			exports[prefix] = target
+		}
+		offset += size
 		count := int(data[offset])
 		offset++
 		for range count {

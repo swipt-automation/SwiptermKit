@@ -69,9 +69,10 @@ func (b *builder) buildRequirements(directory string) ([]string, error) {
 func securityFramework() pkg {
 	const installName = "/System/Library/Frameworks/Security.framework/Versions/A/Security"
 	return pkg{
-		name:   "libsecurity",
-		source: securitySource,
-		extra:  []source{caSource},
+		name:     "libsecurity",
+		wrappers: true,
+		source:   securitySource,
+		extra:    []source{caSource},
 		build: func(b *builder, directory, root string) error {
 			certificates, err := b.sourcePath(caSource)
 			if err != nil {

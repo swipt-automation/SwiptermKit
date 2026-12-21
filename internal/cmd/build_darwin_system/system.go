@@ -91,10 +91,11 @@ var attributeOverrides = map[string]attributes{
 }
 
 type entry struct {
-	header tar.Header
-	source string
-	data   []byte
-	node   *entry
+	header  tar.Header
+	source  string
+	data    []byte
+	node    *entry
+	wrapper bool
 }
 
 type system struct {
@@ -380,6 +381,7 @@ func (s *system) addPackage(p pkg, root string) error {
 				e.header.Typeflag = tar.TypeReg
 				e.header.Size = info.Size()
 				e.source = file
+				e.wrapper = p.wrappers
 			}
 		default:
 			return E.New("unsupported file type ", file)
