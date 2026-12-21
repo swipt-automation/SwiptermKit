@@ -785,7 +785,8 @@ var packages = slices.Concat([]pkg{
 		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
 	umbrellasPackage(),
-}, unixTools, buildTools, archiveTools, plistTools, clientTools, networkTools, terminalTools, hostTools, directoryTools)
+}, unixTools, buildTools, archiveTools, plistTools, clientTools, networkTools, terminalTools, hostTools, directoryTools,
+	iconTools, tiffTools, defaultsTools, registrationTools)
 
 const quarantineStub = `#pragma once
 typedef struct _qtn_file_s *qtn_file_t;
