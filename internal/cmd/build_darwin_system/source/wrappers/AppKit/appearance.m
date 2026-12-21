@@ -5,7 +5,6 @@ SWIPTERM_EXPORT NSString *const NSAppearanceNameDarkAqua = @"NSAppearanceNameDar
 SWIPTERM_EXPORT NSString *const NSAppearanceNameVibrantLight = @"NSAppearanceNameVibrantLight";
 SWIPTERM_EXPORT NSString *const NSAppearanceNameVibrantDark = @"NSAppearanceNameVibrantDark";
 
-SWIPTERM_EXPORT
 @interface NSCompositeAppearance : NSAppearance
 @end
 @implementation NSCompositeAppearance

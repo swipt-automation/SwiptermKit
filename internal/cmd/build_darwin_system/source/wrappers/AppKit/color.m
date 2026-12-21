@@ -120,13 +120,11 @@ SWIPTERM_EXPORT
 @implementation NSCalibratedRGBColor
 @end
 
-SWIPTERM_EXPORT
 @interface NSCalibratedWhiteColor : NSColorSpaceColor
 @end
 @implementation NSCalibratedWhiteColor
 @end
 
-SWIPTERM_EXPORT
 @interface _NSTaggedPointerColor : NSColorSpaceColor
 @end
 @implementation _NSTaggedPointerColor
