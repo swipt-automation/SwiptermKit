@@ -716,7 +716,13 @@ var packages = slices.Concat([]pkg{
 	wrapperPackage("AppServerSupport", wrapper{
 		installName: "/System/Library/PrivateFrameworks/AppServerSupport.framework/Versions/A/AppServerSupport",
 		source:      "AppServerSupport",
-		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+		ldflags: []string{
+			"-framework", "Foundation", "-lobjc",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermLaunchdDomain,_OBJC_CLASS_$_OSLaunchdDomain",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermLaunchdDomain,_OBJC_METACLASS_$_OSLaunchdDomain",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermLaunchdJob,_OBJC_CLASS_$_OSLaunchdJob",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermLaunchdJob,_OBJC_METACLASS_$_OSLaunchdJob",
+		},
 	}),
 	wrapperPackage("DiskManagement", wrapper{
 		installName: "/System/Library/PrivateFrameworks/DiskManagement.framework/Versions/A/DiskManagement",

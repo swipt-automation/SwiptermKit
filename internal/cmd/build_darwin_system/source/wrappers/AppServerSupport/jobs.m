@@ -2,11 +2,11 @@
 #import "swipterm.h"
 
 SWIPTERM_EXPORT
-@interface OSLaunchdDomain : NSObject
+@interface SwiptermLaunchdDomain : NSObject
 + (instancetype)systemDomain;
 @end
 
-@implementation OSLaunchdDomain
+@implementation SwiptermLaunchdDomain
 + (instancetype)systemDomain {
     return [self new];
 }
@@ -17,17 +17,17 @@ SWIPTERM_EXPORT
 @end
 
 SWIPTERM_EXPORT
-@interface OSLaunchdJob : NSObject
-- (instancetype)initWithPlist:(xpc_object_t)plist domain:(OSLaunchdDomain *)domain;
-+ (instancetype)copyJobWithLabel:(NSString *)label domain:(OSLaunchdDomain *)domain;
+@interface SwiptermLaunchdJob : NSObject
+- (instancetype)initWithPlist:(xpc_object_t)plist domain:(SwiptermLaunchdDomain *)domain;
++ (instancetype)copyJobWithLabel:(NSString *)label domain:(SwiptermLaunchdDomain *)domain;
 - (BOOL)submit:(NSError **)error;
 @end
 
-@implementation OSLaunchdJob {
+@implementation SwiptermLaunchdJob {
     xpc_object_t _plist;
 }
 
-- (instancetype)initWithPlist:(xpc_object_t)plist domain:(OSLaunchdDomain *)domain {
+- (instancetype)initWithPlist:(xpc_object_t)plist domain:(SwiptermLaunchdDomain *)domain {
     if (!domain || !plist || xpc_get_type(plist) != XPC_TYPE_DICTIONARY) {
         return nil;
     }
@@ -38,7 +38,7 @@ SWIPTERM_EXPORT
     return self;
 }
 
-+ (instancetype)copyJobWithLabel:(NSString *)label domain:(OSLaunchdDomain *)domain {
++ (instancetype)copyJobWithLabel:(NSString *)label domain:(SwiptermLaunchdDomain *)domain {
     if (label.length == 0 || domain == nil) {
         return nil;
     }
