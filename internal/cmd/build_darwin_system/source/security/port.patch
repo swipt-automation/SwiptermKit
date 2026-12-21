@@ -364,42 +364,24 @@ index c00fe65..9588cb4 100644
  	}
  
 diff --git a/SecurityTool/macOS/security.c b/SecurityTool/macOS/security.c
-index e6fa414..aeff872 100644
+index e6fa414..117e152 100644
 --- a/SecurityTool/macOS/security.c
 +++ b/SecurityTool/macOS/security.c
-@@ -70,9 +70,4 @@
- 
- #include <CoreFoundation/CFRunLoop.h>
+@@ -72,5 +71,0 @@
 -#include <Security/SecBasePriv.h>
 -#include <Security/SecKeychainPriv.h>
 -#include <Security/SecCoreAnalytics.h>
 -#include <security_asn1/secerr.h>
 -#include <os/variant_private.h>
- 
- /* Maximum length of an input line in interactive mode. */
-@@ -197,50 +192,8 @@ const command commands[] =
- 
- #ifndef NDEBUG
+@@ -198,7 +192,0 @@ const command commands[] =
+-#ifndef NDEBUG
 -	{ "recode-keychain", keychain_recode,
 -	  "keychain_to_recode keychain_to_get_secrets_from",
 -	  "Recode a keychain to use the secrets from another one.",
 -	  false },
- #endif
- 
--	{ "create-keypair", key_create_pair,
--	  "[-h] [-a alg] [-s size] [-f date] [-t date] [-d days] [-k keychain] [-A|-T appPath] [description]\n"
--	  "    -a  Use alg as the algorithm, can be rsa, dh, dsa or fee (default rsa)\n"
--	  "    -s  Specify the keysize in bits (default 512)\n"
--	  "    -f  Make a key valid from the specified date\n"
--	  "    -t  Make a key valid to the specified date\n"
--	  "    -d  Make a key valid for the number of days specified from today\n"
--	  "    -k  Use the specified keychain rather than the default\n"
--	  "    -A  Allow any application to access this key without warning (insecure, not recommended!)\n"
--	  "    -T  Specify an application which may access this key (multiple -T options are allowed)\n"
--	  "If no options are provided, ask the user interactively.",
--	  "Create an asymmetric key pair.",
--	  false },
+-#endif
 -
+@@ -219,28 +206,0 @@ const command commands[] =
 -    { "create-key-loop", key_create_loop,
 -      "[-h] -k keychain [description]\n"
 -      "    -k  Use the specified keychain rather than the default\n",
@@ -411,8 +393,8 @@ index e6fa414..aeff872 100644
 -      "Call SecKeychainAddCallback() and then run the runloop.",
 -      true },
 -
- 	#if 0
- 	/* this was added in mb's integration of PR-3420772, but this is an unimplemented command */
+-	#if 0
+-	/* this was added in mb's integration of PR-3420772, but this is an unimplemented command */
 -	{ "create-csr", csr_create,
 -	  "[-a alg] [-s size] [-f date] [-t date] [-d days] [-k keychain] [-A|-T appPath] description\n"
 -	  "    -a  Use alg as the algorithm, can be rsa, dh, dsa or fee (default rsa)\n"
@@ -426,33 +408,9 @@ index e6fa414..aeff872 100644
 -	  "If no options are provided, ask the user interactively.",
 -	  "Create a certificate signing request."
 -	  true },
- 	#endif
- 
-@@ -497,36 +450,3 @@ const command commands[] =
- 	  false },
- 
--	{ "set-identity-preference", set_identity_preference,
--	  "[-h] [-n] [-c identity] [-s service] [-u keyUsage] [-Z hash] [keychain...]\n"
--	  "    -n  Specify no identity (clears existing preference for service)\n"
--	  "    -c  Specify identity by common name of the certificate\n"
--	  "    -s  Specify service (may be a URL, RFC822 email address, DNS host, or\n"
--	  "        other name) for which this identity is to be preferred\n"
--	  "    -u  Specify key usage (optional) - see man page for values\n"
--	  "    -Z  Specify identity by SHA-256 (or SHA-1) hash of certificate (optional)\n",
--	  "Set the preferred identity to use for a service.",
--	  false },
+-	#endif
 -
--	{ "get-identity-preference", get_identity_preference,
--		"[-h] [-s service] [-u keyUsage] [-p] [-c] [-Z]\n"
--		"    -s  Specify service (may be a URL, RFC822 email address, DNS host, or\n"
--		"        other name)\n"
--		"    -u  Specify key usage (optional) - see man page for values\n"
--		"    -p  Output identity certificate in pem format\n"
--		"    -c  Print common name of the preferred identity certificate\n"
--		"    -Z  Print SHA-256 (and SHA-1) hash of the preferred identity certificate\n",
--	"Get the preferred identity to use for a service.",
--    false },
--
+@@ -521,11 +480,0 @@ const command commands[] =
 -	{ "create-db", db_create,
 -	  "[-aho0] [-g dl|cspdl] [-m mode] [name]\n"
 -	  "    -a  Turn off autocommit\n"
@@ -464,10 +422,7 @@ index e6fa414..aeff872 100644
 -	  "Create a db using the DL.",
 -	  false },
 -
- 	{ "export" , keychain_export,
-@@ -568,59 +488,3 @@ const command commands[] =
-         false },
- 
+@@ -570,56 +518,0 @@ const command commands[] =
 -	{ "cms", cms_util,
 -	  "[-C|-D|-E|-S] [options...]\n"
 -	  "  -C           create a CMS encrypted message\n"
@@ -524,10 +479,7 @@ index e6fa414..aeff872 100644
 -	  "Install (or re-install) the MDS database.",
 -	  false  },
 -
- 	{ "add-trusted-cert" , trusted_cert_add,
-@@ -766,13 +630,4 @@ const command commands[] =
- 	  false },
- 
+@@ -768,9 +660,0 @@ const command commands[] =
 -	{ "create-filevaultmaster-keychain", keychain_createMFV,
 -	  "[-p password] [keychain name]\n"
 -	  "    -p       Use \"password\" as the password for the keychain being created\n"
@@ -537,11 +489,7 @@ index e6fa414..aeff872 100644
 -      "Create a keychain containing a key pair for FileVault recovery use.",
 -	  false },
 -
-     { "smartcards" , smartcards,
-         "token [-l] [-e token] [-d token]\n"
-@@ -783,25 +638,4 @@ const command commands[] =
-         false },
- 
+@@ -785,21 +668,0 @@ const command commands[] =
 -    { "translocate-policy-check", translocate_policy,
 -        "<path to check>\n"
 -        "Displays \"Would translocate\" or \"Would not translocate\"\n"
@@ -563,11 +511,8 @@ index e6fa414..aeff872 100644
 -        "Find the original path for a translocated path.",
 -        false },
 -
-     { "requirement-evaluate", requirement_evaluate,
-         "<requirements> [<DER certificate file> ...]\n"
-@@ -811,21 +645,5 @@ const command commands[] =
- 
- #if TARGET_OS_OSX && TARGET_CPU_ARM64
+@@ -812,18 +674,0 @@ const command commands[] =
+-#if TARGET_OS_OSX && TARGET_CPU_ARM64
 -    { "filevault" , fvunlock,
 -        "skip-sc-enforcement <data volume UUID> <operation>\n"
 -        "  data volume UUID can by obtained by running diskutil apfs list"
@@ -577,7 +522,7 @@ index e6fa414..aeff872 100644
 -        "     status     Tells the current state of the SmartCard overrides\n",
 -        "Handles FileVault specific settings and overrides.",
 -        false },
- #endif
+-#endif
 -    { "platformsso", psso,
 -        "bypass-login-policy [-u user] [-v volumeUUID]\n"
 -        "  -u user name\n"
@@ -585,11 +530,7 @@ index e6fa414..aeff872 100644
 -        "  If any argument is missing, the tool will prompt for it\n",
 -        "Handles Platform SSO specific settings and overrides.",
 -        false },
-     {}
- };
-@@ -835,13 +653,5 @@ int do_quiet = 0;
- int do_verbose = 0;
- 
+@@ -837,9 +682 @@ int do_verbose = 0;
 -static bool haveInternal() {
 -    static bool checkedInternal = false;
 -    static bool haveInternal = false;
@@ -600,11 +541,7 @@ index e6fa414..aeff872 100644
 -    return haveInternal;
 -}
 +static bool haveInternal(void) { return false; }
- 
- /* Return 1 if name matches command & it's not internal or we can show internal commands. */
-@@ -1080,10 +890,10 @@ const char *
- sec_errstr(int err)
- {
+@@ -1082,6 +919,6 @@ sec_errstr(int err)
 -    const char *errString;
 -    if (IS_SEC_ERROR(err))
 -        errString = SECErrorString(err);
@@ -617,26 +554,18 @@ index e6fa414..aeff872 100644
 +        snprintf(text, sizeof(text), "OSStatus %d", err);
 +    if (message) CFRelease(message);
 +    return text;
- }
- 
-@@ -1120,4 +930,4 @@ main(int argc, char * const *argv)
- 	optind = 1;
- 	optreset = 1;
+@@ -1122 +959 @@ main(int argc, char * const *argv)
 -	while ((ch = getopt(argc, argv, "hilp:qvR")) != -1)
 +	while ((ch = getopt(argc, argv, "hilp:qv")) != -1)
- 	{
-@@ -1143,11 +953,4 @@ main(int argc, char * const *argv)
- 			do_verbose = 1;
- 			break;
+@@ -1145,3 +981,0 @@ main(int argc, char * const *argv)
 -		case 'R':
 -                // ensure that use of `security -R` during early boot doesn't hang waiting to send CA events at shutdown (rdar://146406899)
 -                SecCoreAnalyticsSetEnabledForProcess(false);
- 
+@@ -1149,4 +982,0 @@ main(int argc, char * const *argv)
 -			// "Recovery mode", do NOT ask security-checksystem to run when using keychain APIs
 -			// NOTE: this is a hidden option (not in the usage message)
 -                SecKeychainSystemKeychainCheckWouldDeadlock();
 -			break;
- 		case '?':
 diff --git a/SecurityTool/macOS/trust_settings_impexp.c b/SecurityTool/macOS/trust_settings_impexp.c
 index b7b4084..48680a3 100644
 --- a/SecurityTool/macOS/trust_settings_impexp.c

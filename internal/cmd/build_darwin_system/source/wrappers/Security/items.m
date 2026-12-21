@@ -42,21 +42,27 @@ static NSDictionary *reference(NSString *path, NSString *identifier) {
     return @{@"keychain": path, @"identifier": identifier};
 }
 
-OSStatus itemAdd(NSString *path, SecItemClass type, NSDictionary *attrs, NSData *data, id acl, NSDictionary **result) {
-    if (!path || !data) return errSecParam;
+OSStatus itemInsert(NSMutableDictionary *db, NSString *path, SecItemClass type, NSDictionary *attrs, NSData *data,
+                    id acl, NSDictionary **result) {
+    if (!data) return errSecParam;
     NSString *identifier = NSUUID.UUID.UUIDString;
     NSMutableDictionary *values = [attrs mutableCopy];
     if (!values[@"labl"]) values[@"labl"] = values[@"svce"] ?: values[@"srvr"];
     NSMutableDictionary *record = [@{@"class": @(type), @"attrs": values, @"data": data,
                                      @"created": NSDate.date, @"modified": NSDate.date} mutableCopy];
     if (acl) record[@"access"] = acl;
+    if (duplicate(db, record)) return errSecDuplicateItem;
+    db[@"items"][identifier] = record;
+    if (result) *result = reference(path, identifier);
+    return 0;
+}
+
+OSStatus itemAdd(NSString *path, SecItemClass type, NSDictionary *attrs, NSData *data, id acl, NSDictionary **result) {
+    __block NSDictionary *ref;
     OSStatus status = keychainRead(path, true, ^OSStatus(NSMutableDictionary *db) {
-        if (duplicate(db, record)) return errSecDuplicateItem;
-        db[@"items"][identifier] = record;
-        return 0;
+        return itemInsert(db, path, type, attrs, data, acl, &ref);
     });
     if (!status) {
-        NSDictionary *ref = reference(path, identifier);
         if (result) *result = ref;
         keychainEvent(kSecAddEvent, path, ref);
     }
@@ -99,6 +105,21 @@ static NSDictionary *resolveReference(id value) {
         })) return ref;
     }
     return nil;
+}
+
+SEC OSStatus SecKeychainItemCreatePersistentReference(SecKeychainItemRef item, CFDataRef *out) {
+    NSDictionary *ref = resolveReference(Obj(item));
+    if (!ref) return errSecInvalidItemRef;
+    *out = CopyRef(CFDataRef, encodeStore(ref));
+    return 0;
+}
+
+SEC OSStatus SecKeychainItemCopyFromPersistentReference(CFDataRef persistent, SecKeychainItemRef *out) {
+    NSDictionary *query = @{Obj(kSecValuePersistentRef): Obj(persistent), Obj(kSecReturnRef): @YES};
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching(Ref(CFDictionaryRef, query), &result);
+    if (!status) *out = (SecKeychainItemRef)result;
+    return status;
 }
 
 OSStatus itemRead(id value, bool write, OSStatus (^body)(NSMutableDictionary *item)) {
@@ -180,7 +201,10 @@ SEC OSStatus SecKeychainItemCopyContent(SecKeychainItemRef item, SecItemClass *t
         if (type) *type = [record[@"class"] unsignedIntValue];
         if (list) for (UInt32 i = 0; i < list->count; i++) {
             SecKeychainAttribute *attr = &list->attr[i];
-            NSData *value = record[@"attrs"][tagName(attr->tag)];
+            SecItemClass kind = [record[@"class"] unsignedIntValue];
+            bool key = kind == kSecPrivateKeyItemClass || kind == kSecPublicKeyItemClass;
+            NSString *name = key && attr->tag == kSecKeyLabel ? @"klbl" : tagName(attr->tag);
+            NSData *value = record[@"attrs"][name];
             attr->length = (UInt32)value.length;
             attr->data = value ? copyBytes(value) : NULL;
         }

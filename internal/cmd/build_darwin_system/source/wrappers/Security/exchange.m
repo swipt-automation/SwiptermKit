@@ -1,5 +1,8 @@
 #import "store.h"
 #include <openssl/pem.h>
+#include <openssl/dh.h>
+#include <openssl/dsa.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <openssl/pkcs12.h>
 #include <openssl/pkcs7.h>
 
@@ -7,7 +10,17 @@ SEC const CFStringRef kSecImportExportKeychain = CFSTR("keychain");
 SEC const CFStringRef kSecImportExportAccess = CFSTR("access");
 SEC const CFStringRef kSecImportToMemoryOnly = CFSTR("memory");
 
+static id legacyKey(EVP_PKEY *key, bool privateKey);
+
 static SecKeyRef createKey(NSData *bits, id type, id keyClass) {
+    if ([type intValue] == CSSM_ALGID_DSA || [type intValue] == CSSM_ALGID_DH) {
+        const unsigned char *p = bits.bytes;
+        bool priv = [keyClass isEqual:Obj(kSecAttrKeyClassPrivate)];
+        EVP_PKEY *value = priv ? d2i_AutoPrivateKey(NULL, &p, bits.length) : d2i_PUBKEY(NULL, &p, bits.length);
+        id key = value ? legacyKey(value, priv) : nil;
+        EVP_PKEY_free(value);
+        return CopyRef(SecKeyRef, key);
+    }
     NSDictionary *attrs = @{Obj(kSecAttrKeyType): type, Obj(kSecAttrKeyClass): keyClass};
     return SecKeyCreateWithData(Ref(CFDataRef, bits), Ref(CFDictionaryRef, attrs), NULL);
 }
@@ -17,6 +30,7 @@ static id nativeKey(EVP_PKEY *key, bool privateKey) {
     int kind = EVP_PKEY_base_id(key);
     NSMutableData *data;
     id type;
+    if (kind == EVP_PKEY_DSA || kind == EVP_PKEY_DH) return legacyKey(key, privateKey);
     if (kind == EVP_PKEY_RSA) {
         type = Obj(kSecAttrKeyTypeRSA);
         unsigned char *bytes = NULL;
@@ -47,6 +61,9 @@ static EVP_PKEY *externalKey(SecKeyRef key, bool *privateKey) {
     if ([attrs[Obj(kSecAttrKeyType)] isEqual:Obj(kSecAttrKeyTypeRSA)])
         return *privateKey ? d2i_AutoPrivateKey(NULL, &bytes, bits.length) :
                              d2i_PublicKey(EVP_PKEY_RSA, NULL, &bytes, bits.length);
+    int algorithm = [attrs[Obj(kSecAttrKeyType)] intValue];
+    if (algorithm == CSSM_ALGID_DSA || algorithm == CSSM_ALGID_DH)
+        return *privateKey ? d2i_AutoPrivateKey(NULL, &bytes, bits.length) : d2i_PUBKEY(NULL, &bytes, bits.length);
     if (![attrs[Obj(kSecAttrKeyType)] isEqual:Obj(kSecAttrKeyTypeECSECPrimeRandom)]) return NULL;
     size_t size = (bits.length - 1) / (*privateKey ? 3 : 2);
     int curve = size == 32 ? NID_X9_62_prime256v1 : size == 48 ? NID_secp384r1 : size == 66 ? NID_secp521r1 : 0;
@@ -393,6 +410,11 @@ SEC OSStatus SecItemExport(CFTypeRef input, SecExternalFormat format, SecItemImp
         if ([item isKindOfClass:NSDictionary.class]) {
             OSStatus status = itemRead(item, false, ^OSStatus(NSMutableDictionary *record) {
                 if (!itemAuthorized(record)) return errSecAuthFailed;
+                if (record[@"attrs"][@"flags"]) {
+                    uint32 flags;
+                    [record[@"attrs"][@"flags"] getBytes:&flags length:sizeof(flags)];
+                    if (!(flags & CSSM_KEYATTR_EXTRACTABLE)) return errSecDataNotAvailable;
+                }
                 value = itemObject(record);
                 return value ? 0 : errSecInvalidItemRef;
             });
@@ -468,4 +490,146 @@ SEC OSStatus SecKeychainItemExport(CFTypeRef input, SecExternalFormat format, Se
     SecItemImportExportKeyParameters converted;
     if (params) converted = convertParams(params);
     return SecItemExport(input, format, flags, params ? &converted : NULL, out);
+}
+
+// SecKeyPriv.h version 4 key descriptor. The mobile SecKeyCreateWithData has no DH or DSA decoder.
+typedef struct {
+    uint32_t version;
+    const char *name;
+    uint32_t extraBytes;
+    void (*initThroughCompute[7])(void);
+    size_t (*blockSize)(SecKeyRef);
+    CFDictionaryRef (*copyDictionary)(SecKeyRef);
+    void (*describeThroughUnwrap[5])(void);
+    CFDataRef (*copyExternalRepresentation)(SecKeyRef, CFErrorRef *);
+    SecKeyRef (*copyPublicKey)(SecKeyRef);
+    void (*operationThroughSetParameter[4])(void);
+} KeyDescriptor;
+extern SecKeyRef SecKeyCreate(CFAllocatorRef, const KeyDescriptor *, const uint8_t *, CFIndex, uint32_t) CF_RETURNS_RETAINED;
+
+static char keyInfo;
+
+static CFDictionaryRef legacyAttributes(SecKeyRef key) {
+    return CopyRef(CFDictionaryRef, objc_getAssociatedObject(Obj(key), &keyInfo)[@"attributes"]);
+}
+
+static CFDataRef legacyRepresentation(SecKeyRef key, CFErrorRef *error __unused) {
+    return CopyRef(CFDataRef, objc_getAssociatedObject(Obj(key), &keyInfo)[@"data"]);
+}
+
+static SecKeyRef legacyPublicKey(SecKeyRef key) {
+    return CopyRef(SecKeyRef, objc_getAssociatedObject(Obj(key), &keyInfo)[@"public"] ?: Obj(key));
+}
+
+static size_t legacySize(SecKeyRef key) {
+    return [objc_getAssociatedObject(Obj(key), &keyInfo)[@"bytes"] unsignedIntegerValue];
+}
+
+static id legacyKey(EVP_PKEY *key, bool priv) {
+    static const KeyDescriptor descriptor = {
+        .version = 4, .name = "SwiptermLegacyKey", .blockSize = legacySize, .copyDictionary = legacyAttributes,
+        .copyExternalRepresentation = legacyRepresentation, .copyPublicKey = legacyPublicKey,
+    };
+    int kind = EVP_PKEY_base_id(key);
+    if (kind != EVP_PKEY_DSA && kind != EVP_PKEY_DH) return nil;
+    unsigned char *p = NULL;
+    int n = i2d_PUBKEY(key, &p);
+    if (n <= 0) return nil;
+    unsigned char hash[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1(p, n, hash);
+    if (priv) {
+        OPENSSL_free(p);
+        p = NULL;
+        PKCS8_PRIV_KEY_INFO *info = EVP_PKEY2PKCS8(key);
+        if (!info) return nil;
+        n = i2d_PKCS8_PRIV_KEY_INFO(info, &p);
+        PKCS8_PRIV_KEY_INFO_free(info);
+        if (n <= 0) return nil;
+    }
+    NSData *encoded = [NSData dataWithBytes:p length:n];
+    OPENSSL_cleanse(p, n);
+    OPENSSL_free(p);
+    int bits = EVP_PKEY_bits(key);
+    NSDictionary *attributes = @{
+        Obj(kSecAttrKeyType): @(kind == EVP_PKEY_DSA ? CSSM_ALGID_DSA : CSSM_ALGID_DH).stringValue,
+        Obj(kSecAttrKeyClass): priv ? Obj(kSecAttrKeyClassPrivate) : Obj(kSecAttrKeyClassPublic),
+        Obj(kSecAttrApplicationLabel): [NSData dataWithBytes:hash length:sizeof(hash)],
+        Obj(kSecAttrKeySizeInBits): @(bits), Obj(kSecAttrCanDerive): @(kind == EVP_PKEY_DH),
+        Obj(kSecAttrCanSign): @(priv && kind == EVP_PKEY_DSA), Obj(kSecAttrCanVerify): @(!priv && kind == EVP_PKEY_DSA)
+    };
+    NSMutableDictionary *values = [@{@"data": encoded, @"attributes": attributes, @"bytes": @((bits + 7) / 8)} mutableCopy];
+    if (priv) values[@"public"] = legacyKey(key, false);
+    id result = CFBridgingRelease(SecKeyCreate(NULL, &descriptor, NULL, 0, 0));
+    if (result) objc_setAssociatedObject(result, &keyInfo, values, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return result;
+}
+
+static id generatePair(CSSM_ALGORITHMS algorithm, uint32 bits) {
+    EVP_PKEY *pair = EVP_PKEY_new();
+    if (!pair) return nil;
+    bool ok = false;
+    if (algorithm == CSSM_ALGID_DSA) {
+        DSA *dsa = DSA_new();
+        ok = dsa && DSA_generate_parameters_ex(dsa, bits, NULL, 0, NULL, NULL, NULL) && DSA_generate_key(dsa) &&
+             EVP_PKEY_set1_DSA(pair, dsa);
+        DSA_free(dsa);
+    } else if (algorithm == CSSM_ALGID_DH) {
+        DH *dh = DH_new();
+        ok = dh && DH_generate_parameters_ex(dh, bits, DH_GENERATOR_2, NULL) && DH_generate_key(dh) &&
+             EVP_PKEY_set1_DH(pair, dh);
+        DH_free(dh);
+    } else if (algorithm == CSSM_ALGID_RSA) {
+        RSA *rsa = RSA_new();
+        BIGNUM *e = BN_new();
+        ok = rsa && e && BN_set_word(e, RSA_F4) && RSA_generate_key_ex(rsa, bits, e, NULL) && EVP_PKEY_set1_RSA(pair, rsa);
+        BN_free(e);
+        RSA_free(rsa);
+    }
+    id result = ok ? nativeKey(pair, true) : nil;
+    EVP_PKEY_free(pair);
+    return result;
+}
+
+SEC OSStatus SecKeyCreatePair(SecKeychainRef chain, CSSM_ALGORITHMS algorithm, uint32 bits, CSSM_CC_HANDLE context,
+                              CSSM_KEYUSE publicUsage, uint32 publicAttrs, CSSM_KEYUSE privateUsage, uint32 privateAttrs,
+                              SecAccessRef access, SecKeyRef *publicKey, SecKeyRef *privateKey) {
+    if (context) return errSecInvalidContext;
+    if (algorithm != CSSM_ALGID_RSA && algorithm != CSSM_ALGID_DSA && algorithm != CSSM_ALGID_DH) return errSecInvalidAlgorithm;
+    if (bits < 512 || bits > 16384 || bits % 8) return errSecUnsupportedKeySize;
+    id priv = generatePair(algorithm, bits);
+    if (!priv) return errSecUnsupportedKeySize;
+    id pub = CFBridgingRelease(SecKeyCopyPublicKey(Ref(SecKeyRef, priv)));
+    if (!pub) return errSecInvalidKeyRef;
+    if ((publicAttrs | privateAttrs) & CSSM_KEYATTR_PERMANENT) {
+        NSString *path = keychainPath(chain);
+        NSMutableArray *refs = [NSMutableArray array];
+        OSStatus status = keychainRead(path, true, ^OSStatus(NSMutableDictionary *db) {
+            for (id key in @[pub, priv]) {
+                uint32 flags = key == pub ? publicAttrs : privateAttrs;
+                if (!(flags & CSSM_KEYATTR_PERMANENT)) continue;
+                CSSM_KEYUSE usage = key == pub ? publicUsage : privateUsage;
+                SecItemClass kind = key == pub ? kSecPublicKeyItemClass : kSecPrivateKeyItemClass;
+                NSData *bytes = CFBridgingRelease(SecKeyCopyExternalRepresentation(Ref(SecKeyRef, key), NULL));
+                NSDictionary *values = CFBridgingRelease(SecKeyCopyAttributes(Ref(SecKeyRef, key)));
+                if (!bytes || !values) return errSecDataNotAvailable;
+                NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
+                attrs[@"type"] = [values[Obj(kSecAttrKeyType)] dataUsingEncoding:NSUTF8StringEncoding];
+                attrs[@"kcls"] = [values[Obj(kSecAttrKeyClass)] dataUsingEncoding:NSUTF8StringEncoding];
+                attrs[@"klbl"] = values[Obj(kSecAttrApplicationLabel)];
+                attrs[@"labl"] = [[Obj(access) firstObject][@"label"] dataUsingEncoding:NSUTF8StringEncoding];
+                attrs[@"usage"] = [NSData dataWithBytes:&usage length:sizeof(usage)];
+                attrs[@"flags"] = [NSData dataWithBytes:&flags length:sizeof(flags)];
+                NSDictionary *ref;
+                OSStatus result = itemInsert(db, path, kind, attrs, bytes, Obj(access), &ref);
+                if (result) return result;
+                [refs addObject:ref];
+            }
+            return 0;
+        });
+        if (status) return status;
+        for (id ref in refs) keychainEvent(kSecAddEvent, path, ref);
+    }
+    if (publicKey) *publicKey = CopyRef(SecKeyRef, pub);
+    if (privateKey) *privateKey = CopyRef(SecKeyRef, priv);
+    return 0;
 }

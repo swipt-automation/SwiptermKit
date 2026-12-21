@@ -32,6 +32,8 @@ OSStatus keychainRead(NSString *path, bool write, OSStatus (^body)(NSMutableDict
 void keychainEvent(SecKeychainEvent event, NSString *path, NSDictionary *item);
 NSData *readPassword(const char *prompt);
 NSDictionary *itemAttributes(SecKeychainAttributeList const *list);
+OSStatus itemInsert(NSMutableDictionary *db, NSString *path, SecItemClass type, NSDictionary *attrs, NSData *data,
+                    id acl, NSDictionary **result);
 OSStatus itemAdd(NSString *path, SecItemClass type, NSDictionary *attrs, NSData *data, id acl, NSDictionary **result);
 OSStatus itemSearch(CFTypeRef refs, SecItemClass type, NSDictionary *attrs, NSMutableArray *results);
 OSStatus itemRead(id ref, bool write, OSStatus (^body)(NSMutableDictionary *item));

@@ -1,3 +1,5 @@
+#pragma once
+
 #include <Security/Security.h>
 #include <Security/SecKeychainSearch.h>
 #include <Security/SecTrustSettings.h>

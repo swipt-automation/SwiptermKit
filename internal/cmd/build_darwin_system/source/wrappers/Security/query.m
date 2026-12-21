@@ -43,6 +43,7 @@ static NSDictionary *publicAttributes(NSDictionary *record) {
     unsigned kind = [record[@"class"] unsignedIntValue];
     bool keyItem = kind == kSecPrivateKeyItemClass || kind == kSecPublicKeyItemClass || kind == kSecSymmetricKeyItemClass;
     for (NSString *key in record[@"attrs"]) {
+        if (key.length != 4) continue;
         NSData *data = record[@"attrs"][key];
         if ([key isEqual:@"port"] || (!keyItem && [key isEqual:@"type"]) || [key isEqual:@"crtr"]) {
             uint32_t n = 0;
@@ -126,9 +127,28 @@ static OSStatus queryResult(NSDictionary *query, id ref, id *result) {
     __block NSData *data;
     OSStatus status = itemRead(ref, false, ^OSStatus(NSMutableDictionary *record) {
         if (!itemAuthorized(record)) return errSecAuthFailed;
+        if ([query[Obj(kSecClass)] isEqual:Obj(kSecClassIdentity)] &&
+            [record[@"class"] unsignedIntValue] != kSecCertificateItemClass) return errSecItemNotFound;
         value = itemObject(record) ?: ref;
         if (value == ref && [record[@"class"] unsignedIntValue] == kSecCertificateItemClass) return errSecDecode;
         attrs = publicAttributes(record);
+        if ([query[Obj(kSecReturnAttributes)] boolValue] && CFGetTypeID(Ref(CFTypeRef, value)) == SecKeyGetTypeID()) {
+            NSMutableDictionary *keyAttrs = [CFBridgingRelease(SecKeyCopyAttributes(Ref(SecKeyRef, value))) mutableCopy];
+            [keyAttrs removeObjectForKey:Obj(kSecValueData)];
+            if (record[@"attrs"][@"usage"]) {
+                CSSM_KEYUSE usage;
+                [record[@"attrs"][@"usage"] getBytes:&usage length:sizeof(usage)];
+                NSDictionary *ops = @{Obj(kSecAttrCanSign): @(CSSM_KEYUSE_SIGN), Obj(kSecAttrCanVerify): @(CSSM_KEYUSE_VERIFY),
+                                      Obj(kSecAttrCanDecrypt): @(CSSM_KEYUSE_DECRYPT), Obj(kSecAttrCanEncrypt): @(CSSM_KEYUSE_ENCRYPT),
+                                      Obj(kSecAttrCanWrap): @(CSSM_KEYUSE_WRAP), Obj(kSecAttrCanUnwrap): @(CSSM_KEYUSE_UNWRAP),
+                                      Obj(kSecAttrCanDerive): @(CSSM_KEYUSE_DERIVE)};
+                for (id op in ops) {
+                    if (!(usage & (CSSM_KEYUSE_ANY | [ops[op] unsignedIntValue]))) keyAttrs[op] = @NO;
+                }
+            }
+            [keyAttrs addEntriesFromDictionary:attrs];
+            attrs = keyAttrs;
+        }
         data = record[@"data"];
         return 0;
     });
@@ -146,7 +166,12 @@ static OSStatus queryResult(NSDictionary *query, id ref, id *result) {
     NSMutableDictionary *values = returnAttrs ? [attrs mutableCopy] : [NSMutableDictionary dictionary];
     if (returnRef) values[Obj(kSecValueRef)] = value;
     if (returnData) values[Obj(kSecValueData)] = data;
-    if (persistent) values[Obj(kSecValuePersistentRef)] = encodeStore(ref);
+    if (persistent) {
+        CFDataRef bytes = NULL;
+        status = SecKeychainItemCreatePersistentReference(Ref(SecKeychainItemRef, ref), &bytes);
+        if (status) return status;
+        values[Obj(kSecValuePersistentRef)] = CFBridgingRelease(bytes);
+    }
     *result = !returnAttrs && values.count == 1 ? values.allValues.firstObject : values;
     return 0;
 }
