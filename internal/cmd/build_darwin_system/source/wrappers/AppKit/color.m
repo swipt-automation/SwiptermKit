@@ -105,6 +105,7 @@ SWIPTERM_EXPORT
 @property(nonatomic, readonly) NSColorSpace *colorSpace;
 @property(nonatomic, readonly) NSString *colorSpaceName;
 @property(nonatomic, readonly) NSInteger numberOfComponents;
+- (CGFloat)alphaComponent;
 - (void)getComponents:(CGFloat *)components;
 - (NSColor *)colorUsingColorSpace:(NSColorSpace *)space;
 @end
@@ -163,6 +164,7 @@ SWIPTERM_EXPORT
     return nil;
 }
 
+- (Class)classForCoder { return NSColor.class; }
 - (NSString *)colorSpaceName { return @"NSNamedColorSpace"; }
 - (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
 - (NSInteger)type { return 2; }
@@ -203,6 +205,13 @@ SWIPTERM_EXPORT
 - (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
 @end
 
+static void encode_components(NSCoder *coder, NSString *key, const CGFloat *v, NSInteger count) {
+    NSMutableArray *parts = [NSMutableArray arrayWithCapacity:count];
+    for (NSInteger i = 0; i < count; i++) [parts addObject:[NSString stringWithFormat:@"%.10g", v[i]]];
+    NSData *data = [[parts componentsJoinedByString:@" "] dataUsingEncoding:NSASCIIStringEncoding];
+    [coder encodeBytes:data.bytes length:data.length forKey:key];
+}
+
 @implementation NSColorSpaceColor {
     CGColorRef _color;
     NSColorSpace *_space;
@@ -227,6 +236,22 @@ SWIPTERM_EXPORT
     return self == other || ([other isKindOfClass:NSColorSpaceColor.class] && CGColorEqualToColor(_color, other.CGColor));
 }
 - (NSUInteger)hash { return CFHash(_color); }
+- (Class)classForCoder { return NSColor.class; }
+- (NSInteger)type { return 0; }
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    BOOL gray = self.colorSpace.colorSpaceModel == kCGColorSpaceModelMonochrome;
+    [coder encodeInt:gray ? 3 : 1 forKey:@"NSColorSpace"];
+    NSColor *fallback = self;
+    if ([self.colorSpaceName isEqual:NSCustomColorSpace]) {
+        [coder encodeObject:self.colorSpace forKey:@"NSCustomColorSpace"];
+        encode_components(coder, @"NSComponents", CGColorGetComponents(self.CGColor), self.numberOfComponents);
+        [coder encodeDouble:[self isKindOfClass:_NSTaggedPointerColor.class] ? 1 : 0 forKey:@"NSLinearExposure"];
+        fallback = [self colorUsingColorSpace:gray ? NSColorSpace.genericGrayColorSpace : NSColorSpace.genericRGBColorSpace];
+    }
+    if (fallback) encode_components(coder, gray ? @"NSWhite" : @"NSRGB", CGColorGetComponents(fallback.CGColor),
+                                    fallback.numberOfComponents - (fallback.alphaComponent == 1));
+}
 @end
 
 static NSColor *component_color(NSColorSpace *space, const CGFloat *values, NSString *name) {
@@ -250,13 +275,6 @@ static NSColor *component_color(NSColorSpace *space, const CGFloat *values, NSSt
     return [[cls alloc] initWithSpace:space components:values name:name];
 }
 
-static void encode_components(NSCoder *coder, NSString *key, const CGFloat *v, NSInteger count) {
-    NSMutableArray *parts = [NSMutableArray arrayWithCapacity:count];
-    for (NSInteger i = 0; i < count; i++) [parts addObject:[NSString stringWithFormat:@"%.10g", v[i]]];
-    NSData *data = [[parts componentsJoinedByString:@" "] dataUsingEncoding:NSASCIIStringEncoding];
-    [coder encodeBytes:data.bytes length:data.length forKey:key];
-}
-
 @implementation NSColor (AppKitColors)
 @dynamic CGColor, colorSpace, colorSpaceName;
 static BOOL ignores_alpha;
@@ -264,9 +282,15 @@ static BOOL ignores_alpha;
 + (void)setIgnoresAlpha:(BOOL)value { ignores_alpha = value; }
 + (BOOL)supportsSecureCoding { return YES; }
 - (id)copyWithZone:(NSZone *)zone { return self; }
-- (Class)classForCoder { return NSColor.class; }
+- (Class)classForCoder { return self.class; }
 - (Class)classForKeyedArchiver { return self.classForCoder; }
-- (NSInteger)type { return 0; }
+- (NSInteger)type {
+    NSString *name = self.colorSpaceName;
+    if ([name isEqualToString:@"NSNamedColorSpace"]) return 2;
+    if ([name isEqualToString:@"NSPatternColorSpace"]) return 1;
+    return 0;
+}
+
 - (NSInteger)numberOfComponents { return CGColorGetNumberOfComponents(self.CGColor); }
 - (void)getComponents:(CGFloat *)components {
     memcpy(components, CGColorGetComponents(self.CGColor), self.numberOfComponents * sizeof(CGFloat));
@@ -406,17 +430,6 @@ static BOOL ignores_alpha;
     return component_color(space, values, name);
 }
 
-- (void)encodeWithCoder:(NSCoder *)coder {
-    BOOL gray = self.colorSpace.colorSpaceModel == kCGColorSpaceModelMonochrome;
-    [coder encodeInt:gray ? 3 : 1 forKey:@"NSColorSpace"];
-    NSColor *fallback = self;
-    if ([self.colorSpaceName isEqual:NSCustomColorSpace]) {
-        [coder encodeObject:self.colorSpace forKey:@"NSCustomColorSpace"];
-        encode_components(coder, @"NSComponents", CGColorGetComponents(self.CGColor), self.numberOfComponents);
-        [coder encodeDouble:[self isKindOfClass:_NSTaggedPointerColor.class] ? 1 : 0 forKey:@"NSLinearExposure"];
-        fallback = [self colorUsingColorSpace:gray ? NSColorSpace.genericGrayColorSpace : NSColorSpace.genericRGBColorSpace];
-    }
-    if (fallback) encode_components(coder, gray ? @"NSWhite" : @"NSRGB", CGColorGetComponents(fallback.CGColor),
-                                    fallback.numberOfComponents - (fallback.alphaComponent == 1));
-}
+// Concrete colors own their archive format. Subclasses may have no component color space.
+- (void)encodeWithCoder:(NSCoder *)coder {}
 @end
