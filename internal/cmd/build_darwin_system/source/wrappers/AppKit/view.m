@@ -6,7 +6,37 @@ enum : uint32_t {
     view_hidden = 0x80000000,
 };
 
+extern NSString *const NSViewFrameDidChangeNotification;
+extern NSString *const NSViewBoundsDidChangeNotification;
+
+@interface _NSViewNotification : NSNotification
+@property(nonatomic, strong) id object;
+@end
+
+@implementation _NSViewNotification {
+    NSString *_name;
+    NSDictionary *_userInfo;
+}
+@synthesize object = _object;
+
+// NSNotification is an abstract class cluster. Its designated initializer raises on subclasses.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wobjc-designated-initializers"
+- (instancetype)initWithName:(NSString *)name object:(id)object userInfo:(NSDictionary *)info {
+    _name = name.copy;
+    _object = object;
+    _userInfo = info.copy;
+    return self;
+}
+#pragma clang diagnostic pop
+
+- (NSString *)name { return _name; }
+- (NSDictionary *)userInfo { return _userInfo; }
+@end
+
 @interface NSView ()
+@property(nonatomic) BOOL postsFrameChangedNotifications;
+@property(nonatomic) BOOL postsBoundsChangedNotifications;
 @property(nonatomic) CGRect bounds;
 @property(nonatomic) CGFloat frameRotation;
 @property(nonatomic) CGFloat alphaValue;
@@ -26,6 +56,8 @@ enum : uint32_t {
 @implementation NSView {
     struct { float horizontal, vertical; BOOL specified; } _compressionPriorities, _huggingPriorities;
     BOOL _customBounds;
+    BOOL _pendingFrameChange;
+    BOOL _pendingBoundsChange;
     BOOL _integralLayout;
     BOOL _compactMetrics;
     CGRect _dirtyRect;
@@ -34,6 +66,8 @@ enum : uint32_t {
 
 - (void)initializeView {
     _alphaValue = 1;
+    _postsFrameChangedNotifications = YES;
+    _postsBoundsChangedNotifications = YES;
     _needsLayout = YES;
     _subviews = @[];
     _backgroundFilters = @[];
@@ -121,16 +155,56 @@ enum : uint32_t {
     [coder encodeConditionalObject:_superview forKey:@"NSNextResponder"];
 }
 
+- (void)_postFrameChangeNotification {
+    _pendingFrameChange = !_postsFrameChangedNotifications;
+    if (_pendingFrameChange) return;
+    // Main-thread posts reuse the notice unless an observer is already handling it.
+    static _NSViewNotification *cached;
+    BOOL main = NSThread.isMainThread;
+    _NSViewNotification *note = main ? cached : nil;
+    if (!note || note.object) {
+        note = [[_NSViewNotification alloc] initWithName:NSViewFrameDidChangeNotification object:nil userInfo:nil];
+        if (main && !cached) cached = note;
+    }
+    note.object = self;
+    @try {
+        [NSNotificationCenter.defaultCenter postNotification:note];
+    } @finally {
+        note.object = nil;
+    }
+}
+
+- (void)_postBoundsChangeNotification {
+    _pendingBoundsChange = !_postsBoundsChangedNotifications;
+    if (!_pendingBoundsChange) {
+        [NSNotificationCenter.defaultCenter postNotificationName:NSViewBoundsDidChangeNotification object:self];
+    }
+}
+
+- (void)setPostsFrameChangedNotifications:(BOOL)enabled {
+    _postsFrameChangedNotifications = enabled;
+    if (enabled && _pendingFrameChange) [self _postFrameChangeNotification];
+}
+
+- (void)setPostsBoundsChangedNotifications:(BOOL)enabled {
+    _postsBoundsChangedNotifications = enabled;
+    if (enabled && _pendingBoundsChange) [self _postBoundsChangeNotification];
+}
+
 - (void)setBounds:(CGRect)bounds {
+    BOOL changed = !CGRectEqualToRect(_bounds, bounds);
     _bounds = bounds;
     _customBounds = YES;
     _needsLayout = YES;
+    if (changed) [self _postBoundsChangeNotification];
 }
 
 - (void)setFrame:(CGRect)frame {
+    BOOL changed = !CGRectEqualToRect(_frame, frame);
     if (!_customBounds) _bounds.size = frame.size;
     _frame = frame;
     _needsLayout = YES;
+    if (changed) [self _postFrameChangeNotification];
 }
 
 - (void)setFrameOrigin:(CGPoint)origin {
