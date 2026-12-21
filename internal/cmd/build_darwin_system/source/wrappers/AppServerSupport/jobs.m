@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "swipterm.h"
 
-SWIPTERM_EXPORT
 @interface SwiptermLaunchdDomain : NSObject
 + (instancetype)systemDomain;
 @end
@@ -16,7 +15,6 @@ SWIPTERM_EXPORT
 }
 @end
 
-SWIPTERM_EXPORT
 @interface SwiptermLaunchdJob : NSObject
 - (instancetype)initWithPlist:(xpc_object_t)plist domain:(SwiptermLaunchdDomain *)domain;
 + (instancetype)copyJobWithLabel:(NSString *)label domain:(SwiptermLaunchdDomain *)domain;
