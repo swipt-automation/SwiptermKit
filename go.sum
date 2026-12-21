@@ -34,8 +34,8 @@ github.com/sagernet/sing v0.9.7-0.20261110095940-27b73774b240 h1:VtsWVLrPqf1brgv
 github.com/sagernet/sing v0.9.7-0.20261110095940-27b73774b240/go.mod h1:K3Owt3xPhHugvlnlPPxZJ/exXdaJfEPOTNorGk4AXjo=
 github.com/sagernet/sing-tun v0.9.7-0.20261220151313-aed5b13ba140 h1:sZVa9sx5RstIoarVLOZEfQ1ddS86X2sfOxD1wlJaqQQ=
 github.com/sagernet/sing-tun v0.9.7-0.20261220151313-aed5b13ba140/go.mod h1:4zbFh2PyjeJikVCvcjdOC+wL71Jg6Kw+z5OKrLRdfOk=
-github.com/sagernet/sing-usbip v0.0.0-20261220094807-8c7044b630de h1:s5RyZAuQTdYRfeYNJ5gYbKwDxk0yoeStmHd0qw6t8Fo=
-github.com/sagernet/sing-usbip v0.0.0-20261220094807-8c7044b630de/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
+github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739 h1:3rNIGhcp4GhA3hTIma/qExOuMrdaVk8IXpJ9PUW8mO4=
+github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739/go.mod h1:ADAZZU85MnM91XNhd2TdZRTaIbA7RjTZuQ1KCHcUbNg=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/vishvananda/netns v0.0.4 h1:Oeaw1EM2JMxD51g9uhtC0D7erkIjgmj8+JZc26m1YX8=

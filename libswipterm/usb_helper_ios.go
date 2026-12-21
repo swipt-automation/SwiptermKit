@@ -110,26 +110,15 @@ func (h *usbHelper) setTCPExport(request usbHelperRequest) error {
 	if request.Port == 0 {
 		return E.New("invalid port: ", request.Port)
 	}
-	selected := make(map[usbip.DeviceKey]struct{}, len(request.Devices))
-	for _, device := range request.Devices {
-		selected[device] = struct{}{}
-	}
-	allowed := func(device usbip.DeviceKey) bool {
-		if device.Serial != "" {
-			device.BusID = ""
-		}
-		_, ok := selected[device]
-		return ok
-	}
 	if h.tcp != nil && h.tcp.Addr().(*net.TCPAddr).Port == int(request.Port) {
-		h.tcp.SetDeviceFilter(allowed)
+		h.tcp.SetDevices(request.Devices)
 		return nil
 	}
 	listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: int(request.Port)})
 	if err != nil {
 		return err
 	}
-	tcp, err := h.service.AddFilteredListener(listener, allowed)
+	tcp, err := h.service.AddListener(listener, request.Devices)
 	if err != nil {
 		return err
 	}

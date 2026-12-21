@@ -185,18 +185,18 @@ func (u *USB) Status() *USBStatus {
 	u.access.Unlock()
 	status := &USBStatus{}
 	for _, source := range sources {
-		devices, err := source.client.DeviceSnapshot()
+		snapshot := source.client.Snapshot()
 		if source.address != "" {
-			server := &USBServer{Address: source.address, Connected: err == nil && devices != nil}
-			if err != nil {
-				server.Error = err.Error()
+			server := &USBServer{Address: source.address, Connected: snapshot.Connected}
+			if snapshot.Err != nil {
+				server.Error = snapshot.Err.Error()
 			}
 			status.servers = append(status.servers, server)
 		}
-		if err != nil {
+		if !snapshot.Connected {
 			continue
 		}
-		for _, device := range devices {
+		for _, device := range snapshot.Devices {
 			if device.State == usbip.DeviceStateUnavailable {
 				continue
 			}
@@ -282,7 +282,7 @@ func (u *USB) startSource(address string, options usbip.RemoteClientOptions) (*u
 }
 
 func (u *USB) subscribe(source *usbSource) {
-	go source.client.SubscribeDevices(source.ctx, func([]usbip.ControlDeviceInfo, error) {
+	go source.client.SubscribeDevices(source.ctx, func(usbip.RemoteSnapshot) {
 		u.notify()
 	})
 }
