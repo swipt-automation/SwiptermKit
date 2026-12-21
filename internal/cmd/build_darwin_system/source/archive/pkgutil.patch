@@ -12,6 +12,9 @@
 @@ -50 +50 @@ BOMBTree::CompareResult BOMFilesBTree::keyComparator(const BOMPathKey* k1, const
 -	else if (be(k2->parentItemID) < be(k2->parentItemID))
 +	else if (be(k1->parentItemID) < be(k2->parentItemID))
+@@ -53 +53 @@
+-		return (BOMBTree::CompareResult) strcmp(k1->name, k2->name);
++		return Equal;
 --- a/src/main-pkgutil.cpp
 +++ b/src/main-pkgutil.cpp
 @@ -12 +12,2 @@
