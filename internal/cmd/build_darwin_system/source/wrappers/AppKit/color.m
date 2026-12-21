@@ -108,6 +108,8 @@ SWIPTERM_EXPORT
 - (CGFloat)alphaComponent;
 - (void)getComponents:(CGFloat *)components;
 - (NSColor *)colorUsingColorSpace:(NSColorSpace *)space;
+- (NSColor *)colorUsingType:(NSInteger)type;
+- (NSColor *)colorUsingColorSpaceName:(NSString *)name device:(NSDictionary *)device;
 @end
 
 SWIPTERM_EXPORT
@@ -168,6 +170,10 @@ SWIPTERM_EXPORT
 - (NSString *)colorSpaceName { return @"NSNamedColorSpace"; }
 - (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
 - (NSInteger)type { return 2; }
+- (NSColor *)colorUsingType:(NSInteger)type {
+    if (type == 2) return self;
+    return type == 0 ? [self.resolvedColor colorUsingType:type] : nil;
+}
 - (NSColor *)colorUsingColorSpace:(NSColorSpace *)space {
     return [self.resolvedColor colorUsingColorSpace:space];
 }
@@ -238,6 +244,9 @@ static void encode_components(NSCoder *coder, NSString *key, const CGFloat *v, N
 - (NSUInteger)hash { return CFHash(_color); }
 - (Class)classForCoder { return NSColor.class; }
 - (NSInteger)type { return 0; }
+- (NSColor *)colorUsingType:(NSInteger)type {
+    return type == 0 ? self : nil;
+}
 
 - (void)encodeWithCoder:(NSCoder *)coder {
     BOOL gray = self.colorSpace.colorSpaceModel == kCGColorSpaceModelMonochrome;
@@ -289,6 +298,20 @@ static BOOL ignores_alpha;
     if ([name isEqualToString:@"NSNamedColorSpace"]) return 2;
     if ([name isEqualToString:@"NSPatternColorSpace"]) return 1;
     return 0;
+}
+
+- (NSColor *)colorUsingType:(NSInteger)type {
+    NSString *name = nil;
+    switch (type) {
+        case 0: name = NSCustomColorSpace; break;
+        case 1: name = @"NSPatternColorSpace"; break;
+        case 2: name = @"NSNamedColorSpace"; break;
+    }
+    return [self colorUsingColorSpaceName:name device:nil];
+}
+
+- (NSColor *)colorUsingColorSpaceName:(NSString *)name device:(NSDictionary *)device {
+    return [name isEqualToString:self.colorSpaceName] ? self : nil;
 }
 
 - (NSInteger)numberOfComponents { return CGColorGetNumberOfComponents(self.CGColor); }
