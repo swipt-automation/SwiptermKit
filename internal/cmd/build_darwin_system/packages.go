@@ -495,7 +495,6 @@ var packages = []pkg{
 		ship: []string{"usr/bin/sudo", "usr/bin/sudoedit", "usr/sbin/visudo"},
 	},
 	perlPackage,
-	rubyPackage,
 	{
 		name: "xcselect",
 		build: func(b *builder, directory string, root string) error {

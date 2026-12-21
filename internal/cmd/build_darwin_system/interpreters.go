@@ -35,22 +35,3 @@ var perlPackage = pkg{
 	},
 	ship: []string{"usr/bin/*", "System/Library/Perl/"},
 }
-
-var rubyPackage = pkg{
-	name:   "ruby",
-	source: appleSource("ruby-175"),
-	build: func(b *builder, directory, root string) error {
-		src := filepath.Join(directory, "ruby")
-		err := b.configure(src, "--prefix=/usr", "--enable-shared", "--disable-install-doc",
-			"--with-sitedir=/Library/Ruby/Site", "--with-openssl-dir="+b.deps, "--without-gmp",
-			"--disable-dtrace", "--disable-werror", "--with-out-ext=tk")
-		if err == nil {
-			err = b.make(src, "RUBY_CODESIGN=-")
-		}
-		if err == nil {
-			err = b.make(src, "install", "RUBY_CODESIGN=-", "DESTDIR="+root)
-		}
-		return err
-	},
-	ship: []string{"usr/bin/*", "usr/lib/libruby*", "usr/lib/ruby/"},
-}
