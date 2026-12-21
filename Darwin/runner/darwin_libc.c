@@ -128,7 +128,6 @@ DARWIN_SHIM(_dyld_get_image_vmaddr_slide)
 
 static _Thread_local char last_error[PATH_MAX + 128];
 static _Thread_local bool error_pending;
-static char system_handle;
 
 static void *lookup_error(const char *message) {
     strlcpy(last_error, message, sizeof(last_error));
@@ -145,33 +144,7 @@ static char *shim_dlerror(void) {
 }
 DARWIN_SHIM(dlerror)
 
-static void *shim_NSLookupAndBindSymbol(const char *mangled) {
-    uintptr_t address;
-    size_t count = darwin_image_count();
-    for (size_t index = 0; index < count; ++index) {
-        darwin_image *image = darwin_image_at(index);
-        if (image != nullptr && darwin_image_lookup(image, mangled, &address)) {
-            return (void *)address;
-        }
-    }
-    if (darwin_libsystem_resolve(mangled, &address)) {
-        return (void *)address;
-    }
-    for (size_t index = 0; index < count; ++index) {
-        darwin_image *image = darwin_image_at(index);
-        if (image == nullptr) {
-            continue;
-        }
-        for (uint32_t i = 0; i < image->dep_count; ++i) {
-            const darwin_dep *dep = &image->deps[i];
-            if (dep->kind == DARWIN_DEP_HOST && darwin_host_library_lookup(dep->host, mangled, &address)) {
-                return (void *)address;
-            }
-        }
-    }
-    return nullptr;
-}
-DARWIN_SHIM(NSLookupAndBindSymbol)
+DARWIN_SHIM_AS(NSLookupAndBindSymbol, darwin_lookup_default)
 
 static void *shim_NSAddressOfSymbol(void *symbol) {
     return symbol;
@@ -196,11 +169,8 @@ static void *shim_dlsym(void *handle, const char *name) {
         handle = darwin_main_image;
     }
     if (handle == RTLD_DEFAULT || handle == RTLD_NEXT || handle == RTLD_SELF) {
-        void *symbol = shim_NSLookupAndBindSymbol(mangled);
+        void *symbol = darwin_lookup_default(mangled);
         return symbol != nullptr ? symbol : lookup_error("symbol not found");
-    }
-    if (handle == &system_handle) {
-        return darwin_libsystem_resolve(mangled, &address) ? (void *)address : lookup_error("symbol not found");
     }
     if (darwin_host_library_is(handle)) {
         return darwin_host_library_lookup(handle, mangled, &address) ? (void *)address
@@ -230,9 +200,6 @@ static void *shim_dlopen(const char *path, int mode) {
     if (path == nullptr) {
         return RTLD_DEFAULT;
     }
-    if (strncmp(path, "/usr/lib/libSystem.", 19) == 0 || strncmp(path, "/usr/lib/system/", 16) == 0) {
-        return &system_handle;
-    }
     char *error = nullptr;
     darwin_image *caller = darwin_image_containing((uintptr_t)__builtin_return_address(0));
     void *handle = darwin_open_library(path, caller, mode, &error);
@@ -245,7 +212,7 @@ static void *shim_dlopen(const char *path, int mode) {
 DARWIN_SHIM(dlopen)
 
 static int shim_dlclose(void *handle) {
-    if (handle == RTLD_DEFAULT || handle == &system_handle || darwin_host_library_is(handle)) {
+    if (handle == RTLD_DEFAULT) {
         return 0;
     }
     if (darwin_close_library(handle) != 0) {

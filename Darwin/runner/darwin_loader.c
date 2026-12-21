@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/queue.h>
 #include <unistd.h>
 
 typedef struct {
@@ -37,6 +38,7 @@ static void image_list_add(image_list *list, darwin_image *image) {
 darwin_image *darwin_main_image;
 static image_list images;
 static size_t published;
+static size_t load_order;
 
 static const char *library_path, *framework_path;
 static char **apple;
@@ -303,6 +305,8 @@ static darwin_image *image_loaded(const char *name, size_t count) {
     return nullptr;
 }
 
+static void unmap_host(darwin_host_library *host);
+
 static void image_discard_record(darwin_image *image) {
     if (image->base != 0) {
         munmap((void *)image->base, image->size);
@@ -312,6 +316,11 @@ static void image_discard_record(darwin_image *image) {
     }
     if (image->tlv_key != 0) {
         pthread_key_delete(image->tlv_key);
+    }
+    for (uint32_t i = 0; i < image->dep_count; ++i) {
+        if (image->deps[i].kind == DARWIN_DEP_HOST) {
+            unmap_host(image->deps[i].host);
+        }
     }
     free(image->sections);
     free(image->deps);
@@ -381,6 +390,7 @@ static int image_map(library_file *file, darwin_image **out, char **error_messag
     }
     close(file->fd);
     file->candidate = nullptr;
+    image->load_order = ++load_order;
     pthread_mutex_lock(&darwin_locks.images);
     image_list_add(&images, image);
     pthread_mutex_unlock(&darwin_locks.images);
@@ -462,10 +472,32 @@ DARWIN_SHIM(_dyld_shared_cache_contains_path)
 struct darwin_host_library {
     char *path;
     void *handle;
+    size_t load_order;
+    unsigned mappings;
+    unsigned opens;
+    bool local;
+    TAILQ_ENTRY(darwin_host_library) mapping;
 };
 
 static darwin_host_library **host_libraries;
 static size_t host_library_count;
+static TAILQ_HEAD(, darwin_host_library) mapped_hosts = TAILQ_HEAD_INITIALIZER(mapped_hosts);
+
+static void map_host(darwin_host_library *host, bool local) {
+    if (!host->mappings++) {
+        host->load_order = ++load_order;
+        host->local = local;
+        TAILQ_INSERT_TAIL(&mapped_hosts, host, mapping);
+    } else if (!local) {
+        host->local = false;
+    }
+}
+
+static void unmap_host(darwin_host_library *host) {
+    if (!--host->mappings) {
+        TAILQ_REMOVE(&mapped_hosts, host, mapping);
+    }
+}
 
 static darwin_host_library *host_library_named_locked(const char *path) {
     for (size_t index = 0; index < host_library_count; ++index) {
@@ -662,6 +694,10 @@ static library_location find_library(darwin_image *image, const load_chain *chai
                                      library_file *file) {
     char *path = file->path;
     size_t size = sizeof(file->path);
+    if (is_libsystem(name)) {
+        strlcpy(path, "/usr/lib/libSystem.B.dylib", size);
+        return LIBRARY_HOST;
+    }
     if (strncmp(name, "@host/", 6) == 0) {
         return strlcpy(path, name + 5, size) < size ? LIBRARY_HOST : LIBRARY_NONE;
     }
@@ -717,10 +753,6 @@ static int open_library_file(library_file *file, darwin_image **out, char **erro
 }
 
 static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_chain *chain, char **error_message) {
-    if (is_libsystem(dep->name)) {
-        dep->kind = DARWIN_DEP_LIBSYSTEM;
-        return 0;
-    }
     // Loaded images are matched by name before any search, so an install name stands for its image wherever it is.
     darwin_image *loaded = image_loaded(dep->name, images.count);
     if (loaded != nullptr) {
@@ -741,6 +773,9 @@ static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_c
     case LIBRARY_HOST:
         dep->host = darwin_host_library_open(file.path);
         dep->kind = dep->host != nullptr ? DARWIN_DEP_HOST : DARWIN_DEP_MISSING;
+        if (dep->host) {
+            map_host(dep->host, false);
+        }
         return 0;
     case LIBRARY_NONE:
         dep->kind = DARWIN_DEP_MISSING;
@@ -797,7 +832,7 @@ static const uint8_t *trie_find(const uint8_t *start, const uint8_t *end, const 
     return nullptr;
 }
 
-bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address) {
+static bool image_export(darwin_image *image, const char *name, uintptr_t *address) {
     if (image->exports != nullptr) {
         const uint8_t *end = image->exports + image->exports_size;
         const uint8_t *info = trie_find(image->exports, end, name);
@@ -833,6 +868,13 @@ bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *addre
             }
         }
     }
+    return false;
+}
+
+bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address) {
+    if (image_export(image, name, address)) {
+        return true;
+    }
     for (uint32_t index = 0; index < image->dep_count; ++index) {
         if (image->deps[index].reexport && darwin_dep_lookup(&image->deps[index], name, address)) {
             return true;
@@ -842,38 +884,47 @@ bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *addre
 }
 
 bool darwin_host_library_lookup(darwin_host_library *library, const char *name, uintptr_t *address) {
-    return darwin_host_symbol_resolve(library->handle, library->path, name, address);
+    return darwin_host_symbol_resolve(library->handle, library->path, name, false, address);
 }
 
 bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address) {
     switch (dep->kind) {
     case DARWIN_DEP_IMAGE:
         return darwin_image_lookup(dep->image, name, address);
-    case DARWIN_DEP_LIBSYSTEM:
-        return darwin_libsystem_resolve(name, address);
     case DARWIN_DEP_HOST:
         return darwin_host_library_lookup(dep->host, name, address);
     case DARWIN_DEP_MISSING:
         // Some macOS frameworks have no host image on iOS. Their guest implementations still bind by install name.
-        return darwin_override_resolve(dep->name, name, address);
+        return darwin_override_resolve(dep->name, name, false, address);
     }
 }
 
-static bool resolve_flat(darwin_image *image, const char *name, uintptr_t *address) {
-    for (size_t index = 0; index < images.count; ++index) {
-        if (darwin_image_lookup(images.items[index], name, address)) {
-            return true;
-        }
-    }
-    if (darwin_libsystem_resolve(name, address)) {
-        return true;
-    }
-    for (uint32_t index = 0; index < image->dep_count; ++index) {
-        if (image->deps[index].kind != DARWIN_DEP_IMAGE && darwin_dep_lookup(&image->deps[index], name, address)) {
-            return true;
+static bool resolve_flat(darwin_image *caller, const char *name, uintptr_t *address) {
+    // dyld searches each image shallowly in load order, including explicit aliases.
+    size_t count = caller ? images.count : published;
+    darwin_host_library *host = TAILQ_FIRST(&mapped_hosts);
+    for (size_t i = 0; i < count || host;) {
+        if (host && (i == count || host->load_order < images.items[i]->load_order)) {
+            if (!host->local && darwin_host_symbol_resolve(host->handle, host->path, name, true, address)) {
+                return true;
+            }
+            host = TAILQ_NEXT(host, mapping);
+        } else {
+            darwin_image *image = images.items[i++];
+            if ((!image->local || image == caller) && image_export(image, name, address)) {
+                return true;
+            }
         }
     }
     return false;
+}
+
+void *darwin_lookup_default(const char *mangled) {
+    uintptr_t address;
+    darwin_loader_lock();
+    bool found = resolve_flat(nullptr, mangled, &address);
+    darwin_loader_unlock();
+    return found ? (void *)address : nullptr;
 }
 
 // MARK: - Import audit
@@ -1549,8 +1600,11 @@ static darwin_image *darwin_load_library(library_file *file, const load_chain *c
     if (open_library_file(file, &image, error_message) != 0) {
         return nullptr;
     }
-    if (images.count != first && (load_dependencies(image, chain, error_message) != 0 ||
-                                  link_images(first, error_message) != 0)) {
+    if (images.count == first) {
+        return image;
+    }
+    image->local = (mode & RTLD_LOCAL) != 0;
+    if (load_dependencies(image, chain, error_message) != 0 || link_images(first, error_message) != 0) {
         while (images.count > first) {
             image_discard_record(images.items[--images.count]);
         }
@@ -1587,8 +1641,26 @@ void *darwin_open_library(const char *path, darwin_image *caller, int mode, char
             location = locate_library(&file);
         }
         if (location == LIBRARY_HOST) {
+            darwin_host_library *host;
+            if (mode & RTLD_NOLOAD) {
+                char path[DARWIN_PATH_MAX];
+                host_library_path(file.path, path, sizeof(path));
+                TAILQ_FOREACH(host, &mapped_hosts, mapping) {
+                    if (strcmp(host->path, path) == 0) {
+                        break;
+                    }
+                }
+            } else {
+                darwin_loader_unlock();
+                host = darwin_host_library_open(file.path);
+                darwin_loader_lock();
+            }
+            if (host) {
+                ++host->opens;
+                map_host(host, (mode & RTLD_LOCAL) != 0);
+            }
             darwin_loader_unlock();
-            return darwin_host_library_open(file.path);
+            return host;
         }
         if (location == LIBRARY_FILE) {
             image = darwin_load_library(&file, &chain, mode, error_message);
@@ -1598,6 +1670,9 @@ void *darwin_open_library(const char *path, darwin_image *caller, int mode, char
     }
     if (image) {
         ++image->opens;
+        if (!(mode & RTLD_LOCAL)) {
+            image->local = false;
+        }
         image->pinned |= (mode & RTLD_NODELETE) != 0;
         initialize(image);
     }
@@ -1621,6 +1696,16 @@ extern void __cxa_finalize(void *dso);
 
 int darwin_close_library(void *handle) {
     darwin_loader_lock();
+    if (darwin_host_library_is(handle)) {
+        darwin_host_library *host = handle;
+        int result = host->opens ? 0 : -1;
+        if (host->opens) {
+            --host->opens;
+            unmap_host(host);
+        }
+        darwin_loader_unlock();
+        return result;
+    }
     darwin_image *image = nullptr;
     for (size_t i = 0; i < published; ++i) {
         if (images.items[i] == handle) {

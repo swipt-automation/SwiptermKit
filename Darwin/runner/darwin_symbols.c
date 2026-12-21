@@ -183,10 +183,17 @@ static void overrides_load(void) {
     qsort(overrides, override_count, sizeof(darwin_override), override_compare);
 }
 
-bool darwin_override_resolve(const char *library, const char *name, uintptr_t *address) {
+bool darwin_override_resolve(const char *library, const char *name, bool flat, uintptr_t *address) {
     darwin_override key = {.name = name};
     const darwin_override *found = bsearch(&key, overrides, override_count, sizeof(darwin_override), override_compare);
     if (found != nullptr) {
+        if (flat && strcmp(library, found->library) != 0) {
+            char path[DARWIN_PATH_MAX];
+            darwin_library_flat_name(found->library, path, sizeof(path));
+            if (strcmp(library, path) != 0) {
+                return false;
+            }
+        }
         *address = (uintptr_t)(found->resolve ? found->resolve() : found->address);
         return true;
     }
@@ -200,7 +207,7 @@ bool darwin_override_resolve(const char *library, const char *name, uintptr_t *a
     return false;
 }
 
-static bool runtime_symbol_resolve(const char *library, const char *mangled, const char *base, uintptr_t *address) {
+static bool runtime_symbol_resolve(const char *base, uintptr_t *address) {
     if (strcmp(base, "_tlv_bootstrap") == 0) {
         *address = (uintptr_t)darwin_tlv_get_addr;
         return true;
@@ -221,18 +228,16 @@ static bool runtime_symbol_resolve(const char *library, const char *mangled, con
         *address = (uintptr_t)_NSGetArgv();
         return true;
     }
-    if (darwin_shim_resolve(base, address)) {
-        return true;
-    }
-    return darwin_override_resolve(library, mangled, address);
+    return darwin_shim_resolve(base, address);
 }
 
-bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, uintptr_t *address) {
+bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, bool flat, uintptr_t *address) {
+    bool runtime = !flat || handle == darwin_libsystem_handle;
     if (strcmp(mangled, "dyld_stub_binder") == 0) {
-        return darwin_shim_resolve(mangled, address);
+        return runtime && darwin_shim_resolve(mangled, address);
     }
     if (mangled[0] != '_') {
-        return darwin_override_resolve(library, mangled, address);
+        return darwin_override_resolve(library, mangled, flat, address);
     }
     char base[1024];
     strlcpy(base, mangled + 1, sizeof(base));
@@ -240,7 +245,7 @@ bool darwin_host_symbol_resolve(void *handle, const char *library, const char *m
     if (variant != nullptr) {
         *variant = '\0';
     }
-    if (runtime_symbol_resolve(library, mangled, base, address)) {
+    if ((runtime && runtime_symbol_resolve(base, address)) || darwin_override_resolve(library, mangled, flat, address)) {
         return true;
     }
     const char *unprefixed = base;
@@ -264,16 +269,13 @@ bool darwin_host_symbol_resolve(void *handle, const char *library, const char *m
 
 void *darwin_libsystem_handle;
 
-bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address) {
-    return darwin_host_symbol_resolve(darwin_libsystem_handle, nullptr, mangled, address);
-}
-
 int darwin_symbols_init(void) {
-    darwin_libsystem_handle = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_FIRST);
-    if (!darwin_libsystem_handle) {
+    darwin_host_library *libsystem = darwin_host_library_open("/usr/lib/libSystem.B.dylib");
+    if (!libsystem) {
         darwin_log("dyld: %s\n", dlerror());
         return ENOENT;
     }
+    darwin_libsystem_handle = darwin_host_library_handle(libsystem);
     shims_load();
     overrides_load();
     void *range = mmap(nullptr, MISSING_SLOTS * MISSING_SLOT_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);

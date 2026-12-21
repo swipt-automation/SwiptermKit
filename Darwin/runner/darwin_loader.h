@@ -13,7 +13,6 @@ typedef struct darwin_host_library darwin_host_library;
 
 typedef enum {
     DARWIN_DEP_IMAGE,
-    DARWIN_DEP_LIBSYSTEM,
     DARWIN_DEP_HOST,
     DARWIN_DEP_MISSING,
 } darwin_dep_kind;
@@ -45,6 +44,7 @@ struct darwin_image {
     uint64_t vm_base;
     uintptr_t base;
     size_t size;
+    size_t load_order;
     darwin_dep *deps;
     uint32_t dep_count;
     char **rpaths;
@@ -70,6 +70,7 @@ struct darwin_image {
     bool linked;
     bool initialized;
     bool pinned;
+    bool local;
     bool reachable;
     unsigned opens;
 };
@@ -85,6 +86,7 @@ darwin_image *darwin_image_at(size_t index);
 size_t darwin_image_count(void);
 darwin_image *darwin_image_containing(uintptr_t address);
 bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address);
+void *darwin_lookup_default(const char *mangled);
 bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address);
 void *darwin_open_library(const char *path, darwin_image *caller, int mode, char **error_message);
 int darwin_close_library(void *handle);
@@ -98,9 +100,8 @@ void darwin_loader_lock(void);
 void darwin_loader_unlock(void);
 
 extern void *darwin_libsystem_handle;
-bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address);
-bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, uintptr_t *address);
-bool darwin_override_resolve(const char *library, const char *name, uintptr_t *address);
+bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, bool flat, uintptr_t *address);
+bool darwin_override_resolve(const char *library, const char *name, bool flat, uintptr_t *address);
 int darwin_symbols_init(void);
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version);
 bool darwin_missing_symbol_range(uintptr_t address);
