@@ -4,7 +4,6 @@
 @interface NSXPCConnection (SwiptermTransport)
 - (instancetype)_initWithCustomTransport:(id)transport;
 - (instancetype)initWithServiceName:(NSString *)name options:(NSUInteger)options;
-- (instancetype)initWithMachServiceName:(NSString *)name;
 @end
 
 @interface NSXPCListener (SwiptermTransport)
@@ -114,20 +113,40 @@ extern void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *);
 
 @end
 
-static NSXPCConnection *named_connection(NSXPCConnection *self __attribute__((ns_consumed)), SEL selector, NSString *name,
-                                         NSUInteger options) NS_RETURNS_RETAINED {
-    bool mach = selector == @selector(initWithMachServiceName:options:) || selector == @selector(initWithMachServiceName:);
-    uint64_t flags = options & NSXPCConnectionPrivileged ? XPC_CONNECTION_MACH_SERVICE_PRIVILEGED : 0;
-    xpc_connection_t connection = mach ? xpc_connection_create_mach_service(name.UTF8String, nil, flags)
-                                       : xpc_connection_create(name.UTF8String, nil);
-    self = [self _initWithCustomTransport:[[SwiptermXPCTransport alloc] initWithConnection:connection]];
-    object_setIvarWithStrongDefault(self, class_getInstanceVariable(NSXPCConnection.class, "_serviceName"), [name copy]);
-    return self;
+// A tail call to init may have the return address of a different image.
+// Record which side allocated the receiver, including inherited +alloc.
+static char guestConnection;
+static IMP originalAllocWithZone;
+
+static void *allocate_connection(Class cls, SEL selector, NSZone *zone) {
+    void *receiver = ((void *(*)(Class, SEL, NSZone *))originalAllocWithZone)(cls, selector, zone);
+    objc_setAssociatedObject((__bridge id)receiver, &guestConnection, cls, OBJC_ASSOCIATION_ASSIGN);
+    return receiver;
 }
 
-static NSXPCConnection *named_connection_default(NSXPCConnection *self __attribute__((ns_consumed)), SEL selector,
-                                                 NSString *name) NS_RETURNS_RETAINED {
-    return named_connection(self, selector, name, 0);
+static void *allocate_default(Class cls, SEL selector) {
+    return allocate_connection(cls, @selector(allocWithZone:), nil);
+}
+
+static void route_initializer(SEL selector) {
+    Method method = class_getInstanceMethod(NSXPCConnection.class, selector);
+    typedef void *(*initializer)(void *, SEL, NSString *, NSUInteger);
+    initializer original = (initializer)method_getImplementation(method);
+    bool mach = selector == @selector(initWithMachServiceName:options:);
+    IMP replacement = imp_implementationWithBlock(^void *(void *receiver, NSString *name, NSUInteger options) {
+        if (!objc_getAssociatedObject((__bridge id)receiver, &guestConnection)) {
+            return original(receiver, selector, name, options);
+        }
+        NSXPCConnection *client = (__bridge_transfer NSXPCConnection *)receiver;
+        uint64_t flags = options & NSXPCConnectionPrivileged ? XPC_CONNECTION_MACH_SERVICE_PRIVILEGED : 0;
+        xpc_connection_t connection = mach ? xpc_connection_create_mach_service(name.UTF8String, nil, flags)
+                                           : xpc_connection_create(name.UTF8String, nil);
+        client = [client _initWithCustomTransport:[[SwiptermXPCTransport alloc] initWithConnection:connection]];
+        object_setIvarWithStrongDefault(client, class_getInstanceVariable(NSXPCConnection.class, "_serviceName"),
+                                        [name copy]);
+        return (__bridge_retained void *)client;
+    });
+    method_setImplementation(method, replacement);
 }
 
 static NSXPCListener *service;
@@ -163,11 +182,11 @@ static void publish(NSXPCListener *listener) {
 }
 
 __attribute__((constructor)) static void xpc_init(void) {
-    Class client = NSXPCConnection.class;
-    swipterm_objc_route(client, @selector(initWithServiceName:), (IMP)named_connection_default);
-    swipterm_objc_route(client, @selector(initWithServiceName:options:), (IMP)named_connection);
-    swipterm_objc_route(client, @selector(initWithMachServiceName:), (IMP)named_connection_default);
-    swipterm_objc_route(client, @selector(initWithMachServiceName:options:), (IMP)named_connection);
+    Class meta = object_getClass(NSXPCConnection.class);
+    originalAllocWithZone = swipterm_objc_route(meta, @selector(allocWithZone:), (IMP)allocate_connection);
+    swipterm_objc_route(meta, @selector(alloc), (IMP)allocate_default);
+    route_initializer(@selector(initWithServiceName:options:));
+    route_initializer(@selector(initWithMachServiceName:options:));
 
     Class listener = NSXPCListener.class;
     swipterm_objc_route(object_getClass(listener), @selector(serviceListener), (IMP)service_listener);
