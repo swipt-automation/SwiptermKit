@@ -1,10 +1,10 @@
+#include "darwin_entitlements.h"
 #include "darwin_xpc_service.h"
 
 #include <Block.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libkern/OSByteOrder.h>
 #include <mach-o/loader.h>
 #include <mach/message.h>
 #include <objc/message.h>
@@ -93,40 +93,6 @@ typedef struct {
     au_asid_t asid;
 } identity;
 
-// Code signature blobs (<Kernel/kern/cs_blobs.h>), big-endian.
-enum : uint32_t {
-    CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0,
-    CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xfade7171,
-    CSSLOT_ENTITLEMENTS = 5,
-};
-
-// The entitlements property list embedded in the code signature of `image`, as a dictionary, or nullptr.
-static xpc_object_t image_entitlements(const darwin_image *image) {
-    const struct linkedit_data_command *signature = image->signature;
-    if (signature->datasize < 12) {
-        return nullptr;
-    }
-    const uint8_t *blob = image->slice + signature->dataoff;
-    uint32_t size = signature->datasize;
-    if (OSReadBigInt32(blob, 0) != CSMAGIC_EMBEDDED_SIGNATURE) {
-        return nullptr;
-    }
-    uint32_t count = OSReadBigInt32(blob, 8);
-    for (uint32_t index = 0; index < count && 12 + (size_t)(index + 1) * 8 <= size; ++index) {
-        uint32_t offset = OSReadBigInt32(blob, 16 + index * 8);
-        if (OSReadBigInt32(blob, 12 + index * 8) != CSSLOT_ENTITLEMENTS || (size_t)offset + 8 > size) {
-            continue;
-        }
-        uint32_t length = OSReadBigInt32(blob, offset + 4);
-        if (OSReadBigInt32(blob, offset) != CSMAGIC_EMBEDDED_ENTITLEMENTS || length < 8 ||
-            (size_t)offset + length > size) {
-            return nullptr;
-        }
-        return xpc_create_from_plist(blob + offset + 8, length - 8);
-    }
-    return nullptr;
-}
-
 static void identity_of(pid_t pid, identity *out) {
     darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
     darwin_cred cred;
@@ -162,7 +128,7 @@ static xpc_object_t remote_entitlements(identity remote) {
         if (file >= 0) {
             darwin_image image = {};
             if (darwin_read_image(&image, file) == 0) {
-                entitlements = image_entitlements(&image);
+                entitlements = darwin_image_entitlements(&image);
             }
             if (image.file) {
                 munmap(image.file, image.file_size);

@@ -1,7 +1,9 @@
+#include "darwin_entitlements.h"
 #include "darwin_procinfo.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <string.h>
 #include <mach/mach.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -141,7 +143,17 @@ int shim_kpersona_pidinfo(pid_t pid, void *info) {
 }
 DARWIN_SHIM(kpersona_pidinfo)
 
+enum { CS_OPS_ENTITLEMENTS_BLOB = 7, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+
+static bool self_entitlement_query(pid_t pid, unsigned int operation) {
+    return (pid == 0 || pid == getpid()) &&
+           (operation == CS_OPS_ENTITLEMENTS_BLOB || operation == CS_OPS_DER_ENTITLEMENTS_BLOB);
+}
+
 int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
+    if (self_entitlement_query(pid, operation)) {
+        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
+    }
     return pid == 0 || member(pid) ? csops(pid, operation, buffer, size) : fail(ESRCH);
 }
 DARWIN_SHIM(csops)
@@ -201,6 +213,15 @@ extern int proc_get_dirty(pid_t, uint32_t *);
 extern int proc_list_uptrs(pid_t, uint64_t *, uint32_t);
 
 static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer, size_t size, audit_token_t *token) {
+    if (self_entitlement_query(pid, operation)) {
+        audit_token_t current;
+        mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+        if (!token || task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&current, &count) != KERN_SUCCESS ||
+            memcmp(&current, token, sizeof(current))) {
+            return fail(ESRCH);
+        }
+        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
+    }
     return pid == 0 || member(pid) ? csops_audittoken(pid, operation, buffer, size, token) : fail(ESRCH);
 }
 DARWIN_SHIM(csops_audittoken)
