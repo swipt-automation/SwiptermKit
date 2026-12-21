@@ -45,7 +45,14 @@ func securityTool(name string, shared ...string) pkg {
 			if err != nil {
 				return err
 			}
-			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
+			var crypto []string
+			if name == "codesign" {
+				crypto = []string{
+					"-isystem", filepath.Join(b.deps, "include"),
+					"-Wl,-load_hidden," + filepath.Join(b.deps, "lib", "libcrypto.a"), "-Wl,-dead_strip",
+				}
+			}
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, crypto, []string{
 				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
 				"-isystem", b.headers, "-idirafter", filepath.Join(xnu, "EXTERNAL_HEADERS"),
 				"-framework", "CoreFoundation", "-framework", "Foundation", "-framework", "Security",

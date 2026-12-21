@@ -1,4 +1,5 @@
 #import "codesign.h"
+#import "timestamp.h"
 
 const char *const digest_names[] = {nullptr, "sha1", "sha256", "sha256T", "sha384", "sha512", nullptr};
 
@@ -269,6 +270,22 @@ OSStatus display(SecStaticCodeRef code, const display_options *options) {
     }
     NSURL *executable = info[KEY(kSecCodeInfoMainExecutable)];
     fprintf(stderr, "Executable=%s\n", executable.path.fileSystemRepresentation);
+    if ((options->verbose || options->certificates) && info[KEY(kSecCodeInfoCertificates)] &&
+        !info[KEY(kSecCodeInfoTimestamp)]) {
+        NSDate *timestamp;
+        status = signing_timestamp(info[KEY(kSecCodeInfoCMS)], info[KEY(kSecCodeInfoCertificates)], &timestamp);
+        if (status || timestamp) {
+            NSMutableDictionary *checked = [info mutableCopy];
+            if (status) {
+                // macOS withholds signer metadata if timestamp verification fails, even for display-only requests.
+                checked[KEY(kSecCodeInfoCertificates)] = nil;
+                checked[KEY(kSecCodeInfoTime)] = nil;
+            } else {
+                checked[KEY(kSecCodeInfoTimestamp)] = timestamp;
+            }
+            info = checked;
+        }
+    }
     if (options->verbose) {
         details(code, info, options);
     }

@@ -60,6 +60,7 @@ var headers = []header{
 	{securitySource, "OSX/libsecurity_codesigning/lib/CSCommonPriv.h", "Security/CSCommonPriv.h"},
 	{securitySource, "OSX/libsecurity_codesigning/lib/SecCodePriv.h", "Security/SecCodePriv.h"},
 	{securitySource, "OSX/libsecurity_codesigning/lib/SecCodeSigner.h", "Security/SecCodeSigner.h"},
+	{securitySource, "OSX/libsecurity_codesigning/lib/SecRequirementPriv.h", "Security/SecRequirementPriv.h"},
 	{securitySource, "OSX/libsecurity_codesigning/lib/SecStaticCodePriv.h", "Security/SecStaticCodePriv.h"},
 	{xnuSource, "libkern/os/base_private.h", "os/base_private.h"},
 	{xnuSource, "osfmk/kern/cs_blobs.h", "kern/cs_blobs.h"},

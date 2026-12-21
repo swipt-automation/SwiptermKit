@@ -567,7 +567,7 @@ index e6fa414..193bf78 100644
 -	  false },
  
  	{ "trust-settings-export", trust_settings_export,
-@@ -766,66 +619,12 @@ const command commands[] =
+@@ -766,66 +619,17 @@ const command commands[] =
  	  false },
  
 -	{ "create-filevaultmaster-keychain", keychain_createMFV,
@@ -608,11 +608,11 @@ index e6fa414..193bf78 100644
 -        "Find the original path for a translocated path.",
 -        false },
  
--    { "requirement-evaluate", requirement_evaluate,
--        "<requirements> [<DER certificate file> ...]\n"
--        "Evaluates the given requirement string against the given cert chain.",
--        "Evaluate a requirement against a cert chain.",
--        false },
+     { "requirement-evaluate", requirement_evaluate,
+         "<requirements> [<DER certificate file> ...]\n"
+         "Evaluates the given requirement string against the given cert chain.",
+         "Evaluate a requirement against a cert chain.",
+         false },
  
  #if TARGET_OS_OSX && TARGET_CPU_ARM64
 -    { "filevault" , fvunlock,
@@ -634,7 +634,7 @@ index e6fa414..193bf78 100644
 -        false },
      {}
  };
-@@ -835,13 +634,5 @@ int do_quiet = 0;
+@@ -835,13 +639,5 @@ int do_quiet = 0;
  int do_verbose = 0;
  
 -static bool haveInternal() {
@@ -649,7 +649,7 @@ index e6fa414..193bf78 100644
 +static bool haveInternal(void) { return false; }
  
  /* Return 1 if name matches command & it's not internal or we can show internal commands. */
-@@ -1080,10 +871,10 @@ const char *
+@@ -1080,10 +876,10 @@ const char *
  sec_errstr(int err)
  {
 -    const char *errString;
@@ -666,14 +666,14 @@ index e6fa414..193bf78 100644
 +    return text;
  }
  
-@@ -1120,5 +911,5 @@ main(int argc, char * const *argv)
+@@ -1120,5 +916,5 @@ main(int argc, char * const *argv)
  	optind = 1;
  	optreset = 1;
 -	while ((ch = getopt(argc, argv, "hilp:qvR")) != -1)
 +	while ((ch = getopt(argc, argv, "hilp:qv")) != -1)
  	{
  		switch  (ch)
-@@ -1143,12 +934,5 @@ main(int argc, char * const *argv)
+@@ -1143,12 +939,5 @@ main(int argc, char * const *argv)
  			do_verbose = 1;
  			break;
 -		case 'R':

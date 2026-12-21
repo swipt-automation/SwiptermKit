@@ -1,0 +1,257 @@
+--- a/RequirementLexer.cpp
++++ b/RequirementLexer.cpp
+@@ -15,2 +15,2 @@
+-#include <libDER/libDER.h>
+-#include <libDER/asn1Types.h>
++#include <libDER/DERItem.h>
++#define ASN1_GENERALIZED_TIME SEC_ASN1_GENERALIZED_TIME
+--- a/RequirementParser.cpp
++++ b/RequirementParser.cpp
+@@ -10,2 +10,2 @@
+-#include <libDER/libDER.h>
+-#include <libDER/asn1Types.h>
++#include <libDER/DERItem.h>
++#define ASN1_GENERALIZED_TIME SEC_ASN1_GENERALIZED_TIME
+--- a/reqreader.cpp
++++ b/reqreader.cpp
+@@ -28 +27,0 @@
+-#include <Security/SecTrustSettingsPriv.h>
+--- a/requirement.cpp
++++ b/requirement.cpp
+@@ -29 +29 @@
+-#include "codesigning_dtrace.h"
++#include "port.h"
+@@ -79 +79 @@
+-#if !TARGET_OS_SIMULATOR
++#if !defined(SECURITY_REQUIREMENTS_ONLY) && !TARGET_OS_SIMULATOR
+@@ -123 +123 @@ SecCertificateRef Requirement::Context::cert(int ix) const
+-		if (ix >= CFArrayGetCount(certs))
++		if (ix < 0 || ix >= CFArrayGetCount(certs))
+--- a/requirement.h
++++ b/requirement.h
+@@ -117,0 +118 @@ class Requirement::Context {
++	CFDataRef cdhash = NULL;
+--- a/csutilities.cpp
++++ b/csutilities.cpp
+@@ -29,4 +29 @@
+-#include <libDER/DER_Encode.h>
+-#include <libDER/DER_Keys.h>
+-#include <libDER/asn1Types.h>
+-#include <libDER/oids.h>
++#include "port.h"
+@@ -35,17 +31,0 @@
+-#include <Security/SecCertificatePriv.h>
+-#include <Security/SecCertificate.h>
+-#include <Security/SecPolicyPriv.h>
+-#include <utilities/SecAppleAnchorPriv.h>
+-#include <utilities/SecInternalReleasePriv.h>
+-#include "requirement.h"
+-#include <security_utilities/hashing.h>
+-#include <security_utilities/debugging.h>
+-#include <security_utilities/errors.h>
+-#include <sys/mount.h>
+-#include <sys/utsname.h>
+-#include <sys/fsctl.h>
+-#include <errno.h>
+-#include <sys/attr.h>
+-#include <sys/xattr.h>
+-#include <libgen.h>
+-#include "debugging.h"
+@@ -71,6 +51,2 @@ bool isAppleCA(SecCertificateRef cert)
+-	SecAppleTrustAnchorFlags flags = 0;
+-	if (SecIsInternalRelease() || SecAreQARootCertificatesEnabled()) {
+-		flags |= kSecAppleTrustAnchorFlagsIncludeTestAnchors;
+-		flags |= kSecAppleTrustAnchorFlagsAllowNonProduction;
+-	}
+-	return SecIsAppleTrustAnchor(cert, flags);
++	CFArrayRef anchors = SecTrustGetAppleAnchors();
++	return anchors && CFArrayContainsValue(anchors, CFRangeMake(0, CFArrayGetCount(anchors)), cert);
+@@ -225,0 +202 @@ Copyfile::Copyfile() bool certificateHasPolicy(SecCertificateRef cert, const CSSM_OID &policyOid)
++#if !defined(SECURITY_REQUIREMENTS_ONLY)
+@@ -625,0 +603 @@ bool iterateLargestSubpaths(string path, bool (^pathHandler)(string))
++#endif
+--- a/reqinterp.cpp
++++ b/reqinterp.cpp
+@@ -29,5 +29,2 @@
+-#include "codesigning_dtrace.h"
+-#include <Security/SecTrustSettingsPriv.h>
+-#include <Security/SecCertificatePriv.h>
+-#include <Security/SecFramework.h>
+-#include <security_utilities/memutils.h>
++#include "port.h"
++#include "csutilities.h"
+@@ -35,16 +31,0 @@
+-#include <sys/csr.h>
+-#include <IOKit/IOKitLib.h>
+-#include <IOKit/IOCFUnserialize.h>
+-#include <libDER/oids.h>
+-#include "csutilities.h"
+-#include "notarization.h"
+-#include "legacydevid.h"
+-
+-#define WAITING_FOR_LIB_AMFI_INTERFACE 1
+-
+-#if WAITING_FOR_LIB_AMFI_INTERFACE
+-#define __mac_syscall __sandbox_ms
+-#include <security/mac.h>
+-
+-#define AMFI_INTF_CD_HASH_LEN 20
+-#endif
+@@ -122 +103 @@ bool Requirement::Interpreter::eval(int depth)
+-		return mContext->directory && getString() == mContext->directory->identifier();
++		return getString() == mContext->identifier;
+@@ -150,2 +131 @@ bool Requirement::Interpreter::eval(int depth)
+-		if (mContext->directory) {
+-			CFRef<CFDataRef> cdhash = mContext->directory->cdhash();
++		{
+@@ -153,3 +133,2 @@ bool Requirement::Interpreter::eval(int depth)
+-			return CFEqual(cdhash, required);
+-		} else
+-			return false;
++			return mContext->cdhash && CFEqual(mContext->cdhash, required);
++		}
+@@ -211 +190 @@ bool Requirement::Interpreter::eval(int depth)
+-			return mContext->directory && mContext->directory->platform == targetPlatform;
++			return mContext->cdhash && mContext->platformType == targetPlatform;
+@@ -215 +194,2 @@ bool Requirement::Interpreter::eval(int depth)
+-			return isNotarized(mContext);
++			if (mContext->cdhash || mContext->packageChecksum) MacOSError::throwMe(errSecCSUnimplemented);
++			return false;
+@@ -219 +199,2 @@ bool Requirement::Interpreter::eval(int depth)
+-			return meetsDeveloperIDLegacyAllowedPolicy(mContext);
++			if (mContext->cdhash || mContext->packageChecksum) MacOSError::throwMe(errSecCSUnimplemented);
++			return false;
+@@ -379,0 +361 @@ static CFStringRef kAMFINVRAMTrustedKeys = CFSTR("AMFITrustedKeys");
++#if !defined(SECURITY_REQUIREMENTS_ONLY)
+@@ -508,0 +491,2 @@ bool Requirement::Interpreter::inTrustCache()
++#endif
++
+@@ -511,4 +495 @@ bool Requirement::Interpreter::appleSigned()
+-    if (inTrustCache()) {
+-        return true;
+-    }
+-    else if (appleAnchored()) {
++    if (appleAnchored()) {
+@@ -525,6 +506 @@ bool Requirement::Interpreter::appleSigned()
+-				// On internal builds, has prodQA (used for CI) marker extension
+-				if (csr_check(CSR_ALLOW_APPLE_INTERNAL) == 0) {
+-					if (certificateHasField(leaf, macOSSWSigningQAMarkerOID)) {
+-						return true;
+-					}
+-				}
++
+@@ -533,2 +508,0 @@ bool Requirement::Interpreter::appleSigned()
+-    } else if (appleLocalAnchored()) {
+-        return true;
+@@ -605,0 +580 @@ SecTrustSettingsResult Requirement::Interpreter::trustSetting(SecCertificateRef cert, bool isAnchor)
++#if !defined(SECURITY_REQUIREMENTS_ONLY)
+@@ -647,0 +623,3 @@ SecTrustSettingsResult Requirement::Interpreter::trustSetting(SecCertificateRef cert, bool isAnchor)
++#else
++    return requirementTrustSetting(cert, isAnchor);
++#endif
+@@ -792 +770 @@ Fragments::Fragments()
+-	mMyBundle = SecFrameworkGetBundle();
++	mMyBundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.security"));
+@@ -807,0 +786 @@ CFDataRef Fragments::fragment(const char *type, const std::string &name)
++	if (!mMyBundle) MacOSError::throwMe(errSecCSUnimplemented);
+@@ -819 +798 @@ CFDataRef Fragments::fragment(const char *type, const std::string &name)
+-					Syslog::warning("Invalid sub-requirement at %s", cfString(fragURL).c_str());
++					secnotice("csinterp", "Invalid sub-requirement at %@", fragURL.get());
+--- a/SecRequirement.cpp
++++ b/SecRequirement.cpp
+@@ -27,4 +27,2 @@
+-#include "cs.h"
+-#include "Requirements.h"
+-#include "reqparser.h"
+-#include "reqmaker.h"
++#include "port.h"
++#include "reqinterp.h"
+@@ -32,3 +30 @@
+-#include <Security/SecCertificatePriv.h>
+-#include <security_utilities/cfutilities.h>
+-#import "LWCRHelper.h"
++#include "SecRequirementPriv.h"
+@@ -38,0 +35 @@ SecRequirementGetTypeID
++#if !defined(SECURITY_REQUIREMENTS_ONLY)
+@@ -149,0 +147,11 @@ SecRequirementCopyString
++#endif
++static const Requirement *readRequirement(SecRequirementRef reference, CFRef<CFDataRef> &data)
++{
++	MacOSError::check(SecRequirementCopyData(reference, 0, &data.aref()));
++	const Requirement *req = reinterpret_cast<const Requirement *>(CFDataGetBytePtr(data));
++	if (CFDataGetLength(data) < sizeof(Requirement) || !req->validateBlob(CFDataGetLength(data)))
++		MacOSError::throwMe(errSecCSReqInvalid);
++	return req;
++}
++
++#pragma GCC visibility push(default)
+@@ -155,2 +163 @@ OSStatus SecRequirementCopyString(SecRequirementRef requirementRef, SecCSFlags flags,
+-{
+-	BEGIN_CSAPI
++try {
+@@ -158,3 +165,4 @@ OSStatus SecRequirementCopyString(SecRequirementRef requirementRef, SecCSFlags flags,
+-	const Requirement *req = SecRequirement::required(requirementRef)->requirement();
+-	checkFlags(flags);
+-	CodeSigning::Required(text);
++	if (flags) return errSecCSInvalidFlags;
++	if (!requirementRef || !text) return errSecCSObjectRequired;
++	CFRef<CFDataRef> data;
++	const Requirement *req = readRequirement(requirementRef, data);
+@@ -162,6 +170,7 @@ OSStatus SecRequirementCopyString(SecRequirementRef requirementRef, SecCSFlags flags,
+-
+-	END_CSAPI
+-}
+-
+-
+-//
++	return errSecSuccess;
++} catch (const CommonError &e) {
++	return e.osStatus();
++} catch (...) {
++	return errSecCSInternalError;
++}
++
+@@ -179,6 +188,5 @@ OSStatus SecRequirementEvaluate(SecRequirementRef requirementRef,
+-{
+-	BEGIN_CSAPI
+-
+-	const Requirement *req = SecRequirement::required(requirementRef)->requirement();
+-	checkFlags(flags);
+-	CodeSigning::Required(certificateChain);
++try {
++	if (flags) return errSecCSInvalidFlags;
++	if (!requirementRef || !certificateChain) return errSecCSObjectRequired;
++	CFRef<CFDataRef> data;
++	const Requirement *req = readRequirement(requirementRef, data);
+@@ -188 +196 @@ OSStatus SecRequirementEvaluate(SecRequirementRef requirementRef,
+-		CFRef<CFNumberRef> num = (CFNumberRef)CFDictionaryGetValue(context, kSecRequirementKeyChecksumAlgorithm);
++		CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(context, kSecRequirementKeyChecksumAlgorithm);
+@@ -211,0 +220,5 @@ OSStatus SecRequirementEvaluate(SecRequirementRef requirementRef,
++	if (context) {
++		ctx.cdhash = CFDataRef(CFDictionaryGetValue(context, kSecCodeInfoUnique));
++		if (CFTypeRef platform = CFDictionaryGetValue(context, kSecCodeInfoPlatformIdentifier))
++			ctx.platformType = cfNumber<uint32_t>(CFNumberRef(platform));
++	}
+@@ -214,4 +227,9 @@ OSStatus SecRequirementEvaluate(SecRequirementRef requirementRef,
+-	END_CSAPI
+-}
+-
+-
++	return errSecSuccess;
++} catch (const CommonError &e) {
++	return e.osStatus();
++} catch (...) {
++	return errSecCSInternalError;
++}
++#pragma GCC visibility pop
++
++#if !defined(SECURITY_REQUIREMENTS_ONLY)
+@@ -358,0 +377,2 @@ OSStatus SecRequirementsCopyString(CFTypeRef input, SecCSFlags flags, CFStringRef *text)
++
++#endif
+--- a/drmaker.cpp
++++ b/drmaker.cpp
+@@ -30,2 +30 @@
+-#include <Security/SecCertificatePriv.h>
+-#include <libDER/oids.h>
++#include "port.h"

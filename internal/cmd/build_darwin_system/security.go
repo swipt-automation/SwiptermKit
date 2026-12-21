@@ -1,7 +1,8 @@
 package main
 
 import (
-	_ "embed"
+	"embed"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,27 +15,83 @@ var securityToolHeader []byte
 //go:embed source/security/port.patch
 var securityToolPatch []byte
 
+//go:embed source/security/requirements
+var requirementSources embed.FS
+
+func (b *builder) buildRequirements(directory string) ([]string, error) {
+	port := filepath.Join(directory, "requirements")
+	sources, err := fs.Sub(requirementSources, "source/security/requirements")
+	if err != nil {
+		return nil, err
+	}
+	err = os.CopyFS(port, sources)
+	if err != nil {
+		return nil, err
+	}
+	osx := filepath.Join(directory, "OSX")
+	utilities := filepath.Join(osx, "include/security_utilities")
+	signing := filepath.Join(osx, "libsecurity_codesigning/lib")
+	antlr := filepath.Join(osx, "libsecurity_codesigning/antlr2")
+	err = b.command(signing, nil, "patch", "-p1", "-i", filepath.Join(port, "port.patch"))
+	if err != nil {
+		return nil, err
+	}
+	err = os.Symlink("security_utilities", filepath.Join(port, "utilities"))
+	if err == nil {
+		err = os.Symlink(filepath.Join(osx, "utilities/simulatecrash_assert.h"), filepath.Join(port, "security_utilities/simulatecrash_assert.h"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	files, err := filepath.Glob(filepath.Join(antlr, "src/*.cpp"))
+	if err != nil {
+		return nil, err
+	}
+	files = slices.DeleteFunc(files, func(file string) bool { return filepath.Base(file) == "dll.cpp" })
+	for _, name := range []string{"antlrplugin", "RequirementLexer", "RequirementParser", "reqmaker", "drmaker", "reqdumper", "reqinterp", "reqreader", "requirement", "csutilities", "SecRequirement"} {
+		files = append(files, filepath.Join(signing, name+".cpp"))
+	}
+	for _, name := range []string{"alloc", "errors", "cfutilities", "threading", "globalizer", "hashing", "unix++", "blob"} {
+		files = append(files, filepath.Join(utilities, name+".cpp"))
+	}
+	files = append(files, filepath.Join(osx, "include/security_cdsa_utilities/cssmdata.cpp"), "api.cpp")
+	err = b.command(port, nil, b.cc, slices.Concat(b.cflags, []string{
+		"-DNDEBUG", "-DSECURITY_REQUIREMENTS_ONLY", "-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
+		"-Wno-deprecated-declarations", "-Wno-vla-cxx-extension", "-I.", "-isystem", b.headers, "-I" + filepath.Join(osx, "include"),
+		"-I" + antlr, "-I" + signing, "-I" + osx, "-c",
+	}, files)...)
+	if err != nil {
+		return nil, err
+	}
+	return filepath.Glob(filepath.Join(port, "*.o"))
+}
+
 func securityFramework() pkg {
 	const installName = "/System/Library/Frameworks/Security.framework/Versions/A/Security"
 	return pkg{
-		name:  "libsecurity",
-		extra: []source{caSource},
+		name:   "libsecurity",
+		source: securitySource,
+		extra:  []source{caSource},
 		build: func(b *builder, directory, root string) error {
 			certificates, err := b.sourcePath(caSource)
 			if err != nil {
 				return err
 			}
-			return b.buildWrapper(directory, root, wrapper{
+			objects, err := b.buildRequirements(directory)
+			if err != nil {
+				return err
+			}
+			return b.buildWrapper(filepath.Join(directory, "wrapper"), root, wrapper{
 				installName: installName,
 				source:      "Security",
 				cflags: []string{
-					"-Wno-deprecated-declarations", "-isystem", filepath.Join(b.deps, "include"),
+					"-Wno-deprecated-declarations", "-isystem", b.headers, "-isystem", filepath.Join(b.deps, "include"),
 					"-DSECURITY_ANCHORS=" + strconv.Quote(filepath.Join(certificates, filepath.Base(caSource.url))),
 				},
-				ldflags: []string{
+				ldflags: append(objects, "-lc++",
 					"-framework", "Foundation", "-framework", "CoreFoundation", "-lobjc",
-					"-Wl,-load_hidden," + filepath.Join(b.deps, "lib", "libcrypto.a"), "-Wl,-dead_strip",
-				},
+					"-Wl,-load_hidden,"+filepath.Join(b.deps, "lib", "libcrypto.a"), "-Wl,-dead_strip",
+				),
 			})
 		},
 		ship: []string{"System/Library/Frameworks/Security.framework/"},
@@ -64,13 +121,13 @@ func (b *builder) buildSecurityTool(directory, root string) error {
 	}
 	return b.command(tool, nil, b.cc, slices.Concat(b.cflags, []string{
 		"-fobjc-arc", "-DNDEBUG", "-Wno-deprecated-declarations", "-I../../OSX", "-I../../OSX/include",
-		"-I../../OSX/sec/Security", "-include", "compat.h", "-Wl,-dead_strip",
+		"-I../../OSX/sec/Security", "-isystem", b.headers, "-include", "compat.h", "-Wl,-dead_strip",
 		"security.c", "readline.c", "leaks.c", "display_error_code.c", "access_utils.c",
 		"keychain_add.c", "keychain_create.c", "keychain_delete.c", "keychain_list.c", "keychain_lock.c",
 		"keychain_set_settings.c", "keychain_show_info.c", "keychain_unlock.c", "keychain_utilities.c",
 		"keychain_find.c", "keychain_import.c", "keychain_export.m", "identity_find.m", "trusted_cert_add.c",
 		"trusted_cert_dump.c", "trusted_cert_utils.c", "trusted_cert_ssl.m", "trust_settings_impexp.c",
-		"verify_cert.c", "authz.c", "../../OSX/utilities/fileIo.c", "../../OSX/sec/Security/SecBase64.c",
+		"verify_cert.c", "authz.c", "requirement.c", "../../OSX/utilities/fileIo.c", "../../OSX/sec/Security/SecBase64.c",
 		"../../OSX/libsecurity_cdsa_utils/lib/cuEnc64.c", "cuPem.o", "-lc++", "-framework", "Security",
 		"-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Network", "-o", target,
 	})...)

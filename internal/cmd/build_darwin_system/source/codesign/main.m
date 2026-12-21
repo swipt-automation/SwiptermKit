@@ -230,8 +230,12 @@ static NSArray *digests(NSString *argument) {
         }
         [result addObject:@(match)];
     }
-    if ([result containsObject:@(kSecCodeSignatureHashSHA1)] && result.count == 1) {
-        fatal("error: signing with only SHA1 not allowed");
+    if ([result containsObject:@(kSecCodeSignatureHashSHA1)]) {
+        if (result.count == 1) {
+            fatal("error: signing with only SHA1 not allowed");
+        }
+        fprintf(stderr, "warning: signing with SHA1 will be deprecated soon. Please remove `sha1` from the "
+                        "`--digest-algorithm=sha1` code signing flag.\n");
     }
     return result;
 }
@@ -375,8 +379,9 @@ static void report(const char *path, OSStatus status, NSError *error, bool numer
     if (arch) {
         fprintf(stderr, "In architecture: %s\n", arch.UTF8String);
     }
-    if (info[KEY(kSecCFErrorRequirementSyntax)]) {
-        fprintf(stderr, "%s\n", [info[KEY(kSecCFErrorRequirementSyntax)] UTF8String]);
+    NSString *syntax = info[KEY(kSecCFErrorRequirementSyntax)];
+    if (syntax.length) {
+        fprintf(stderr, "Requirement syntax error(s):\n%s%s", syntax.UTF8String, [syntax hasSuffix:@"\n"] ? "" : "\n");
     }
     NSDictionary *resources = @{
         KEY(kSecCFErrorPath): @"In subcomponent",
@@ -390,7 +395,7 @@ static void report(const char *path, OSStatus status, NSError *error, bool numer
         if (value) {
             for (id item in [value isKindOfClass:NSArray.class] ? value : @[value]) {
                 NSString *detail = [item isKindOfClass:NSURL.class] ? [item path] : [item description];
-                fprintf(stderr, "%s: %s\n", [resources[key] UTF8String], detail.UTF8String);
+                fprintf([key isEqual:KEY(kSecCFErrorPath)] ? stderr : stdout, "%s: %s\n", [resources[key] UTF8String], detail.UTF8String);
             }
         }
     }
@@ -452,8 +457,11 @@ static NSData *constraint(const char *path, enum constraint_kind kind, int categ
                             RTLD_LAZY | RTLD_LOCAL);
         bool (*validate)(NSDictionary *, int, NSError **) =
             amfi ? dlsym(amfi, "LWCRTypeVerificationNSDictionary_RequirementsOnly") : nullptr;
-        if (!validate && enforce) {
-            fatal("%s: %s", path, status_message(errSecUnimplemented).UTF8String);
+        if (!validate) {
+            if (enforce) {
+                fatal("%s: constraint validation is unavailable", path);
+            }
+            fprintf(stderr, "warning: %s: constraint has not been validated\n", path);
         }
         if (validate && !validate(requirements, kind, &error)) {
             if (enforce) {
@@ -465,16 +473,39 @@ static NSData *constraint(const char *path, enum constraint_kind kind, int categ
     return blob(CSMAGIC_EMBEDDED_LAUNCH_CONSTRAINT, encode_constraint(requirements, category));
 }
 
+static OSStatus check_empty_requirements(SecStaticCodeRef code) {
+    NSData *data = CFBridgingRelease(SecCodeCopyComponent((SecCodeRef)code, CSSLOT_REQUIREMENTS, nullptr));
+    if (!data && !CFBooleanGetValue(SecCodeSpecialSlotIsPresent(code, CSSLOT_REQUIREMENTS))) {
+        return errSecSuccess;
+    }
+    if (data.length != sizeof(CS_SuperBlob) || ((const CS_SuperBlob *)data.bytes)->count) {
+        return errSecCSUnimplemented;
+    }
+    return errSecSuccess;
+}
+
 static OSStatus sign_code(SecStaticCodeRef code, SecCodeSignerRef signer, const char *path, bool force,
-                          bool sign, bool dry_run, NSMutableData *detached, int verbose, CFErrorRef *errors) {
+                          bool sign, bool dry_run, bool preserve_requirements, NSMutableData *detached, int verbose, CFErrorRef *errors) {
     CFDictionaryRef result;
     if (sign) {
-        OSStatus status = SecCodeCopySigningInformation(code, 0, &result);
+        OSStatus status = SecCodeCopySigningInformation(code, preserve_requirements ? kSecCSInternalInformation : 0, &result);
         if (status) {
             return status;
         }
         NSDictionary *info = CFBridgingRelease(result);
         if (info[KEY(kSecCodeInfoIdentifier)]) {
+            if (preserve_requirements) {
+                status = check_empty_requirements(code);
+                if (!status) {
+                    status = check_other_architectures(info, path, ^OSStatus(SecStaticCodeRef slice) {
+                        return check_empty_requirements(slice);
+                    });
+                }
+                if (status) {
+                    fprintf(stderr, "%s: this signer cannot preserve internal requirements\n", path);
+                    return status;
+                }
+            }
             if (!force && !detached && !([info[KEY(kSecCodeInfoFlags)] unsignedIntValue] & CS_LINKER_SIGNED)) {
                 return EEXIST;
             }
@@ -492,27 +523,6 @@ static OSStatus sign_code(SecStaticCodeRef code, SecCodeSignerRef signer, const 
         NSDictionary *info = CFBridgingRelease(result);
         fprintf(stderr, "%s: signed %s [%s]\n", path, [info[KEY(kSecCodeInfoFormat)] UTF8String] ?: "",
                 [info[KEY(kSecCodeInfoIdentifier)] UTF8String] ?: "");
-    }
-    return status;
-}
-
-static OSStatus verify_code(SecStaticCodeRef code, const char *path, SecCSFlags flags, SecRequirementRef requirement,
-                            int verbose, CFErrorRef *errors) {
-    OSStatus status = SecStaticCodeCheckValidityWithErrors(code, flags, requirement, errors);
-    if (status || verbose < 2) {
-        return status;
-    }
-    fprintf(stderr, "%s: valid on disk\n", path);
-    SecRequirementRef designated;
-    if (!SecCodeCopyDesignatedRequirement(code, 0, &designated)) {
-        status = SecStaticCodeCheckValidityWithErrors(code, flags, designated, errors);
-        CFRelease(designated);
-        if (!status) {
-            fprintf(stderr, "%s: satisfies its Designated Requirement\n", path);
-        }
-    }
-    if (!status && requirement) {
-        fprintf(stderr, "%s: explicit requirement satisfied\n", path);
     }
     return status;
 }
@@ -540,6 +550,7 @@ static int run(int argc, char **argv) {
     const char *name = nullptr, *keychain = nullptr, *detached = nullptr, *test = nullptr, *list = nullptr;
     const char *constraints[4] = {};
     int category = 0;
+    bool preserve_requirements = false;
     bool force = false, keep_going = false, numeric = false, enforce = false;
     display_options output = {};
     int option;
@@ -687,7 +698,7 @@ static int run(int argc, char **argv) {
             parameters[KEY(kSecCodeSignerRequireTimestamp)] = (!optarg || strcmp(optarg, "none")) ? @YES : @NO;
             if (optarg && strcmp(optarg, "none")) {
                 NSURL *url = [NSURL URLWithString:@(optarg)];
-                if (![url.scheme isEqualToString:@"http"] && ![url.scheme isEqualToString:@"https"]) {
+                if (![url.scheme isEqualToString:@"http"]) {
                     fatal("Only HTTP timestamp URLs are supported");
                 }
                 parameters[KEY(kSecCodeSignerTimestampServer)] = url;
@@ -719,6 +730,17 @@ static int run(int argc, char **argv) {
     NSMutableData *detached_output = nil;
     NSData *detached_input = nil;
     if (action == SIGN) {
+        void *host = dlopen("@host/System/Library/Frameworks/Security.framework/Versions/A/Security", RTLD_LAZY);
+        bool desktop_signer = host && dlsym(host, "SecRequirementsCreateWithString");
+        if (!desktop_signer && output.requirements) {
+            fatal("codesign: this signer cannot embed internal requirements (-r)");
+        }
+        preserve_requirements = !desktop_signer &&
+            ([parameters[KEY(kSecCodeSignerPreserveMetadata)] unsignedIntValue] & kSecCodeSignerPreserveRequirements);
+        if ([parameters[KEY(kSecCodeSignerRequireTimestamp)] boolValue] &&
+            (!host || !dlsym(host, "SecCmsTSAGetDefaultContext"))) {
+            fatal("codesign: secure timestamp requests are unavailable on this host");
+        }
         parameters[KEY(kSecCodeSignerIdentity)] = identity(name, keychain);
         if (!force) {
             sign_flags |= kSecCSSignPreserveSignature;
@@ -776,7 +798,7 @@ static int run(int argc, char **argv) {
             ? SecRequirementCreateWithData((__bridge CFDataRef)value, 0, &requested)
             : SecRequirementCreateWithStringAndErrors((__bridge CFStringRef)value, 0, &error, &requested);
         if (status) {
-            report("test-requirement", status, CFBridgingRelease(error), numeric);
+            report("error", status, CFBridgingRelease(error), numeric);
             return 1;
         }
     }
@@ -799,7 +821,7 @@ static int run(int argc, char **argv) {
                 case REMOVE:
                 case EDIT:
                     status = sign_code(code, signer, path, force, action == SIGN,
-                                       [parameters[KEY(kSecCodeSignerDryRun)] boolValue], detached_output,
+                                       [parameters[KEY(kSecCodeSignerDryRun)] boolValue], preserve_requirements, detached_output,
                                        output.verbose, &error);
                     if (!status && detached_output.length) {
                         write_data(detached, detached_output);
@@ -809,7 +831,7 @@ static int run(int argc, char **argv) {
                     status = display(code, &output);
                     break;
                 case VERIFY:
-                    status = verify_code(code, path, verify_flags, requested, output.verbose, &error);
+                    status = verify_code(code, path, verify_flags, requested, output.verbose, detached_input, &error);
                     break;
                 case RESOURCE: {
                     NSURL *resource = file_url(argv[1]);
