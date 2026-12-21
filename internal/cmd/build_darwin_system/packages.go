@@ -605,6 +605,8 @@ var packages = []pkg{
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAppleEventDescriptor,_OBJC_METACLASS_$_NSAppleEventDescriptor",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermAppleEventManager,_OBJC_CLASS_$_NSAppleEventManager",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAppleEventManager,_OBJC_METACLASS_$_NSAppleEventManager",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermDistributedLock,_OBJC_CLASS_$_NSDistributedLock",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermDistributedLock,_OBJC_METACLASS_$_NSDistributedLock",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermDistributedNotificationCenter,_OBJC_CLASS_$_NSDistributedNotificationCenter",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermDistributedNotificationCenter,_OBJC_METACLASS_$_NSDistributedNotificationCenter",
 			},
