@@ -14,6 +14,10 @@ extension StringProtocol {
             throw CocoaError(.fileWriteInapplicableStringEncoding)
         }
     }
+
+    public func write(to url: URL, atomically useAuxiliaryFile: Bool, encoding enc: String.Encoding) throws {
+        try (String(self) as NSString).write(to: url, atomically: useAuxiliaryFile, encoding: enc.rawValue)
+    }
 }
 
 extension String {
@@ -61,5 +65,39 @@ extension CharacterSet {
     public init?(contentsOfFile path: __shared String) {
         guard let contents = NSCharacterSet(contentsOfFile: path) else { return nil }
         self = contents as CharacterSet
+    }
+}
+
+extension URL {
+    @_silgen_name("$s10Foundation3URLV23resolvingSymlinksInPathACyF")
+    public func resolvingSymlinksInPath() -> URL {
+        (self as NSURL).resolvingSymlinksInPath ?? self
+    }
+
+    @_silgen_name("$s10Foundation3URLV21resolveSymlinksInPathyyF")
+    public mutating func resolveSymlinksInPath() {
+        self = resolvingSymlinksInPath()
+    }
+}
+
+extension AttributedString {
+    @_silgen_name("$s10Foundation16AttributedStringV10contentsOf7options7baseURLAcA0H0V_AC22MarkdownParsingOptionsVAHSgtKcfC")
+    public init(contentsOf url: URL, options: MarkdownParsingOptions, baseURL: URL?) throws {
+        try self.init(markdown: Data(contentsOf: url), options: options, baseURL: baseURL)
+    }
+
+    @_silgen_name("$s10Foundation16AttributedStringV10contentsOf9including7options7baseURLAcA0I0V_s7KeyPathCyAA15AttributeScopesOxmGAC22MarkdownParsingOptionsVAISgtKcAA0L5ScopeRzlufC")
+    public init<S: AttributeScope>(
+        contentsOf url: URL, including scope: KeyPath<AttributeScopes, S.Type>,
+        options: MarkdownParsingOptions, baseURL: URL?
+    ) throws {
+        try self.init(markdown: Data(contentsOf: url), including: scope, options: options, baseURL: baseURL)
+    }
+
+    @_silgen_name("$s10Foundation16AttributedStringV10contentsOf9including7options7baseURLAcA0I0V_xmAC22MarkdownParsingOptionsVAISgtKcAA14AttributeScopeRzlufC")
+    public init<S: AttributeScope>(
+        contentsOf url: URL, including scope: S.Type, options: MarkdownParsingOptions, baseURL: URL?
+    ) throws {
+        try self.init(markdown: Data(contentsOf: url), including: scope, options: options, baseURL: baseURL)
     }
 }

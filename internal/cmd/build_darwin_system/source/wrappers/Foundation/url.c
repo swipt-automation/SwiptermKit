@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "swipterm.h"
@@ -153,7 +154,7 @@ static swift_string string_from_c(const char *string) {
     return result;
 }
 
-static bool translate_path(swift_string path, bool relative, swift_string *host, bool *changed) {
+static bool translate_path(swift_string path, bool relative, bool follow, swift_string *host, bool *changed) {
     *changed = false;
     char guest[PATH_MAX], translated[PATH_MAX];
     if (!string_to_c(path, guest, sizeof(guest))) {
@@ -163,7 +164,7 @@ static bool translate_path(swift_string path, bool relative, swift_string *host,
     if (!relative && guest[0] != '/') {
         return true;
     }
-    const char *value = host_cpath(guest, true, translated);
+    const char *value = host_cpath(guest, follow, translated);
     if (value == nullptr) {
         return false;
     }
@@ -176,7 +177,7 @@ static bool translate_path(swift_string path, bool relative, swift_string *host,
 
 static bool host_string(swift_string path, bool relative, swift_string *host) {
     bool changed = false;
-    return translate_path(path, relative, host, &changed) && changed;
+    return translate_path(path, relative, false, host, &changed) && changed;
 }
 
 // The guest path of the host path in `path`, which it consumes.
@@ -201,7 +202,15 @@ SWIFT void url_from_path(void *url RESULT, swift_string path) {
     swift_ensure();
     swift_string host;
     bool translated = host_string(path, true, &host);
-    swift.from_path(url, translated ? host : path);
+    char guest[PATH_MAX];
+    struct stat info;
+    // Swift URL(fileURLWithPath:) on macOS treats a link as a non-directory,
+    // including links to directories. NSURL infers the target's directory hint.
+    if (string_to_c(path, guest, sizeof(guest)) && lstat(guest, &info) == 0 && S_ISLNK(info.st_mode)) {
+        swift.from_path_directory(url, translated ? host : path, false);
+    } else {
+        swift.from_path(url, translated ? host : path);
+    }
     if (translated) {
         swift.string_release(host.object);
     }
@@ -257,7 +266,7 @@ SWIFT void url_from_representation(void *url RESULT, const char *path, bool dire
     swift_ensure();
     char host[PATH_MAX];
     if (path != nullptr && path[0] == '/') {
-        path = host_cpath(path, true, host) ?: path;
+        path = host_cpath(path, false, host) ?: path;
     }
     swift.from_representation(url, path, directory, base);
 }
@@ -391,14 +400,14 @@ STRING_ENTRY("$s10Foundation3URLV16debugDescriptionSSvg", url_debug_description)
 
 // MARK: - Files
 
-static const void *host_url(const void *url, url_storage *storage) {
+static const void *host_url(const void *url, bool follow, url_storage *storage) {
     if (swift.url_metadata == nullptr || !swift.is_file(url)) {
         return url;
     }
     swift_string path = guest_string(swift.path(url));
     swift_string host;
     bool changed = false;
-    bool ok = translate_path(path, false, &host, &changed);
+    bool ok = translate_path(path, false, follow, &host, &changed);
     swift.string_release(path.object);
     if (!ok) {
         return nullptr;
@@ -418,7 +427,7 @@ static void host_url_release(const void *url, url_storage *storage) {
     }
 }
 
-#define URL_ENTRY(symbol, entry)                                                                                       \
+#define URL_ENTRY(symbol, entry, follow)                                                                               \
     EXPORT SWIFT swift_pair entry(const void *url, uintptr_t a1, uintptr_t a2, uintptr_t a3, void *context SELF,      \
                                   void **error ERROR) __asm__("_" symbol);                                             \
     SWIFT swift_pair entry(const void *url, uintptr_t a1, uintptr_t a2, uintptr_t a3, void *context SELF,             \
@@ -429,7 +438,7 @@ static void host_url_release(const void *url, url_storage *storage) {
             original = (url_entry_function)host_entry(symbol);                                                         \
         }                                                                                                              \
         url_storage storage;                                                                                           \
-        const void *host = host_url(url, &storage);                                                                    \
+        const void *host = host_url(url, follow, &storage);                                                            \
         if (host == nullptr) {                                                                                         \
             *error = (void *)CFErrorCreate(nullptr, kCFErrorDomainPOSIX, errno, nullptr);                              \
             return (swift_pair){};                                                                                     \
@@ -439,8 +448,8 @@ static void host_url_release(const void *url, url_storage *storage) {
         return result;                                                                                                 \
     }
 
-URL_ENTRY("$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC", data_read)
-URL_ENTRY("$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF", data_write)
-URL_ENTRY("$sSS10FoundationE10contentsOfSSAA3URLVh_tKcfC", string_read)
-URL_ENTRY("$sSS10FoundationE10contentsOf8encodingSSAA3URLVh_SSAAE8EncodingVtKcfC", string_read_encoding)
-URL_ENTRY("$sSS10FoundationE10contentsOf12usedEncodingSSAA3URLVh_SSAAE0E0VztKcfC", string_read_used_encoding)
+URL_ENTRY("$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC", data_read, true)
+URL_ENTRY("$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF", data_write, (a1 & 1) == 0)
+URL_ENTRY("$sSS10FoundationE10contentsOfSSAA3URLVh_tKcfC", string_read, true)
+URL_ENTRY("$sSS10FoundationE10contentsOf8encodingSSAA3URLVh_SSAAE8EncodingVtKcfC", string_read_encoding, true)
+URL_ENTRY("$sSS10FoundationE10contentsOf12usedEncodingSSAA3URLVh_SSAAE0E0VztKcfC", string_read_used_encoding, true)

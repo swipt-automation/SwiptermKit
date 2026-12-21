@@ -33,14 +33,38 @@ python3 Tools/darwin_paths/generate.py "$work/methods.tsv" "$work/host.exports" 
     >"$work/file_paths.inc" 2>"$work/audit.tsv"
 diff -u internal/cmd/build_darwin_system/source/wrappers/Foundation/file_paths.inc "$work/file_paths.inc"
 diff -u Tools/darwin_paths/surface.txt "$work/surface.txt"
+python3 -B Tools/darwin_paths/generate_urls.py "$work/methods.tsv" "$work/host.exports" \
+    >"$work/url_paths.inc" 2>"$work/url-audit.tsv"
+diff -u internal/cmd/build_darwin_system/source/wrappers/Foundation/url_paths.inc "$work/url_paths.inc"
 ```
 
 Review the audit diff against the previous build, including newly introduced names outside the recognized
 families. For new C or Swift functions, verify the argument types and provide a typed wrapper before accepting
-the new surface. Regenerate the two checked-in outputs after review. The generator and symbol inspection run
+the new surface. Regenerate the checked-in outputs after review. The generators and symbol inspection run
 offline. The guest never examines caller symbol names.
 
-## Scope
+## File URLs
+
+The Objective-C URL inventory on 21D61 has 73 methods. The generator checks the discovered methods against
+`url_semantics.tsv` before emitting 69 routes. Four methods have dedicated handlers in Foundation. The policy
+for each method comes from running a macOS client on both systems. A selector alone does not identify whether
+the operation follows the last link.
+
+* `entry` operates on the final directory entry. `follow` resolves that entry in the guest namespace.
+* `atomic` uses the write options. An atomic write replaces the link and leaves its target intact.
+* `create_directory` checks intermediate-directory behavior. `wrapper_write` also depends on the kind of
+  NSFileWrapper being written and the original contents URL.
+* `custom` covers bundle initialization, creating a symbolic link or link wrapper, and selecting the search
+  directory for a relationship query.
+
+When checking a change, use a fresh destination for each call. Include files, directories, missing paths and
+relative and guest-absolute links to all three. Exercise both operand positions for two-URL operations and
+both atomic modes. Compare the URL path, standardized and resolved paths, return value, and the contents and
+types of the link, target and destination using `lstat` and `readlink`. A successful return alone can hide a
+write to the wrong location. Also run the direct Swift and CoreFoundation entry points, which can bypass
+Objective-C dispatch.
+
+## String paths
 
 * The table covers file operations on exported classes and their class clusters. Argument labels select the
   path slots. The generator checks the arm64 method encoding before emitting register masks and an error slot.

@@ -2,6 +2,8 @@
 
 #import <objc/runtime.h>
 #include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -38,6 +40,7 @@ static void guest_error(void *slot) {
 }
 
 static NSString *(*physical_path)(NSURL *, SEL);
+static void *(*init_file_url)(void *, SEL, NSString *, BOOL);
 static NSURL *(*file_url)(id, SEL, NSString *, BOOL);
 
 NSURL *url_for_host_path(NSString *host, BOOL directory) {
@@ -75,9 +78,10 @@ typedef struct {
     // The receiver is an absolute path (NSString), and so is the result.
     bool self_path;
     bool result_path;
-    // writeToFile:atomically: and writeToFile:options: replace the final
-    // component when the low bit of the second argument is set.
+    // Atomic NSData and collection writes replace the link, ordinary writes follow it.
     bool atomic_write;
+    bool create_directory;
+    bool wrapper_write;
 } path_hook;
 
 #define ERR(index) .error = index
@@ -85,44 +89,9 @@ typedef struct {
 
 static const path_hook path_hooks[] = {
 #include "file_paths.inc"
-    {"NSBundle", "bundleWithURL:", true, 1, 0, NO_ERR},
-    {"NSFileManager", "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", false, 1, 0, ERR(3)},
-    {"NSFileManager", "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", false, 1, 0, ERR(3)},
-    {"NSFileManager", "removeItemAtURL:error:", false, 0, 1, ERR(1)},
-    {"NSFileManager", "moveItemAtURL:toURL:error:", false, 0, 3, ERR(2)},
-    {"NSFileManager", "copyItemAtURL:toURL:error:", false, 0, 3, ERR(2)},
-    {"NSFileWrapper", "writeToURL:options:originalContentsURL:error:", false, 0, 5, ERR(3)},
-    {"NSFileCoordinator", "coordinateReadingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
-    {"NSFileCoordinator", "coordinateWritingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
-    {"NSFileHandle", "fileHandleForReadingFromURL:error:", true, 1, 0, ERR(1)},
-    {"NSFileHandle", "fileHandleForWritingToURL:error:", true, 1, 0, ERR(1)},
-    {"NSFileHandle", "fileHandleForUpdatingURL:error:", true, 1, 0, ERR(1)},
-    {"NSString", "stringWithContentsOfURL:encoding:error:", true, 1, 0, ERR(2)},
-    {"NSString", "stringWithContentsOfURL:usedEncoding:error:", true, 1, 0, ERR(2)},
-    {"NSString", "initWithContentsOfURL:encoding:error:", false, 1, 0, ERR(2)},
-    {"NSString", "initWithContentsOfURL:usedEncoding:error:", false, 1, 0, ERR(2)},
-    {"NSString", "writeToURL:atomically:encoding:error:", false, 1, 0, ERR(3)},
+#include "url_paths.inc"
     {"NSString", "stringByResolvingSymlinksInPath", false, 0, 0, NO_ERR, true, true},
     {"NSString", "stringByStandardizingPath", false, 0, 0, NO_ERR, true, true},
-    {"NSData", "dataWithContentsOfURL:", true, 1, 0, NO_ERR},
-    {"NSData", "dataWithContentsOfURL:options:error:", true, 1, 0, ERR(2)},
-    {"NSData", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
-    {"NSData", "initWithContentsOfURL:options:error:", false, 1, 0, ERR(2)},
-    {"NSData", "writeToURL:atomically:", false, 1, 0, NO_ERR},
-    {"NSData", "writeToURL:options:error:", false, 1, 0, ERR(2)},
-    {"NSDictionary", "dictionaryWithContentsOfURL:", true, 1, 0, NO_ERR},
-    {"NSDictionary", "dictionaryWithContentsOfURL:error:", true, 1, 0, ERR(1)},
-    {"NSDictionary", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
-    {"NSDictionary", "initWithContentsOfURL:error:", false, 1, 0, ERR(1)},
-    {"NSDictionary", "writeToURL:atomically:", false, 1, 0, NO_ERR},
-    {"NSDictionary", "writeToURL:error:", false, 1, 0, ERR(1)},
-    {"NSArray", "arrayWithContentsOfURL:", true, 1, 0, NO_ERR},
-    {"NSArray", "arrayWithContentsOfURL:error:", true, 1, 0, ERR(1)},
-    {"NSArray", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
-    {"NSArray", "initWithContentsOfURL:error:", false, 1, 0, ERR(1)},
-    {"NSArray", "writeToURL:atomically:", false, 1, 0, NO_ERR},
-    {"NSArray", "writeToURL:error:", false, 1, 0, ERR(1)},
 };
 
 // A host implementation can tail-call another routed method with the guest's
@@ -143,6 +112,88 @@ static bool already_forwarded(id value) {
     return false;
 }
 
+// macOS accepts an existing directory link when creating intermediate
+// directories, but rejects a dangling link anywhere in the missing suffix.
+static bool can_create_directories(NSURL *url, void *error) {
+    if (!url.isFileURL) {
+        return true;
+    }
+    NSString *path = url.path;
+    struct stat info;
+    for (NSString *part = path; part.length > 1; part = part.stringByDeletingLastPathComponent) {
+        const char *name = part.fileSystemRepresentation;
+        if (lstat(name, &info) == 0) {
+            if (!S_ISLNK(info.st_mode) || stat(name, &info) == 0) {
+                return true;
+            }
+            break;
+        }
+        if (errno == ENOTDIR) {
+            break;
+        }
+        if (errno != ENOENT) {
+            return true;
+        }
+    }
+    if (error != nullptr) {
+        *(void **)error = autoreleased([NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteUnknownError
+                                                      userInfo:@{NSFilePathErrorKey : path}]);
+    }
+    return false;
+}
+
+// Foundation tests whether the destination exists before replacing it.
+// It cannot do that test through an absolute guest link. Write the complete
+// wrapper beside the link and exchange the two entries in the guest namespace.
+static bool replace_link(NSFileWrapper *wrapper, NSString *path, NSUInteger options, void *error) {
+    struct stat info;
+    if (stat(path.fileSystemRepresentation, &info) != 0) {
+        if (errno != ENOENT) {
+            path_error(error);
+            return false;
+        }
+        if (error != nullptr) {
+            *(void **)error = autoreleased([NSError errorWithDomain:NSCocoaErrorDomain
+                                                             code:NSFileWriteFileExistsError
+                                                         userInfo:@{NSFilePathErrorKey : path}]);
+        }
+        return false;
+    }
+    NSString *pattern = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".swipterm.XXXXXX"];
+    char directory[PATH_MAX];
+    if (![pattern getFileSystemRepresentation:directory maxLength:sizeof(directory)]) {
+        errno = ENAMETOOLONG;
+        path_error(error);
+        return false;
+    }
+    if (mkdtemp(directory) == nullptr) {
+        path_error(error);
+        return false;
+    }
+    NSString *parent = @(directory);
+    @try {
+        NSString *staged = [parent stringByAppendingPathComponent:path.lastPathComponent];
+        NSError *failure = nil;
+        NSURL *temporary = [NSURL fileURLWithPath:staged isDirectory:wrapper.isDirectory];
+        if (![wrapper writeToURL:temporary
+                         options:options & ~NSFileWrapperWritingAtomic
+             originalContentsURL:nil
+                           error:&failure]) {
+            if (error != nullptr) {
+                *(void **)error = autoreleased(failure);
+            }
+            return false;
+        }
+        if (renamex_np(staged.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_SWAP) != 0) {
+            path_error(error);
+            return false;
+        }
+        return true;
+    } @finally {
+        [NSFileManager.defaultManager removeItemAtPath:parent error:nullptr];
+    }
+}
+
 static id path_forwarder(IMP original, SEL selector, path_hook hook) {
     forward call = (forward)original;
     return ^void *(void *self, void *a0, void *a1, void *a2, void *a3, void *a4, void *a5) {
@@ -159,6 +210,27 @@ static id path_forwarder(IMP original, SEL selector, path_hook hook) {
                 bool follow = (hook.follow & bit) != 0;
                 if (hook.atomic_write && ((uintptr_t)a1 & NSDataWritingAtomic) != 0) {
                     follow = false;
+                }
+                if (hook.create_directory && (BOOL)(uintptr_t)a1) {
+                    if (!can_create_directories(value, arguments[hook.error])) {
+                        return nullptr;
+                    }
+                    follow = true;
+                }
+                if (hook.wrapper_write && index == 0) {
+                    NSFileWrapper *wrapper = (__bridge NSFileWrapper *)self;
+                    NSUInteger options = (uintptr_t)a1;
+                    NSURL *url = value;
+                    if (!(options & NSFileWrapperWritingAtomic)) {
+                        follow = wrapper.isRegularFile;
+                    } else if (url.isFileURL && a2 == nullptr) {
+                        struct stat info;
+                        NSString *path = url.path;
+                        if (lstat(path.fileSystemRepresentation, &info) == 0 && S_ISLNK(info.st_mode)) {
+                            bool ok = replace_link(wrapper, path, options, arguments[hook.error]);
+                            return (void *)(uintptr_t)ok;
+                        }
+                    }
                 }
                 holders[index] = [value isKindOfClass:NSURL.class] ? resource_url(value, follow) : host_path(value, follow);
                 if (holders[index] == nil && value != nil) {
@@ -298,6 +370,32 @@ SWIPTERM_EXPORT long _NXMakeDirs(NSString *path, long mode) {
 
 static void file_manager_init(void) {
     Class manager = NSFileManager.class;
+    // The destination is the text stored in the link, even for absolute paths.
+    hook(manager, @selector(createSymbolicLinkAtURL:withDestinationURL:error:), false, ^id(IMP original) {
+        return ^BOOL(NSFileManager *self, NSURL *link, NSURL *target, NSError **error) {
+            if (!link.isFileURL || !target.isFileURL) {
+                return ((BOOL (*)(id, SEL, NSURL *, NSURL *, NSError **))original)(
+                    self, @selector(createSymbolicLinkAtURL:withDestinationURL:error:), link, target, error);
+            }
+            return [self createSymbolicLinkAtPath:link.path withDestinationPath:target.path error:error];
+        };
+    });
+    hook(manager, @selector(getRelationship:ofDirectory:inDomain:toItemAtURL:error:), false, ^id(IMP original) {
+        return ^BOOL(NSFileManager *self, NSURLRelationship *relationship, NSSearchPathDirectory directory,
+                     NSSearchPathDomainMask domain, NSURL *item, NSError **error) {
+            NSURL *base = [self URLForDirectory:directory inDomain:domain appropriateForURL:nil create:NO error:error];
+            return base && [self getRelationship:relationship ofDirectoryAtURL:base toItemAtURL:item error:error];
+        };
+    });
+    hook(NSFileWrapper.class, @selector(initSymbolicLinkWithDestinationURL:), false, ^id(IMP original) {
+        return ^void *(void *self, NSURL *url) {
+            // This URL supplies the link text, not a file for the host to open.
+            if (url.isFileURL && !url.baseURL) {
+                url = url_for_host_path(url.path, url.hasDirectoryPath);
+            }
+            return ((void *(*)(void *, SEL, NSURL *))original)(self, @selector(initSymbolicLinkWithDestinationURL:), url);
+        };
+    });
     // A file the guest can execute may live on a host volume that disallows execution.
     hook(manager, @selector(isExecutableFileAtPath:), false, ^id(IMP original) {
         return ^BOOL(id self, NSString *path) {
@@ -374,13 +472,29 @@ static NSString *url_host_path(NSString *path, bool based) {
     if (already_forwarded(path)) {
         return path;
     }
-    return based && ![path isAbsolutePath] ? path : (host_path(path, true) ?: path);
+    return based && ![path isAbsolutePath] ? path : (host_path(path, false) ?: path);
+}
+
+// NSURL infers the directory hint through a link, even if the destination
+// is an absolute guest path that the host cannot follow.
+static bool link_directory_hint(NSString *path, BOOL *directory) {
+    const char *name = path.fileSystemRepresentation;
+    struct stat info;
+    if (name == nullptr || lstat(name, &info) != 0 || !S_ISLNK(info.st_mode)) {
+        return false;
+    }
+    *directory = stat(name, &info) == 0 && S_ISDIR(info.st_mode);
+    return true;
 }
 
 static void urls_file_init(Class url) {
     hook(url, @selector(fileURLWithPath:), true, ^id(IMP original) {
         return ^NSURL *(id self, NSString *path) {
             NSString *host = url_host_path(path, false);
+            BOOL directory;
+            if (link_directory_hint(path, &directory)) {
+                return file_url(self, @selector(fileURLWithPath:isDirectory:), host, directory);
+            }
             return ((NSURL * (*)(id, SEL, NSString *)) original)(self, @selector(fileURLWithPath:), host);
         };
     });
@@ -411,7 +525,7 @@ static void urls_file_init(Class url) {
             char host[PATH_MAX];
             const char *translated = path;
             if (path != nullptr && (base == nil || path[0] == '/')) {
-                translated = host_cpath(path, true, host) ?: path;
+                translated = host_cpath(path, false, host) ?: path;
             }
             return ((NSURL * (*)(id, SEL, const char *, BOOL, NSURL *)) original)(
                 self, @selector(fileURLWithFileSystemRepresentation:isDirectory:relativeToURL:), translated, directory,
@@ -421,10 +535,15 @@ static void urls_file_init(Class url) {
     hook(url, @selector(initFileURLWithPath:), false, ^id(IMP original) {
         return ^void *(void *self, NSString *path) {
             NSString *host = url_host_path(path, false);
+            BOOL directory;
+            if (link_directory_hint(path, &directory)) {
+                return init_file_url(self, @selector(initFileURLWithPath:isDirectory:), host, directory);
+            }
             return ((void *(*)(void *, SEL, NSString *))original)(self, @selector(initFileURLWithPath:), host);
         };
     });
     hook(url, @selector(initFileURLWithPath:isDirectory:), false, ^id(IMP original) {
+        init_file_url = (typeof(init_file_url))original;
         return ^void *(void *self, NSString *path, BOOL directory) {
             NSString *host = url_host_path(path, false);
             return ((void *(*)(void *, SEL, NSString *, BOOL))original)(self, @selector(initFileURLWithPath:isDirectory:),
@@ -451,7 +570,7 @@ static void urls_file_init(Class url) {
                         char host[PATH_MAX];
                         const char *translated = path;
                         if (path != nullptr && (base == nil || path[0] == '/')) {
-                            translated = host_cpath(path, true, host) ?: path;
+                            translated = host_cpath(path, false, host) ?: path;
                         }
                         return ((void *(*)(void *, SEL, const char *, BOOL, NSURL *))original)(
                             self, @selector(initFileURLWithFileSystemRepresentation:isDirectory:relativeToURL:),
@@ -463,7 +582,7 @@ static void urls_file_init(Class url) {
             if ([string rangeOfString:@"file:" options:NSAnchoredSearch | NSCaseInsensitiveSearch].length) {
                 NSURLComponents *components = [NSURLComponents componentsWithString:string];
                 NSString *guest = components.path;
-                NSString *host = host_path(guest, true);
+                NSString *host = host_path(guest, false);
                 if (host != guest) {
                     if (host == nil) {
                         CFRelease(self);
@@ -495,9 +614,21 @@ static void urls_init(void) {
     urls_file_init(url);
     IMP path = method_getImplementation(class_getInstanceMethod(url, @selector(path)));
     physical_path = (typeof(physical_path))path;
+    hook(url, @selector(URLByResolvingSymlinksInPath), false, ^id(IMP original) {
+        return ^NSURL *(NSURL *self) {
+            if (!self.isFileURL) {
+                return ((NSURL *(*)(id, SEL))original)(self, @selector(URLByResolvingSymlinksInPath));
+            }
+            char resolved[PATH_MAX];
+            if (realpath(self.path.fileSystemRepresentation, resolved) == nullptr) {
+                return self;
+            }
+            return [NSURL fileURLWithPath:@(resolved)];
+        };
+    });
     hook(url, @selector(getResourceValue:forKey:error:), false, ^id(IMP original) {
         return ^BOOL(NSURL *self, void *value, NSString *key, void *error) {
-            NSURL *resource = resource_url(self, true);
+            NSURL *resource = resource_url(self, false);
             if (resource == nil) {
                 path_error(error);
                 return NO;
@@ -533,7 +664,7 @@ static void urls_init(void) {
     });
     hook(url, @selector(setResourceValue:forKey:error:), false, ^id(IMP original) {
         return ^BOOL(NSURL *self, id value, NSString *key, void *error) {
-            NSURL *resource = resource_url(self, true);
+            NSURL *resource = resource_url(self, false);
             if (resource == nil) {
                 path_error(error);
                 return NO;
@@ -556,7 +687,7 @@ static void urls_init(void) {
     });
     hook(url, @selector(resourceValuesForKeys:error:), false, ^id(IMP original) {
         return ^NSDictionary *(NSURL *self, NSArray *keys, void *error) {
-            NSURL *resource = resource_url(self, true);
+            NSURL *resource = resource_url(self, false);
             if (resource == nil) {
                 path_error(error);
                 return nil;

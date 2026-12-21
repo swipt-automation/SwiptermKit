@@ -11,7 +11,7 @@ static CFStringRef host_path_string(CFStringRef path, CFURLPathStyle style, bool
         (based && (CFStringGetLength(path) == 0 || CFStringGetCharacterAtIndex(path, 0) != '/'))) {
         return path == nullptr ? nullptr : CFRetain(path);
     }
-    return host_string(path, true);
+    return host_string(path, false);
 }
 
 EXPORT CFURLRef CFURLCreateWithFileSystemPath(CFAllocatorRef allocator, CFStringRef path, CFURLPathStyle style,
@@ -48,7 +48,7 @@ static const UInt8 *host_representation(const UInt8 *buffer, CFIndex length, boo
     char path[PATH_MAX];
     memcpy(path, buffer, (size_t)length);
     path[length] = '\0';
-    if (!swipterm_path_to_host(path, host, true)) {
+    if (!swipterm_path_to_host(path, host, false)) {
         return nullptr;
     }
     *host_length = (CFIndex)strlen(host);
@@ -119,7 +119,7 @@ EXPORT CFURLRef CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef stri
         return url;
     }
     if (!HOST(CFURLGetFileSystemRepresentation)(url, false, (UInt8 *)path, sizeof(path)) ||
-        !swipterm_path_to_host(path, host, true)) {
+        !swipterm_path_to_host(path, host, false)) {
         CFRelease(url);
         return nullptr;
     }
