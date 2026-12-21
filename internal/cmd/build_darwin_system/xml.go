@@ -103,7 +103,7 @@ func (b *builder) buildXML(directory string, root string) error {
 		filepath.Join(directory, "Pregenerated Files", "include", "libxml", "xmlversion.h"),
 	)
 	if err == nil {
-		err = b.xcode(directory, root, "libxml2", []string{"libxml2"}, settings...)
+		err = b.xcode(directory, root, "libxml2", []string{"libxml2", "xmllint", "xmlcatalog"}, settings...)
 	}
 	if err != nil {
 		return err
@@ -125,7 +125,7 @@ func (b *builder) buildXML(directory string, root string) error {
 	}
 	if err == nil {
 		// The headers of the libxml2 just built, whose conditions are met.
-		err = b.xcode(xslt, root, "libxslt", []string{"libxslt", "libexslt"},
+		err = b.xcode(xslt, root, "libxslt", []string{"libxslt", "libexslt", "xsltproc"},
 			append(settings, "LIBXML2_HEADER_PATH="+filepath.Join(root, "usr", "include"))...)
 	}
 	return err

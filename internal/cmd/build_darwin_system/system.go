@@ -53,10 +53,11 @@ const browserContents = "System/Applications/Swipterm Browser.app/Contents/"
 var browserInfo []byte
 
 var systemSymlinks = map[string]string{
-	browserContents + "MacOS/open": "/usr/local/bin/open",
-	"usr/bin/open":                 "../local/bin/open",
-	"usr/bin/pbcopy":               "../local/bin/pbcopy",
-	"usr/bin/pbpaste":              "../local/bin/pbpaste",
+	templateRoot + "/private/var/select/sh": "/bin/bash",
+	browserContents + "MacOS/open":          "/usr/local/bin/open",
+	"usr/bin/open":                          "../local/bin/open",
+	"usr/bin/pbcopy":                        "../local/bin/pbcopy",
+	"usr/bin/pbpaste":                       "../local/bin/pbpaste",
 	// Xcode's optional system components live on the writable data volume.
 	"System/Library/CoreServices/CoreTypes.bundle": "../../../Library/Apple/System/Library/CoreServices/CoreTypes.bundle",
 	"usr/bin/rvictl":     "../../Library/Apple/usr/bin/rvictl",
@@ -81,6 +82,7 @@ type attributes struct {
 
 // Owners and permissions that differ from root:wheel and the installed permissions.
 var attributeOverrides = map[string]attributes{
+	"usr/bin/su":                                                  {0, 0, 0o4755},
 	"usr/bin/chsh":                                                {0, 0, 0o4755},
 	"usr/bin/sudo":                                                {0, 0, 0o4755},
 	templateRoot + "/Applications":                                {0, 80, 0o775},

@@ -22,7 +22,7 @@ type pkg struct {
 	ship []string
 }
 
-var packages = []pkg{
+var packages = slices.Concat([]pkg{
 	{
 		name:   "file_cmds",
 		source: appleSource("file_cmds-479"),
@@ -103,7 +103,7 @@ var packages = []pkg{
 		name:   "adv_cmds",
 		source: appleSource("adv_cmds-237"),
 		build: func(b *builder, directory string, root string) error {
-			err := b.xcode(directory, root, "adv_cmds", []string{"gencat", "last", "locale", "pkill", "ps", "stty", "tabs", "tty", "whois"})
+			err := b.xcode(directory, root, "adv_cmds", []string{"gencat", "last", "locale", "localedef", "pkill", "ps", "stty", "tabs", "tty", "whois"})
 			if err != nil {
 				return err
 			}
@@ -126,10 +126,10 @@ var packages = []pkg{
 		source: appleSource("system_cmds-1042.120.1"),
 		build: func(b *builder, directory string, root string) error {
 			return b.xcode(directory, root, "system_cmds", []string{
-				"arch", "machine", "getconf", "hostinfo", "mkfile", "pagesize", "sync", "sysctl", "vm_stat",
+				"arch", "machine", "getconf", "hostinfo", "mkfile", "nologin", "pagesize", "sync", "sysctl", "vm_stat", "wait4path",
 			})
 		},
-		ship: []string{"bin/sync", "usr/bin/*", "usr/sbin/mkfile", "usr/sbin/sysctl"},
+		ship: []string{"bin/sync", "bin/wait4path", "sbin/nologin", "usr/bin/*", "usr/sbin/mkfile", "usr/sbin/sysctl"},
 	},
 	{
 		name:   "basic_cmds",
@@ -143,7 +143,7 @@ var packages = []pkg{
 		name:   "misc_cmds",
 		source: appleSource("misc_cmds-45"),
 		build: func(b *builder, directory string, root string) error {
-			return b.xcode(directory, root, "misc_cmds", []string{"leave", "ncal", "tsort", "units"})
+			return b.xcode(directory, root, "misc_cmds", []string{"cal", "leave", "ncal", "tsort", "units"})
 		},
 		ship: []string{"usr/bin/*", "usr/share/misc/units.lib"},
 	},
@@ -167,7 +167,11 @@ var packages = []pkg{
 		name:   "less",
 		source: appleSource("less-50"),
 		build: func(b *builder, directory string, root string) error {
-			return b.xcode(directory, root, "less", []string{"less", "lessecho", "lesskey"})
+			err := b.xcode(directory, root, "less", []string{"less", "lessecho", "lesskey"})
+			if err != nil {
+				return err
+			}
+			return hardlink(root, "usr/bin/less", "usr/bin/more")
 		},
 		ship: []string{"usr/bin/*"},
 	},
@@ -237,7 +241,11 @@ var packages = []pkg{
 			if err != nil {
 				return err
 			}
-			return hardlink(root, "bin/dash", "bin/sh")
+			err = os.WriteFile(filepath.Join(directory, "sh.c"), shSource, 0o644)
+			if err != nil {
+				return err
+			}
+			return b.compileTool(directory, root, "bin/sh", "sh.c")
 		},
 		ship: []string{"bin/dash", "bin/sh"},
 	},
@@ -350,16 +358,20 @@ var packages = []pkg{
 		source: appleSource("xar-503"),
 		build: func(b *builder, directory string, root string) error {
 			source := filepath.Join(directory, "xar")
-			err := b.configure(source, "--prefix=/usr")
+			err := b.configure(source, "--prefix=/usr", "CPPFLAGS=-Ilib -isystem "+b.headers)
 			if err == nil {
-				err = b.make(source, "lib/libxar.1.dylib")
+				err = b.make(source, "lib/libxar.1.dylib", "src/ixar")
 			}
 			if err != nil {
 				return err
 			}
-			return tool.CopyFile(filepath.Join(source, "lib/libxar.1.dylib"), filepath.Join(root, "usr/lib/libxar.1.dylib"), 0o755)
+			err = tool.CopyFile(filepath.Join(source, "lib/libxar.1.dylib"), filepath.Join(root, "usr/lib/libxar.1.dylib"), 0o755)
+			if err != nil {
+				return err
+			}
+			return tool.CopyFile(filepath.Join(source, "src/ixar"), filepath.Join(root, "usr/bin/xar"), 0o755)
 		},
-		ship: []string{"usr/lib/libxar.1.dylib"},
+		ship: []string{"usr/lib/libxar.1.dylib", "usr/bin/xar"},
 	},
 	{
 		name:   "ncurses",
@@ -460,7 +472,7 @@ var packages = []pkg{
 			return copyFiles(root, map[string]string{filepath.Join(certificates, filepath.Base(caSource.url)): "private/etc/ssl/cert.pem"})
 		},
 		// curl and Security.framework link the libraries statically.
-		ship: []string{"private/etc/ssl/cert.pem"},
+		ship: []string{"usr/bin/openssl", "private/etc/ssl/cert.pem", "private/etc/ssl/*.cnf"},
 	},
 	{
 		name:   "curl",
@@ -727,7 +739,7 @@ var packages = []pkg{
 		build: func(b *builder, directory string, root string) error {
 			return b.buildXML(directory, root)
 		},
-		ship: []string{"usr/lib/libxml2.2.dylib", "usr/lib/libxslt.1.dylib", "usr/lib/libexslt.0.dylib"},
+		ship: []string{"usr/lib/libxml2.2.dylib", "usr/lib/libxslt.1.dylib", "usr/lib/libexslt.0.dylib", "usr/bin/xmllint", "usr/bin/xmlcatalog", "usr/bin/xsltproc"},
 	},
 	{
 		name:   "libswiftDarwin",
@@ -754,7 +766,7 @@ var packages = []pkg{
 		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
 	umbrellasPackage(),
-}
+}, unixTools, buildTools, archiveTools)
 
 const quarantineStub = `#pragma once
 typedef struct _qtn_file_s *qtn_file_t;
