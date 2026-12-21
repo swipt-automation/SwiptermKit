@@ -22,7 +22,7 @@ const sourceStamp = ".swipterm-stamp"
 type source struct {
 	name       string
 	repository string
-	tag        string
+	revision   string
 	// The parts of the repository that are taken, all of it if none.
 	paths  []string
 	url    string
@@ -31,11 +31,11 @@ type source struct {
 
 func appleSource(tag string) source {
 	project := tag[:strings.LastIndex(tag, "-")]
-	return source{name: tag, repository: "https://github.com/apple-oss-distributions/" + project + ".git", tag: tag}
+	return source{name: tag, repository: "https://github.com/apple-oss-distributions/" + project + ".git", revision: tag}
 }
 
-func gitSource(name string, repository string, tag string, paths ...string) source {
-	return source{name: name, repository: repository, tag: tag, paths: paths}
+func gitSource(name string, repository string, revision string, paths ...string) source {
+	return source{name: name, repository: repository, revision: revision, paths: paths}
 }
 
 func archiveSource(name string, url string, sha256 string) source {
@@ -46,7 +46,7 @@ func (s source) identity() string {
 	if s.url != "" {
 		return s.url + "#" + s.sha256
 	}
-	identity := s.repository + "#" + s.tag
+	identity := s.repository + "#" + s.revision
 	if len(s.paths) > 0 {
 		identity += ":" + strings.Join(s.paths, ",")
 	}
@@ -107,7 +107,7 @@ func (b *builder) fetchSource(s source) error {
 	if s.url != "" {
 		err = b.fetchArchive(s, temporary)
 	} else {
-		err = b.fetchTag(s, temporary)
+		err = b.fetchGit(s, temporary)
 	}
 	if err != nil {
 		return err
@@ -123,7 +123,7 @@ func (b *builder) fetchSource(s source) error {
 	return os.Rename(temporary, directory)
 }
 
-func (b *builder) fetchTag(s source, destination string) error {
+func (b *builder) fetchGit(s source, destination string) error {
 	repository := filepath.Join(b.work, "git", s.name+".git")
 	_, err := os.Stat(repository)
 	if err != nil {
@@ -132,11 +132,15 @@ func (b *builder) fetchTag(s source, destination string) error {
 			return err
 		}
 	}
-	err = tool.Run(exec.Command("git", "-C", repository, "fetch", "--quiet", "--depth", "1", s.repository, "refs/tags/"+s.tag+":refs/tags/"+s.tag))
+	ref := s.revision
+	if hash, err := hex.DecodeString(ref); err != nil || len(hash) != 20 {
+		ref = "refs/tags/" + ref
+	}
+	err = tool.Run(exec.Command("git", "-C", repository, "fetch", "--quiet", "--depth", "1", s.repository, ref))
 	if err != nil {
 		return err
 	}
-	return pipe(exec.Command("git", slices.Concat([]string{"-C", repository, "archive", "--format=tar", s.tag}, s.paths)...), exec.Command("tar", "-x", "-C", destination))
+	return pipe(exec.Command("git", slices.Concat([]string{"-C", repository, "archive", "--format=tar", "FETCH_HEAD"}, s.paths)...), exec.Command("tar", "-x", "-C", destination))
 }
 
 func (b *builder) fetchArchive(s source, destination string) error {
@@ -187,3 +191,6 @@ func pipe(producer *exec.Cmd, consumer *exec.Cmd) error {
 	}
 	return E.Errors(consumer.Run(), producer.Wait())
 }
+
+var darlingSource = gitSource("darling-50579a09", "https://github.com/darlinghq/darling.git",
+	"50579a09a3fe15e34b2dc660cacd26ca75ed1bec", "src/PlistBuddy", "src/ditto", "src/unxip")
