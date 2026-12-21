@@ -388,7 +388,7 @@ func oldestHostExports() (map[string]map[string]bool, error) {
 		if match == nil {
 			return E.New("no install name in ", name)
 		}
-		library := string(match[1])
+		library := hostInstallName(string(match[1]))
 		exports[library], reexports[library] = tbdExports(content, platformHost)
 		return nil
 	})

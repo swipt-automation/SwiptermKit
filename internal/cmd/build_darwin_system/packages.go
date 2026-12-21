@@ -601,6 +601,14 @@ var packages = []pkg{
 			reexports:   []string{"System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"},
 		},
 	),
+	wrapperPackage("CoreGraphics", wrapper{
+		installName: "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+		hosts:       []string{"/usr/lib/swift/libswiftCoreGraphics.dylib"},
+	}),
+	wrapperPackage("CoreML", wrapper{
+		installName: "/System/Library/Frameworks/CoreML.framework/Versions/A/CoreML",
+		hosts:       []string{"/usr/lib/swift/libswiftCoreML.dylib"},
+	}),
 	wrapperPackage("Metal", wrapper{
 		installName: "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
 		source: "Metal",
@@ -627,7 +635,7 @@ var packages = []pkg{
 	wrapperPackage("CoreServices", wrapper{
 		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
 		source:      "CoreServices",
-		ldflags:     []string{"-framework", "CoreFoundation", "-Wl,-reexport_framework,CoreFoundation", "-framework", "Foundation", "-lobjc"},
+		ldflags:     []string{"-framework", "CoreFoundation", "-Wl,-reexport_framework,CoreFoundation", "-framework", "Foundation", "-lobjc", "-Wl,-reexported_symbols_list,math.exp"},
 		hosts:       []string{"/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork"},
 	}),
 	wrapperPackage("libsqlite3", wrapper{

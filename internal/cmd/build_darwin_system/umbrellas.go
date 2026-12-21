@@ -14,8 +14,12 @@ import (
 type umbrellaStub struct {
 	installName string
 	reexports   []string
+	from        string
+	symbols     []string
 	source      string
 }
+
+const hiServices = "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/Frameworks/HIServices.framework/Versions/A/HIServices"
 
 var umbrellaStubs = []umbrellaStub{
 	{
@@ -24,13 +28,26 @@ var umbrellaStubs = []umbrellaStub{
 	},
 	subframeworkStub("CoreServices", "A", "AE", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	subframeworkStub("CoreServices", "A", "CarbonCore", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "DictionaryServices", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	subframeworkStub("CoreServices", "A", "FSEvents", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	subframeworkStub("CoreServices", "A", "LaunchServices", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	subframeworkStub("CoreServices", "A", "Metadata", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
 	subframeworkStub("CoreServices", "A", "OSServices", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "SearchKit", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
-	subframeworkStub("CoreServices", "A", "SharedFileList", "A", "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"),
+	{
+		installName: hiServices,
+		from:        "@host/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",
+		symbols: []string{
+			"_AXObserverAddNotification", "_AXObserverCreate", "_AXObserverGetRunLoopSource", "_AXObserverRemoveNotification",
+			"_AXUIElementCopyAttributeValue", "_AXUIElementCopyMultipleAttributeValues", "_AXUIElementCopyParameterizedAttributeValue",
+			"_AXUIElementCreateSystemWide", "_AXUIElementGetPid", "_AXUIElementGetTypeID", "_AXUIElementPerformAction",
+			"_AXUIElementSetAttributeValue", "_AXValueCreate", "_AXValueGetType", "_AXValueGetTypeID", "_AXValueGetValue",
+		},
+	},
+	{
+		installName: "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
+		reexports:   []string{"@host/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"},
+		from:        "@host/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
+		symbols:     []string{"_SCDynamicStoreCreate"},
+	},
 	{
 		installName: "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices",
 		reexports: []string{
@@ -39,6 +56,7 @@ var umbrellaStubs = []umbrellaStub{
 			"/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
 			"/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText",
 			"/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO",
+			hiServices,
 		},
 		source: `
 __attribute__((visibility("default"))) int SetApplicationIsDaemon(unsigned char daemon) { return daemon ? 0 : -4; }
@@ -46,32 +64,14 @@ __attribute__((visibility("default"))) const double ApplicationServicesVersionNu
 __attribute__((visibility("default"))) const unsigned char ApplicationServicesVersionString[] = "@(#)PROGRAM:ApplicationServices  PROJECT:ApplicationServices-66\n";
 `,
 	},
-	subframeworkStub("ApplicationServices", "A", "ATS", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
-	subframeworkStub("ApplicationServices", "A", "ATSUI", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
 	subframeworkStub("ApplicationServices", "A", "ColorSync", "A", "/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync"),
-	subframeworkStub("ApplicationServices", "A", "ColorSyncLegacy", "A", "/System/Library/Frameworks/ColorSync.framework/Versions/A/ColorSync"),
 	subframeworkStub("ApplicationServices", "A", "CoreGraphics", "A", "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"),
 	subframeworkStub("ApplicationServices", "A", "CoreText", "A", "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText"),
-	subframeworkStub("ApplicationServices", "A", "HIServices", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
 	subframeworkStub("ApplicationServices", "A", "ImageIO", "A", "/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO"),
-	subframeworkStub("ApplicationServices", "A", "PrintCore", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
-	subframeworkStub("ApplicationServices", "A", "QD", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
-	subframeworkStub("ApplicationServices", "A", "SpeechSynthesis", "A", "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"),
 	{
 		installName: "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon",
-		reexports: []string{
-			"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices",
-			"/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
-		},
+		reexports:   []string{"/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"},
 	},
-	subframeworkStub("Carbon", "A", "CommonPanels", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "HIToolbox", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "Help", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "ImageCapture", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "Ink", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "OpenScripting", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "SecurityHI", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
-	subframeworkStub("Carbon", "A", "SpeechRecognition", "A", "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"),
 	{
 		installName: "/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa",
 		reexports: []string{
@@ -88,18 +88,12 @@ __attribute__((visibility("default"))) const unsigned char CocoaVersionString[] 
 		installName: "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/QuickLookUI",
 		reexports:   []string{"/System/Library/Frameworks/QuickLook.framework/Versions/A/QuickLook"},
 	},
-	subframeworkStub("Quartz", "A", "ImageKit", "A", "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"),
 	subframeworkStub("Quartz", "A", "PDFKit", "A", "/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit"),
-	subframeworkStub("Quartz", "A", "QuartzComposer", "A", "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"),
-	subframeworkStub("Quartz", "A", "QuartzFilters", "A", "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"),
 	subframeworkStub("Quartz", "A", "QuickLookUI", "A", "/System/Library/Frameworks/QuickLookUI.framework/Versions/A/QuickLookUI"),
 	{
 		installName: "/System/Library/Frameworks/Quartz.framework/Versions/A/Quartz",
 		reexports: []string{
 			"/System/Library/Frameworks/PDFKit.framework/Versions/A/PDFKit",
-			"/System/Library/Frameworks/Quartz.framework/Versions/A/Frameworks/ImageKit.framework/Versions/A/ImageKit",
-			"/System/Library/Frameworks/Quartz.framework/Versions/A/Frameworks/QuartzComposer.framework/Versions/A/QuartzComposer",
-			"/System/Library/Frameworks/Quartz.framework/Versions/A/Frameworks/QuartzFilters.framework/Versions/A/QuartzFilters",
 			"/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
 			"/System/Library/Frameworks/QuickLookUI.framework/Versions/A/QuickLookUI",
 		},
@@ -107,10 +101,6 @@ __attribute__((visibility("default"))) const unsigned char CocoaVersionString[] 
 	{
 		installName: "/System/Library/Frameworks/SecurityFoundation.framework/Versions/A/SecurityFoundation",
 		reexports:   []string{"/System/Library/Frameworks/Security.framework/Versions/A/Security"},
-	},
-	{
-		installName: "/System/Library/Frameworks/SecurityInterface.framework/Versions/A/SecurityInterface",
-		reexports:   []string{"/System/Library/Frameworks/SecurityFoundation.framework/Versions/A/SecurityFoundation"},
 	},
 	{
 		installName: "/System/Library/Frameworks/CoreMIDIServer.framework/Versions/A/CoreMIDIServer",
@@ -180,6 +170,14 @@ func (b *builder) ensureFrameworkLink(root string, relative string, target strin
 	return os.Symlink(target, full)
 }
 
+func writeReexportStub(file string, target string, symbols []string) error {
+	tbd := "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '" + target + "'\n"
+	if len(symbols) > 0 {
+		tbd += "exports:\n  - targets: [ arm64-macos ]\n    symbols: [ " + strings.Join(symbols, ", ") + " ]\n"
+	}
+	return os.WriteFile(file, []byte(tbd+"...\n"), 0o644)
+}
+
 func (b *builder) buildUmbrella(directory string, root string, u umbrellaStub) error {
 	if b.earlierPackageHas(u.installName) {
 		return b.linkParentSubframeworkDirectory(root, u.installName)
@@ -201,35 +199,33 @@ func (b *builder) buildUmbrella(directory string, root string, u umbrellaStub) e
 	link = append(link, versions...)
 	for index, target := range u.reexports {
 		stub := filepath.Join(directory, "reexport"+strconv.Itoa(index)+".tbd")
-		tbd := strings.Join([]string{
-			"--- !tapi-tbd",
-			"tbd-version: 4",
-			"targets: [ arm64-macos ]",
-			"install-name: '" + target + "'",
-			"exports:",
-			"  - targets: [ arm64-macos ]",
-			"    symbols: [ ___swipterm_umbrella_reexport ]",
-			"...",
-			"",
-		}, "\n")
-		err = os.WriteFile(stub, []byte(tbd), 0o644)
+		err = writeReexportStub(stub, target, nil)
 		if err != nil {
 			return err
 		}
 		link = append(link, "-reexport_library", stub)
+	}
+	if u.from != "" {
+		stub := filepath.Join(directory, "symbols.tbd")
+		err = writeReexportStub(stub, u.from, u.symbols)
+		if err != nil {
+			return err
+		}
+		list := filepath.Join(directory, "symbols.exp")
+		err = os.WriteFile(list, []byte(strings.Join(u.symbols, "\n")+"\n"), 0o644)
+		if err != nil {
+			return err
+		}
+		link = append(link, "-weak_library", stub, "-reexported_symbols_list", list)
 	}
 	output := filepath.Join(root, u.installName)
 	err = os.MkdirAll(filepath.Dir(output), 0o755)
 	if err != nil {
 		return err
 	}
-	var linker []string
-	for _, argument := range link {
-		linker = append(linker, "-Wl,"+argument)
-	}
 	err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-		"-std=c2x", "-dynamiclib", "-o", output,
-	}, linker, []string{source})...)
+		"-std=c2x", "-dynamiclib", "-nostdlib", "-o", output,
+	}, linkerArguments(link...), []string{source})...)
 	if err != nil {
 		return err
 	}
