@@ -11,6 +11,8 @@ typedef enum : uint32_t {
     IPC_TERMINAL_SIZE,
     IPC_FINISH,
     IPC_UNMOUNT,
+    IPC_STORAGE,
+    IPC_PROGRESS,
 } ipc_kind;
 
 typedef struct {

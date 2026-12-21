@@ -9,12 +9,21 @@ SWIPTERM_EXPORT NSError *DMNSError(int) {
 
 SWIPTERM_EXPORT
 @interface DMManager : NSObject
++ (instancetype)sharedManagerForThread;
 @property(nonatomic) DASessionRef defaultDASession;
 - (DADiskRef)copyDiskForMountPoint:(NSString *)path error:(int *)error CF_RETURNS_RETAINED;
 @end
 
 @implementation DMManager {
     id _session;
+}
+
++ (instancetype)sharedManagerForThread {
+    NSMutableDictionary *dictionary = NSThread.currentThread.threadDictionary;
+    NSString *key = NSStringFromClass(self);
+    id manager = dictionary[key];
+    if (!manager) dictionary[key] = manager = [self new];
+    return manager;
 }
 
 - (void)setDefaultDASession:(DASessionRef)session {

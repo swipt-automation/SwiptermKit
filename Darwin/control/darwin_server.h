@@ -23,6 +23,7 @@ struct darwin_services {
     xpc_object_t submitted;
     pthread_mutex_t command_lock;
     command *commands;
+    void *images;
 };
 
 struct client {
@@ -34,7 +35,11 @@ struct client {
     client *next;
 };
 
-int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid);
+int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid, bool force);
+void darwin_images_start(darwin_services *server);
+void darwin_images_stop(darwin_services *server);
+int darwin_storage_mount(darwin_container *container);
+void darwin_storage_receive(client *peer, ipc_packet *packet);
 bool command_receive(client *peer, ipc_packet *packet);
 void command_disconnect(client *peer);
 int commands_publish(darwin_services *server);

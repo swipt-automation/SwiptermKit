@@ -48,7 +48,7 @@ ifeq ($(SDK),iphoneos)
 endif
 
 $(BUILD)/darwin_run: ../Tools/darwin_run/darwin_run.c $(LIB) include/LibSwiptermDarwin.h
-	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(LIB) -framework CoreFoundation -o $@
+	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(LIB) -framework CoreFoundation -framework Foundation -framework Security -lAppleArchive -o $@
 
 -include $(LIB_OBJECTS:.o=.d) $(RUN_OBJECTS:.o=.d)
 

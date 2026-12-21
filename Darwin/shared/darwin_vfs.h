@@ -51,6 +51,7 @@ typedef struct {
     bool mount_points;
     bool root_volume;
     bool removable;
+    dev_t device;
 } darwin_mount_options;
 
 struct darwin_mount {
@@ -116,6 +117,7 @@ bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at
 int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]);
 void darwin_node_attr(const darwin_node *node, darwin_attr *attr);
 bool darwin_guest_path_from_host(darwin_container *container, const char *host, char guest[DARWIN_PATH_MAX]);
+dev_t darwin_mount_allocate_device(darwin_container *container);
 int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
                      const darwin_mount_options *options);
 int darwin_node_stat(const darwin_node *node, struct stat *info);
@@ -141,12 +143,12 @@ bool darwin_meta_hidden(const char *name);
 uint32_t darwin_meta_hidden_flags(void);
 const darwin_manifest *darwin_manifest_load(const void *data, size_t size);
 
-#if DARWIN_RUNNER
 typedef struct {
     int32_t fd;
     uint32_t type;
 } darwin_fd_info;
 
+#if DARWIN_RUNNER
 int darwin_fd_list(darwin_fd_info **out);
 int darwin_fd_init(void);
 int darwin_fd_enter(void);

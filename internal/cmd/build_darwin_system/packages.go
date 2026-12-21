@@ -724,6 +724,32 @@ var packages = slices.Concat([]pkg{
 			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermLaunchdJob,_OBJC_METACLASS_$_OSLaunchdJob",
 		},
 	}),
+	wrapperPackage("libcryptex", wrapper{
+		installName: "/usr/lib/libcryptex.dylib",
+		source:      "libcryptex",
+		standalone:  true,
+		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("MobileAsset", wrapper{
+		installName: "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/MobileAsset",
+		source:      "MobileAsset",
+		ldflags: []string{
+			"-framework", "Foundation", "-lobjc",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermAsset,_OBJC_CLASS_$_MAAsset",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAsset,_OBJC_METACLASS_$_MAAsset",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermAssetQuery,_OBJC_CLASS_$_MAAssetQuery",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAssetQuery,_OBJC_METACLASS_$_MAAssetQuery",
+		},
+	}),
+	wrapperPackage("DiskImages2", wrapper{
+		installName: "/System/Library/PrivateFrameworks/DiskImages2.framework/Versions/A/DiskImages2",
+		source:      "DiskImages2",
+		ldflags: []string{
+			"-framework", "Foundation", "-lobjc",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermAttachedDeviceInfo,_OBJC_CLASS_$_DIAttachedDeviceInfo",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAttachedDeviceInfo,_OBJC_METACLASS_$_DIAttachedDeviceInfo",
+		},
+	}),
 	wrapperPackage("DiskManagement", wrapper{
 		installName: "/System/Library/PrivateFrameworks/DiskManagement.framework/Versions/A/DiskManagement",
 		source:      "DiskManagement",

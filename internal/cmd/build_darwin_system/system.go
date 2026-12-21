@@ -38,7 +38,7 @@ var firmlinks = []string{
 }
 
 var systemDirectories = []string{
-	"System", "System/Library", "System/Library/CoreServices", "System/Library/Templates", "bin", "dev", "sbin", "usr",
+	"System", "System/Library", "System/Library/AssetsV2", "System/Library/CoreServices", "System/Library/Templates", "bin", "dev", "sbin", "usr",
 	"usr/bin", "usr/lib", "usr/libexec", "usr/sbin", "usr/share",
 }
 

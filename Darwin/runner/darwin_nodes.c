@@ -265,7 +265,7 @@ static int shim_unmount(const char *path, int flags) {
     if (fd < 0) {
         return -1;
     }
-    ipc_packet request = {.header = {.kind = IPC_UNMOUNT, .id = device}};
+    ipc_packet request = {.header = {.kind = IPC_UNMOUNT, .id = (uint32_t)device | ((uint64_t)(flags & MNT_FORCE) << 32)}};
     ipc_packet reply;
     int error;
     if (ipc_send(fd, &request) && ipc_receive(fd, &reply)) {
@@ -287,7 +287,7 @@ DARWIN_SHIM(unmount)
 static void statfs_place(const darwin_mount *mount, struct statfs *info) {
     mount = mount->volume;
     strlcpy(info->f_mntonname, guest_display(mount->guest), sizeof(info->f_mntonname));
-    strlcpy(info->f_mntfromname, mount->host, sizeof(info->f_mntfromname));
+    snprintf(info->f_mntfromname, sizeof(info->f_mntfromname), "/dev/disk%u", (unsigned)mount->device);
     info->f_fsid = (fsid_t){.val = {(int32_t)mount->device, 0}};
     info->f_flags &= ~(uint32_t)(MNT_ROOTFS | MNT_RDONLY | MNT_NOSUID);
     info->f_flags |= mount->options.flags & (MNT_RDONLY | MNT_NOSUID);

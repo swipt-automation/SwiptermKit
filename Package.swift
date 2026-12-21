@@ -51,6 +51,9 @@ let package = Package(
             dependencies: ["LibSwiptermDarwin", "SwiptermSupport"],
             linkerSettings: [
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Security"),
+                .linkedLibrary("AppleArchive"),
             ]
         ),
     ]

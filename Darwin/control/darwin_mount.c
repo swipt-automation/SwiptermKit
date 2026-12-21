@@ -148,6 +148,13 @@ static void mount_point_remove(darwin_mount *mount) {
     }
 }
 
+dev_t darwin_mount_allocate_device(darwin_container *container) {
+    pthread_mutex_lock(&container->vfs.lock);
+    dev_t device = mount_device_base + container->vfs.next_device++;
+    pthread_mutex_unlock(&container->vfs.lock);
+    return device;
+}
+
 int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
                      const darwin_mount_options *options) {
     char host[PATH_MAX];
@@ -177,8 +184,13 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
         mount->guest = strdup(guest);
         mount->guest_length = strlen(guest);
         mount->volume = options->root_volume ? darwin_mount_covering(atomic_load(&container->vfs.mounts), "") : mount;
-        mount->device = options->root_volume ? mount->volume->device : mount_device_base + container->vfs.next_device++;
-        error = darwin_mount_replace(container, guest, mount);
+        mount->device = options->root_volume ? mount->volume->device :
+                        options->device ?: mount_device_base + container->vfs.next_device++;
+        if (options->device && !strcmp(darwin_mount_covering(atomic_load(&container->vfs.mounts), guest)->guest, guest)) {
+            error = EBUSY;
+        } else {
+            error = darwin_mount_replace(container, guest, mount);
+        }
         if (error != 0) {
             mount_point_remove(mount);
         }
@@ -208,7 +220,49 @@ static int unmount_locked(darwin_container *container, darwin_mount *mount) {
     return error;
 }
 
-static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid) {
+// XNU returns the vnode paths at the end of PROC_PIDVNODEPATHINFO and PROC_PIDFDVNODEPATHINFO.
+extern int proc_pidinfo(int, int, uint64_t, void *, int);
+extern int proc_pidfdinfo(int, int, int, void *, int);
+
+static bool volume_in_use(darwin_container *container, const darwin_mount *mount) {
+    const darwin_slot *slot = nullptr;
+    pid_t pid;
+    while (darwin_member_next(container->registry, &slot, &pid)) {
+        union {
+            char bytes[4 * MAXPATHLEN];
+            struct {
+                uint32_t fields[20];
+                uint64_t address, size;
+            } region;
+        } info;
+        int size = proc_pidinfo(pid, 9, 0, &info, sizeof(info));
+        if (size >= 2 * MAXPATHLEN &&
+            path_within(info.bytes + size / 2 - MAXPATHLEN, mount->host, mount->host_length)) return true;
+        int capacity = (int)sizeof(darwin_fd_info) * (slot->max_files + DARWIN_RESERVED_FDS);
+        darwin_fd_info *fds = malloc(capacity);
+        if (!fds) return true;
+        int count = proc_pidinfo(pid, 1, 0, fds, capacity) / (int)sizeof(*fds);
+        for (int i = 0; i < count; ++i) {
+            if (fds[i].fd >= container->registry->max_files || fds[i].type != 1) continue;
+            size = proc_pidfdinfo(pid, fds[i].fd, 2, &info, sizeof(info));
+            if (size >= MAXPATHLEN && path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) {
+                free(fds);
+                return true;
+            }
+        }
+        free(fds);
+        uint64_t next = 0;
+        while ((size = proc_pidinfo(pid, 8, next, &info, sizeof(info))) >= MAXPATHLEN) {
+            if (path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) return true;
+            uint64_t end = info.region.address + info.region.size;
+            if (end <= next) break;
+            next = end;
+        }
+    }
+    return false;
+}
+
+static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid, bool force) {
     for (size_t i = 0; i < mounts->count; ++i) {
         darwin_mount *mount = mounts->entries[i];
         if (mount->device != device) {
@@ -226,15 +280,16 @@ static int unmount_device_locked(darwin_container *container, const darwin_mount
                 return EBUSY;
             }
         }
+        if (!force && mount->options.device && volume_in_use(container, mount)) return EBUSY;
         return unmount_locked(container, mount);
     }
     return EINVAL;
 }
 
-int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid) {
+int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid, bool force) {
     pthread_mutex_lock(&container->vfs.lock);
     darwin_mounts *mounts = darwin_mounts_acquire(container);
-    int error = unmount_device_locked(container, mounts, device, uid);
+    int error = unmount_device_locked(container, mounts, device, uid, force);
     darwin_mounts_release(mounts);
     pthread_mutex_unlock(&container->vfs.lock);
     return error;

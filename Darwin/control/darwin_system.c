@@ -1,4 +1,4 @@
-#include "darwin_internal.h"
+#include "darwin_server.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <copyfile.h>
@@ -843,6 +843,10 @@ int darwin_system_mount(darwin_container *container, char **error_message) {
     code = mount_identity(container);
     if (code != 0) {
         return path_error(error_message, "identity", code);
+    }
+    code = darwin_storage_mount(container);
+    if (code) {
+        return path_error(error_message, "storage", code);
     }
     code = darwin_mounts_publish(container);
     return code == 0 ? 0 : path_error(error_message, "mounts", code);
