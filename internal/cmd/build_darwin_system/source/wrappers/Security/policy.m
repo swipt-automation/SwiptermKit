@@ -2,7 +2,6 @@
 #import <Security/oidsalg.h>
 #import <Security/SecPolicySearch.h>
 
-extern CFStringRef SecPolicyGetCompatibilityOidString(SecPolicyRef);
 extern void SecPolicySetOptionsValue(SecPolicyRef, CFStringRef, CFTypeRef);
 extern OSStatus SecTrustSetKeychainsAllowed(SecTrustRef, Boolean);
 extern OSStatus SecTrustAddToInputCertificates(SecTrustRef, CFTypeRef);
@@ -23,6 +22,11 @@ static NSString *policyID(unsigned code) {
     return [NSString stringWithFormat:@"1.2.840.113635.100.1.%u", code];
 }
 
+static NSString *policyIdentifier(SecPolicyRef policy) {
+    NSDictionary *properties = CFBridgingRelease(SecPolicyCopyProperties(policy));
+    return properties[Obj(kSecPolicyOid)];
+}
+
 SEC OSStatus SecPolicyCopy(CSSM_CERT_TYPE type, const CSSM_OID *oid, SecPolicyRef *result) {
     if (type != CSSM_CERT_X_509v3 || !oid) return errSecParam;
     for (size_t i = 0; i < sizeof(policies)/sizeof(*policies); i++) {
@@ -36,7 +40,7 @@ SEC OSStatus SecPolicyCopy(CSSM_CERT_TYPE type, const CSSM_OID *oid, SecPolicyRe
 }
 
 SEC OSStatus SecPolicyGetOID(SecPolicyRef policy, CSSM_OID *oid) {
-    NSString *identifier = Obj(SecPolicyGetCompatibilityOidString(policy));
+    NSString *identifier = policyIdentifier(policy);
     for (size_t i = 0; i < sizeof(policies)/sizeof(*policies); i++) {
         if ([identifier isEqual:policyID(policies[i].code)]) {
             *oid = *policies[i].oid;
@@ -47,7 +51,7 @@ SEC OSStatus SecPolicyGetOID(SecPolicyRef policy, CSSM_OID *oid) {
 }
 
 SEC OSStatus SecPolicySetValue(SecPolicyRef policy, const CSSM_DATA *value) {
-    NSString *identifier = Obj(SecPolicyGetCompatibilityOidString(policy));
+    NSString *identifier = policyIdentifier(policy);
     if ([identifier isEqual:policyID(3)] && value->Length == sizeof(CSSM_APPLE_TP_SSL_OPTIONS)) {
         const CSSM_APPLE_TP_SSL_OPTIONS *ssl = (void *)value->Data;
         if (ssl->ServerName && ssl->ServerNameLen) {

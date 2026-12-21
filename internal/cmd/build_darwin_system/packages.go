@@ -265,6 +265,27 @@ var packages = []pkg{
 		ship: []string{"usr/lib/libmd.dylib"},
 	},
 	{
+		name:   "libxo",
+		source: libxoSource,
+		build: func(b *builder, directory string, root string) error {
+			err := b.configure(directory, "--prefix=/usr", "--disable-gettext")
+			if err != nil {
+				return err
+			}
+			library := filepath.Join(root, "usr/lib/libxo.dylib")
+			err = os.MkdirAll(filepath.Dir(library), 0o755)
+			if err != nil {
+				return err
+			}
+			return b.command(directory, nil, b.cc, append(slices.Clone(b.cflags),
+				"-dynamiclib", "-install_name", "/usr/lib/libxo.dylib", "-compatibility_version", "1", "-current_version", "1",
+				`-DXO_ENCODERDIR="/usr/lib/libxo/encoder"`, "-I.", "-isystem", b.headers,
+				"libxo/libxo.c", "libxo/xo_encoder.c", "libxo/xo_syslog.c", "-lutil",
+				"-o", library)...)
+		},
+		ship: []string{"usr/lib/libxo.dylib"},
+	},
+	{
 		// macOS has the sbuf library of FreeBSD with an usbuf_ prefix, which iOS hosts before 17 lack.
 		name:   "libsbuf",
 		source: gitSource("freebsd-src-13.2.0", "https://github.com/freebsd/freebsd-src.git", "release/13.2.0", "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c", "sys/sys/ctype.h"),

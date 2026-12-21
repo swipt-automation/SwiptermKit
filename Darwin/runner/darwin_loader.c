@@ -438,6 +438,11 @@ void darwin_library_flat_name(const char *name, char *out, size_t size) {
 static void host_library_path(const char *name, char *out, size_t size) {
 #if TARGET_OS_IOS
     darwin_library_flat_name(name, out, size);
+    // iOS 15 ships ColorSync under PrivateFrameworks.
+    if (strcmp(out, "/System/Library/Frameworks/ColorSync.framework/ColorSync") == 0 &&
+        !_dyld_shared_cache_contains_path(out)) {
+        strlcpy(out, "/System/Library/PrivateFrameworks/ColorSync.framework/ColorSync", size);
+    }
 #else
     strlcpy(out, name, size);
 #endif
