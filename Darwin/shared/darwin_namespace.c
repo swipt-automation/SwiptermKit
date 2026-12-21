@@ -455,6 +455,13 @@ bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_nod
     return resolve_at(dirfd, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
 
+bool darwin_node_resolve_at_flags(int dirfd, const char *path, int flags, darwin_node *node) {
+    if ((flags & AT_SYMLINK_NOFOLLOW_ANY) != 0) {
+        return resolve_at(dirfd, path, LOOKUP_NOFOLLOW_ANCESTORS, node);
+    }
+    return darwin_node_resolve_at(dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) == 0, node);
+}
+
 dev_t darwin_mount_device(const char *path, int flags) {
     DARWIN_NODE(node);
     if (!resolve_at(AT_FDCWD, path, (flags & MNT_NOFOLLOW) ? LOOKUP_NOFOLLOW_ANY : LOOKUP_FOLLOW, &node)) {

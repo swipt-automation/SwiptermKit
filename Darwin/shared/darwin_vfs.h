@@ -104,6 +104,7 @@ int darwin_mounts_init(darwin_container *container);
 int darwin_mounts_publish(darwin_container *container);
 void darwin_node_release(darwin_node *node);
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node);
+bool darwin_node_resolve_at_flags(int dirfd, const char *path, int flags, darwin_node *node);
 dev_t darwin_mount_device(const char *path, int flags);
 bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char *to, bool follow,
                               darwin_node *source, darwin_node *target);

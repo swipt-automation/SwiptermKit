@@ -418,7 +418,7 @@ static bool node_host(int dirfd, const char *path, bool follow, darwin_access ac
     }
 
 static bool path_writable(int dirfd, const char *path, int flags, const char *operation, darwin_node *node) {
-    if (!darwin_node_resolve_at(dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) == 0, node)) {
+    if (!darwin_node_resolve_at_flags(dirfd, path, flags, node)) {
         return false;
     }
     if (!node->exists) {
@@ -442,7 +442,7 @@ static void node_created(const darwin_node *node, mode_t mode) {
 
 int shim_fstatat(int dirfd, const char *path, struct stat *info, int flags) {
     DARWIN_NODE(node);
-    if (!darwin_node_resolve_at(dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &node)) {
+    if (!darwin_node_resolve_at_flags(dirfd, path, flags, &node)) {
         return -1;
     }
     return darwin_node_stat(&node, info);
@@ -522,7 +522,7 @@ DARWIN_SHIM(setattrlist)
 
 int shim_faccessat(int dirfd, const char *path, int mode, int flags) {
     DARWIN_NODE(node);
-    if (!darwin_node_resolve_at(dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) == 0, &node)) {
+    if (!darwin_node_resolve_at_flags(dirfd, path, flags, &node)) {
         return -1;
     }
     return darwin_node_access(&node, mode, (flags & AT_EACCESS) != 0);
