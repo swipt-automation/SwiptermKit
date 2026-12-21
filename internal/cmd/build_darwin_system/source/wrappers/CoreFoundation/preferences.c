@@ -702,3 +702,66 @@ EXPORT CFArrayRef CFPreferencesCopyApplicationList(CFStringRef user, CFStringRef
     closedir(listing);
     return names;
 }
+
+// MARK: - Bundle languages
+
+void _CFBundleSetDefaultLocalization(CFStringRef localization);
+void _CFBundleFlushLanguageCachesAfterEUIDChange(void);
+
+static CFArrayRef user_languages;
+
+// A null preference list ignores the main bundle, even when the process uses a different language for resources.
+EXPORT CFArrayRef CFBundleCopyLocalizationsForPreferences(CFArrayRef available, CFArrayRef preferences) {
+    return HOST(CFBundleCopyLocalizationsForPreferences)(available, preferences ?: user_languages);
+}
+
+static CFArrayRef copy_main_languages(void) {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    if (bundle &&
+        CFBundleGetValueForInfoDictionaryKey(bundle, CFSTR("CFBundleAllowMixedLocalizations")) == kCFBooleanTrue) {
+        return CFRetain(user_languages);
+    }
+
+    CFArrayRef available = bundle ? CFBundleCopyBundleLocalizations(bundle) : nullptr;
+    CFStringRef development = bundle ? CFBundleGetDevelopmentRegion(bundle) : nullptr;
+    CFMutableArrayRef preferences = CFArrayCreateMutableCopy(nullptr, 0, user_languages);
+    if (development) {
+        CFArrayAppendValue(preferences, development);
+    }
+    CFArrayRef result = CFBundleCopyLocalizationsForPreferences(available, preferences);
+    CFRelease(preferences);
+    if (available) {
+        CFRelease(available);
+    }
+    return result;
+}
+
+__attribute__((constructor)) static void initialize_localizations(void) {
+    CFStringRef key = CFSTR("AppleLanguages");
+    CFArrayRef requested = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+    if (requested && (CFGetTypeID(requested) != CFArrayGetTypeID() || !CFArrayGetCount(requested))) {
+        CFRelease(requested);
+        requested = nullptr;
+    }
+    user_languages = requested ?: CFLocaleCopyPreferredLanguages();
+
+    // CoreFoundation can cache the runner's main bundle before main(). Prime its language search list through
+    // the volatile argument domain, then restore the user's language preferences for locale APIs.
+    CFArrayRef selected = copy_main_languages();
+    CFStringRef domain = CFSTR(ARGUMENT_DOMAIN);
+    CFDictionaryRef saved = HOST(_CFXPreferencesCopyDictionaryForNamedVolatileSource)(domain) ?: empty_values();
+    CFMutableDictionaryRef arguments = CFDictionaryCreateMutableCopy(nullptr, 0, saved);
+    CFDictionarySetValue(arguments, key, selected);
+    HOST(_CFXPreferencesReplaceValuesInNamedVolatileSource)(domain, arguments);
+    _CFBundleSetDefaultLocalization(CFArrayGetValueAtIndex(selected, 0));
+    _CFBundleFlushLanguageCachesAfterEUIDChange();
+    CFRelease(CFBundleCopyPreferredLocalizationsFromArray(selected));
+
+    if (requested) {
+        CFDictionarySetValue(arguments, key, requested);
+    }
+    HOST(_CFXPreferencesReplaceValuesInNamedVolatileSource)(domain, requested ? arguments : saved);
+    CFRelease(arguments);
+    CFRelease(saved);
+    CFRelease(selected);
+}
