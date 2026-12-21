@@ -37,6 +37,7 @@ static const char *darwin_mount_relative(const darwin_mount *mount, const char *
 typedef enum {
     LOOKUP_NOFOLLOW,
     LOOKUP_NOFOLLOW_ANY,
+    LOOKUP_NOFOLLOW_ANCESTORS,
     LOOKUP_FOLLOW,
     LOOKUP_EXCLUSIVE,
 } lookup_mode;
@@ -339,7 +340,8 @@ static bool resolve_with(darwin_mounts *mounts, const darwin_cred *cred, int dir
         }
         node->has_parent = true;
         node->parent = parent;
-        if (walk->link && walk->mode == LOOKUP_NOFOLLOW_ANY) {
+        if (walk->link && (walk->mode == LOOKUP_NOFOLLOW_ANY ||
+                           (walk->mode == LOOKUP_NOFOLLOW_ANCESTORS && (!last || trailing_slash)))) {
             errno = ELOOP;
             return false;
         }
@@ -473,6 +475,13 @@ bool darwin_node_resolve_open_at(int dirfd, const char *path, int flags, darwin_
     lookup_mode mode = (flags & (O_NOFOLLOW | O_SYMLINK)) != 0 ? LOOKUP_NOFOLLOW : LOOKUP_FOLLOW;
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         mode = LOOKUP_EXCLUSIVE;
+    }
+    if ((flags & O_NOFOLLOW_ANY) != 0) {
+        if ((flags & O_NOFOLLOW) != 0) {
+            errno = EINVAL;
+            return false;
+        }
+        mode = mode == LOOKUP_FOLLOW ? LOOKUP_NOFOLLOW_ANY : LOOKUP_NOFOLLOW_ANCESTORS;
     }
     return resolve_at(dirfd, path, mode, node);
 }
