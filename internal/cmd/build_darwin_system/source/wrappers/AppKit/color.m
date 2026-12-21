@@ -1,22 +1,15 @@
 #import "appkit.h"
 
-@interface UIColor : NSObject <NSSecureCoding>
-+ (instancetype)colorWithCGColor:(CGColorRef)color;
-+ (instancetype)colorWithRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
-+ (instancetype)colorWithWhite:(CGFloat)white alpha:(CGFloat)alpha;
-+ (instancetype)colorWithHue:(CGFloat)hue saturation:(CGFloat)saturation brightness:(CGFloat)brightness alpha:(CGFloat)alpha;
-+ (instancetype)colorNamed:(NSString *)name;
-@property(nonatomic, readonly) CGColorRef CGColor;
-- (BOOL)getRed:(CGFloat *)red green:(CGFloat *)green blue:(CGFloat *)blue alpha:(CGFloat *)alpha;
-@end
-
-@interface NSColor : UIColor
-@end
+SWIPTERM_EXPORT NSString *const NSCalibratedRGBColorSpace = @"NSCalibratedRGBColorSpace";
+SWIPTERM_EXPORT NSString *const NSCalibratedWhiteColorSpace = @"NSCalibratedWhiteColorSpace";
+SWIPTERM_EXPORT NSString *const NSCustomColorSpace = @"NSCustomColorSpace";
 
 SWIPTERM_EXPORT
-@interface NSColorSpace : NSObject
+@interface NSColorSpace : NSObject <NSSecureCoding, NSCopying>
 @property(nonatomic, readonly) CGColorSpaceRef CGColorSpace;
 @property(nonatomic, readonly) NSInteger numberOfColorComponents;
+@property(nonatomic, readonly) int identifier;
+@property(nonatomic, readonly) NSInteger colorSpaceModel;
 @end
 
 @implementation NSColorSpace
@@ -31,7 +24,7 @@ SWIPTERM_EXPORT
     CGColorSpaceRelease(_CGColorSpace);
 }
 
-+ (instancetype)specialColorSpaceWithID:(NSInteger)identifier {
++ (instancetype)specialColorSpaceWithID:(int)identifier {
     CGColorSpaceRef space;
     switch (identifier) {
         case 1: space = CGColorSpaceCreateWithName(kCGColorSpaceGenericRGB); break;
@@ -44,9 +37,11 @@ SWIPTERM_EXPORT
         case 8: space = CGColorSpaceCreateWithName(kCGColorSpaceAdobeRGB1998); break;
         case 9: space = CGColorSpaceCreateWithName(kCGColorSpaceGenericGrayGamma2_2); break;
         case 12: space = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3); break;
+        case 13: space = CGColorSpaceCreateWithName(kCGColorSpaceDCIP3); break;
         default: return nil;
     }
     NSColorSpace *result = [[self alloc] initWithCGColorSpace:space];
+    if (result) result->_identifier = identifier;
     CGColorSpaceRelease(space);
     return result;
 }
@@ -61,6 +56,29 @@ SWIPTERM_EXPORT
 + (instancetype)adobeRGB1998ColorSpace { return [self specialColorSpaceWithID:8]; }
 + (instancetype)genericGamma22GrayColorSpace { return [self specialColorSpaceWithID:9]; }
 + (instancetype)displayP3ColorSpace { return [self specialColorSpaceWithID:12]; }
+
++ (BOOL)supportsSecureCoding { return YES; }
+- (id)copyWithZone:(NSZone *)zone { return self; }
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    int identifier = [coder decodeIntForKey:[coder containsValueForKey:@"NSSpaceID"] ? @"NSSpaceID" : @"NSID"];
+    if (identifier) return [NSColorSpace specialColorSpaceWithID:identifier];
+    NSData *profile = [coder decodeObjectOfClass:NSData.class forKey:@"NSICC"];
+    if (!profile) return nil;
+    CGColorSpaceRef space = CGColorSpaceCreateWithICCData((__bridge CFDataRef)profile);
+    self = [self initWithCGColorSpace:space];
+    CGColorSpaceRelease(space);
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    if (_identifier) [coder encodeInt:_identifier forKey:_identifier > 9 ? @"NSSpaceID" : @"NSID"];
+    if (!_identifier || _identifier > 6) {
+        NSData *profile = CFBridgingRelease(CGColorSpaceCopyICCData(_CGColorSpace));
+        if (profile) [coder encodeObject:profile forKey:@"NSICC"];
+        if (self.colorSpaceModel != kCGColorSpaceModelRGB) [coder encodeInteger:self.colorSpaceModel forKey:@"NSModel"];
+    }
+}
 
 - (NSInteger)numberOfColorComponents {
     return CGColorSpaceGetNumberOfComponents(_CGColorSpace);
@@ -79,117 +97,312 @@ SWIPTERM_EXPORT
 }
 @end
 
+@interface NSColor : NSObject
+@end
+
+@interface NSColor (AppKitColors) <NSSecureCoding, NSCopying>
+@property(nonatomic, readonly) CGColorRef CGColor;
+@property(nonatomic, readonly) NSColorSpace *colorSpace;
+@property(nonatomic, readonly) NSString *colorSpaceName;
+@property(nonatomic, readonly) NSInteger numberOfComponents;
+- (void)getComponents:(CGFloat *)components;
+- (NSColor *)colorUsingColorSpace:(NSColorSpace *)space;
+@end
+
+SWIPTERM_EXPORT
+@interface NSColorSpaceColor : NSColor
+- (instancetype)initWithSpace:(NSColorSpace *)space components:(const CGFloat *)values name:(NSString *)name;
+@end
+
+SWIPTERM_EXPORT
+@interface NSCalibratedRGBColor : NSColorSpaceColor
+@end
+@implementation NSCalibratedRGBColor
+@end
+
+SWIPTERM_EXPORT
+@interface NSCalibratedWhiteColor : NSColorSpaceColor
+@end
+@implementation NSCalibratedWhiteColor
+@end
+
+SWIPTERM_EXPORT
+@interface _NSTaggedPointerColor : NSColorSpaceColor
+@end
+@implementation _NSTaggedPointerColor
+@end
+
 SWIPTERM_EXPORT
 @interface NSCatalogColor : NSColor
 @property(nonatomic, readonly, copy) NSString *catalogNameComponent;
 @property(nonatomic, readonly, copy) NSString *colorNameComponent;
+- (instancetype)initWithCatalogName:(NSString *)catalog colorName:(NSString *)name genericColor:(NSColor *)color;
 @end
 
 @implementation NSCatalogColor {
-    UIColor *_genericColor;
+    NSColor *_genericColor;
 }
-- (instancetype)initWithCatalogName:(NSString *)catalog colorName:(NSString *)name genericColor:(UIColor *)color {
-    self = [super init];
-    if (self) {
-        _catalogNameComponent = [catalog copy];
-        _colorNameComponent = [name copy];
+
+- (instancetype)initWithCatalogName:(NSString *)catalog colorName:(NSString *)name genericColor:(NSColor *)color {
+    if ((self = [super init])) {
+        _catalogNameComponent = catalog.copy;
+        _colorNameComponent = name.copy;
         _genericColor = color;
     }
     return self;
 }
 
 + (id)newWithCoder:(NSCoder *)coder zone:(NSZone *)zone {
-    if (coder.allowsKeyedCoding) return [coder decodeObjectOfClass:UIColor.class forKey:@"NSColor"];
-    [coder decodeObject];
-    [coder decodeObject];
-    return [coder decodeObject];
+    return [[self allocWithZone:zone] initWithCoder:coder];
 }
 
-- (CGColorRef)CGColor {
-    return _genericColor.CGColor;
+- (NSColor *)resolvedColor { return _genericColor; }
+- (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
+- (NSInteger)type { return 2; }
+- (NSColor *)colorUsingColorSpace:(NSColorSpace *)space {
+    return [self.resolvedColor colorUsingColorSpace:space];
 }
 
-- (NSInteger)type {
-    return 2;
+- (BOOL)isEqual:(NSCatalogColor *)other {
+    return self == other || ([other isKindOfClass:NSCatalogColor.class] &&
+        [_catalogNameComponent isEqual:other.catalogNameComponent] && [_colorNameComponent isEqual:other.colorNameComponent]);
 }
 
-- (Class)classForCoder {
-    return NSColor.class;
-}
+- (NSUInteger)hash { return _catalogNameComponent.hash ^ _colorNameComponent.hash; }
 
 - (instancetype)initWithCoder:(NSCoder *)coder {
+    if (!coder.allowsKeyedCoding) {
+        NSString *catalog = [coder decodeObject];
+        NSString *name = [coder decodeObject];
+        return [self initWithCatalogName:catalog colorName:name genericColor:[coder decodeObject]];
+    }
     return [self initWithCatalogName:[coder decodeObjectOfClass:NSString.class forKey:@"NSCatalogName"]
                            colorName:[coder decodeObjectOfClass:NSString.class forKey:@"NSColorName"]
-                        genericColor:[coder decodeObjectOfClass:UIColor.class forKey:@"NSColor"]];
+                        genericColor:[coder decodeObjectOfClass:NSColor.class forKey:@"NSColor"]];
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder {
     [coder encodeInt:6 forKey:@"NSColorSpace"];
     [coder encodeObject:_catalogNameComponent forKey:@"NSCatalogName"];
     [coder encodeObject:_colorNameComponent forKey:@"NSColorName"];
-    [coder encodeObject:_genericColor forKey:@"NSColor"];
+    [coder encodeObject:self.resolvedColor forKey:@"NSColor"];
 }
 @end
 
-@implementation NSColor (AppKitColors)
-static BOOL ignores_alpha;
+SWIPTERM_EXPORT
+@interface NSDynamicNamedColor : NSCatalogColor
+@end
+@implementation NSDynamicNamedColor
+- (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
+@end
 
-+ (BOOL)ignoresAlpha {
-    return ignores_alpha;
+@implementation NSColorSpaceColor {
+    CGColorRef _color;
+    NSColorSpace *_space;
+    NSString *_spaceName;
 }
 
-+ (void)setIgnoresAlpha:(BOOL)value {
-    ignores_alpha = value;
-}
-
-+ (UIColor *)colorWithCalibratedHue:(CGFloat)hue saturation:(CGFloat)saturation
-                         brightness:(CGFloat)brightness alpha:(CGFloat)alpha {
-    return [UIColor colorWithHue:hue saturation:saturation brightness:brightness alpha:alpha];
-}
-
-+ (UIColor *)colorWithSRGBRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha {
-    return [UIColor colorWithRed:red green:green blue:blue alpha:alpha];
-}
-
-+ (UIColor *)colorWithGenericGamma22White:(CGFloat)white alpha:(CGFloat)alpha {
-    return [UIColor colorWithWhite:white alpha:alpha];
-}
-
-+ (UIColor *)colorWithColorSpace:(NSColorSpace *)space components:(const CGFloat *)components count:(NSInteger)count {
-    if (count != space.numberOfColorComponents + 1) return nil;
-    CGColorRef color = CGColorCreate(space.CGColorSpace, components);
-    if (!color) return nil;
-    UIColor *result = [UIColor colorWithCGColor:color];
-    CGColorRelease(color);
-    return result;
-}
-
-+ (UIColor *)colorWithCatalogName:(NSString *)catalog colorName:(NSString *)name {
-    UIColor *color;
-    if ([catalog isEqualToString:@"System"] && [name isEqualToString:@"controlColor"]) {
-        color = [UIColor colorWithWhite:1 alpha:63.0 / 255.0];
-    } else {
-        color = [UIColor colorNamed:name];
+- (instancetype)initWithSpace:(NSColorSpace *)space components:(const CGFloat *)values name:(NSString *)name {
+    if ((self = [super init])) {
+        _space = space;
+        _spaceName = name;
+        _color = CGColorCreate(space.CGColorSpace, values);
+        if (!_color) return nil;
     }
-    if (!color) return nil;
-    return [[NSCatalogColor alloc] initWithCatalogName:catalog colorName:name genericColor:color];
-}
-
-+ (UIColor *)controlColor {
-    return [self colorWithCatalogName:@"System" colorName:@"controlColor"];
-}
-@end
-
-@implementation UIColor (AppKitColorComponents)
-- (UIColor *)NSColor {
     return self;
 }
 
-- (UIColor *)blendedColorWithFraction:(CGFloat)fraction ofColor:(UIColor *)color {
+- (void)dealloc { CGColorRelease(_color); }
+- (NSColorSpace *)colorSpace { return _space; }
+- (NSString *)colorSpaceName { return _spaceName; }
+- (CGColorRef)CGColor { return _color; }
+- (BOOL)isEqual:(NSColor *)other {
+    return self == other || ([other isKindOfClass:NSColorSpaceColor.class] && CGColorEqualToColor(_color, other.CGColor));
+}
+- (NSUInteger)hash { return CFHash(_color); }
+@end
+
+static NSColor *component_color(NSColorSpace *space, const CGFloat *values, NSString *name) {
+    if (!space) return nil;
+    Class cls = NSColorSpaceColor.class;
+    if (name == NSCalibratedRGBColorSpace) cls = NSCalibratedRGBColor.class;
+    if (name == NSCalibratedWhiteColorSpace) cls = NSCalibratedWhiteColor.class;
+    NSInteger count = space.numberOfColorComponents + 1;
+    const int scales[] = {255, 256, 100};
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+        BOOL exact = YES;
+        for (NSInteger j = 0; j < count; j++) {
+            CGFloat n = values[j] * scales[i];
+            if (n < 0 || n > scales[i] || n != round(n)) exact = NO;
+        }
+        if (exact && (i != 2 || count == 2 || (count == 4 && values[0] == values[1] && values[1] == values[2]))) {
+            cls = _NSTaggedPointerColor.class;
+            break;
+        }
+    }
+    return [[cls alloc] initWithSpace:space components:values name:name];
+}
+
+static void encode_components(NSCoder *coder, NSString *key, const CGFloat *v, NSInteger count) {
+    NSMutableArray *parts = [NSMutableArray arrayWithCapacity:count];
+    for (NSInteger i = 0; i < count; i++) [parts addObject:[NSString stringWithFormat:@"%.10g", v[i]]];
+    NSData *data = [[parts componentsJoinedByString:@" "] dataUsingEncoding:NSASCIIStringEncoding];
+    [coder encodeBytes:data.bytes length:data.length forKey:key];
+}
+
+@implementation NSColor (AppKitColors)
+@dynamic CGColor, colorSpace, colorSpaceName;
+static BOOL ignores_alpha;
++ (BOOL)ignoresAlpha { return ignores_alpha; }
++ (void)setIgnoresAlpha:(BOOL)value { ignores_alpha = value; }
++ (BOOL)supportsSecureCoding { return YES; }
+- (id)copyWithZone:(NSZone *)zone { return self; }
+- (Class)classForCoder { return NSColor.class; }
+- (Class)classForKeyedArchiver { return self.classForCoder; }
+- (NSInteger)type { return 0; }
+- (NSInteger)numberOfComponents { return CGColorGetNumberOfComponents(self.CGColor); }
+- (void)getComponents:(CGFloat *)components {
+    memcpy(components, CGColorGetComponents(self.CGColor), self.numberOfComponents * sizeof(CGFloat));
+}
+
++ (NSColor *)colorWithColorSpace:(NSColorSpace *)space components:(const CGFloat *)values count:(NSInteger)count {
+    if (count != space.numberOfColorComponents + 1) return nil;
+    return component_color(space, values, NSCustomColorSpace);
+}
+
++ (NSColor *)colorWithSRGBRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a {
+    return component_color(NSColorSpace.sRGBColorSpace, (CGFloat[]){r,g,b,a}, NSCustomColorSpace);
+}
+
++ (NSColor *)colorWithRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a {
+    return [self colorWithSRGBRed:r green:g blue:b alpha:a];
+}
+
++ (NSColor *)colorWithDisplayP3Red:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a {
+    return component_color(NSColorSpace.displayP3ColorSpace, (CGFloat[]){r,g,b,a}, NSCustomColorSpace);
+}
+
++ (NSColor *)colorWithCalibratedRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a {
+    return component_color(NSColorSpace.genericRGBColorSpace, (CGFloat[]){r,g,b,a}, NSCalibratedRGBColorSpace);
+}
+
++ (NSColor *)colorWithCalibratedWhite:(CGFloat)white alpha:(CGFloat)alpha {
+    return component_color(NSColorSpace.genericGrayColorSpace, (CGFloat[]){white,alpha}, NSCalibratedWhiteColorSpace);
+}
+
++ (NSColor *)colorWithCalibratedHue:(CGFloat)hue saturation:(CGFloat)s brightness:(CGFloat)v alpha:(CGFloat)a {
+    CGFloat h = (hue - floor(hue)) * 6;
+    CGFloat x = v * (1 - s), y = v * (1 - s * (h - floor(h))), z = v * (1 - s * (1 - h + floor(h)));
+    const CGFloat sectors[6][4] = {{v,z,x,a}, {y,v,x,a}, {x,v,z,a}, {x,y,v,a}, {z,x,v,a}, {v,x,y,a}};
+    return component_color(NSColorSpace.genericRGBColorSpace, sectors[(int)h % 6], NSCalibratedRGBColorSpace);
+}
+
++ (NSColor *)colorWithGenericGamma22White:(CGFloat)white alpha:(CGFloat)alpha {
+    return component_color(NSColorSpace.genericGamma22GrayColorSpace, (CGFloat[]){white,alpha}, NSCustomColorSpace);
+}
+
++ (NSColor *)colorWithWhite:(CGFloat)w alpha:(CGFloat)a { return [self colorWithGenericGamma22White:w alpha:a]; }
++ (NSColor *)blackColor { return [self colorWithWhite:0 alpha:1]; }
++ (NSColor *)whiteColor { return [self colorWithWhite:1 alpha:1]; }
++ (NSColor *)clearColor { return [self colorWithWhite:0 alpha:0]; }
++ (NSColor *)darkGrayColor { return [self colorWithWhite:1.0/3 alpha:1]; }
++ (NSColor *)lightGrayColor { return [self colorWithWhite:2.0/3 alpha:1]; }
++ (NSColor *)grayColor { return [self colorWithWhite:0.5 alpha:1]; }
++ (NSColor *)redColor { return [self colorWithSRGBRed:1 green:0 blue:0 alpha:1]; }
++ (NSColor *)greenColor { return [self colorWithSRGBRed:0 green:1 blue:0 alpha:1]; }
++ (NSColor *)blueColor { return [self colorWithSRGBRed:0 green:0 blue:1 alpha:1]; }
+
++ (NSColor *)colorWithCGColor:(CGColorRef)color {
+    if (!color) return nil;
+    NSColorSpace *space = [[NSColorSpace alloc] initWithCGColorSpace:CGColorGetColorSpace(color)];
+    return component_color(space, CGColorGetComponents(color), NSCustomColorSpace);
+}
+
++ (NSColor *)colorWithCatalogName:(NSString *)catalog colorName:(NSString *)name {
+    if ([catalog isEqual:@"System"] && [name isEqual:@"controlColor"])
+        return [[NSCatalogColor alloc] initWithCatalogName:catalog colorName:name genericColor:self.lightGrayColor];
+    return nil;
+}
+
++ (NSColor *)controlColor { return [self colorWithCatalogName:@"System" colorName:@"controlColor"]; }
+
+- (NSColor *)colorUsingColorSpace:(NSColorSpace *)space {
+    if ([space isEqual:self.colorSpace]) return self;
+    CGColorRef converted = CGColorCreateCopyByMatchingToColorSpace(space.CGColorSpace, kCGRenderingIntentDefault, self.CGColor, NULL);
+    if (!converted) return nil;
+    NSColor *color = component_color(space, CGColorGetComponents(converted), NSCustomColorSpace);
+    CGColorRelease(converted);
+    return color;
+}
+
+- (CGFloat)alphaComponent { return CGColorGetAlpha(self.CGColor); }
+- (CGFloat)redComponent { return CGColorGetComponents(self.CGColor)[0]; }
+- (CGFloat)greenComponent { return CGColorGetComponents(self.CGColor)[1]; }
+- (CGFloat)blueComponent { return CGColorGetComponents(self.CGColor)[2]; }
+- (CGFloat)whiteComponent { return CGColorGetComponents(self.CGColor)[0]; }
+
+- (void)getRed:(CGFloat *)red green:(CGFloat *)green blue:(CGFloat *)blue alpha:(CGFloat *)alpha {
+    if (red) *red = self.redComponent;
+    if (green) *green = self.greenComponent;
+    if (blue) *blue = self.blueComponent;
+    if (alpha) *alpha = self.alphaComponent;
+}
+
+- (void)getWhite:(CGFloat *)white alpha:(CGFloat *)alpha {
+    if (white) *white = self.whiteComponent;
+    if (alpha) *alpha = self.alphaComponent;
+}
+
+- (NSColor *)blendedColorWithFraction:(CGFloat)fraction ofColor:(NSColor *)color {
     CGFloat a[4], b[4];
-    if (![self getRed:a green:a+1 blue:a+2 alpha:a+3] || ![color getRed:b green:b+1 blue:b+2 alpha:b+3]) return nil;
+    NSColor *left = [self colorUsingColorSpace:NSColorSpace.genericRGBColorSpace];
+    NSColor *right = [color colorUsingColorSpace:NSColorSpace.genericRGBColorSpace];
+    if (!left || !right) return nil;
+    [left getComponents:a];
+    [right getComponents:b];
     fraction = MIN(1, MAX(0, fraction));
     for (size_t i = 0; i < 4; i++) a[i] += (b[i] - a[i]) * fraction;
-    return [UIColor colorWithRed:a[0] green:a[1] blue:a[2] alpha:a[3]];
+    return [NSColor colorWithCalibratedRed:a[0] green:a[1] blue:a[2] alpha:a[3]];
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder {
+    if (!coder.allowsKeyedCoding) {
+        float r, g, b, a;
+        [coder decodeValuesOfObjCTypes:"ffff", &r, &g, &b, &a];
+        return [NSColor colorWithCalibratedRed:r green:g blue:b alpha:a];
+    }
+    int code = [coder decodeIntForKey:@"NSColorSpace"];
+    if (code == 6) return [[NSCatalogColor alloc] initWithCoder:coder];
+    BOOL gray = code == 3 || code == 4;
+    NSColorSpace *space = [coder decodeObjectOfClass:NSColorSpace.class forKey:@"NSCustomColorSpace"];
+    if (!space) space = [NSColorSpace specialColorSpaceWithID:code == 2 ? 4 : code == 4 ? 5 : gray ? 2 : 1];
+    NSString *key = [coder containsValueForKey:@"NSComponents"] ? @"NSComponents" : gray ? @"NSWhite" : @"NSRGB";
+    NSUInteger length = 0;
+    const uint8_t *bytes = [coder decodeBytesForKey:key returnedLength:&length];
+    if (!bytes) return nil;
+    NSString *text = [[NSString alloc] initWithBytes:bytes length:length encoding:NSASCIIStringEncoding];
+    NSScanner *scanner = [NSScanner scannerWithString:text];
+    CGFloat values[5] = {0};
+    NSInteger n = space.numberOfColorComponents;
+    if (!space || n > 4) return nil;
+    values[n] = 1;
+    for (NSInteger i = 0; i <= n; i++) [scanner scanDouble:values + i];
+    NSString *name = [coder containsValueForKey:@"NSCustomColorSpace"] ? NSCustomColorSpace :
+                     gray ? NSCalibratedWhiteColorSpace : NSCalibratedRGBColorSpace;
+    return component_color(space, values, name);
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder {
+    BOOL gray = self.colorSpace.colorSpaceModel == kCGColorSpaceModelMonochrome;
+    [coder encodeInt:gray ? 3 : 1 forKey:@"NSColorSpace"];
+    NSColor *fallback = self;
+    if ([self.colorSpaceName isEqual:NSCustomColorSpace]) {
+        [coder encodeObject:self.colorSpace forKey:@"NSCustomColorSpace"];
+        encode_components(coder, @"NSComponents", CGColorGetComponents(self.CGColor), self.numberOfComponents);
+        [coder encodeDouble:[self isKindOfClass:_NSTaggedPointerColor.class] ? 1 : 0 forKey:@"NSLinearExposure"];
+        fallback = [self colorUsingColorSpace:gray ? NSColorSpace.genericGrayColorSpace : NSColorSpace.genericRGBColorSpace];
+    }
+    if (fallback) encode_components(coder, gray ? @"NSWhite" : @"NSRGB", CGColorGetComponents(fallback.CGColor),
+                                    fallback.numberOfComponents - (fallback.alphaComponent == 1));
 }
 @end

@@ -126,6 +126,10 @@ enum : uint32_t {
     self.frame = (CGRect){_frame.origin, size};
 }
 
+- (BOOL)isOpaque {
+    return NO;
+}
+
 - (BOOL)isFlipped {
     return NO;
 }
