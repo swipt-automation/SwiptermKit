@@ -530,6 +530,19 @@ static int xcrun_main(int argc, char **argv) {
 static int xcode_select_main(int argc, char **argv) {
     const char *option = argc > 1 ? argv[1] : "-h";
     option += option[0] == '-' && option[1] == '-' ? 2 : option[0] == '-' ? 1 : 0;
+    if (strcmp(option, "show-manpaths") == 0) {
+        char developer[PATH_MAX];
+        if (is_directory("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man")) {
+            puts("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man");
+        }
+        if (developer_directory(developer)) {
+            if (strcmp(developer, "/Library/Developer/CommandLineTools") != 0) {
+                printf("%s/Platforms/MacOSX.platform/usr/share/man\n", developer);
+            }
+            printf("%s/usr/share/man\n%s/Toolchains/XcodeDefault.xctoolchain/usr/share/man\n", developer, developer);
+        }
+        return 0;
+    }
     if (strcmp(option, "p") == 0 || strcmp(option, "print-path") == 0) {
         char developer[PATH_MAX];
         if (!developer_directory(developer)) {

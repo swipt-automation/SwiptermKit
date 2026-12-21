@@ -348,6 +348,7 @@ func systemPath(name string) string {
 
 func (s *system) addPackage(p pkg, root string) error {
 	matched := make(map[string]bool)
+	commands := make(map[string]bool)
 	err := filepath.WalkDir(root, func(file string, item fs.DirEntry, err error) error {
 		if err != nil || file == root {
 			return err
@@ -358,6 +359,15 @@ func (s *system) addPackage(p pkg, root string) error {
 		}
 		installed := filepath.ToSlash(relative)
 		shipped := p.ships(installed)
+		switch path.Dir(installed) {
+		case "bin", "sbin", "usr/bin", "usr/sbin", "usr/libexec":
+			if shipped {
+				commands[item.Name()] = true
+			}
+		case "usr/share/man/man1", "usr/share/man/man8":
+			page := strings.TrimSuffix(item.Name(), ".gz")
+			shipped = shipped || commands[strings.TrimSuffix(page, path.Ext(page))]
+		}
 		if item.IsDir() {
 			// A shipped directory keeps its permissions; others appear only as parents of shipped files.
 			if !shipped {
