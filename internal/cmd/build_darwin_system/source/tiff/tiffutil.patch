@@ -1,0 +1,45 @@
+--- a/tiffutil.m
++++ b/tiffutil.m
+@@ -20,0 +21,3 @@
++
++// iOS ImageIO caches the PNG alpha mode at the first property or pixel read.
++#define PNG_OPTIONS ((__bridge CFDictionaryRef)@{@"kCGImageSourceCreateUnpremultipliedPNG": @YES})
+@@ -120 +123 @@
+-    properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(imageSource, index, NULL));
++    properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(imageSource, index, PNG_OPTIONS));
+@@ -329,2 +332,5 @@
+-    (void)pixelHeight;
+-    (void)pixelWidth;
++    // macOS ImageIO derives the IPTC caption from the TIFF image description.
++    NSDictionary *input = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(imageSource, index, PNG_OPTIONS));
++    NSString *caption = input[(id)kCGImagePropertyTIFFDictionary][(id)kCGImagePropertyTIFFImageDescription];
++    properties[(id)kCGImagePropertyIPTCDictionary] = caption && !input[(id)kCGImagePropertyIPTCDictionary]
++        ? @{(id)kCGImagePropertyIPTCCaptionAbstract:caption} : nil;
+@@ -384 +390 @@
+-        software = [NSString stringWithFormat:@"tiffutil v%.1f", TIFFUTIL_VERSION];
++        software = [NSString stringWithFormat:@"tiffutil v%d", TIFFUTIL_VERSION];
+@@ -414 +420 @@
+-            image = CGImageSourceCreateImageAtIndex(imageSource, (size_t)frameIndex, NULL);
++            image = CGImageSourceCreateImageAtIndex(imageSource, (size_t)frameIndex, PNG_OPTIONS);
+@@ -466 +472 @@
+-        NSURL *fileURL;
++        NSData *data;
+@@ -470,6 +476,2 @@
+-        fileURL = [NSURL fileURLWithPath:pathString];
+-        if (fileURL == nil) {
+-            continue;
+-        }
+-
+-        imageSource = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
++        data = [NSData dataWithContentsOfFile:pathString options:NSDataReadingMappedIfSafe error:NULL];
++        imageSource = data ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
+@@ -691,0 +694,4 @@
++            if (imageSources.count != (NSUInteger)inputCount) {
++                fprintf(stderr, "Error: Can't read from file %s.\nNo output file created due to errors.\n", inputPaths[0]);
++                return 5;
++            }
+@@ -775 +780,0 @@
+-                CGImageDestinationFinalize(destination);
+@@ -777 +782 @@
+-                if ([outputData writeToFile:outputPathString atomically:YES]) {
++                if (CGImageDestinationFinalize(destination) && [outputData writeToFile:outputPathString atomically:YES]) {
