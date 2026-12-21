@@ -169,7 +169,7 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	var objects []string
+	var objects, swiftSources []string
 	if w.source == "Foundation" {
 		w.cflags = append(slices.Clone(w.cflags), "-isystem", filepath.Join(b.sdk, "usr/include/libxml2"))
 	}
@@ -177,6 +177,9 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		source := filepath.Join(directory, entry.Name())
 		var language []string
 		switch filepath.Ext(entry.Name()) {
+		case ".swift":
+			swiftSources = append(swiftSources, source)
+			continue
 		case ".c":
 			language = []string{"-std=c2x"}
 		case ".m":
@@ -192,6 +195,20 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 			return err
 		}
 		objects = append(objects, object)
+	}
+	if len(swiftSources) > 0 {
+		// Import the SDK module under its real name, but emit its ABI for the guest.
+		// Use the wrapper's explicit host reexports instead of autolinking the SDK.
+		object := filepath.Join(directory, "Guest"+w.source+".o")
+		err = b.swiftc(directory, append([]string{
+			"-emit-object", "-module-name", "Guest" + w.source, "-module-abi-name", w.source,
+			"-Xfrontend", "-disable-all-autolinking", "-Xfrontend", "-disable-force-load-symbols", "-o", object,
+		}, swiftSources...)...)
+		if err != nil {
+			return err
+		}
+		objects = append(objects, object)
+		w.ldflags = append(slices.Clone(w.ldflags), "-lswiftCore")
 	}
 	output := filepath.Join(root, w.installName)
 	err = os.MkdirAll(filepath.Dir(output), 0o755)

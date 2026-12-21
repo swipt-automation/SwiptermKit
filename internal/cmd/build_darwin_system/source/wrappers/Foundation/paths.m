@@ -2,6 +2,7 @@
 
 #import <objc/runtime.h>
 #include <errno.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // MARK: - Results
@@ -73,45 +74,17 @@ typedef struct {
     // The receiver is an absolute path (NSString), and so is the result.
     bool self_path;
     bool result_path;
+    // writeToFile:atomically: and writeToFile:options: replace the final
+    // component when the low bit of the second argument is set.
+    bool atomic_write;
 } path_hook;
 
 #define ERR(index) .error = index
 #define NO_ERR .error = -1
 
 static const path_hook path_hooks[] = {
-    {"NSBundle", "bundleWithPath:", true, 1, 0, NO_ERR},
+#include "file_paths.inc"
     {"NSBundle", "bundleWithURL:", true, 1, 0, NO_ERR},
-    {"NSBundle", "initWithPath:", false, 1, 0, NO_ERR},
-    // NSFileManager.
-    {"NSFileManager", "fileExistsAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "fileExistsAtPath:isDirectory:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "isReadableFileAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "isWritableFileAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "isDeletableFileAtPath:", false, 0, 1, NO_ERR},
-    {"NSFileManager", "attributesOfItemAtPath:error:", false, 0, 1, ERR(1)},
-    {"NSFileManager", "fileAttributesAtPath:traverseLink:", false, 0, 1, NO_ERR},
-    {"NSFileManager", "attributesOfFileSystemForPath:error:", false, 1, 0, ERR(1)},
-    {"NSFileManager", "setAttributes:ofItemAtPath:error:", false, 0, 2, ERR(2)},
-    {"NSFileManager", "contentsOfDirectoryAtPath:error:", false, 1, 0, ERR(1)},
-    {"NSFileManager", "directoryContentsAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "subpathsOfDirectoryAtPath:error:", false, 1, 0, ERR(1)},
-    {"NSFileManager", "subpathsAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "enumeratorAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "createDirectoryAtPath:withIntermediateDirectories:attributes:error:", false, 1, 0, ERR(3)},
-    {"NSFileManager", "createDirectoryAtPath:attributes:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "createFileAtPath:contents:attributes:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "removeItemAtPath:error:", false, 0, 1, ERR(1)},
-    {"NSFileManager", "moveItemAtPath:toPath:error:", false, 0, 3, ERR(2)},
-    {"NSFileManager", "copyItemAtPath:toPath:error:", false, 0, 3, ERR(2)},
-    {"NSFileManager", "linkItemAtPath:toPath:error:", false, 0, 3, ERR(2)},
-    {"NSFileManager", "createSymbolicLinkAtPath:withDestinationPath:error:", false, 0, 1, ERR(2)},
-    {"NSFileManager", "createSymbolicLinkAtPath:pathContent:", false, 0, 1, NO_ERR},
-    {"NSFileManager", "destinationOfSymbolicLinkAtPath:error:", false, 0, 1, ERR(1)},
-    {"NSFileManager", "pathContentOfSymbolicLinkAtPath:", false, 0, 1, NO_ERR},
-    {"NSFileManager", "contentsAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "contentsEqualAtPath:andPath:", false, 3, 0, NO_ERR},
-    {"NSFileManager", "displayNameAtPath:", false, 1, 0, NO_ERR},
-    {"NSFileManager", "componentsToDisplayForPath:", false, 1, 0, NO_ERR},
     {"NSFileManager", "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", false, 1, 0, ERR(3)},
     {"NSFileManager", "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:", false, 1, 0, NO_ERR},
     {"NSFileManager", "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", false, 1, 0, ERR(3)},
@@ -120,66 +93,50 @@ static const path_hook path_hooks[] = {
     {"NSFileManager", "copyItemAtURL:toURL:error:", false, 0, 3, ERR(2)},
     {"NSFileCoordinator", "coordinateReadingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
     {"NSFileCoordinator", "coordinateWritingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
-    {"NSFileHandle", "fileHandleForReadingAtPath:", true, 1, 0, NO_ERR},
-    {"NSFileHandle", "fileHandleForWritingAtPath:", true, 1, 0, NO_ERR},
-    {"NSFileHandle", "fileHandleForUpdatingAtPath:", true, 1, 0, NO_ERR},
     {"NSFileHandle", "fileHandleForReadingFromURL:error:", true, 1, 0, ERR(1)},
     {"NSFileHandle", "fileHandleForWritingToURL:error:", true, 1, 0, ERR(1)},
     {"NSFileHandle", "fileHandleForUpdatingURL:error:", true, 1, 0, ERR(1)},
-    // Strings.
-    {"NSString", "stringWithContentsOfFile:", true, 1, 0, NO_ERR},
-    {"NSString", "stringWithContentsOfFile:encoding:error:", true, 1, 0, ERR(2)},
     {"NSString", "stringWithContentsOfURL:encoding:error:", true, 1, 0, ERR(2)},
-    {"NSString", "stringWithContentsOfFile:usedEncoding:error:", true, 1, 0, ERR(2)},
     {"NSString", "stringWithContentsOfURL:usedEncoding:error:", true, 1, 0, ERR(2)},
-    {"NSString", "initWithContentsOfFile:", false, 1, 0, NO_ERR},
-    {"NSString", "initWithContentsOfFile:encoding:error:", false, 1, 0, ERR(2)},
     {"NSString", "initWithContentsOfURL:encoding:error:", false, 1, 0, ERR(2)},
-    {"NSString", "initWithContentsOfFile:usedEncoding:error:", false, 1, 0, ERR(2)},
     {"NSString", "initWithContentsOfURL:usedEncoding:error:", false, 1, 0, ERR(2)},
-    {"NSString", "writeToFile:atomically:", false, 1, 0, NO_ERR},
-    {"NSString", "writeToFile:atomically:encoding:error:", false, 1, 0, ERR(3)},
     {"NSString", "writeToURL:atomically:encoding:error:", false, 1, 0, ERR(3)},
     {"NSString", "stringByResolvingSymlinksInPath", false, 0, 0, NO_ERR, true, true},
     {"NSString", "stringByStandardizingPath", false, 0, 0, NO_ERR, true, true},
-    // Data.
-    {"NSData", "dataWithContentsOfFile:", true, 1, 0, NO_ERR},
     {"NSData", "dataWithContentsOfURL:", true, 1, 0, NO_ERR},
-    {"NSData", "dataWithContentsOfFile:options:error:", true, 1, 0, ERR(2)},
     {"NSData", "dataWithContentsOfURL:options:error:", true, 1, 0, ERR(2)},
-    {"NSData", "dataWithContentsOfMappedFile:", true, 1, 0, NO_ERR},
-    {"NSData", "initWithContentsOfFile:", false, 1, 0, NO_ERR},
     {"NSData", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
-    {"NSData", "initWithContentsOfFile:options:error:", false, 1, 0, ERR(2)},
     {"NSData", "initWithContentsOfURL:options:error:", false, 1, 0, ERR(2)},
-    {"NSData", "initWithContentsOfMappedFile:", false, 1, 0, NO_ERR},
-    {"NSData", "writeToFile:atomically:", false, 1, 0, NO_ERR},
     {"NSData", "writeToURL:atomically:", false, 1, 0, NO_ERR},
-    {"NSData", "writeToFile:options:error:", false, 1, 0, ERR(2)},
     {"NSData", "writeToURL:options:error:", false, 1, 0, ERR(2)},
-    // Property lists.
-    {"NSDictionary", "dictionaryWithContentsOfFile:", true, 1, 0, NO_ERR},
     {"NSDictionary", "dictionaryWithContentsOfURL:", true, 1, 0, NO_ERR},
     {"NSDictionary", "dictionaryWithContentsOfURL:error:", true, 1, 0, ERR(1)},
-    {"NSDictionary", "initWithContentsOfFile:", false, 1, 0, NO_ERR},
     {"NSDictionary", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
     {"NSDictionary", "initWithContentsOfURL:error:", false, 1, 0, ERR(1)},
-    {"NSDictionary", "writeToFile:atomically:", false, 1, 0, NO_ERR},
     {"NSDictionary", "writeToURL:atomically:", false, 1, 0, NO_ERR},
     {"NSDictionary", "writeToURL:error:", false, 1, 0, ERR(1)},
-    {"NSArray", "arrayWithContentsOfFile:", true, 1, 0, NO_ERR},
     {"NSArray", "arrayWithContentsOfURL:", true, 1, 0, NO_ERR},
     {"NSArray", "arrayWithContentsOfURL:error:", true, 1, 0, ERR(1)},
-    {"NSArray", "initWithContentsOfFile:", false, 1, 0, NO_ERR},
     {"NSArray", "initWithContentsOfURL:", false, 1, 0, NO_ERR},
     {"NSArray", "initWithContentsOfURL:error:", false, 1, 0, ERR(1)},
-    {"NSArray", "writeToFile:atomically:", false, 1, 0, NO_ERR},
     {"NSArray", "writeToURL:atomically:", false, 1, 0, NO_ERR},
     {"NSArray", "writeToURL:error:", false, 1, 0, ERR(1)},
 };
 
-// A guest override can reenter NSURL while Foundation is handling the mapped arguments.
+// A host implementation can tail-call another routed method with the guest's
+// return address. Only the actual objects forwarded by this call are mapped.
 static thread_local id __strong *forwarded_paths;
+
+static bool already_forwarded(id value) {
+    if (forwarded_paths != nullptr && value != nil) {
+        for (int index = 0; index < 6; ++index) {
+            if (value == forwarded_paths[index]) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 static id path_forwarder(IMP original, SEL selector, path_hook hook) {
     forward call = (forward)original;
@@ -190,7 +147,14 @@ static id path_forwarder(IMP original, SEL selector, path_hook hook) {
             uint8_t bit = (uint8_t)(1U << index);
             if (((hook.follow | hook.nofollow) & bit) != 0) {
                 id value = (__bridge id)arguments[index];
+                if (already_forwarded(value)) {
+                    holders[index] = value;
+                    continue;
+                }
                 bool follow = (hook.follow & bit) != 0;
+                if (hook.atomic_write && ((uintptr_t)a1 & NSDataWritingAtomic) != 0) {
+                    follow = false;
+                }
                 holders[index] = [value isKindOfClass:NSURL.class] ? resource_url(value, follow) : host_path(value, follow);
                 if (holders[index] == nil && value != nil) {
                     if (hook.error >= 0) {
@@ -250,14 +214,21 @@ static NSArray<Class> *hook_classes(Class cls) {
     if (cls == NSArray.class) {
         return cluster_classes(NSArray.class, NSMutableArray.class);
     }
+    if (cls == NSInputStream.class || cls == NSOutputStream.class || cls == NSFileHandle.class) {
+        return cluster_classes(cls, Nil);
+    }
     return @[ cls ];
 }
 
 static void table_init(void) {
     for (size_t index = 0; index < sizeof(path_hooks) / sizeof(path_hooks[0]); ++index) {
         path_hook hook = path_hooks[index];
+        Class cls = objc_getClass(hook.cls);
+        if (cls == Nil) {
+            continue;
+        }
         SEL selector = sel_registerName(hook.selector);
-        hook_cluster(hook_classes(objc_getClass(hook.cls)), selector, hook.class_method, ^id(IMP original) {
+        hook_cluster(hook_classes(cls), selector, hook.class_method, ^id(IMP original) {
             return path_forwarder(original, selector, hook);
         });
     }
@@ -291,6 +262,31 @@ static void strings_init(void) {
             return standard;
         };
     });
+}
+
+// MARK: - Legacy file functions
+
+SWIPTERM_EXPORT long _NXAccessFile(NSString *path, long mode) {
+    return access(path.fileSystemRepresentation, (int)mode);
+}
+
+SWIPTERM_EXPORT long _NXStatFile(NSString *path, struct stat *info) {
+    return stat(path.fileSystemRepresentation, info);
+}
+
+SWIPTERM_EXPORT long _NXRenameFile(NSString *source, NSString *destination) {
+    return [NSFileManager.defaultManager moveItemAtPath:source toPath:destination error:nullptr] ? 0 : -1;
+}
+
+SWIPTERM_EXPORT long _NXMakeDirs(NSString *path, long mode) {
+    NSFileManager *manager = NSFileManager.defaultManager;
+    if ([manager fileExistsAtPath:path]) {
+        return 0;
+    }
+    return [manager createDirectoryAtPath:path
+              withIntermediateDirectories:YES
+                               attributes:@{NSFilePosixPermissions : @(mode)}
+                                    error:nullptr] ? 0 : -1;
 }
 
 // MARK: - File manager
@@ -370,12 +366,8 @@ static NSString *url_string_with_path(NSURLComponents *components, NSString *pat
 
 // Paths relative to a base URL stay relative to it; others name files of the process.
 static NSString *url_host_path(NSString *path, bool based) {
-    if (forwarded_paths != nullptr && path != nil) {
-        for (int index = 0; index < 6; ++index) {
-            if (path == forwarded_paths[index]) {
-                return path;
-            }
-        }
+    if (already_forwarded(path)) {
+        return path;
     }
     return based && ![path isAbsolutePath] ? path : (host_path(path, true) ?: path);
 }

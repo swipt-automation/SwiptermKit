@@ -58,9 +58,6 @@ typedef SWIFT void (*value_destroy_function)(void *value, const void *metadata);
 // Entries that take a URL first, then words, and throw.
 typedef SWIFT swift_pair (*url_entry_function)(const void *url, uintptr_t a1, uintptr_t a2, uintptr_t a3,
                                                void *context SELF, void **error ERROR);
-// Entries that take a path first, then words, and throw.
-typedef SWIFT swift_pair (*path_entry_function)(swift_string path, uintptr_t a2, uintptr_t a3, void *context SELF,
-                                                void **error ERROR);
 
 static struct {
     string_to_cf_function string_to_cf;
@@ -442,34 +439,8 @@ static void host_url_release(const void *url, url_storage *storage) {
         return result;                                                                                                 \
     }
 
-#define PATH_ENTRY(symbol, entry)                                                                                      \
-    EXPORT SWIFT swift_pair entry(swift_string path, uintptr_t a2, uintptr_t a3, void *context SELF,                  \
-                                  void **error ERROR) __asm__("_" symbol);                                             \
-    SWIFT swift_pair entry(swift_string path, uintptr_t a2, uintptr_t a3, void *context SELF,                         \
-                           void **error ERROR) {                                                                       \
-        static path_entry_function original;                                                                           \
-        swift_ensure();                                                                                                \
-        if (original == nullptr) {                                                                                     \
-            original = (path_entry_function)host_entry(symbol);                                                        \
-        }                                                                                                              \
-        swift_string host;                                                                                             \
-        bool changed = false;                                                                                          \
-        if (!translate_path(path, true, &host, &changed)) {                                                            \
-            *error = (void *)CFErrorCreate(nullptr, kCFErrorDomainPOSIX, errno, nullptr);                              \
-            return (swift_pair){};                                                                                     \
-        }                                                                                                              \
-        swift_pair result = original(changed ? host : path, a2, a3, context, error);                                   \
-        if (changed) {                                                                                                 \
-            swift.string_release(host.object);                                                                         \
-        }                                                                                                              \
-        return result;                                                                                                 \
-    }
-
 URL_ENTRY("$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC", data_read)
 URL_ENTRY("$s10Foundation4DataV5write2to7optionsyAA3URLV_So20NSDataWritingOptionsVtKF", data_write)
 URL_ENTRY("$sSS10FoundationE10contentsOfSSAA3URLVh_tKcfC", string_read)
 URL_ENTRY("$sSS10FoundationE10contentsOf8encodingSSAA3URLVh_SSAAE8EncodingVtKcfC", string_read_encoding)
 URL_ENTRY("$sSS10FoundationE10contentsOf12usedEncodingSSAA3URLVh_SSAAE0E0VztKcfC", string_read_used_encoding)
-PATH_ENTRY("$sSS10FoundationE14contentsOfFileS2Sh_tKcfC", string_read_file)
-PATH_ENTRY("$sSS10FoundationE14contentsOfFile8encodingS2Sh_SSAAE8EncodingVtKcfC", string_read_file_encoding)
-PATH_ENTRY("$sSS10FoundationE14contentsOfFile12usedEncodingS2Sh_SSAAE0F0VztKcfC", string_read_file_used_encoding)

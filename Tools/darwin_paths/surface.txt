@@ -1,0 +1,12 @@
+(extension in Foundation):Swift.String.init(contentsOfFile: __shared Swift.String) throws -> Swift.String
+(extension in Foundation):Swift.String.init(contentsOfFile: __shared Swift.String, encoding: (extension in Foundation):Swift.String.Encoding) throws -> Swift.String
+(extension in Foundation):Swift.String.init(contentsOfFile: __shared Swift.String, usedEncoding: inout (extension in Foundation):Swift.String.Encoding) throws -> Swift.String
+(extension in Foundation):Swift.StringProtocol.write<A where A1: Swift.StringProtocol>(toFile: A1, atomically: Swift.Bool, encoding: (extension in Foundation):Swift.String.Encoding) throws -> ()
+CFBurstTrieCreateFromFile
+CFBurstTrieSerialize
+Foundation.CharacterSet.init(contentsOfFile: __shared Swift.String) -> Foundation.CharacterSet?
+_CFPreferencesWriteDomainDictionaryToPath
+_NXAccessFile
+_NXMakeDirs
+_NXRenameFile
+_NXStatFile
