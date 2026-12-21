@@ -24,8 +24,13 @@ func (b *builder) prepareArchiveTool(directory, root, name string) error {
 	return os.MkdirAll(root, 0o755)
 }
 
-var darlingSource = gitSource("darling-50579a09", "https://github.com/darlinghq/darling.git",
-	"50579a09a3fe15e34b2dc660cacd26ca75ed1bec", "src/ditto", "src/unxip")
+func (b *builder) buildArchiveCommand(directory, output string, args ...string) error {
+	archive := filepath.Join(b.work, "root/libarchive/usr")
+	return b.command(directory, nil, b.cc, slices.Concat(b.cflags, args, []string{
+		"-I" + filepath.Join(archive, "include"), filepath.Join(archive, "lib/libarchive.a"),
+		"-lexpat", "-llzma", "-lbz2", "-lz", "-liconv", "-o", output,
+	})...)
+}
 
 var archiveTools = []pkg{
 	{
@@ -54,19 +59,37 @@ var archiveTools = []pkg{
 		ship: []string{"usr/bin/lsbom", "usr/bin/mkbom"},
 	},
 	{
-		name:   "ditto",
-		source: darlingSource,
+		name: "ditto",
+		source: gitSource("darling-50579a09", "https://github.com/darlinghq/darling.git",
+			"50579a09a3fe15e34b2dc660cacd26ca75ed1bec", "src/ditto"),
 		build: func(b *builder, directory, root string) error {
 			bin := filepath.Join(root, "usr/bin")
 			if err := b.prepareArchiveTool(directory, bin, "ditto"); err != nil {
 				return err
 			}
-			archive := filepath.Join(b.work, "root/libarchive/usr")
-			return b.command(directory, nil, b.cc, append(slices.Clone(b.cflags),
-				"-I"+filepath.Join(archive, "include"), "src/ditto/ditto.c", filepath.Join(archive, "lib/libarchive.a"),
-				"-lexpat", "-llzma", "-lbz2", "-lz", "-liconv", "-o", filepath.Join(bin, "ditto"))...)
+			return b.buildArchiveCommand(directory, filepath.Join(bin, "ditto"), "src/ditto/ditto.c")
 		},
 		ship: []string{"usr/bin/ditto"},
+	},
+	{
+		name: "xip",
+		build: func(b *builder, directory, root string) error {
+			content, err := archiveSources.ReadFile("source/archive/xip.c")
+			if err == nil {
+				err = os.WriteFile(filepath.Join(directory, "xip.c"), content, 0o644)
+			}
+			output := filepath.Join(root, "usr/bin/xip")
+			if err == nil {
+				err = os.MkdirAll(filepath.Dir(output), 0o755)
+			}
+			if err != nil {
+				return err
+			}
+			return b.buildArchiveCommand(directory, output, "xip.c", "-std=c2x", "-Wall", "-Wextra", "-Werror",
+				"-Wno-deprecated-declarations", "-I"+filepath.Join(b.work, "build/libxar/xar/include"),
+				"-lxar", "-lcompression", "-framework", "Security", "-framework", "CoreFoundation")
+		},
+		ship: []string{"usr/bin/xip"},
 	},
 	{
 		name: "pkgutil",
