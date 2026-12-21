@@ -155,6 +155,15 @@ SWIPTERM_EXPORT
 }
 
 - (NSColor *)resolvedColor { return _genericColor; }
+
+- (NSColorSpace *)colorSpace {
+    [NSException raise:NSInvalidArgumentException
+                format:@"*** -colorSpace not valid for the NSColor Catalog color: %@ %@; need to first convert colorspace.",
+                       _catalogNameComponent, _colorNameComponent];
+    return nil;
+}
+
+- (NSString *)colorSpaceName { return @"NSNamedColorSpace"; }
 - (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
 - (NSInteger)type { return 2; }
 - (NSColor *)colorUsingColorSpace:(NSColorSpace *)space {
@@ -334,10 +343,17 @@ static BOOL ignores_alpha;
 }
 
 - (CGFloat)alphaComponent { return CGColorGetAlpha(self.CGColor); }
-- (CGFloat)redComponent { return CGColorGetComponents(self.CGColor)[0]; }
-- (CGFloat)greenComponent { return CGColorGetComponents(self.CGColor)[1]; }
-- (CGFloat)blueComponent { return CGColorGetComponents(self.CGColor)[2]; }
-- (CGFloat)whiteComponent { return CGColorGetComponents(self.CGColor)[0]; }
+- (CGFloat)componentAtIndex:(NSUInteger)index model:(CGColorSpaceModel)model {
+    if (self.colorSpace.colorSpaceModel != model) {
+        [NSException raise:NSInvalidArgumentException format:@"Component not available in %@", self.colorSpaceName];
+    }
+    return CGColorGetComponents(self.CGColor)[index];
+}
+
+- (CGFloat)redComponent { return [self componentAtIndex:0 model:kCGColorSpaceModelRGB]; }
+- (CGFloat)greenComponent { return [self componentAtIndex:1 model:kCGColorSpaceModelRGB]; }
+- (CGFloat)blueComponent { return [self componentAtIndex:2 model:kCGColorSpaceModelRGB]; }
+- (CGFloat)whiteComponent { return [self componentAtIndex:0 model:kCGColorSpaceModelMonochrome]; }
 
 - (void)getRed:(CGFloat *)red green:(CGFloat *)green blue:(CGFloat *)blue alpha:(CGFloat *)alpha {
     if (red) *red = self.redComponent;
