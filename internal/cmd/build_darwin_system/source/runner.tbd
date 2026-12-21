@@ -1,0 +1,162 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/AddressBook.framework/AddressBook'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ ABPeoplePickerView, ABPersonView ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/AppKit.framework/AppKit'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _IBCocoaFramework, _NSApp ]
+    objc-classes: [ NSAccessibilityElement, NSActionCell, NSAlert, NSAlignmentFeedbackFilter, NSAnimation,
+                    NSAnimationContext, NSAppearance, NSApplication, NSArrayController, NSBannerView, NSBezierPath,
+                    NSBindingSelectionMarker, NSBitmapImageRep, NSBox, NSBrowser, NSButton, NSButtonCell,
+                    NSButtonTouchBarItem, NSCachedImageRep, NSCatalogColor, NSCell, NSClassSwapper,
+                    NSClickGestureRecognizer, NSClipView, NSCollectionLayoutBoundarySupplementaryItem,
+                    NSCollectionLayoutDimension, NSCollectionLayoutGroup, NSCollectionLayoutItem,
+                    NSCollectionLayoutSection, NSCollectionLayoutSize, NSCollectionView, NSCollectionViewFlowLayout,
+                    NSCollectionViewGridLayout, NSCollectionViewItem, NSCollectionViewLayout,
+                    NSCollectionViewLayoutAttributes, NSCollectionViewLayoutInvalidationContext, NSColor, NSColorList,
+                    NSColorPanel, NSColorPickerTouchBarItem, NSColorScaleSliderCell, NSColorSpace, NSColorWell,
+                    NSComboBox, NSComboBoxCell, NSComboButton, NSControl, NSController, NSCursor, NSCustomImageRep,
+                    NSCustomObject, NSCustomResource, NSCustomTouchBarItem, NSCustomView, NSDataAsset, NSDatePicker,
+                    NSDatePickerCell, NSDictionaryController, NSDocument, NSDocumentController,
+                    NSDraggingImageComponent, NSDraggingItem, NSDraggingSession, NSDrawer, NSDynamicNamedColor,
+                    NSEvent, NSFontDescriptor, NSFontManager, NSFontPanel, NSForm, NSFormCell, NSGestureRecognizer,
+                    NSGlassEffectView, NSGradient, NSGraphicsContext, NSGridCell, NSGridColumn, NSGridRow, NSGridView,
+                    NSGroupTouchBarItem, NSHapticFeedbackManager, NSIBHelpConnector, NSIBObjectData,
+                    NSIBUserDefinedRuntimeAttributesConnector, NSImage, NSImageCell, NSImageRep,
+                    NSImageSymbolConfiguration, NSImageView, NSKeyBindingManager, NSLayoutGuide, NSLayoutManager,
+                    NSLevelIndicator, NSLevelIndicatorCell, NSMagnificationGestureRecognizer, NSMatrix, NSMenu,
+                    NSMenuItem, NSMenuItemBadge, NSMenuItemCell, NSMutableParagraphStyle, NSNib,
+                    NSNibAXAttributeConnector, NSNibAXRelationshipConnector, NSNibAuxiliaryActionConnector,
+                    NSNibBindingConnector, NSNibConnector, NSNibControlConnector, NSNibExternalObjectPlaceholder,
+                    NSNibOutletConnector, NSObjectController, NSOpenGLPixelFormat, NSOpenGLView, NSOpenPanel,
+                    NSOutlineView, NSPDFImageRep, NSPageController, NSPanGestureRecognizer, NSPanel, NSParagraphStyle,
+                    NSPasteboard, NSPasteboardItem, NSPathCell, NSPathControl, NSPopUpButton, NSPopUpButtonCell,
+                    NSPopover, NSPopoverTouchBarItem, NSPredicateEditor, NSPredicateEditorRowTemplate,
+                    NSPressGestureRecognizer, NSPressureConfiguration, NSProgressIndicator, NSPulseGestureRecognizer,
+                    NSResponder, NSRotationGestureRecognizer, NSRuleEditor, NSRunningApplication, NSSavePanel,
+                    NSScreen, NSScrollPocket, NSScrollView, NSScroller, NSScrollerImp, NSScrollerImpPair, NSScrubber,
+                    NSScrubberFlowLayout, NSScrubberLayout, NSScrubberProportionalLayout, NSSearchField,
+                    NSSearchFieldCell, NSSearchToolbarItem, NSSecureTextField, NSSecureTextFieldCell, NSSegmentedCell,
+                    NSSegmentedControl, NSSeparatorToolbarItem, NSShadow, NSSharingService,
+                    NSSharingServicePickerTouchBarItem, NSSlider, NSSliderAccessory, NSSliderAccessoryBehavior,
+                    NSSliderCell, NSSliderTouchBarItem, NSSound, NSSpaceTouchBarItem, NSSpellChecker, NSSplitView,
+                    NSSplitViewController, NSSplitViewItem, NSStackView, NSStatusBar, NSStepper, NSStepperCell,
+                    NSStoryboard, NSStoryboardControllerPlaceholder, NSSwitch, NSTabBar, NSTabView,
+                    NSTabViewController, NSTabViewItem, NSTableCellView, NSTableColumn, NSTableHeaderCell,
+                    NSTableHeaderView, NSTableRowView, NSTableView, NSTableViewStyleData, NSText, NSTextAttachment,
+                    NSTextAttachmentCell, NSTextContainer, NSTextContentStorage, NSTextField, NSTextFieldCell,
+                    NSTextFinder, NSTextInputContext, NSTextLayoutManager, NSTextLineFragment, NSTextList, NSTextRange,
+                    NSTextSelection, NSTextStorage, NSTextTab, NSTextView, NSTokenAttachment, NSTokenAttachmentCell,
+                    NSTokenField, NSTokenFieldCell, NSToolbar, NSToolbarFlexibleSpaceItem, NSToolbarItem,
+                    NSToolbarItemGroup, NSToolbarSeparatorItem, NSToolbarSpaceItem, NSToolbarView, NSTouchBar,
+                    NSTouchBarItem, NSTouchBarItemContainerView, NSTouchBarView, NSTouchDevice, NSTrackingArea,
+                    NSTrackingSeparatorToolbarItem, NSTreeController, NSTreeNode, NSUserDefaultsController,
+                    NSUserInterfaceTheme, NSView, NSViewAnimation, NSViewController, NSViewCornerConfiguration,
+                    NSViewCornerRadius, NSVisualEffectView, NSWindow, NSWindowController, NSWindowTemplate,
+                    NSWorkspace, NSWorkspaceOpenConfiguration, UINibEncoder, _NSCornerRadius ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _SetApplicationIsDaemon ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Automator.framework/Automator'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ AMGroupBox, AMPathPopUpButton, AMPopUpButton, AMTokenField, AMTokenFieldCell, AMWorkflowController,
+                    AMWorkflowView, _AMVariablePopUpButton, _AMVariablePopUpButtonCell ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/CoreData.framework/CoreData'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _OBJC_CLASS_$_NSManagedObjectModel ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/DiscRecording.framework/DiscRecording'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ DRMSF, DRMSFFormatter ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Metal.framework/Metal'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _MTLCopyAllDevices ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/OSAKit.framework/OSAKit'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ OSADictionaryController, OSADictionaryView, OSAImageTextCell, OSAScriptController, OSAScriptView,
+                    OSASplitView ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Quartz.framework/Frameworks/ImageKit.framework/ImageKit'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ IKCameraDeviceView, IKDeviceBrowserView, IKImageBrowserView, IKImageView,
+                    IKInterfaceBuilderSharedDatasource, IKInterfaceBuilderSharedDelegate, IKScannerDeviceView ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Quartz.framework/Frameworks/QuartzComposer.framework/QuartzComposer'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ GFGraph, GFGraphBrowserView, GFGraphEditorView, GFNode, QCCompositionParameterView,
+                    QCCompositionPickerView, QCPatch, QCPatchBrowserView, QCPatchController, QCPatchEditorView,
+                    QCPatchParametersView, QCView ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/Security.framework/Security'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _SessionGetInfo ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/SecurityInterface.framework/SecurityInterface'
+exports:
+  - targets: [ arm64-ios ]
+    objc-classes: [ SFAnimatedLockButton, SFIconCache ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/PrivateFrameworks/AppleSystemInfo.framework/AppleSystemInfo'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _ASI_BusSpeedInHz, _ASI_CPUSpeedInHz, _ASI_CopyComputerModelName, _ASI_CopyCurrentCPUDescription,
+               _ASI_CopyFormattedSerialNumber, _ASI_GetCurrentCPUDescriptionWithFormat, _ASI_NumberOfCPUs,
+               _ASI_PhysicalMemorySize ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/PrivateFrameworks/IOPlatformPluginFamily.framework/IOPlatformPluginFamily'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _IOPPFGetProperty ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/usr/lib/libobjc.A.dylib'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _class_getImageName, _class_getInstanceMethod, _objc_copyClassNamesForImage ]
+...

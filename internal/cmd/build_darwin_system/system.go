@@ -100,14 +100,28 @@ type entry struct {
 type system struct {
 	entries map[string]*entry
 	links   map[[2]uint64]string
+	images  map[string]*image
+	hostSDK string
+	oldest  map[string]map[string]bool
+	runner  map[string]map[string]bool
 }
 
 func (b *builder) writeSystem() error {
 	s := &system{
 		entries: make(map[string]*entry),
 		links:   make(map[[2]uint64]string),
+		images:  make(map[string]*image),
+		hostSDK: b.hostSDK,
 	}
 	var err error
+	s.runner, err = runnerExports()
+	if err != nil {
+		return err
+	}
+	s.oldest, err = oldestHostExports()
+	if err != nil {
+		return err
+	}
 	for _, name := range slices.Concat(systemDirectories, firmlinks) {
 		err = s.directory(name, 0o755)
 		if err != nil {
@@ -166,6 +180,10 @@ func (b *builder) writeSystem() error {
 		e.header.Uid = override.uid
 		e.header.Gid = override.gid
 		e.header.Mode = override.mode
+	}
+	err = s.verify()
+	if err != nil {
+		return err
 	}
 	return s.write(b.epoch)
 }
@@ -470,4 +488,19 @@ func (s *system) writeTar(output io.Writer, mtime time.Time) error {
 		}
 	}
 	return writer.Close()
+}
+
+func (s *system) resolve(name string) *entry {
+	for range 16 {
+		e := s.entries[name]
+		if e == nil || e.header.Typeflag != tar.TypeSymlink {
+			return e
+		}
+		target := e.header.Linkname
+		if !path.IsAbs(target) {
+			target = path.Join(path.Dir(name), target)
+		}
+		name = strings.TrimPrefix(path.Clean(target), "/")
+	}
+	return nil
 }

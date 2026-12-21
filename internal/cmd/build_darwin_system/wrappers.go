@@ -247,3 +247,66 @@ func tbdVersions(content []byte) []string {
 	}
 	return versions
 }
+
+var (
+	tbdSection = regexp.MustCompile(`(?m)^([a-z-]+):`)
+	tbdList    = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
+)
+
+// The platforms of text stub targets: guests are built for macOS, and host libraries are those of iOS.
+const (
+	platformGuest = "macos"
+	platformHost  = "ios"
+)
+
+// SDK stubs can inline re-exported symbols. Stubs from the shared cache use the libraries' install names.
+func tbdExports(content []byte, platform string) (map[string]bool, []string) {
+	known := make(map[string]bool)
+	var libraries []string
+	sections := tbdSection.FindAllSubmatchIndex(content, -1)
+	for index, section := range sections {
+		key := string(content[section[2]:section[3]])
+		if key != "exports" && key != "reexports" && key != "reexported-libraries" {
+			continue
+		}
+		end := len(content)
+		if index+1 < len(sections) {
+			end = sections[index+1][0]
+		}
+		for _, item := range strings.Split(string(content[section[1]:end]), "\n  - ")[1:] {
+			lists := tbdList.FindAllStringSubmatch(item, -1)
+			if len(lists) == 0 || lists[0][1] != "targets" || !tbdTargets(lists[0][2], platform) {
+				continue
+			}
+			for _, list := range lists[1:] {
+				for _, token := range strings.Split(list[2], ",") {
+					name := strings.Trim(strings.TrimSpace(token), "'")
+					switch list[1] {
+					case "libraries":
+						libraries = append(libraries, name)
+					case "symbols", "weak-symbols", "thread-local-symbols":
+						known[name] = true
+					case "objc-classes":
+						known["_OBJC_CLASS_$_"+name] = true
+						known["_OBJC_METACLASS_$_"+name] = true
+					case "objc-eh-types":
+						known["_OBJC_EHTYPE_$_"+name] = true
+					case "objc-ivars":
+						known["_OBJC_IVAR_$_"+name] = true
+					}
+				}
+			}
+		}
+	}
+	return known, libraries
+}
+
+func tbdTargets(targets string, platform string) bool {
+	for _, target := range strings.Split(targets, ",") {
+		architecture, targetPlatform, _ := strings.Cut(strings.Trim(strings.TrimSpace(target), "'"), "-")
+		if strings.HasPrefix(architecture, "arm64") && targetPlatform == platform {
+			return true
+		}
+	}
+	return false
+}
