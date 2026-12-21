@@ -6,11 +6,49 @@
 	<true/>
 	<key>com.apple.developer.kernel.increased-memory-limit</key>
 	<true/>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
 	<key>com.apple.private.memorystatus</key>
 	<true/>
 	<key>com.apple.private.security.no-sandbox</key>
 	<true/>
+	<key>com.apple.private.security.storage.AppBundles</key>
+	<true/>
+	<key>com.apple.private.security.storage.AppDataContainers</key>
+	<true/>
+	<key>com.apple.private.security.storage.CloudDocsDB</key>
+	<true/>
+	<key>com.apple.private.security.storage.CloudKit</key>
+	<true/>
+	<key>com.apple.private.security.storage.DiagnosticReports</key>
+	<true/>
+	<key>com.apple.private.security.storage.DumpPanic</key>
+	<true/>
+	<key>com.apple.private.security.storage.FileProvider</key>
+	<true/>
+	<key>com.apple.private.security.storage.MobileContainerManager</key>
+	<true/>
+	<key>com.apple.private.security.storage.MobileDocuments</key>
+	<true/>
+	<key>com.apple.private.security.storage.Photos</key>
+	<true/>
+	<key>com.apple.private.security.storage.PhotosLibraries</key>
+	<true/>
+	<key>com.apple.private.security.storage.ciconia</key>
+	<true/>
+	<key>com.apple.private.security.storage.containers</key>
+	<true/>
+	<key>com.apple.private.security.storage.iCloudDrive</key>
+	<true/>
+	<key>com.apple.private.security.storage.preferences</key>
+	<true/>
+	<key>com.apple.private.security.storage.tmp</key>
+	<true/>
 	<key>com.apple.private.skip-library-validation</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
 	<true/>
 	<key>get-task-allow</key>
 	<true/>
