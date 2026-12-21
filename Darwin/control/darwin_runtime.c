@@ -219,12 +219,18 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         sigfillset(&defaults);
         posix_spawnattr_setsigdefault(&attributes, &defaults);
         posix_spawnattr_setsigmask(&attributes, &mask);
-        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT |
-                                                  POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        // The first instruction in a guest can request a service. The broker
+        // must already be able to identify the sender by the time it runs.
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETSID |
+                                                  POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK |
+                                                  POSIX_SPAWN_SETSIGDEF);
         code = posix_spawn(pid_out, argv[0], &actions, &attributes, argv, *_NSGetEnviron());
         posix_spawnattr_destroy(&attributes);
         if (!code) {
             code = darwin_slot_publish(slot, *pid_out);
+            if (!code && kill(*pid_out, SIGCONT) != 0) {
+                code = errno;
+            }
             if (code) {
                 kill(*pid_out, SIGKILL);
                 waitpid(*pid_out, nullptr, 0);
