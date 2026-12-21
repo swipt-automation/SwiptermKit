@@ -46,7 +46,7 @@ var umbrellaStubs = []umbrellaStub{
 		installName: "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit",
 		reexports:   []string{"@host/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"},
 		from:        "@host/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration",
-		symbols:     []string{"_SCDynamicStoreCreate"},
+		symbols:     []string{"_SCDynamicStoreCopyValue", "_SCDynamicStoreCreate", "_SCDynamicStoreSetNotificationKeys"},
 	},
 	{
 		installName: "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices",
