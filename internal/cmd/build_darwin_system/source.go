@@ -191,6 +191,3 @@ func pipe(producer *exec.Cmd, consumer *exec.Cmd) error {
 	}
 	return E.Errors(consumer.Run(), producer.Wait())
 }
-
-var darlingSource = gitSource("darling-50579a09", "https://github.com/darlinghq/darling.git",
-	"50579a09a3fe15e34b2dc660cacd26ca75ed1bec", "src/PlistBuddy", "src/ditto", "src/unxip")

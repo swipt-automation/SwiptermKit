@@ -1,0 +1,21 @@
+--- a/src/lsbom/lsbom.c
++++ b/src/lsbom/lsbom.c
+@@ -300 +300,4 @@
+-                if (bom_pathrec_decode(prb, prl, &row.pr) != 0)
++                if (prl == 4) {
++                    memset(&row.pr, 0, sizeof(row.pr));
++                    row.pr.path_type = prb[0];
++                } else if (bom_pathrec_decode(prb, prl, &row.pr) != 0) {
+@@ -301,0 +305 @@
++                }
+@@ -504 +508 @@
+-    if (o->s) {
++    if (o->s || (!v.valid && !o->have_params)) {
+--- a/src/mkbom/mkbom.c
++++ b/src/mkbom/mkbom.c
+@@ -471 +471 @@
+-            if (strchr(s, '\t') != NULL || strchr(s, ' ') != NULL) {
++            if (strchr(s, '\t') != NULL) {
+@@ -488,0 +489,2 @@
++            if (r == 0 && paths[n - 1].parent != 0)
++                paths[paths[n - 1].parent - 1].type = BM_TYPE_DIR;
