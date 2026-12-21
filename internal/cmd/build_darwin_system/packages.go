@@ -346,6 +346,22 @@ var packages = []pkg{
 		ship: []string{"usr/bin/bsdtar", "usr/bin/tar", "usr/bin/bsdcpio", "usr/bin/cpio"},
 	},
 	{
+		name:   "libxar",
+		source: appleSource("xar-503"),
+		build: func(b *builder, directory string, root string) error {
+			source := filepath.Join(directory, "xar")
+			err := b.configure(source, "--prefix=/usr")
+			if err == nil {
+				err = b.make(source, "lib/libxar.1.dylib")
+			}
+			if err != nil {
+				return err
+			}
+			return tool.CopyFile(filepath.Join(source, "lib/libxar.1.dylib"), filepath.Join(root, "usr/lib/libxar.1.dylib"), 0o755)
+		},
+		ship: []string{"usr/lib/libxar.1.dylib"},
+	},
+	{
 		name:   "ncurses",
 		source: appleSource("ncurses-79"),
 		build: func(b *builder, directory string, root string) error {
