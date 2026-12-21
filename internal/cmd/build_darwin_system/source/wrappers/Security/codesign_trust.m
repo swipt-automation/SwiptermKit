@@ -91,16 +91,9 @@ static OSStatus verifyChain(SecTrustRef trust, NSArray *certificates, CFDateRef 
         if (selfSigned) anchor = certificates.lastObject;
     }
     if (anchor) {
-        CFArrayRef existing = NULL;
-        status = SecTrustCopyCustomAnchorCertificates(trust, &existing);
+        status = SecTrustSetAnchorCertificates(trust, Ref(CFArrayRef, @[anchor]));
+        if (!status) status = SecTrustSetAnchorCertificatesOnly(trust, false);
         if (status) return status;
-        NSArray *anchors = CFBridgingRelease(existing);
-        if (!anchors) return errSecInternalComponent;
-        if (![anchors containsObject:anchor]) {
-            NSArray *extended = [anchors arrayByAddingObject:anchor];
-            status = SecTrustSetAnchorCertificates(trust, Ref(CFArrayRef, extended));
-            if (status) return status;
-        }
     }
 
     bool checkExpiration = timestamp || (flags & kSecCSConsiderExpiration) ||
