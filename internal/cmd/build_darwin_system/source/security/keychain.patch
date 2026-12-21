@@ -31,3 +31,17 @@ index 2dd8640..5d1ecf5 100644
 +#if 0
 @@ -1377,0 +1385 @@ const CFStringRef kSecIdentityDomainKerberosKDC = CFSTR("com.apple.kerberos.kdc"
 +#endif
+diff --git a/SecPolicy.cpp b/SecPolicy.cpp
+index c5d7fe8..4209be4 100644
+--- a/SecPolicy.cpp
++++ b/SecPolicy.cpp
+@@ -29,0 +30,4 @@
++#include <utilities/SecCFRelease.h>
++extern "C" CFStringRef SecPolicyGetName(SecPolicyRef);
++
++#if 0
+@@ -543,0 +548 @@ SecPolicyCreateWithOID(CFTypeRef policyOID)
++#endif
+@@ -546 +551 @@ SecPolicyCreateWithOID(CFTypeRef policyOID)
+-CFArrayRef
++extern "C" CFArrayRef

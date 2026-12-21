@@ -3,7 +3,6 @@
 
 extern CFDataRef SecCertificateCopyIssuerSequence(SecCertificateRef);
 extern CFDataRef SecCertificateGetSubjectKeyID(SecCertificateRef);
-extern CFStringRef SecPolicyGetName(SecPolicyRef);
 
 static BOOL sameData(CFDataRef data, const CSSM_DATA *value) {
     return data && value && value->Data && value->Length == (size_t)CFDataGetLength(data) &&
@@ -83,18 +82,4 @@ SEC OSStatus SecCertificateGetAlgorithmID(SecCertificateRef cert, const CSSM_X50
     OSStatus status = SecKeyGetAlgorithmID(key, result);
     CFRelease(key);
     return status;
-}
-
-SEC CFArrayRef SecPolicyCreateAppleTimeStampingAndRevocationPolicies(CFTypeRef policies) {
-    NSMutableArray *result = [NSMutableArray array];
-    id timestamp = CFBridgingRelease(SecPolicyCreateWithProperties(kSecPolicyAppleTimeStamping, NULL));
-    if (timestamp) [result addObject:timestamp];
-    if (policies) {
-        NSArray *values = CFGetTypeID(policies) == CFArrayGetTypeID() ? Obj(policies) : @[Obj(policies)];
-        for (id value in values) {
-            if (CFGetTypeID(Ref(CFTypeRef, value)) == SecPolicyGetTypeID() &&
-                [Obj(SecPolicyGetName(Ref(SecPolicyRef, value))) isEqual:@"revocation"]) [result addObject:value];
-        }
-    }
-    return CopyRef(CFArrayRef, result);
 }

@@ -68,7 +68,7 @@ func (b *builder) buildSecuritySupport(directory string) ([]string, error) {
 	for _, name := range []string{"alloc", "errors", "cfutilities", "threading", "globalizer", "hashing", "unix++", "blob"} {
 		files = append(files, filepath.Join(utilities, name+".cpp"))
 	}
-	files = append(files, filepath.Join(keychain, "SecIdentity.cpp"))
+	files = append(files, filepath.Join(keychain, "SecIdentity.cpp"), filepath.Join(keychain, "SecPolicy.cpp"))
 	files = append(files, filepath.Join(osx, "include/security_cdsa_utilities/cssmdata.cpp"), "api.cpp")
 	err = b.command(port, nil, b.cc, slices.Concat(b.cflags, []string{
 		"-DNDEBUG", "-DSECURITY_REQUIREMENTS_ONLY", "-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
