@@ -4,9 +4,16 @@
 
 extern OSStatus SecTrustedApplicationValidateWithPath(SecTrustedApplicationRef, const char *);
 
+static inline bool userTrustSettingsEnabled(void) {
+    id disabled = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("DisableUserTrustSettings"), CFSTR("com.apple.security"),
+                                                          kCFPreferencesAnyUser, kCFPreferencesAnyHost));
+    return ![disabled boolValue];
+}
+
 static inline SecTrustSettingsResult codeSigningSetting(SecCertificateRef certificate, SecTrustSettingsDomain last,
                                                        SecTrustSettingsKeyUsage keyUsage) {
-    for (SecTrustSettingsDomain domain = kSecTrustSettingsDomainUser; domain <= last; domain++) {
+    SecTrustSettingsDomain first = userTrustSettingsEnabled() ? kSecTrustSettingsDomainUser : kSecTrustSettingsDomainAdmin;
+    for (SecTrustSettingsDomain domain = first; domain <= last; domain++) {
         CFArrayRef values = NULL;
         OSStatus status = SecTrustSettingsCopyTrustSettings(certificate, domain, &values);
         if (status == errSecItemNotFound || status == errSecNoTrustSettings) continue;

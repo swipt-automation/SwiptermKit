@@ -3,8 +3,6 @@
 #import <Security/SecPolicySearch.h>
 
 extern void SecPolicySetOptionsValue(SecPolicyRef, CFStringRef, CFTypeRef);
-extern OSStatus SecTrustSetKeychainsAllowed(SecTrustRef, Boolean);
-extern OSStatus SecTrustAddToInputCertificates(SecTrustRef, CFTypeRef);
 
 static const struct {
     const CSSM_OID *oid;
@@ -96,24 +94,6 @@ SEC OSStatus SecTrustSetParameters(SecTrustRef trust, CSSM_TP_ACTION action, CFD
     CSSM_APPLE_TP_ACTION_DATA value;
     memcpy(&value, CFDataGetBytePtr(data), sizeof(value));
     return SecTrustSetNetworkFetchAllowed(trust, (value.ActionFlags & CSSM_TP_ACTION_FETCH_CERT_FROM_NET) != 0);
-}
-
-SEC OSStatus SecTrustSetKeychains(SecTrustRef trust, CFTypeRef keychainsOrArray) {
-    OSStatus status = SecTrustSetKeychainsAllowed(trust, false);
-    if (status || !keychainsOrArray) return status;
-    NSMutableArray *refs = [NSMutableArray array], *certs = [NSMutableArray array];
-    status = itemSearch(keychainsOrArray, kSecCertificateItemClass, @{}, refs);
-    if (status && status != errSecItemNotFound) return status;
-    for (id ref in refs) {
-        status = itemRead(ref, false, ^OSStatus(NSMutableDictionary *record) {
-            id cert = itemObject(record);
-            if (!cert) return errSecDecode;
-            [certs addObject:cert];
-            return 0;
-        });
-        if (status) return status;
-    }
-    return certs.count ? SecTrustAddToInputCertificates(trust, Ref(CFArrayRef, certs)) : 0;
 }
 
 SEC OSStatus SecTrustGetCssmResultCode(SecTrustRef trust, OSStatus *result) {

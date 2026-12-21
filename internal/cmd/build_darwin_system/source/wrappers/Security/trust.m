@@ -1,7 +1,9 @@
 #import "store.h"
+#import "codesign_settings.h"
 #include <sys/stat.h>
 #include <dlfcn.h>
 
+extern OSStatus SecTrustAddToInputCertificates(SecTrustRef, CFTypeRef);
 extern OSStatus SecTrustSetKeychainsAllowed(SecTrustRef, Boolean);
 extern OSStatus SecCertificateIsSelfSigned(SecCertificateRef, Boolean *);
 extern OSStatus SecTrustedApplicationValidateWithPath(SecTrustedApplicationRef, const char *);
@@ -360,6 +362,28 @@ static OSStatus mergeAnchors(SecTrustRef trust, NSDictionary *state, NSArray *do
     return SecTrustSetAnchorCertificates(trust, Ref(CFArrayRef, anchors));
 }
 
+static OSStatus addKeychainCertificates(SecTrustRef trust, CFTypeRef refs) {
+    NSMutableArray *certificates = [NSMutableArray array];
+    for (NSString *path in keychains(refs)) {
+        if (![path isKindOfClass:NSString.class]) return errSecInvalidKeychain;
+        OSStatus status = keychainRead(path, false, ^OSStatus(NSMutableDictionary *db) {
+            for (NSDictionary *record in [db[@"items"] allValues]) {
+                if ([record[@"class"] unsignedIntValue] != kSecCertificateItemClass) continue;
+                id cert = itemObject(record);
+                if (cert) [certificates addObject:cert];
+            }
+            return 0;
+        });
+        if (refs && status) return status;
+    }
+    return certificates.count ? SecTrustAddToInputCertificates(trust, Ref(CFArrayRef, certificates)) : 0;
+}
+
+SEC OSStatus SecTrustSetKeychains(SecTrustRef trust, CFTypeRef refs) {
+    OSStatus status = SecTrustSetKeychainsAllowed(trust, !refs);
+    return status || !refs ? status : addKeychainCertificates(trust, refs);
+}
+
 static OSStatus evaluateChain(SwiptermTrustEvaluation *evaluation) {
     CFDataRef input = Ref(CFDataRef, evaluation.input);
     // The serialized trust includes anchorsOnly, which has no public getter.
@@ -370,6 +394,10 @@ static OSStatus evaluateChain(SwiptermTrustEvaluation *evaluation) {
     if (!trust) return errSecDecode;
     OSStatus status = SecTrustSetKeychainsAllowed(trust, false);
     if (status) return status;
+    if ([state[@"keychainsAllowed"] boolValue]) {
+        status = addKeychainCertificates(trust, NULL);
+        if (status) return status;
+    }
     NSMutableDictionary *settings = [NSMutableDictionary dictionary];
     if (![state[@"anchorsOnly"] boolValue]) {
         status = mergeAnchors(trust, state, evaluation.settings, settings);
@@ -406,8 +434,8 @@ static OSStatus evaluateTrust(SecTrustRef trust, bool refresh, SwiptermTrustEval
     @synchronized (Obj(trust)) {
         NSData *input = CFBridgingRelease(SecTrustSerialize(trust, NULL));
         if (!input) return errSecDecode;
-        NSArray *settings = @[trustList(kSecTrustSettingsDomainAdmin) ?: @{},
-                              trustList(kSecTrustSettingsDomainUser) ?: @{}];
+        NSDictionary *user = userTrustSettingsEnabled() ? trustList(kSecTrustSettingsDomainUser) : nil;
+        NSArray *settings = @[trustList(kSecTrustSettingsDomainAdmin) ?: @{}, user ?: @{}];
         SwiptermTrustEvaluation *evaluation = objc_getAssociatedObject(Obj(trust), &key);
         if (refresh || ![evaluation.input isEqual:input] || ![evaluation.settings isEqual:settings]) {
             evaluation = [SwiptermTrustEvaluation new];
