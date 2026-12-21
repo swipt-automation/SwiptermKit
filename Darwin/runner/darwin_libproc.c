@@ -15,8 +15,17 @@ enum {
     XNU_PROC_INFO_CALL_LISTPIDS = 1,
     XNU_PROC_INFO_CALL_PIDINFO = 2,
     XNU_PROC_INFO_CALL_PIDFDINFO = 3,
+    XNU_PROC_INFO_CALL_SETCONTROL = 5,
     XNU_PROC_INFO_CALL_PIDFILEPORTINFO = 6,
+    XNU_PROC_INFO_CALL_TERMINATE = 7,
+    XNU_PROC_INFO_CALL_DIRTYCONTROL = 8,
     XNU_PROC_INFO_CALL_PIDRUSAGE = 9,
+    XNU_PROC_INFO_CALL_PIDORIGINATORINFO = 10,
+    XNU_PROC_INFO_CALL_CANUSEFGHW = 12,
+    XNU_PROC_INFO_CALL_PIDDYNKQUEUEINFO = 13,
+    XNU_PROC_INFO_CALL_UDATA_INFO = 14,
+    XNU_PROC_INFO_CALL_SET_DYLD_IMAGES = 15,
+    XNU_PROC_INFO_CALL_TERMINATE_RSR = 16,
 
     XNU_PROC_ALL_PIDS = 1,
     XNU_PROC_PGRP_ONLY = 2,
@@ -237,13 +246,38 @@ static int bsd_info(pid_t pid, int flavor, void *buffer, const darwin_slot *slot
     return 0;
 }
 
+static bool call_targets_pid(int call, int pid) {
+    switch (call) {
+    case XNU_PROC_INFO_CALL_PIDINFO:
+    case XNU_PROC_INFO_CALL_PIDFDINFO:
+    case XNU_PROC_INFO_CALL_SETCONTROL:
+    case XNU_PROC_INFO_CALL_PIDFILEPORTINFO:
+    case XNU_PROC_INFO_CALL_TERMINATE:
+    case XNU_PROC_INFO_CALL_DIRTYCONTROL:
+    case XNU_PROC_INFO_CALL_PIDRUSAGE:
+    case XNU_PROC_INFO_CALL_CANUSEFGHW:
+    case XNU_PROC_INFO_CALL_PIDDYNKQUEUEINFO:
+    case XNU_PROC_INFO_CALL_UDATA_INFO:
+    case XNU_PROC_INFO_CALL_SET_DYLD_IMAGES:
+    case XNU_PROC_INFO_CALL_TERMINATE_RSR:
+        return true;
+    case XNU_PROC_INFO_CALL_PIDORIGINATORINFO:
+        return pid != 0;
+    default:
+        return false;
+    }
+}
+
 int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buffer, int size) {
     if (call == XNU_PROC_INFO_CALL_LISTPIDS) {
         return list_pids(pid, flavor, buffer, size);
     }
-    const darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
-    if (!slot) {
-        return fail(ESRCH);
+    const darwin_slot *slot = nullptr;
+    if (call_targets_pid(call, pid)) {
+        slot = darwin_member(darwin_runtime.registry, pid);
+        if (!slot) {
+            return fail(ESRCH);
+        }
     }
     if (call == XNU_PROC_INFO_CALL_PIDFDINFO && !darwin_fd_public((int)argument)) {
         return fail(EBADF);
@@ -253,10 +287,6 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
             return fail(ENOMEM);
         }
         return list_fds(pid, buffer, size);
-    }
-    if (call != XNU_PROC_INFO_CALL_PIDINFO && call != XNU_PROC_INFO_CALL_PIDFDINFO &&
-        call != XNU_PROC_INFO_CALL_PIDFILEPORTINFO && call != XNU_PROC_INFO_CALL_PIDRUSAGE) {
-        return fail(EINVAL);
     }
     int bytes = __proc_info(call, pid, flavor, argument, buffer, size);
     if (bytes < 0 || !buffer) {

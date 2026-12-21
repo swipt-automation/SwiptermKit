@@ -56,6 +56,8 @@ bool swipterm_root_export(const char *root_path, const char *archive_path, const
 typedef struct {
     const char *name;
     uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
     int64_t size;
     const char *symlink;
     const char *hardlink;
@@ -66,6 +68,7 @@ typedef struct {
 swipterm_archive *swipterm_archive_open(const char *path, bool decompress, char **error_message);
 int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *entry_out, char **error_message);
 ssize_t swipterm_archive_read(swipterm_archive *archive, void *buffer, size_t length, char **error_message);
+double swipterm_archive_progress(const swipterm_archive *archive);
 void swipterm_archive_close(swipterm_archive *archive);
 
 typedef enum {

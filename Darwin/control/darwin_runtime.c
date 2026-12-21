@@ -3,6 +3,8 @@
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach_port.h>
+#include <mach/task_special_ports.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -42,13 +44,10 @@ static bool kill_members(darwin_registry *registry) {
 }
 
 static int socket_directory(darwin_container *container) {
-    const char *temp = getenv("TMPDIR") ?: P_tmpdir;
     char path[sizeof(container->registry->socket_dir)];
     uint64_t nonce;
     arc4random_buf(&nonce, sizeof(nonce));
-    if (snprintf(path, sizeof(path), "%s/swipterm-%016llx", temp, nonce) >= (int)sizeof(path)) {
-        snprintf(path, sizeof(path), P_tmpdir "swipterm-%016llx", nonce);
-    }
+    snprintf(path, sizeof(path), P_tmpdir "swipterm-%016llx", (unsigned long long)nonce);
     if (symlink(container->run_path, path) != 0) {
         return errno;
     }
@@ -57,11 +56,8 @@ static int socket_directory(darwin_container *container) {
 }
 
 static void release_registry(darwin_container *container) {
-    const char *path = container->registry->socket_dir;
-    char target[PATH_MAX];
-    ssize_t length = readlink(path, target, sizeof(target));
-    if (length == (ssize_t)strlen(container->run_path) && !memcmp(target, container->run_path, (size_t)length)) {
-        unlink(path);
+    if (*container->registry->socket_dir) {
+        unlink(container->registry->socket_dir);
     }
     munmap(container->registry, sizeof(*container->registry));
 }
@@ -227,6 +223,10 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         posix_spawnattr_setsigmask(&attributes, &mask);
         posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT |
                                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+        mach_port_t relay = darwin_services_port(container);
+        if (MACH_PORT_VALID(relay)) {
+            posix_spawnattr_setspecialport_np(&attributes, relay, TASK_DEBUG_CONTROL_PORT);
+        }
         code = posix_spawn(pid_out, argv[0], &actions, &attributes, argv, *_NSGetEnviron());
         posix_spawnattr_destroy(&attributes);
         if (!code) {

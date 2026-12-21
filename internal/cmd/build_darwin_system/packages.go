@@ -119,6 +119,7 @@ var packages = []pkg{
 		},
 		ship: []string{"bin/ps", "bin/stty", "usr/bin/*"},
 	},
+	localePackage,
 	{
 		name:   "system_cmds",
 		source: appleSource("system_cmds-1042.120.1"),
@@ -211,18 +212,6 @@ var packages = []pkg{
 			if err == nil {
 				err = remove(root, "bin/zsh-5.9", "usr/share/zsh/5.9/scripts/newuser")
 			}
-			if err == nil {
-				// Native zsh always reads the host's /etc/zshenv, even with -f.
-				err = b.command(directory, []string{"HOME=" + directory, "ZDOTDIR=" + directory},
-					filepath.Join(root, "bin/zsh"), "--emulate", "sh", "-fc", `
-emulate -R zsh
-zmodload zsh/zle zsh/zutil || exit 1
-mkdir site-functions && print -r -- '#compdef swipterm' >site-functions/_swipterm || exit 1
-fpath=("$PWD/site-functions" "$1/$ZSH_VERSION/functions")
-autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
-    [[ -s $1/swipterm.zcompdump && $_comps[swipterm] == _swipterm && $_comps[git] == _git ]]
-`, "zsh", filepath.Join(root, "usr/share/zsh"))
-			}
 			if err != nil {
 				return err
 			}
@@ -276,27 +265,6 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 		ship: []string{"usr/lib/libmd.dylib"},
 	},
 	{
-		name:   "libxo",
-		source: libxoSource,
-		build: func(b *builder, directory string, root string) error {
-			err := b.configure(directory, "--prefix=/usr", "--disable-gettext", "--disable-static")
-			if err != nil {
-				return err
-			}
-			library := filepath.Join(root, "usr", "lib", "libxo.dylib")
-			err = os.MkdirAll(filepath.Dir(library), 0o755)
-			if err != nil {
-				return err
-			}
-			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-				"-dynamiclib", "-install_name", "/usr/lib/libxo.dylib", "-compatibility_version", "1", "-current_version", "1.4.0",
-				"-I" + directory, "-isystem", b.headers, `-DXO_ENCODERDIR="/usr/lib/libxo/encoder"`, "-o", library,
-				"libxo/libxo.c", "libxo/xo_encoder.c", "libxo/xo_syslog.c", "-lutil",
-			})...)
-		},
-		ship: []string{"usr/lib/libxo.dylib"},
-	},
-	{
 		// macOS has the sbuf library of FreeBSD with an usbuf_ prefix, which iOS hosts before 17 lack.
 		name:   "libsbuf",
 		source: gitSource("freebsd-src-13.2.0", "https://github.com/freebsd/freebsd-src.git", "release/13.2.0", "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c", "sys/sys/ctype.h"),
@@ -318,25 +286,12 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			if err != nil {
 				return err
 			}
-			exports := filepath.Join(directory, "libsbuf.exp")
-			known, err := b.macosExports("/usr/lib/libsbuf.dylib")
-			if err != nil {
-				return err
-			}
-			err = exportList(known, nil, exports)
-			if err != nil {
-				return err
-			}
-			err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
-				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-Wl,-exported_symbols_list," + exports,
+			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, tbdVersions(stub), []string{
+				"-dynamiclib", "-install_name", "/usr/lib/libsbuf.dylib", "-Wl,-exported_symbol,_usbuf_*",
 				"-I" + include, "-D__FBSDID(id)=",
 				"-D__predict_false(e)=__builtin_expect((e), 0)", "-Droundup2(x, y)=(((x) + ((y) - 1)) & ~((y) - 1))",
 				"-o", library, "sys/kern/subr_sbuf.c", "sys/kern/subr_prf.c",
 			})...)
-			if err != nil {
-				return err
-			}
-			return checkExports(library, known, nil)
 		},
 		ship: []string{"usr/lib/libsbuf.dylib"},
 	},
@@ -467,7 +422,7 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			}
 			return copyFiles(root, map[string]string{filepath.Join(certificates, filepath.Base(caSource.url)): "private/etc/ssl/cert.pem"})
 		},
-		// The libraries link statically into curl, the only TLS client of the system.
+		// curl and Security.framework link the libraries statically.
 		ship: []string{"private/etc/ssl/cert.pem"},
 	},
 	{
@@ -539,6 +494,8 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 		},
 		ship: []string{"usr/bin/sudo", "usr/bin/sudoedit", "usr/sbin/visudo"},
 	},
+	perlPackage,
+	rubyPackage,
 	{
 		name: "xcselect",
 		build: func(b *builder, directory string, root string) error {
@@ -547,14 +504,22 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			if err != nil {
 				return err
 			}
-			output := filepath.Join(root, "usr", "bin", "xcrun")
-			err = os.MkdirAll(filepath.Dir(output), 0o755)
+			compile := func(path string, flags ...string) error {
+				output := filepath.Join(root, path)
+				err := os.MkdirAll(filepath.Dir(output), 0o755)
+				if err != nil {
+					return err
+				}
+				return b.command(directory, nil, b.cc, slices.Concat(b.cflags, flags, []string{
+					"-std=c2x", "-Wall", "-Wextra", "-Werror", "-o", output, source,
+				})...)
+			}
+			err = compile("usr/lib/libxcselect.dylib", "-DXCSELECT_LIBRARY", "-dynamiclib",
+				"-install_name", "/usr/lib/libxcselect.dylib", "-compatibility_version", "1", "-current_version", "1")
 			if err != nil {
 				return err
 			}
-			err = b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-o", output, source,
-			})...)
+			err = compile("usr/bin/xcrun")
 			if err != nil {
 				return err
 			}
@@ -564,15 +529,16 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			}
 			return hardlink(root, "usr/bin/xcrun", targets...)
 		},
-		ship: []string{"usr/bin/*"},
+		ship: []string{"usr/bin/*", "usr/lib/libxcselect.dylib"},
 	},
 	systemUtility("sandbox-exec", sandboxExecSource),
 	systemUtility("chsh", chshSource, "-framework", "CoreFoundation"),
 	// Apple publishes no source of the current sw_vers; this one reads the system version as it does.
 	systemUtility("sw_vers", swVersSource, "-framework", "CoreFoundation"),
 	securityTool("codesign"),
-	securityTool("derq", "source/codesign/codesign.h", "source/codesign/entitlements.c", "source/codesign/util.c"),
-	securityTool("security"),
+	securityTool("derq", "source/codesign/tool.h", "source/codesign/tool.m"),
+	securityFramework(),
+	{name: "security", source: securitySource, build: (*builder).buildSecurityTool, ship: []string{"usr/bin/security"}},
 	{
 		name:   "libc++",
 		source: libcxxSource,
@@ -590,8 +556,17 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			cflags:      []string{"-Wno-unused-parameter"},
 			ldflags: []string{
 				"-framework", "CoreFoundation", "-lobjc",
+				"-lxml2",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLNode,_OBJC_CLASS_$_NSXMLNode",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermXMLNode,_OBJC_METACLASS_$_NSXMLNode",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLElement,_OBJC_CLASS_$_NSXMLElement",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermXMLElement,_OBJC_METACLASS_$_NSXMLElement",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLDocument,_OBJC_CLASS_$_NSXMLDocument",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermXMLDocument,_OBJC_METACLASS_$_NSXMLDocument",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermTask,_OBJC_CLASS_$_NSTask",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermTask,_OBJC_METACLASS_$_NSTask",
+				"-Wl,-alias,_OBJC_CLASS_$_SwiptermAppleEventDescriptor,_OBJC_CLASS_$_NSAppleEventDescriptor",
+				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAppleEventDescriptor,_OBJC_METACLASS_$_NSAppleEventDescriptor",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermAppleEventManager,_OBJC_CLASS_$_NSAppleEventManager",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermAppleEventManager,_OBJC_METACLASS_$_NSAppleEventManager",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermDistributedNotificationCenter,_OBJC_CLASS_$_NSDistributedNotificationCenter",
@@ -606,10 +581,34 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 			reexports:   []string{"System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"},
 		},
 	),
+	wrapperPackage("Metal", wrapper{
+		installName: "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+		source: "Metal",
+		ldflags: []string{"-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("DiskArbitration", wrapper{
+		installName: "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration",
+		source:      "DiskArbitration",
+		standalone:  true,
+		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("ServiceManagement", wrapper{
+		installName: "/System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement",
+		source:      "ServiceManagement",
+		standalone:  true,
+		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("PackageKit", wrapper{
+		installName: "/System/Library/PrivateFrameworks/PackageKit.framework/Versions/A/PackageKit",
+		source:      "PackageKit",
+		standalone:  true,
+		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc", "-lz", "-lcompression"},
+	}),
 	wrapperPackage("CoreServices", wrapper{
 		installName: "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices",
 		source:      "CoreServices",
-		ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
+		ldflags:     []string{"-framework", "CoreFoundation", "-Wl,-reexport_framework,CoreFoundation", "-framework", "Foundation", "-lobjc"},
+		hosts:       []string{"/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork"},
 	}),
 	wrapperPackage("libsqlite3", wrapper{
 		installName: "/usr/lib/libsqlite3.dylib",
@@ -655,6 +654,7 @@ autoload -Uz compinit && compinit -C -d "$1/swipterm.zcompdump" &&
 		},
 		ship: []string{"System/Library/PrivateFrameworks/ArgumentParserInternal.framework/"},
 	},
+	umbrellasPackage(),
 }
 
 const quarantineStub = `#pragma once

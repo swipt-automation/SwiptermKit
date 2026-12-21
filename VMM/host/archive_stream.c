@@ -341,6 +341,8 @@ int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *ent
     *entry_out = (swipterm_archive_entry){
         .name = archive_entry_pathname(entry),
         .mode = mode,
+        .uid = (uint32_t)archive_entry_uid(entry),
+        .gid = (uint32_t)archive_entry_gid(entry),
         .size = archive_entry_size_is_set(entry) ? archive_entry_size(entry) : -1,
         .symlink = archive_entry_symlink(entry),
         .hardlink = archive_entry_hardlink(entry),
@@ -348,6 +350,10 @@ int swipterm_archive_next(swipterm_archive *archive, swipterm_archive_entry *ent
         .mtime = (int64_t)archive_entry_mtime(entry),
     };
     return 1;
+}
+
+double swipterm_archive_progress(const swipterm_archive *archive) {
+    return archive_stream_progress(archive->archive, &archive->stream);
 }
 
 ssize_t swipterm_archive_read(swipterm_archive *archive, void *buffer, size_t length, char **error_message) {

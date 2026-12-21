@@ -4,11 +4,11 @@
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
+#include <libkern/OSCacheControl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 darwin_container darwin_runtime;
@@ -17,19 +17,35 @@ darwin_program darwin_guest;
 char **darwin_host_env;
 
 static bool self_test(void) {
-    unsigned long size;
-    const void *image = getsectiondata(&_mh_execute_header, "__TEXT", "__probe", &size);
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/swipterm-probe.XXXXXX", getenv("TMPDIR") ?: P_tmpdir);
-    int fd = mkostemp(path, O_CLOEXEC);
-    if (fd < 0) {
+    void *page = mmap(nullptr, DARWIN_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (page == MAP_FAILED) {
         return false;
     }
-    int error = darwin_write_all(fd, image, size);
-    close(fd);
-    bool supported = !error && darwin_loader_supported(path);
-    unlink(path);
+    uint32_t *code = page;
+    code[0] = 0x52800540; // mov w0, #42
+    code[1] = 0xd65f03c0; // ret
+    sys_icache_invalidate(page, 2 * sizeof(*code));
+    bool supported = false;
+    if (mprotect(page, DARWIN_PAGE_SIZE, PROT_READ | PROT_EXEC) == 0) {
+        int (*entry)(void) = page;
+        supported = entry() == 42;
+    }
+    munmap(page, DARWIN_PAGE_SIZE);
     return supported;
+}
+
+static int audit_imports(const char *run_path, const char *path, int count, char **paths) {
+    darwin_runtime.run_path = run_path;
+    int code = darwin_registry_map(&darwin_runtime, false);
+    if (code == 0) {
+        code = darwin_mounts_init(&darwin_runtime);
+    }
+    if (code != 0) {
+        darwin_log("%s: %s\n", run_path, strerror(code));
+        return 126;
+    }
+    darwin_guest.path = (char *)path;
+    return darwin_loader_audit(count, paths);
 }
 
 static int start(const char *run_path, unsigned index) {
@@ -43,10 +59,6 @@ static int start(const char *run_path, unsigned index) {
     }
     darwin_self = &darwin_runtime.registry->slots[index];
     darwin_cred_init();
-    const char *digest = strrchr(darwin_runtime.system_path, '/');
-    if (!digest || strcmp(digest + 1, DARWIN_SYSTEM_DIGEST)) {
-        return EINVAL;
-    }
     code = darwin_program_read(&darwin_runtime, darwin_self, &darwin_guest);
     if (code) {
         return code;
@@ -81,6 +93,9 @@ static int start(const char *run_path, unsigned index) {
     if (!darwin_guest.prepared && (code = darwin_process_prepare(&darwin_guest))) {
         return code;
     }
+    if (darwin_guest.proxy) {
+        darwin_command_proxy();
+    }
     code = darwin_fd_enter();
     return code ?: darwin_process_init();
 }
@@ -88,6 +103,9 @@ static int start(const char *run_path, unsigned index) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--self-test")) {
         return self_test() ? 0 : 1;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "--audit")) {
+        return audit_imports(argv[2], argv[3], argc - 4, argv + 4);
     }
     if (argc != 3) {
         return 64;
@@ -114,8 +132,5 @@ int main(int argc, char **argv) {
     *_NSGetArgv() = darwin_guest.argv;
     char *name = strrchr(darwin_guest.path, '/');
     *_NSGetProgname() = name ? name + 1 : darwin_guest.path;
-    if (darwin_guest.proxy) {
-        darwin_command_proxy();
-    }
     return darwin_loader_run(count, darwin_guest.argv, darwin_guest.envp);
 }

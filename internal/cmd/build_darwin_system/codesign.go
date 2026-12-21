@@ -9,7 +9,7 @@ import (
 	"slices"
 )
 
-//go:embed source/codesign source/derq source/security
+//go:embed source/codesign source/derq
 var securitySources embed.FS
 
 func securityTool(name string, shared ...string) pkg {
@@ -28,7 +28,7 @@ func securityTool(name string, shared ...string) pkg {
 					return err
 				}
 				target := filepath.Join(directory, path.Base(source))
-				if path.Ext(source) == ".c" {
+				if path.Ext(source) == ".m" {
 					files = append(files, target)
 				}
 				err = os.WriteFile(target, content, 0o644)
@@ -41,9 +41,15 @@ func securityTool(name string, shared ...string) pkg {
 			if err != nil {
 				return err
 			}
+			xnu, err := b.sourcePath(xnuSource)
+			if err != nil {
+				return err
+			}
 			return b.command(directory, nil, b.cc, slices.Concat(b.cflags, []string{
-				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-framework", "CoreFoundation", "-framework", "Security",
-				"-o", target,
+				"-std=c2x", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+				"-isystem", b.headers, "-idirafter", filepath.Join(xnu, "EXTERNAL_HEADERS"),
+				"-framework", "CoreFoundation", "-framework", "Foundation", "-framework", "Security",
+				"-lCoreEntitlements", "-o", target,
 			}, files)...)
 		},
 		ship: []string{output},

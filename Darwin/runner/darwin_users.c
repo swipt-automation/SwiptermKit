@@ -579,6 +579,21 @@ static int folder_create(darwin_container *container, const char *path, const da
     return 0;
 }
 
+static char directory_suffix[NAME_MAX + 1];
+
+static bool shim__set_user_dir_suffix(const char *suffix) {
+    if (!suffix || strchr(suffix, '/') || !strcmp(suffix, ".") || !strcmp(suffix, "..") ||
+        strlen(suffix) >= sizeof(directory_suffix)) {
+        errno = EINVAL;
+        return false;
+    }
+    pthread_mutex_lock(&darwin_runtime.directory_lock);
+    strlcpy(directory_suffix, suffix, sizeof(directory_suffix));
+    pthread_mutex_unlock(&darwin_runtime.directory_lock);
+    return true;
+}
+DARWIN_SHIM(_set_user_dir_suffix)
+
 size_t darwin_confstr_user(int name, char *buffer, size_t size) {
     const char *leaf;
     switch (name) {
@@ -608,6 +623,67 @@ size_t darwin_confstr_user(int name, char *buffer, size_t size) {
         folder_create(container, folder, &(darwin_attr){.uid = attr.uid, .gid = attr.gid, .mode = S_IFDIR | 0755});
         folder_create(container, path, &attr);
     }
+    pthread_mutex_lock(&darwin_runtime.directory_lock);
+    bool suffixed = directory_suffix[0] != 0;
+    if (suffixed) {
+        strlcat(path, "/", sizeof(path));
+        strlcat(path, directory_suffix, sizeof(path));
+    }
+    pthread_mutex_unlock(&darwin_runtime.directory_lock);
+    if (suffixed) {
+        folder_create(container, path, &attr);
+    }
     int length = snprintf(buffer, size, "%s/", path);
     return (size_t)length + 1;
 }
+
+static _Thread_local struct {
+    FILE *file;
+    size_t index;
+    bool opened;
+    char line[PATH_MAX];
+} shells;
+
+static void shim_endusershell(void) {
+    if (shells.file) {
+        fclose(shells.file);
+    }
+    memset(&shells, 0, sizeof(shells));
+}
+DARWIN_SHIM(endusershell)
+
+static void shim_setusershell(void) {
+    shim_endusershell();
+    int fd = darwin_open_at(AT_FDCWD, "/etc/shells", O_RDONLY | O_CLOEXEC, 0);
+    if (fd >= 0) {
+        shells.file = fdopen(fd, "r");
+        if (!shells.file) {
+            close(fd);
+        }
+    }
+    shells.opened = true;
+}
+DARWIN_SHIM(setusershell)
+
+static char *shim_getusershell(void) {
+    if (!shells.opened) {
+        shim_setusershell();
+    }
+    if (!shells.file) {
+        static const char *defaults[] = {"/bin/sh", "/bin/bash", "/bin/zsh"};
+        if (shells.index == sizeof(defaults) / sizeof(*defaults)) {
+            return nullptr;
+        }
+        strlcpy(shells.line, defaults[shells.index++], sizeof(shells.line));
+        return shells.line;
+    }
+    while (fgets(shells.line, sizeof(shells.line), shells.file)) {
+        char *path = shells.line + strspn(shells.line, " \t");
+        if (*path == '/') {
+            path[strcspn(path, " \t\n\r#")] = 0;
+            return path;
+        }
+    }
+    return nullptr;
+}
+DARWIN_SHIM(getusershell)

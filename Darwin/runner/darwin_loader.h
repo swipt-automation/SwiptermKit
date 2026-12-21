@@ -75,8 +75,8 @@ struct darwin_image {
 
 extern darwin_image *darwin_main_image;
 
-bool darwin_loader_supported(const char *probe_path);
 int darwin_loader_run(int argc, char **argv, char **envp);
+int darwin_loader_audit(int count, char **paths);
 int darwin_check_executable(int fd, void *page, size_t length, size_t file_size);
 int darwin_read_image(darwin_image *image, int fd);
 int darwin_map_segments(darwin_image *image, int fd);
@@ -84,6 +84,7 @@ darwin_image *darwin_image_at(size_t index);
 size_t darwin_image_count(void);
 darwin_image *darwin_image_containing(uintptr_t address);
 bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *address);
+bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address);
 void *darwin_open_library(const char *path, darwin_image *caller, int mode, char **error_message);
 int darwin_close_library(void *handle);
 
@@ -96,6 +97,7 @@ void darwin_loader_lock(void);
 void darwin_loader_unlock(void);
 
 bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address);
+bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, uintptr_t *address);
 bool darwin_override_resolve(const char *library, const char *name, uintptr_t *address);
 int darwin_symbols_init(void);
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version);

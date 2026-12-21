@@ -37,7 +37,7 @@ static void shim_xpc_add_bundle(const char *path, int flags) {
 }
 DARWIN_SHIM(xpc_add_bundle)
 
-static xpc_object_t read_plist(const char *path) {
+xpc_object_t darwin_xpc_plist(const char *path) {
     int fd = darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return nullptr;
@@ -209,7 +209,7 @@ static bool search_jobs(job_search *search, const char *directory, job_domain do
         char path[DARWIN_PATH_MAX], plist[DARWIN_PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
         snprintf(plist, sizeof(plist), "%s%s", path, domain == PROCESS ? "/Contents/Info.plist" : "");
-        xpc_object_t info = read_plist(plist);
+        xpc_object_t info = darwin_xpc_plist(plist);
         if (info) {
             found = build_job(search, path, info, domain);
             xpc_release(info);

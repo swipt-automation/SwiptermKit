@@ -4,10 +4,7 @@
 #include <mach/mach.h>
 #include <stdlib.h>
 #include <string.h>
-#include <syslog.h>
 #include <utmpx.h>
-
-DARWIN_SHIM_AS(syslog$DARWIN_EXTSN, syslog)
 
 void shim_setutxent(void) {
 }
@@ -84,12 +81,3 @@ DARWIN_SHIM(host_kernel_version)
     abort();
 }
 DARWIN_SHIM(dyld_stub_binder)
-
-// iOS has no LDAP.framework; libcurl asks it for its API version when reporting its own.
-int shim_ldap_get_option(void *ld, int option, void *value) {
-    (void)ld;
-    (void)option;
-    (void)value;
-    return -1;
-}
-DARWIN_SHIM(ldap_get_option)

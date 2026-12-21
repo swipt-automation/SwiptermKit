@@ -12,13 +12,11 @@
 static const char metadata_name[] = "com.swipterm.metadata";
 
 enum : uint32_t {
-    METADATA_VERSION = 1,
     METADATA_MARKER = 0x00000200,
     MANIFEST_VERSION = 1,
 };
 
 typedef struct {
-    uint32_t version;
     uint32_t uid;
     uint32_t gid;
     uint32_t mode;
@@ -51,9 +49,6 @@ bool darwin_manifest_attr(const darwin_mount *mount, const char *rel, darwin_att
     while (low < high) {
         uint32_t middle = low + (high - low) / 2;
         const darwin_manifest_entry *entry = &manifest->entries[middle];
-        if (entry->path >= manifest->strings_size) {
-            return false;
-        }
         int order = strcmp(strings + entry->path, key);
         if (order == 0) {
             *attr = (darwin_attr){.uid = entry->uid, .gid = entry->gid, .mode = entry->mode};
@@ -115,6 +110,7 @@ typedef struct {
     uint32_t revision;
     metadata_key key;
     metadata_record record;
+    bool present;
     bool valid;
 } metadata_entry;
 
@@ -194,8 +190,9 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
         pthread_mutex_lock(&mount->metadata_cache->lock);
         if (entry->valid && memcmp(&key, &entry->key, sizeof(key)) == 0) {
             *record = entry->record;
+            bool present = entry->present;
             pthread_mutex_unlock(&mount->metadata_cache->lock);
-            return record->version == METADATA_VERSION;
+            return present;
         }
         revision = entry->revision;
         pthread_mutex_unlock(&mount->metadata_cache->lock);
@@ -213,27 +210,24 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
         }
         length = getxattr(path, metadata_name, record, sizeof(*record), 0, XATTR_NOFOLLOW);
     }
-    if (length < 0 && errno == ENOATTR) {
-        *record = (metadata_record){0};
-    } else if (length != (ssize_t)sizeof(*record) || record->version != METADATA_VERSION) {
+    bool present = false;
+    if (length == (ssize_t)sizeof(*record)) {
+        present = true;
+    } else if (length < 0 && errno == ENOATTR) {
+        *record = (metadata_record){};
+    } else {
         return false;
     }
-    bool present = record->version == METADATA_VERSION;
-    struct stat after;
-    if (entry == nullptr || (fd >= 0 ? fstat(fd, &after) : lstat(path, &after)) != 0) {
-        return present;
+    if (entry != nullptr) {
+        pthread_mutex_lock(&mount->metadata_cache->lock);
+        if (entry->revision == revision) {
+            entry->key = key;
+            entry->record = *record;
+            entry->present = present;
+            entry->valid = true;
+        }
+        pthread_mutex_unlock(&mount->metadata_cache->lock);
     }
-    metadata_key current = record_key(&after);
-    if (memcmp(&key, &current, sizeof(key)) != 0) {
-        return present;
-    }
-    pthread_mutex_lock(&mount->metadata_cache->lock);
-    if (entry->revision == revision) {
-        entry->key = key;
-        entry->record = *record;
-        entry->valid = true;
-    }
-    pthread_mutex_unlock(&mount->metadata_cache->lock);
     return present;
 }
 
@@ -260,7 +254,7 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
     case DARWIN_METADATA_XATTR: {
         default_attr(mount, info, attr);
         metadata_record record;
-        if ((!mount->marker || (info->st_flags & METADATA_MARKER) != 0) && read_record(mount, fd, rel, info, &record)) {
+        if ((info->st_flags & METADATA_MARKER) != 0 && read_record(mount, fd, rel, info, &record)) {
             *attr = (darwin_attr){
                 .uid = record.uid,
                 .gid = record.gid,
@@ -331,17 +325,16 @@ int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const st
     bool marked = (info->st_flags & METADATA_MARKER) != 0;
     if (implied.uid == attr->uid && implied.gid == attr->gid &&
         (S_ISLNK(info->st_mode) || (attr->mode & ALLPERMS) == mode)) {
-        if (!marked && mount->marker) {
+        if (!marked) {
             return 0;
         }
         if (record_remove(mount, fd, rel) != 0) {
             return -1;
         }
         record_invalidate(mount, info);
-        return marked ? host_chflags(mount, fd, rel, info->st_flags & ~METADATA_MARKER) : 0;
+        return host_chflags(mount, fd, rel, info->st_flags & ~METADATA_MARKER);
     }
     metadata_record record = {
-        .version = METADATA_VERSION,
         .uid = attr->uid,
         .gid = attr->gid,
         .mode = attr->mode & ALLPERMS,
@@ -350,7 +343,7 @@ int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const st
         return -1;
     }
     record_invalidate(mount, info);
-    if (!marked && mount->marker) {
+    if (!marked) {
         host_chflags(mount, fd, rel, info->st_flags | METADATA_MARKER);
     }
     return 0;
@@ -372,20 +365,5 @@ bool darwin_meta_hidden(const char *name) {
 
 uint32_t darwin_meta_hidden_flags(void) {
     return METADATA_MARKER;
-}
-
-bool darwin_meta_probe_marker(int fd) {
-    char name[64];
-    snprintf(name, sizeof(name), ".swipterm-probe-%08x", arc4random());
-    int probe = openat(fd, name, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (probe < 0) {
-        return false;
-    }
-    struct stat info;
-    bool kept = fchflags(probe, METADATA_MARKER) == 0 && fstat(probe, &info) == 0 &&
-                (info.st_flags & METADATA_MARKER) != 0;
-    close(probe);
-    unlinkat(fd, name, 0);
-    return kept;
 }
 

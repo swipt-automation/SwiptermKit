@@ -542,15 +542,11 @@ func assembleDarwin() error {
 		if err != nil {
 			return err
 		}
-		args := []string{"-qjX", "-MM", "-n", ".zst", archive,
+		err = tool.Run(exec.Command("zip", "-qjX", "-MM", "-n", ".zst", archive,
 			filepath.Join(directory, "swipterm-darwin-runner"),
 			filepath.Join(buildPath, "darwin-system.tar.zst"),
 			filepath.Join(buildPath, "darwin-system.manifest"),
-		}
-		if platform.sdk == "iphoneos" {
-			args = append(args, "Darwin/runner.entitlements")
-		}
-		err = tool.Run(exec.Command("zip", args...))
+		))
 		if err != nil {
 			return err
 		}

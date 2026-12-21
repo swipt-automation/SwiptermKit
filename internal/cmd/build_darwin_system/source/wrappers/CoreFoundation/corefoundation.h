@@ -30,9 +30,7 @@ CFURLRef host_url(const char *path, bool directory);
 // Whether the host path `host` is a file of the container.
 bool in_container(const char *host);
 
-// The home directory of the process's user, as a guest path.
-void guest_home(char home[PATH_MAX]);
-// The home directory of the user `name`, as a guest path; false when there is no such user.
+bool guest_home(char home[PATH_MAX]);
 bool user_home(const char *name, char home[PATH_MAX]);
 
 // The identifier of the main bundle, or the name of the program when it has none, which names the preferences domain

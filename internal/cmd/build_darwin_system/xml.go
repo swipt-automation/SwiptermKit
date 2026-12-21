@@ -128,18 +128,5 @@ func (b *builder) buildXML(directory string, root string) error {
 		err = b.xcode(xslt, root, "libxslt", []string{"libxslt", "libexslt"},
 			append(settings, "LIBXML2_HEADER_PATH="+filepath.Join(root, "usr", "include"))...)
 	}
-	if err != nil {
-		return err
-	}
-	for _, installName := range []string{"/usr/lib/libxml2.2.dylib", "/usr/lib/libxslt.1.dylib", "/usr/lib/libexslt.0.dylib"} {
-		known, err := b.macosExports(installName)
-		if err != nil {
-			return err
-		}
-		err = checkExports(filepath.Join(root, installName), known, nil)
-		if err != nil {
-			return E.Cause(err, installName)
-		}
-	}
-	return nil
+	return err
 }

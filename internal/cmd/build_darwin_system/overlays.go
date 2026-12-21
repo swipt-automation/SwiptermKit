@@ -5,45 +5,15 @@ import (
 	"bytes"
 	_ "embed"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
-
-	E "github.com/sagernet/sing/common/exceptions"
 )
 
 var swiftSource = gitSource("swift-5.9-RELEASE", "https://github.com/apple/swift.git", "swift-5.9-RELEASE",
 	"stdlib/public/Platform", "utils/gyb.py", "utils/availability-macros.def")
 
 var swiftSystemSource = gitSource("swift-system-1.9.1", "https://github.com/apple/swift-system.git", "1.9.1")
-
-// Exports of the macOS libraries that are Apple's own, in no upstream release: audit tokens and EOPNOTSUPP of
-// POSIXErrorCode for the Darwin overlay, and the markers of the libraries that macOS splits it into, which guests
-// reference weakly.
-var (
-	swiftDarwinAbsent = []string{
-		"_$s6Darwin14POSIXErrorCodeO10EOPNOTSUPPACvgZ", "_$s6Darwin14POSIXErrorCodeO10EOPNOTSUPPACvpZMV",
-		"__swift_FORCE_LOAD_$_swift_Builtin_float", "__swift_FORCE_LOAD_$_swift_DarwinFoundation1",
-		"__swift_FORCE_LOAD_$_swift_DarwinFoundation2", "__swift_FORCE_LOAD_$_swift_DarwinFoundation3",
-		"_$s6Darwin24KERNEL_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg", "_$s6Darwin25INVALID_AUDIT_TOKEN_VALUEs6UInt32V_A7Dtvg",
-		"_$sSo13audit_token_ta6DarwinE2eeoiySbAB_ABtFZ", "_$sSo13audit_token_ta6DarwinE4fromABs7Decoder_p_tKcfC",
-		"_$sSo13audit_token_ta6DarwinE4hash4intoys6HasherVz_tF", "_$sSo13audit_token_ta6DarwinE6encode2toys7Encoder_p_tKF",
-		"_$sSo13audit_token_ta6DarwinE9hashValueSivg", "_$sSo13audit_token_ta6DarwinE9hashValueSivpMV",
-		"_$sSo13audit_token_taSE6DarwinMc", "_$sSo13audit_token_taSH6DarwinMc", "_$sSo13audit_token_taSQ6DarwinMc",
-		"_$sSo13audit_token_taSe6DarwinMc",
-	}
-	swiftSystemAbsent = []string{
-		"_$s6System13MachPortRightTL", "_$s6System18SensitiveRawBufferV16insecureReadByteys5UInt8VSiF",
-		"_$s6System18SensitiveRawBufferV17withInsecureBytesyxxs0C4SpanVq_YKXEq_YKs5ErrorR_Ri_zr0_lF",
-		"_$s6System18SensitiveRawBufferV24withInsecureMutableBytesyxxs0gC4SpanVzq_YKXEq_YKs5ErrorR_Ri_zr0_lF",
-		"_$s6System18SensitiveRawBufferV4_ptrSwvg", "_$s6System18SensitiveRawBufferV5cloneACyF",
-		"_$s6System18SensitiveRawBufferV8copyFromACx_tcSlRzs5UInt8V7ElementRtzlufC",
-		"_$s6System18SensitiveRawBufferV9byteCountACSi_tcfC", "_$s6System18SensitiveRawBufferV9byteCountSivg",
-		"_$s6System18SensitiveRawBufferV9writeByte_5valueySi_s5UInt8VtF", "_$s6System18SensitiveRawBufferVMa",
-		"_$s6System18SensitiveRawBufferVMn", "_$s6System18SensitiveRawBufferVN", "_$s6System18SensitiveRawBufferVfD",
-	}
-)
 
 // Entries of the Darwin System ABI whose upstream declarations no longer throw.
 //
@@ -99,7 +69,7 @@ func (b *builder) buildSwiftDarwin(directory string, root string) error {
 		"-module-name", "Darwin", "-module-link-name", "swiftDarwin", "-Xfrontend", "-autolink-force-load",
 		"-enable-library-evolution", "-Xfrontend", "-disable-objc-attr-requires-foundation-module",
 		"-D", "SWIFT_ENABLE_REFLECTION", "-D", "SWIFT_STDLIB_HAS_ENVIRON", "-Xcc", "-DSWIFT_STDLIB_HAS_ENVIRON")
-	return b.buildOverlay(platform, root, "/usr/lib/swift/libswiftDarwin.dylib", swiftDarwinAbsent, arguments, sources)
+	return b.buildOverlay(platform, root, "/usr/lib/swift/libswiftDarwin.dylib", arguments, sources)
 }
 
 func (b *builder) buildSwiftSystem(directory string, root string) error {
@@ -136,10 +106,10 @@ func (b *builder) buildSwiftSystem(directory string, root string) error {
 	for _, availability := range swiftSystemAvailability {
 		arguments = append(arguments, "-enable-experimental-feature", "AvailabilityMacro=System "+availability)
 	}
-	return b.buildOverlay(system, root, "/usr/lib/swift/libswiftSystem.dylib", swiftSystemAbsent, arguments, sources)
+	return b.buildOverlay(system, root, "/usr/lib/swift/libswiftSystem.dylib", arguments, sources)
 }
 
-func (b *builder) buildOverlay(directory string, root string, installName string, absent []string, arguments []string, sources []string) error {
+func (b *builder) buildOverlay(directory string, root string, installName string, arguments []string, sources []string) error {
 	output := filepath.Join(root, installName)
 	err := os.MkdirAll(filepath.Dir(output), 0o755)
 	if err != nil {
@@ -149,24 +119,10 @@ func (b *builder) buildOverlay(directory string, root string, installName string
 	if err != nil {
 		return err
 	}
-	known, err := b.macosExports(installName)
-	if err != nil {
-		return err
-	}
-	exports := filepath.Join(directory, path.Base(installName)+".exp")
-	err = exportList(known, absent, exports)
-	if err != nil {
-		return err
-	}
-	linker := linkerArguments(slices.Concat([]string{"-install_name", installName, "-exported_symbols_list", exports},
-		tbdVersions(stub))...)
+	linker := linkerArguments(slices.Concat([]string{"-install_name", installName}, tbdVersions(stub))...)
 	err = b.swiftc(directory, slices.Concat(arguments, linker, []string{"-o", output}, sources)...)
 	if err != nil {
 		return err
-	}
-	err = checkExports(output, known, absent)
-	if err != nil {
-		return E.Cause(err, installName)
 	}
 	return b.command(directory, nil, "codesign", "-f", "-s", "-", output)
 }

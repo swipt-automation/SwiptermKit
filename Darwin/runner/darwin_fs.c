@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/fat.h>
 #include <nl_types.h>
 #include <paths.h>
 #include <util.h>
@@ -12,6 +13,8 @@
 #include <string.h>
 #include <copyfile.h>
 #include <db.h>
+#include <ndbm.h>
+#include <dlfcn.h>
 #include <removefile.h>
 #include <glob.h>
 #include <sys/acl.h>
@@ -101,48 +104,106 @@ int shim_opendev(char *path, int flags, int device_flags, char **real_path) {
 }
 DARWIN_SHIM(opendev)
 
-// ATTR_CMN_FULLPATH reports the guest path, and only as the sole attribute requested.
-static int fullpath_attributes(const struct attrlist *request, const char *guest, void *buffer, size_t size) {
-    if ((request->commonattr & ATTR_CMN_FULLPATH) == 0) {
-        return 0;
+// Rewrites ATTR_CMN_FULLPATH in a getattrlist(2) buffer to report the guest path.
+static void fullpath_attributes(const struct attrlist *request, unsigned int options, const char *guest, void *buffer,
+                                size_t size) {
+    if ((request->commonattr & ATTR_CMN_FULLPATH) == 0 || size < sizeof(uint32_t)) {
+        return;
     }
-    if (request->commonattr != ATTR_CMN_FULLPATH || request->volattr != 0 || request->dirattr != 0 ||
-        request->fileattr != 0 || request->forkattr != 0) {
-        errno = ENOTSUP;
-        return -1;
+    uint32_t total;
+    memcpy(&total, buffer, sizeof(total));
+    size_t valid = total < size ? total : size;
+    size_t offset = sizeof(uint32_t);
+    attrgroup_t present = request->commonattr;
+    if ((present & ATTR_CMN_RETURNED_ATTRS) != 0) {
+        if (offset + sizeof(attribute_set_t) > valid) {
+            return;
+        }
+        attribute_set_t returned;
+        memcpy(&returned, (const char *)buffer + offset, sizeof(returned));
+        present = returned.commonattr;
+        offset += sizeof(attribute_set_t);
+        if ((present & ATTR_CMN_FULLPATH) == 0) {
+            return;
+        }
     }
-    if (guest == nullptr) {
-        errno = EBADF;
-        return -1;
-    }
-    size_t length = strlen(guest) + 1;
-    struct {
-        uint32_t length;
-        attrreference_t path;
-    } header = {
-        .length = (uint32_t)(sizeof(header) + length),
-        .path = {.attr_dataoffset = sizeof(attrreference_t), .attr_length = (uint32_t)length},
+    static const uint8_t common_sizes[27] = {
+        sizeof(attrreference_t), // ATTR_CMN_NAME
+        sizeof(dev_t),           // ATTR_CMN_DEVID
+        sizeof(fsid_t),          // ATTR_CMN_FSID
+        sizeof(fsobj_type_t),    // ATTR_CMN_OBJTYPE
+        sizeof(fsobj_tag_t),     // ATTR_CMN_OBJTAG
+        sizeof(fsobj_id_t),      // ATTR_CMN_OBJID
+        sizeof(fsobj_id_t),      // ATTR_CMN_OBJPERMANENTID
+        sizeof(fsobj_id_t),      // ATTR_CMN_PAROBJID
+        sizeof(text_encoding_t), // ATTR_CMN_SCRIPT
+        sizeof(struct timespec), // ATTR_CMN_CRTIME
+        sizeof(struct timespec), // ATTR_CMN_MODTIME
+        sizeof(struct timespec), // ATTR_CMN_CHGTIME
+        sizeof(struct timespec), // ATTR_CMN_ACCTIME
+        sizeof(struct timespec), // ATTR_CMN_BKUPTIME
+        32,                      // ATTR_CMN_FNDRINFO
+        sizeof(uid_t),           // ATTR_CMN_OWNERID
+        sizeof(gid_t),           // ATTR_CMN_GRPID
+        sizeof(uint32_t),        // ATTR_CMN_ACCESSMASK
+        sizeof(uint32_t),        // ATTR_CMN_FLAGS
+        sizeof(uint32_t),        // ATTR_CMN_GEN_COUNT / NAMEDATTRCOUNT
+        sizeof(attrreference_t), // ATTR_CMN_DOCUMENT_ID / NAMEDATTRLIST
+        sizeof(uint32_t),        // ATTR_CMN_USERACCESS
+        sizeof(attrreference_t), // ATTR_CMN_EXTENDED_SECURITY
+        16,                      // ATTR_CMN_UUID
+        16,                      // ATTR_CMN_GRPUUID
+        sizeof(uint64_t),        // ATTR_CMN_FILEID
+        sizeof(uint64_t),        // ATTR_CMN_PARENTID
     };
-    char *out = buffer;
-    memcpy(out, &header, size < sizeof(header) ? size : sizeof(header));
-    if (size > sizeof(header)) {
-        strlcpy(out + sizeof(header), guest, size - sizeof(header));
+    for (unsigned bit = 0; bit < 27; ++bit) {
+        if ((present & (1u << bit)) != 0) {
+            offset += bit == 20 && (options & FSOPT_ATTR_CMN_EXTENDED) != 0 ? sizeof(uint32_t) : common_sizes[bit];
+        }
     }
-    return 0;
+    if (offset + sizeof(attrreference_t) > valid) {
+        return;
+    }
+    attrreference_t ref;
+    memcpy(&ref, (const char *)buffer + offset, sizeof(ref));
+    if (ref.attr_dataoffset <= 0) {
+        return;
+    }
+    size_t target = offset + (size_t)ref.attr_dataoffset;
+    size_t length = strlen(guest) + 1;
+    size_t old_padded = (ref.attr_length + 3u) & ~3u;
+    size_t new_padded = (length + 3u) & ~3u;
+    size_t aligned_total = (total + 3u) & ~3u;
+    if (length <= ref.attr_length || target + old_padded == aligned_total) {
+        if (target + old_padded == aligned_total && new_padded > old_padded) {
+            total = (uint32_t)(target + length);
+            memcpy(buffer, &total, sizeof(total));
+        }
+    } else {
+        target = aligned_total;
+        ref.attr_dataoffset = (int32_t)(target - offset);
+        total = (uint32_t)(target + length);
+        memcpy(buffer, &total, sizeof(total));
+    }
+    ref.attr_length = (uint32_t)length;
+    memcpy((char *)buffer + offset, &ref, sizeof(ref));
+    if (target < size) {
+        strlcpy((char *)buffer + target, guest, size - target);
+    }
 }
 
 int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned int options) {
-    if (!darwin_fd_visible(fd)) {
+    if (!darwin_fd_visible(fd) || fgetattrlist(fd, list, buffer, size, options) != 0) {
         return -1;
     }
     const struct attrlist *request = list;
     if ((request->commonattr & ATTR_CMN_FULLPATH) != 0) {
         DARWIN_NODE(node);
-        return darwin_fd_resolve(fd, &node) == DARWIN_FD_MOUNTED
-                   ? fullpath_attributes(request, node.guest, buffer, size)
-                   : -1;
+        if (darwin_fd_resolve(fd, &node)) {
+            fullpath_attributes(request, options, guest_display(node.guest), buffer, size);
+        }
     }
-    return fgetattrlist(fd, list, buffer, size, options);
+    return 0;
 }
 DARWIN_SHIM(fgetattrlist)
 
@@ -155,11 +216,7 @@ static bool node_writable(const darwin_node *node, const char *operation) {
 }
 
 static bool fd_writable(int fd, const char *operation, darwin_node *node) {
-    if (!darwin_fd_visible(fd)) {
-        return false;
-    }
-    darwin_fd_result result = darwin_fd_resolve(fd, node);
-    return result == DARWIN_FD_ANONYMOUS || (result == DARWIN_FD_MOUNTED && node_writable(node, operation));
+    return darwin_fd_visible(fd) && (!darwin_fd_resolve(fd, node) || node_writable(node, operation));
 }
 
 // MARK: - Attributes
@@ -169,12 +226,18 @@ static const uid_t keep_id = (uid_t)-1;
 static int attr_change(const darwin_node *node, int fd, bool set_mode, mode_t mode, uid_t uid, gid_t gid) {
     const darwin_cred *cred = darwin_cred_current();
     bool root = cred->uid == 0;
-    darwin_attr attr;
     if (node->mount == nullptr) {
-        attr = (darwin_attr){.uid = cred->uid, .gid = cred->groups[0], .mode = node->host.st_mode};
-    } else {
-        darwin_meta_get(node->mount, fd, node->rel, &node->host, &attr);
+        if (set_mode) {
+            return fchmod(fd, mode & ALLPERMS);
+        }
+        if (!root && ((uid != keep_id && uid != cred->uid) || (gid != (gid_t)keep_id && !darwin_cred_member(cred, gid)))) {
+            errno = EPERM;
+            return -1;
+        }
+        return fchown(fd, keep_id, (gid_t)keep_id);
     }
+    darwin_attr attr;
+    darwin_meta_get(node->mount, fd, node->rel, &node->host, &attr);
     if (!root && cred->uid != attr.uid) {
         errno = EPERM;
         return -1;
@@ -199,20 +262,24 @@ static int attr_change(const darwin_node *node, int fd, bool set_mode, mode_t mo
             attr.mode &= ~(S_ISUID | S_ISGID);
         }
     }
-    if (node->mount == nullptr) {
-        errno = EINVAL;
-        return -1;
-    }
     return darwin_meta_set(node->mount, fd, node->rel, &node->host, &attr);
 }
 
-static bool times_permitted(const darwin_attr *attr, const struct timespec times[2]) {
+static bool times_permitted(darwin_node *node, int fd, const struct timespec times[2]) {
     const darwin_cred *cred = darwin_cred_current();
-    if (cred->uid == 0 || cred->uid == attr->uid) {
+    if (cred->uid == 0 || node->mount == nullptr) {
+        return true;
+    }
+    if (fd >= 0 && fstat(fd, &node->host) != 0) {
+        return false;
+    }
+    darwin_attr attr;
+    darwin_meta_get(node->mount, fd, node->rel, &node->host, &attr);
+    if (cred->uid == attr.uid) {
         return true;
     }
     bool now = times == nullptr || (times[0].tv_nsec == UTIME_NOW && times[1].tv_nsec == UTIME_NOW);
-    if (now && darwin_cred_permits(cred, attr, W_OK, true)) {
+    if (now && darwin_cred_permits(cred, &attr, W_OK, true)) {
         return true;
     }
     errno = now ? EACCES : EPERM;
@@ -273,18 +340,8 @@ DARWIN_SHIM(fchown)
 
 int shim_futimens(int fd, const struct timespec times[2]) {
     DARWIN_NODE(node);
-    if (!fd_writable(fd, "file-write-times", &node)) {
+    if (!fd_writable(fd, "file-write-times", &node) || !times_permitted(&node, fd, times)) {
         return -1;
-    }
-    if (node.mount != nullptr) {
-        if (fstat(fd, &node.host) != 0) {
-            return -1;
-        }
-        darwin_attr attr;
-        darwin_meta_get(node.mount, fd, node.rel, &node.host, &attr);
-        if (!times_permitted(&attr, times)) {
-            return -1;
-        }
     }
     return futimens(fd, times);
 }
@@ -312,18 +369,19 @@ int shim_fchflags(int fd, unsigned int flags) {
         return -1;
     }
     if (node.mount == nullptr) {
-        errno = ENOTSUP;
-        return -1;
+        return fchflags(fd, flags);
     }
     if (fstat(fd, &node.host) != 0) {
         return -1;
     }
-    darwin_attr attr;
-    darwin_meta_get(node.mount, fd, node.rel, &node.host, &attr);
     const darwin_cred *cred = darwin_cred_current();
-    if (cred->uid != 0 && cred->uid != attr.uid) {
-        errno = EPERM;
-        return -1;
+    if (cred->uid != 0) {
+        darwin_attr attr;
+        darwin_meta_get(node.mount, fd, node.rel, &node.host, &attr);
+        if (cred->uid != attr.uid) {
+            errno = EPERM;
+            return -1;
+        }
     }
     uint32_t hidden = darwin_meta_hidden_flags();
     return fchflags(fd, (flags & ~hidden) | (node.host.st_flags & hidden));
@@ -414,19 +472,21 @@ DARWIN_SHIM_AS(lstat64, shim_lstat)
 DARWIN_SHIM_AS(fstatat64, shim_fstatat)
 DARWIN_SHIM_AS(statfs64, shim_statfs)
 
+int shim_fsctlat(int dirfd, const char *path, unsigned long command, void *data, unsigned int options) {
+    HOST_OR_FAIL(dirfd, path, (options & FSOPT_NOFOLLOW) == 0, DARWIN_ACCESS_READ);
+    return fsctl(host, command, data, options | FSOPT_NOFOLLOW);
+}
+DARWIN_SHIM(fsctlat)
+
 int shim_fsctl(const char *path, unsigned long command, void *data, unsigned int options) {
-    (void)command;
-    (void)data;
-    DARWIN_NODE(node);
-    struct stat info;
-    if (!darwin_node_resolve_at(AT_FDCWD, path, (options & FSOPT_NOFOLLOW) == 0, &node) ||
-        darwin_node_stat(&node, &info) != 0) {
-        return -1;
-    }
-    errno = ENOTSUP;
-    return -1;
+    return shim_fsctlat(AT_FDCWD, path, command, data, options);
 }
 DARWIN_SHIM(fsctl)
+
+int shim_ffsctl(int fd, unsigned long command, void *data, unsigned int options) {
+    return darwin_fd_visible(fd) ? ffsctl(fd, command, data, options) : -1;
+}
+DARWIN_SHIM(ffsctl)
 
 long shim_pathconf(const char *path, int name) {
     HOST_OR_FAIL(AT_FDCWD, path, true, DARWIN_ACCESS_READ);
@@ -439,7 +499,8 @@ int shim_getattrlistat(int dirfd, const char *path, void *list, void *buffer, si
     if (getattrlist(host, list, buffer, size, (unsigned int)options | FSOPT_NOFOLLOW) != 0) {
         return -1;
     }
-    return fullpath_attributes(list, guest_display(node.guest), buffer, size);
+    fullpath_attributes(list, (unsigned int)options, guest_display(node.guest), buffer, size);
+    return 0;
 }
 DARWIN_SHIM(getattrlistat)
 
@@ -494,11 +555,12 @@ int shim_rmdir(const char *path) {
 DARWIN_SHIM(rmdir)
 
 int shim_remove(const char *path) {
-    struct stat info;
-    if (shim_lstat(path, &info) != 0) {
+    DARWIN_NODE(node);
+    darwin_at at;
+    if (!node_at(AT_FDCWD, path, false, DARWIN_ACCESS_REMOVE, &node, &at)) {
         return -1;
     }
-    return S_ISDIR(info.st_mode) ? shim_rmdir(path) : shim_unlink(path);
+    return unlinkat(at.fd, at.name, S_ISDIR(node.host.st_mode) ? AT_REMOVEDIR : 0);
 }
 DARWIN_SHIM(remove)
 
@@ -573,8 +635,7 @@ int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, un
     DARWIN_NODE(target);
     darwin_at source_at;
     darwin_at target_at;
-    if (!darwin_node_resolve_at(fromfd, from, false, &source) ||
-        !darwin_node_resolve_at(tofd, to, false, &target)) {
+    if (!darwin_node_resolve_pair(fromfd, from, tofd, to, false, &source, &target)) {
         return -1;
     }
     bool replaces = target.exists && (flags & RENAME_EXCL) == 0;
@@ -610,8 +671,7 @@ int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flag
     DARWIN_NODE(target);
     darwin_at source_at;
     darwin_at target_at;
-    if (!darwin_node_resolve_at(fromfd, from, (flags & AT_SYMLINK_FOLLOW) != 0, &source) ||
-        !darwin_node_resolve_at(tofd, to, false, &target) ||
+    if (!darwin_node_resolve_pair(fromfd, from, tofd, to, (flags & AT_SYMLINK_FOLLOW) != 0, &source, &target) ||
         !darwin_node_at(&source, DARWIN_ACCESS_READ, &source_at) ||
         !darwin_node_at(&target, DARWIN_ACCESS_CREATE, &target_at)) {
         return -1;
@@ -660,11 +720,22 @@ ssize_t shim_readlink(const char *path, char *buffer, size_t size) {
 DARWIN_SHIM(readlink)
 
 ssize_t shim_freadlink(int fd, char *buffer, size_t size) {
-    DARWIN_NODE(node);
-    if (!darwin_fd_visible(fd) || darwin_fd_resolve(fd, &node) != DARWIN_FD_MOUNTED) {
+    if (!darwin_fd_visible(fd)) {
         return -1;
     }
-    return readlinkat(node.mount->fd, node.rel, buffer, size);
+    DARWIN_NODE(node);
+    if (darwin_fd_resolve(fd, &node)) {
+        return readlinkat(node.mount->fd, node.rel, buffer, size);
+    }
+    if (__builtin_available(iOS 16, *)) {
+        return freadlink(fd, buffer, size);
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0) {
+        return -1;
+    }
+    errno = EINVAL;
+    return -1;
 }
 DARWIN_SHIM(freadlink)
 
@@ -708,12 +779,7 @@ DARWIN_SHIM(lchown)
 
 int shim_utimensat(int dirfd, const char *path, const struct timespec times[2], int flags) {
     DARWIN_NODE(node);
-    darwin_attr attr;
-    if (!path_writable(dirfd, path, flags, "file-write-times", &node)) {
-        return -1;
-    }
-    darwin_node_attr(&node, &attr);
-    if (!times_permitted(&attr, times)) {
+    if (!path_writable(dirfd, path, flags, "file-write-times", &node) || !times_permitted(&node, -1, times)) {
         return -1;
     }
     return utimensat(node.mount->fd, node.rel, times, AT_SYMLINK_NOFOLLOW);
@@ -760,10 +826,10 @@ int shim_truncate(const char *path, off_t length) {
 }
 DARWIN_SHIM(truncate)
 
-static int flags_change(const char *path, bool follow, unsigned int flags) {
+static int flags_change(int dirfd, const char *path, bool follow, unsigned int flags) {
     DARWIN_NODE(node);
     char host[PATH_MAX];
-    if (!node_host(AT_FDCWD, path, follow, DARWIN_ACCESS_OWNER, &node, host)) {
+    if (!node_host(dirfd, path, follow, DARWIN_ACCESS_OWNER, &node, host)) {
         return -1;
     }
     uint32_t hidden = darwin_meta_hidden_flags();
@@ -771,24 +837,17 @@ static int flags_change(const char *path, bool follow, unsigned int flags) {
 }
 
 int shim_chflags(const char *path, unsigned int flags) {
-    return flags_change(path, true, flags);
+    return flags_change(AT_FDCWD, path, true, flags);
 }
 DARWIN_SHIM(chflags)
 
 int shim_lchflags(const char *path, unsigned int flags) {
-    return flags_change(path, false, flags);
+    return flags_change(AT_FDCWD, path, false, flags);
 }
 DARWIN_SHIM(lchflags)
 
 int shim_fchflagsat(int dirfd, const char *path, uint32_t flags, int at_flags) {
-    if (dirfd != AT_FDCWD && path[0] != '/') {
-        DARWIN_NODE(node);
-        if (!darwin_node_resolve_at(dirfd, path, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, &node)) {
-            return -1;
-        }
-        return flags_change(guest_display(node.guest), false, flags);
-    }
-    return flags_change(path, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, flags);
+    return flags_change(dirfd, path, (at_flags & AT_SYMLINK_NOFOLLOW) == 0, flags);
 }
 DARWIN_SHIM(fchflagsat)
 
@@ -868,11 +927,13 @@ int shim_pthread_chdir_np(const char *path) {
     return change_path(path, true);
 }
 DARWIN_SHIM(pthread_chdir_np)
+DARWIN_SHIM_AS(__pthread_chdir, shim_pthread_chdir_np)
 
 int shim_pthread_fchdir_np(int fd) {
     return fd == -1 ? pthread_fchdir_np(-1) : change_directory(fd, true);
 }
 DARWIN_SHIM(pthread_fchdir_np)
+DARWIN_SHIM_AS(__pthread_fchdir, shim_pthread_fchdir_np)
 
 char *shim_getcwd(char *buffer, size_t size) {
     char host[PATH_MAX];
@@ -924,8 +985,7 @@ DARWIN_SHIM(opendir)
 
 static bool process_fd_directory(int fd) {
     DARWIN_NODE(node);
-    return darwin_fd_resolve(fd, &node) == DARWIN_FD_MOUNTED &&
-           node.mount->options.fd_directory == DARWIN_FD_DIR_PROCESS;
+    return darwin_fd_resolve(fd, &node) && node.mount->options.fd_directory == DARWIN_FD_DIR_PROCESS;
 }
 
 enum { FD_ENTRY_SIZE = (offsetof(struct dirent, d_name) + sizeof("2147483647") + 7) & ~7 };
@@ -987,7 +1047,7 @@ static void directory_mount_entry(int fd, struct dirent *entry) {
         if (mount->guest[length] != '/' || strcmp(mount->guest + length + 1, entry->d_name) != 0) {
             continue;
         }
-        if (parent.mount == nullptr && darwin_fd_resolve(fd, &parent) != DARWIN_FD_MOUNTED) {
+        if (parent.mount == nullptr && !darwin_fd_resolve(fd, &parent)) {
             break;
         }
         if ((length == 0 && strcmp(parent.guest, "/") == 0) ||
@@ -1230,6 +1290,93 @@ DARWIN_SHIM(mkpath_np)
 
 // MARK: - Less common path operations
 
+typedef void (^macho_slice_callback)(const struct mach_header *, uint64_t, size_t, bool *);
+
+static int shim_macho_for_each_slice_in_fd(int fd, macho_slice_callback callback) {
+    if (!darwin_fd_visible(fd)) {
+        return EBADF;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0) {
+        return errno;
+    }
+    size_t file_size = (size_t)info.st_size;
+    uint8_t *data = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (data == MAP_FAILED) {
+        return errno;
+    }
+    int error = EFTYPE;
+    if (file_size >= sizeof(uint32_t)) {
+        uint32_t magic;
+        memcpy(&magic, data, sizeof(magic));
+        if (magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64) {
+            size_t header_size = magic == MH_MAGIC_64 || magic == MH_CIGAM_64 ? sizeof(struct mach_header_64)
+                                                                              : sizeof(struct mach_header);
+            error = file_size < header_size ? EBADMACHO : 0;
+            if (error == 0 && callback != nullptr) {
+                bool stop = false;
+                callback((const struct mach_header *)data, 0, file_size, &stop);
+            }
+        } else if (magic == FAT_CIGAM || magic == FAT_CIGAM_64) {
+            bool fat64 = magic == FAT_CIGAM_64;
+            size_t entry_size = fat64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
+            const struct fat_header *fat = (const void *)data;
+            uint32_t count = file_size >= sizeof(*fat) ? OSSwapBigToHostInt32(fat->nfat_arch) : 0;
+            if (count == 0 || count > (file_size - sizeof(*fat)) / entry_size) {
+                error = EBADMACHO;
+            } else {
+                size_t headers_end = sizeof(*fat) + (size_t)count * entry_size;
+                error = 0;
+                for (uint32_t i = 0; i < count; ++i) {
+                    uint64_t offset, size;
+                    if (fat64) {
+                        const struct fat_arch_64 *arch = &((const struct fat_arch_64 *)(fat + 1))[i];
+                        offset = OSSwapBigToHostInt64(arch->offset);
+                        size = OSSwapBigToHostInt64(arch->size);
+                    } else {
+                        const struct fat_arch *arch = &((const struct fat_arch *)(fat + 1))[i];
+                        offset = OSSwapBigToHostInt32(arch->offset);
+                        size = OSSwapBigToHostInt32(arch->size);
+                    }
+                    if (offset < headers_end || size < sizeof(struct mach_header) || offset > file_size ||
+                        size > file_size - offset) {
+                        error = EBADMACHO;
+                        break;
+                    }
+                }
+                bool stop = false;
+                for (uint32_t i = 0; error == 0 && callback != nullptr && !stop && i < count; ++i) {
+                    uint64_t offset, size;
+                    if (fat64) {
+                        const struct fat_arch_64 *arch = &((const struct fat_arch_64 *)(fat + 1))[i];
+                        offset = OSSwapBigToHostInt64(arch->offset);
+                        size = OSSwapBigToHostInt64(arch->size);
+                    } else {
+                        const struct fat_arch *arch = &((const struct fat_arch *)(fat + 1))[i];
+                        offset = OSSwapBigToHostInt32(arch->offset);
+                        size = OSSwapBigToHostInt32(arch->size);
+                    }
+                    callback((const struct mach_header *)(data + offset), offset, (size_t)size, &stop);
+                }
+            }
+        }
+    }
+    munmap(data, file_size);
+    return error;
+}
+DARWIN_SHIM(macho_for_each_slice_in_fd)
+
+static int shim_macho_for_each_slice(const char *path, macho_slice_callback callback) {
+    int fd = shim_open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return errno;
+    }
+    int error = shim_macho_for_each_slice_in_fd(fd, callback);
+    close(fd);
+    return error;
+}
+DARWIN_SHIM(macho_for_each_slice)
+
 int shim_chroot(const char *path) {
     (void)path;
     errno = EPERM;
@@ -1299,10 +1446,8 @@ static bool copy_source(int fd, darwin_attr *source) {
 }
 
 static int copy_check(int fd, copyfile_flags_t flags) {
-    DARWIN_NODE(node);
     char host[PATH_MAX];
-    if (!darwin_fd_visible(fd) || darwin_fd_resolve(fd, &node) != DARWIN_FD_MOUNTED ||
-        darwin_node_host_path(&node, host) != 0) {
+    if (!darwin_fd_visible(fd) || fcntl(fd, F_GETPATH, host) != 0) {
         return -1;
     }
     return copyfile(host, nullptr, nullptr, flags & (COPYFILE_CHECK | COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC));
@@ -1397,13 +1542,6 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
 }
 DARWIN_SHIM(removefile)
 
-int shim_undelete(const char *path) {
-    (void)path;
-    errno = ENOTSUP;
-    return -1;
-}
-DARWIN_SHIM(undelete)
-
 int shim_chmodx_np(const char *path, filesec_t security) {
     (void)path;
     (void)security;
@@ -1447,6 +1585,36 @@ DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *
     return db;
 }
 DARWIN_SHIM(dbopen)
+
+static DBM *shim_dbm_open(const char *name, int flags, mode_t mode) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s" DBM_SUFFIX, name) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return nullptr;
+    }
+    HASHINFO info = {.bsize = 4096, .ffactor = 40, .nelem = 1};
+    return (DBM *)shim_dbopen(path, flags, mode, DB_HASH, &info);
+}
+DARWIN_SHIM(dbm_open)
+
+static int shim_dirstatat_np(int dirfd, const char *path, int flags, void *stats, size_t size) {
+    int fd = darwin_open_at(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int (*measure)(int, const char *, int, void *, size_t) = dlsym(RTLD_DEFAULT, "dirstatat_np");
+    int result = measure ? measure(fd, ".", flags, stats, size) : -1;
+    int saved = measure ? errno : ENOSYS;
+    close(fd);
+    errno = saved;
+    return result;
+}
+DARWIN_SHIM(dirstatat_np)
+
+static int shim_dirstat_np(const char *path, int flags, void *stats, size_t size) {
+    return shim_dirstatat_np(AT_FDCWD, path, flags, stats, size);
+}
+DARWIN_SHIM(dirstat_np)
 
 // MARK: - Extended attributes and ACLs
 

@@ -67,7 +67,6 @@ struct darwin_mount {
     darwin_mount *volume;
     char **made;
     size_t made_count;
-    bool marker;
     struct darwin_meta_cache *metadata_cache;
     const darwin_manifest *manifest;
 };
@@ -75,6 +74,7 @@ struct darwin_mount {
 struct darwin_node {
     darwin_mounts *mounts;
     darwin_mount *mount;
+    struct directory_entry *directory;
     char rel[DARWIN_PATH_MAX];
     bool exists;
     struct stat host;
@@ -91,12 +91,6 @@ typedef enum {
     DARWIN_ACCESS_REMOVE,
 } darwin_access;
 
-typedef enum {
-    DARWIN_FD_ERROR,
-    DARWIN_FD_ANONYMOUS,
-    DARWIN_FD_MOUNTED,
-} darwin_fd_result;
-
 typedef struct {
     int fd;
     const char *name;
@@ -109,6 +103,9 @@ int darwin_mounts_init(darwin_container *container);
 int darwin_mounts_publish(darwin_container *container);
 void darwin_node_release(darwin_node *node);
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node);
+bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char *to, bool follow,
+                              darwin_node *source, darwin_node *target);
+bool darwin_node_resolve_open_at(int dirfd, const char *path, int flags, darwin_node *node);
 bool darwin_namespace_resolve(darwin_container *container, const char *path, bool follow, darwin_node *node);
 int darwin_namespace_open(darwin_container *container, const char *path, int flags);
 int darwin_node_open_host(const darwin_node *node, int flags);
@@ -139,7 +136,6 @@ void darwin_meta_stat(const darwin_mount *mount, int fd, const char *rel, struct
 mode_t darwin_meta_host_mode(mode_t mode);
 bool darwin_meta_hidden(const char *name);
 uint32_t darwin_meta_hidden_flags(void);
-bool darwin_meta_probe_marker(int fd);
 const darwin_manifest *darwin_manifest_load(const void *data, size_t size);
 
 #if DARWIN_RUNNER
@@ -161,7 +157,7 @@ static inline int darwin_fd_private(int fd) {
 }
 #endif
 bool darwin_fd_visible(int fd);
-darwin_fd_result darwin_fd_resolve(int fd, darwin_node *node);
+bool darwin_fd_resolve(int fd, darwin_node *node);
 int darwin_fd_statfs(int fd, struct statfs *info);
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
 int darwin_sandbox_load(const char *profile);

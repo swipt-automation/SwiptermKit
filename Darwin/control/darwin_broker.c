@@ -35,9 +35,7 @@ void broker_stop(darwin_services *server) {
     while (server->jobs) {
         service_job *job = server->jobs;
         server->jobs = job->next;
-        if (darwin_member(server->container->registry, job->pid)) {
-            kill(job->pid, SIGKILL);
-        }
+        kill(job->pid, SIGKILL);
         while (waitpid(job->pid, nullptr, 0) < 0 && errno == EINTR) {
         }
         job_free(job);
@@ -116,12 +114,10 @@ static service_job *job_start(client *peer, const char *key, ipc_packet *request
         job_exited(server, job);
     });
     dispatch_activate(job->process);
-    if (strncmp(key, "pid/", 4) == 0) {
+    if (strncmp(key, "pid/", 4) == 0 && peer->pid > 0) {
         job->owner = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)peer->pid, DISPATCH_PROC_EXIT, server->queue);
         dispatch_source_set_event_handler(job->owner, ^{
-            if (darwin_member(container->registry, pid)) {
-                kill(pid, SIGKILL);
-            }
+            kill(pid, SIGKILL);
         });
         dispatch_activate(job->owner);
     }
@@ -163,7 +159,7 @@ bool broker_receive(client *peer, ipc_packet *packet) {
     }
     if (packet->header.kind == IPC_REGISTER) {
         const char *endpoint = ipc_string(packet);
-        if (!endpoint || strncmp(endpoint, "xpc/", 4) || strchr(endpoint + 4, '/')) {
+        if (!endpoint || !*endpoint) {
             return false;
         }
         for (service_job *job = server->jobs; job; job = job->next) {
@@ -172,13 +168,14 @@ bool broker_receive(client *peer, ipc_packet *packet) {
                 break;
             }
         }
-        if (!peer->job || !answer(peer, IPC_REGISTER, endpoint)) {
+        if (!answer(peer, IPC_REGISTER, endpoint)) {
             return false;
         }
         peer->endpoint = strdup(endpoint);
         for (client *pending = server->clients, *next; pending; pending = next) {
             next = pending->next;
-            if (pending->job == peer->job && !pending->endpoint && !strcmp(pending->name, name)) {
+            if (!pending->endpoint && pending->job && !strcmp(pending->name, name) &&
+                (peer->job ? pending->job == peer->job : strncmp(pending->job->key, "pid/", 4) != 0)) {
                 answer(pending, IPC_LOOKUP, endpoint);
                 client_close(pending);
             }
@@ -192,21 +189,32 @@ bool broker_receive(client *peer, ipc_packet *packet) {
     if (!key) {
         return false;
     }
-    for (service_job *job = server->jobs; job; job = job->next) {
-        if (!strcmp(job->key, key)) {
-            peer->job = job;
-            break;
-        }
-    }
-    if (!peer->job) {
-        peer->job = job_start(peer, key, packet);
-        if (!peer->job) {
-            return false;
+    if (*key) {
+        for (service_job *job = server->jobs; job; job = job->next) {
+            if (!strcmp(job->key, key)) {
+                peer->job = job;
+                break;
+            }
         }
     }
     for (client *listener = server->clients; listener; listener = listener->next) {
-        if (listener->job == peer->job && listener->endpoint && !strcmp(listener->name, name)) {
+        if (listener->endpoint && !strcmp(listener->name, name) &&
+            (peer->job ? (listener->job == peer->job || (!listener->job && strncmp(key, "pid/", 4) != 0))
+                       : !listener->job)) {
             answer(peer, IPC_LOOKUP, listener->endpoint);
+            return false;
+        }
+    }
+    if (!peer->job) {
+        if (!*key || packet->header.id != 0) {
+            if (!*key) {
+                answer(peer, IPC_LOOKUP, "");
+            }
+            return false;
+        }
+        peer->job = job_start(peer, key, packet);
+        if (!peer->job) {
+            answer(peer, IPC_LOOKUP, "");
             return false;
         }
     }

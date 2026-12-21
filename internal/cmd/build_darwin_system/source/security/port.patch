@@ -1,0 +1,850 @@
+diff --git a/OSX/sec/Security/SecBase64.c b/OSX/sec/Security/SecBase64.c
+index 9fa11fe..992db1e 100644
+--- a/OSX/sec/Security/SecBase64.c
++++ b/OSX/sec/Security/SecBase64.c
+@@ -44,5 +44,5 @@
+ #include "SecBase64.h"
+ 
+-#include <security_utilities/simulatecrash_assert.h>
++#include <assert.h>
+ #include <string.h>
+ #include <stdbool.h>
+diff --git a/SecurityTool/macOS/authz.c b/SecurityTool/macOS/authz.c
+index a4c391a..1fa1e66 100644
+--- a/SecurityTool/macOS/authz.c
++++ b/SecurityTool/macOS/authz.c
+@@ -26,13 +26,9 @@
+ #include <getopt.h>
+ #include <stdio.h>
+-#include <Security/AuthorizationPriv.h>
+ #include <utilities/SecCFRelease.h>
+-#include <libproc.h>
+-#include <sys/proc_info.h>
+ #include <os/log.h>
+ 
+ #include "authz.h"
+ #include "security_tool.h"
+-#include "fvunlock.h"
+ 
+ static AuthorizationRef
+@@ -80,22 +76,4 @@ write_auth_ref_to_stdout(AuthorizationRef auth_ref)
+ }
+ 
+-static OSStatus
+-reset_database(const char *volumeUUID)
+-{
+-    os_log_debug(OS_LOG_DEFAULT, "Verifying volume %s", volumeUUID);
+-    OSStatus status = verifyVolume(volumeUUID);
+-    if (status != noErr) {
+-        return status;
+-    }
+-    
+-    os_log_debug(OS_LOG_DEFAULT, "Recovery setup in progress");
+-    status = recoverySetup();
+-    if (status != noErr) {
+-        return status;
+-    }
+-    
+-    return fvUnlockWriteResetDb(volumeUUID);
+-}
+-
+ static void
+ write_dict_to_stdout(CFDictionaryRef dict)
+@@ -149,28 +127,4 @@ read_dict_from_stdin(void)
+ }
+ 
+-static pid_t get_authd_pid(void)
+-{
+-    int n = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+-    
+-    int *buffer = (int *)malloc(sizeof(int)*n);
+-    int count = proc_listpids(PROC_ALL_PIDS, 0, buffer, n*sizeof(int));
+-
+-    for (int i = 0; i < count; i++) {
+-        int pid = buffer[i];
+-        if (pid == 0) {
+-            continue;
+-        }
+-        char path[PATH_MAX + 1];
+-        if (proc_pidpath(pid, &path, PATH_MAX)) {
+-            if (strcmp(path, "/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/authd.xpc/Contents/MacOS/authd") == 0) {
+-                free(buffer);
+-                return pid;
+-            }
+-        }
+-    }
+-    free(buffer);
+-    return 0;
+-}
+-
+ int
+ authorizationdb(int argc, char * const * argv)
+@@ -201,39 +155,6 @@ authorizationdb(int argc, char * const * argv)
+     if (!strcmp("reset", argv[0]))
+     {
+-        if (!isInFVUnlock())
+-        {
+-            os_log_debug(OS_LOG_DEFAULT, "Live reset command requested");
+-
+-            if (geteuid() != 0)
+-            {
+-                fprintf(stderr, "This operation must be done as root\n");
+-                return -1;
+-            }
+-            status = remove("/var/db/auth.db");
+-            if (status)
+-            {
+-                fprintf(stderr, "Authorization Database reset failed: %d\n", status);
+-                return -1;
+-            }
+-            pid_t authdPid = get_authd_pid();
+-            if (authdPid > 0)
+-            {
+-                os_log_debug(OS_LOG_DEFAULT, "Restarting authd [%d]", authdPid);
+-                kill(authdPid, SIGQUIT);
+-            }
+-            printf("Authorization Database was reset\n");
+-        }
+-        else
+-        {
+-            os_log_debug(OS_LOG_DEFAULT, "Recovery reset command requested: %d", argc);
+-            if (argc == 2)
+-            {
+-                status = reset_database(argv[1]);
+-            }
+-            else
+-            {
+-                return SHOW_USAGE_MESSAGE;
+-            }
+-        }
++        if (geteuid() != 0) return errAuthorizationDenied;
++        status = remove("/var/db/auth.db");
+     }
+ 	else if (argc > 1)
+diff --git a/SecurityTool/macOS/display_error_code.c b/SecurityTool/macOS/display_error_code.c
+index 5d5fde8..6df01dc 100644
+--- a/SecurityTool/macOS/display_error_code.c
++++ b/SecurityTool/macOS/display_error_code.c
+@@ -34,5 +34,4 @@
+ 
+ // cssmErrorString
+-#include <Security/SecBasePriv.h>
+ 
+ 
+diff --git a/SecurityTool/macOS/identity_find.m b/SecurityTool/macOS/identity_find.m
+index 932361e..f7e8d7d 100644
+--- a/SecurityTool/macOS/identity_find.m
++++ b/SecurityTool/macOS/identity_find.m
+@@ -44,14 +44,9 @@
+ #include <Security/SecItem.h>
+ #include <CommonCrypto/CommonDigest.h>
+-#include <utilities/SecCFWrappers.h>
+ 
+ // cssmErrorString
+-#include <Security/SecBasePriv.h>
+ // SecCertificateInferLabel, SecDigestGetData, SecCertificateCopyPublicKeySHA{1,256}Digest
+-#include <Security/SecCertificatePriv.h>
+ // SecIdentitySearchCreateWithPolicy
+-#include <Security/SecIdentitySearchPriv.h>
+ // kSecAttrCanSignRecover, kSecAttrCanVerifyRecover
+-#include <Security/SecItemPriv.h>
+ 
+ static bool checkKeyUsageOperation(CSSM_KEYUSE keyUse, CSSM_KEYUSE keyOp, NSDictionary *keyAttrs, id secKeyOp) {
+@@ -64,5 +59,5 @@ static bool checkKeyUsageOperation(CSSM_KEYUSE keyUse, CSSM_KEYUSE keyOp, NSDict
+ static bool checkKeyUsage(CSSM_KEYUSE keyUse, NSDictionary *keyAttrs) {
+     CSSM_KEYUSE keyOps[] = { CSSM_KEYUSE_ENCRYPT, CSSM_KEYUSE_DECRYPT, CSSM_KEYUSE_SIGN, CSSM_KEYUSE_VERIFY, CSSM_KEYUSE_SIGN_RECOVER, CSSM_KEYUSE_VERIFY_RECOVER, CSSM_KEYUSE_WRAP, CSSM_KEYUSE_UNWRAP, CSSM_KEYUSE_DERIVE };
+-    id secKeyOps[] = { (id)kSecAttrCanEncrypt, (id)kSecAttrCanDecrypt, (id)kSecAttrCanSign, (id)kSecAttrCanVerify, (id)kSecAttrCanSignRecover, (id)kSecAttrCanVerifyRecover, (id)kSecAttrCanWrap, (id)kSecAttrCanUnwrap, (id)kSecAttrCanDerive };
++    id secKeyOps[] = { (id)kSecAttrCanEncrypt, (id)kSecAttrCanDecrypt, (id)kSecAttrCanSign, (id)kSecAttrCanVerify, @"snrc", @"vyrc", (id)kSecAttrCanWrap, (id)kSecAttrCanUnwrap, (id)kSecAttrCanDerive };
+ 
+     if (keyUse & CSSM_KEYUSE_ANY) {
+@@ -88,5 +83,5 @@ static bool checkKeyUsage(CSSM_KEYUSE keyUse, NSDictionary *keyAttrs) {
+ 	NSData *hashData = nil;
+ 	if (hash) {
+-        hashData = (__bridge_transfer NSData *)CFDataCreateFromHexString(kCFAllocatorDefault, (__bridge CFStringRef)[NSString stringWithUTF8String:hash]);
++        hashData = (__bridge_transfer NSData *)cfFromHex((__bridge CFStringRef)[NSString stringWithUTF8String:hash]);
+ 	}
+ 
+@@ -202,5 +197,5 @@ static void printIdentity(SecIdentityRef identity, SecPolicyRef policy, int ordi
+ 			digest.Length = sizeof(sha1_hash);
+ 			digest.Data = sha1_hash;
+-			if (SecDigestGetData(CSSM_ALGID_SHA1, &digest, &certData) == CSSM_OK) {
++			if (CC_SHA1(certData.Data, (CC_LONG)certData.Length, digest.Data)) {
+ 				unsigned int i;
+ 				size_t len = digest.Length;
+@@ -216,5 +211,5 @@ static void printIdentity(SecIdentityRef identity, SecPolicyRef policy, int ordi
+ 			char *nameBuf = NULL;
+ 			CFStringRef nameRef = NULL;
+-			status = SecCertificateInferLabel(cert, &nameRef);
++			nameRef = SecCertificateCopySubjectSummary(cert);
+ 			CFIndex nameLen = (nameRef) ? CFStringGetLength(nameRef) : 0;
+ 			if (nameLen > 0) {
+diff --git a/SecurityTool/macOS/keychain_add.c b/SecurityTool/macOS/keychain_add.c
+index 9607185..433ca96 100644
+--- a/SecurityTool/macOS/keychain_add.c
++++ b/SecurityTool/macOS/keychain_add.c
+@@ -44,5 +44,4 @@
+ 
+ // SecTrustedApplicationCreateApplicationGroup
+-#include <Security/SecTrustedApplicationPriv.h>
+ 
+ 
+diff --git a/SecurityTool/macOS/keychain_export.m b/SecurityTool/macOS/keychain_export.m
+index 608e577..1dd1097 100644
+--- a/SecurityTool/macOS/keychain_export.m
++++ b/SecurityTool/macOS/keychain_export.m
+@@ -38,11 +38,7 @@
+ #include <Security/SecIdentitySearch.h>
+ #include <Security/SecKey.h>
+-#include <Security/SecKeyPriv.h>
+ #include <Security/SecCertificate.h>
+-#include <Security/SecCertificatePriv.h>
+ #include <Security/SecItem.h>
+ #include <Security/SecAccessControl.h>
+-#include <Security/SecAccessControlPriv.h>
+-#include <security_cdsa_utils/cuFileIo.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <stdio.h>
+@@ -448,4 +444,5 @@ static int do_keychain_export(
+ }
+ 
++#if TARGET_OS_OSX && defined(HAVE_CRYPTOTOKENKIT)
+ typedef struct {
+     CFMutableStringRef str;
+@@ -785,2 +782,4 @@ static int do_keychain_export(
+     return stat;
+ }
++
++#endif
+diff --git a/SecurityTool/macOS/keychain_find.c b/SecurityTool/macOS/keychain_find.c
+index dd3c1b7..05a6ccf 100644
+--- a/SecurityTool/macOS/keychain_find.c
++++ b/SecurityTool/macOS/keychain_find.c
+@@ -37,7 +37,5 @@
+ #include <Security/SecACL.h>
+ #include <Security/SecItem.h>
+-#include <Security/SecItemPriv.h>
+ #include <Security/SecKeychainItem.h>
+-#include <Security/SecKeychainItemPriv.h>
+ #include <Security/SecKeychainSearch.h>
+ #include <Security/SecCertificate.h>
+@@ -48,5 +46,4 @@
+ 
+ // SecDigestGetData, SecKeychainSearchCreateForCertificateByEmail, SecCertificateFindByEmail
+-#include <Security/SecCertificatePriv.h>
+ 
+ Boolean	gDeleteIt = 0;
+diff --git a/SecurityTool/macOS/keychain_import.c b/SecurityTool/macOS/keychain_import.c
+index 34baf0f..5d48c49 100644
+--- a/SecurityTool/macOS/keychain_import.c
++++ b/SecurityTool/macOS/keychain_import.c
+@@ -30,5 +30,4 @@
+ 
+ #include <utilities/fileIo.h>
+-#include <utilities/SecCFWrappers.h>
+ 
+ #include <errno.h>
+@@ -39,9 +38,7 @@
+ #include <Security/SecKey.h>
+ #include <Security/SecCertificate.h>
+-#include <Security/SecKeychainItemExtendedAttributes.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+ // SecTrustedApplicationCreateApplicationGroup
+-#include <Security/SecTrustedApplicationPriv.h>
+ 
+ #define KC_IMPORT_KEY_PASSWORD_MESSAGE      CFSTR("Enter the password for \"%1$@\":")
+@@ -116,13 +113,13 @@ static int do_keychain_import(
+         if (externFormat == kSecFormatPKCS12) {
+             // handle PKCS12 format with SecPKCS12Import
+-            CFMutableDictionaryRef options = CFDictionaryCreateMutableForCFTypes(kCFAllocatorDefault);
++            CFMutableDictionaryRef options = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+             if (!passStr) {
+                 __block CFStringRef localStr = NULL;
+                 __block CFStringRef nameStr = (fileStr) ? fileStr : CFSTR("import file");
+-                CFStringPerformWithCString(nameStr, ^(const char *utf8Str) {
++                char utf8Str[PATH_MAX]; if (CFStringGetCString(nameStr, utf8Str, sizeof(utf8Str), kCFStringEncodingUTF8)) {
+                     char* cpassword = prompt_password(utf8Str);
+                     if (cpassword) { localStr = CFStringCreateWithCString(NULL, cpassword, kCFStringEncodingUTF8); }
+                     free(cpassword);
+-                });
++                }
+                 passStr = localStr;
+             }
+diff --git a/SecurityTool/macOS/keychain_list.c b/SecurityTool/macOS/keychain_list.c
+index 0e13698..a6aa1ee 100644
+--- a/SecurityTool/macOS/keychain_list.c
++++ b/SecurityTool/macOS/keychain_list.c
+@@ -36,7 +36,5 @@
+ #include <Security/SecKeychain.h>
+ 
+-#include <Security/SecCoreAnalytics.h>
+ // SecKeychainCopyLogin
+-#include <Security/SecKeychainPriv.h>
+ #include <Security/SecItem.h>
+ 
+@@ -176,5 +174,5 @@ keychain_list(int argc, char * const *argv)
+ 
+     // ensure that use of `security list-keychains` during early boot doesn't hang waiting to send CA events at shutdown (rdar://146406899)
+-    SecCoreAnalyticsSetEnabledForProcess(false);
++
+ 
+ 	while ((ch = getopt(argc, argv, "d:hs")) != -1)
+diff --git a/SecurityTool/macOS/keychain_set_settings.c b/SecurityTool/macOS/keychain_set_settings.c
+index 1adbdfc..86de236 100644
+--- a/SecurityTool/macOS/keychain_set_settings.c
++++ b/SecurityTool/macOS/keychain_set_settings.c
+@@ -35,5 +35,4 @@
+ #include <unistd.h>
+ #include <Security/SecKeychain.h>
+-#include <Security/SecKeychainPriv.h>
+ 
+ #define PW_BUF_SIZE 512				/* size of buffer to alloc for password */
+diff --git a/SecurityTool/macOS/keychain_show_info.c b/SecurityTool/macOS/keychain_show_info.c
+index af95e5f..617dfd8 100644
+--- a/SecurityTool/macOS/keychain_show_info.c
++++ b/SecurityTool/macOS/keychain_show_info.c
+@@ -35,6 +35,4 @@
+ #include <unistd.h>
+ #include <Security/SecKeychain.h>
+-#include <Security/SecKeychainPriv.h>
+-#include <Security/SecCoreAnalytics.h>
+ #include "utilities/SecCFRelease.h"
+ 
+@@ -104,5 +102,5 @@ keychain_show_info(int argc, char * const *argv)
+ {
+     // ensure that use of `security show-keychain-info` during early boot doesn't hang waiting to send CA events at shutdown (rdar://146406899)
+-    SecCoreAnalyticsSetEnabledForProcess(false);
++
+ 
+ 	char *keychainName = NULL;
+diff --git a/SecurityTool/macOS/keychain_utilities.c b/SecurityTool/macOS/keychain_utilities.c
+index c00fe65..9588cb4 100644
+--- a/SecurityTool/macOS/keychain_utilities.c
++++ b/SecurityTool/macOS/keychain_utilities.c
+@@ -41,6 +41,4 @@
+ 
+ // SecTrustedApplicationValidateWithPath
+-#include <Security/SecTrustedApplicationPriv.h>
+-#include <Security/SecKeychainPriv.h>
+ 
+ 
+@@ -687,37 +685,13 @@ print_keychain_item_attributes(FILE *stream, SecKeychainItemRef item, Boolean sh
+ 	if (show_raw_data)
+ 	{
+-		CSSM_DL_DB_HANDLE dldbHandle = {};
+-		const CSSM_DB_UNIQUE_RECORD *uniqueRecordID = NULL;
+-		CSSM_DATA data = {};
+-		status = SecKeychainItemGetDLDBHandle(item, &dldbHandle);
+-		if (status)
+-		{
+-			sec_perror("SecKeychainItemGetDLDBHandle", status);
+-			result = 1;
+-			goto loser;
+-		}
+-
+-		status = SecKeychainItemGetUniqueRecordID(item, &uniqueRecordID);
+-		if (status)
+-		{
+-			sec_perror("SecKeychainItemGetUniqueRecordID", status);
+-			result = 1;
+-			goto loser;
+-		}
+-
+-		status = CSSM_DL_DataGetFromUniqueRecordId(dldbHandle, uniqueRecordID, NULL, &data);
+-		if (status)
+-		{
+-			sec_perror("CSSM_DL_DataGetFromUniqueRecordId", status);
+-			result = 1;
+-			goto loser;
+-		}
+-
+-		fputs("raw data:\n", stream);
+-		print_buffer(stream, data.Length, data.Data);
+-		fputc('\n', stream);
++        UInt32 size = 0;
++        void *raw = NULL;
++        status = SecKeychainItemCopyContent(item, NULL, NULL, &size, &raw);
++        if (status) { result = 1; goto loser; }
++        fputs("raw data:\n", stream);
++        print_buffer(stream, size, raw);
++        fputc('\n', stream);
++        SecKeychainItemFreeContent(NULL, raw);
+ 
+-		/* @@@ Hmm which allocators should we use here? */
+-		free(data.Data);
+ 	}
+ 
+diff --git a/SecurityTool/macOS/security.c b/SecurityTool/macOS/security.c
+index e6fa414..193bf78 100644
+--- a/SecurityTool/macOS/security.c
++++ b/SecurityTool/macOS/security.c
+@@ -70,9 +70,4 @@
+ 
+ #include <CoreFoundation/CFRunLoop.h>
+-#include <Security/SecBasePriv.h>
+-#include <Security/SecKeychainPriv.h>
+-#include <Security/SecCoreAnalytics.h>
+-#include <security_asn1/secerr.h>
+-#include <os/variant_private.h>
+ 
+ /* Maximum length of an input line in interactive mode. */
+@@ -118,8 +113,4 @@ const command commands[] =
+ 	  false },
+ 
+-    { "list-smartcards", ctk_list,
+-      "Display IDs of available smartcards.",
+-      "Display available smartcards.",
+-      false },
+ 
+ 	{ "default-keychain", keychain_default,
+@@ -197,50 +188,11 @@ const command commands[] =
+ 
+ #ifndef NDEBUG
+-	{ "recode-keychain", keychain_recode,
+-	  "keychain_to_recode keychain_to_get_secrets_from",
+-	  "Recode a keychain to use the secrets from another one.",
+-	  false },
+ #endif
+ 
+-	{ "create-keypair", key_create_pair,
+-	  "[-h] [-a alg] [-s size] [-f date] [-t date] [-d days] [-k keychain] [-A|-T appPath] [description]\n"
+-	  "    -a  Use alg as the algorithm, can be rsa, dh, dsa or fee (default rsa)\n"
+-	  "    -s  Specify the keysize in bits (default 512)\n"
+-	  "    -f  Make a key valid from the specified date\n"
+-	  "    -t  Make a key valid to the specified date\n"
+-	  "    -d  Make a key valid for the number of days specified from today\n"
+-	  "    -k  Use the specified keychain rather than the default\n"
+-	  "    -A  Allow any application to access this key without warning (insecure, not recommended!)\n"
+-	  "    -T  Specify an application which may access this key (multiple -T options are allowed)\n"
+-	  "If no options are provided, ask the user interactively.",
+-	  "Create an asymmetric key pair.",
+-	  false },
+ 
+-    { "create-key-loop", key_create_loop,
+-      "[-h] -k keychain [description]\n"
+-      "    -k  Use the specified keychain rather than the default\n",
+-      "Create a symmetric key and destroy it, in a loop.",
+-      true },
+ 
+-    { "wait-for-notifications", wait_for_notifications,
+-      "[-h]\n",
+-      "Call SecKeychainAddCallback() and then run the runloop.",
+-      true },
+ 
+ 	#if 0
+ 	/* this was added in mb's integration of PR-3420772, but this is an unimplemented command */
+-	{ "create-csr", csr_create,
+-	  "[-a alg] [-s size] [-f date] [-t date] [-d days] [-k keychain] [-A|-T appPath] description\n"
+-	  "    -a  Use alg as the algorithm, can be rsa, dh, dsa or fee (default rsa)\n"
+-	  "    -s  Specify the keysize in bits (default 512)\n"
+-	  "    -f  Make a key valid from the specified date\n"
+-	  "    -t  Make a key valid to the specified date\n"
+-	  "    -d  Make a key valid for the number of days specified from today\n"
+-	  "    -k  Use the specified keychain rather than the default\n"
+-	  "    -A  Allow any application to access this key without warning (insecure, not recommended!)\n"
+-	  "    -T  Specify an application which may access this key (multiple -T options are allowed)\n"
+-	  "If no options are provided, ask the user interactively.",
+-	  "Create a certificate signing request."
+-	  true },
+ 	#endif
+ 
+@@ -497,36 +449,6 @@ const command commands[] =
+ 	  false },
+ 
+-	{ "set-identity-preference", set_identity_preference,
+-	  "[-h] [-n] [-c identity] [-s service] [-u keyUsage] [-Z hash] [keychain...]\n"
+-	  "    -n  Specify no identity (clears existing preference for service)\n"
+-	  "    -c  Specify identity by common name of the certificate\n"
+-	  "    -s  Specify service (may be a URL, RFC822 email address, DNS host, or\n"
+-	  "        other name) for which this identity is to be preferred\n"
+-	  "    -u  Specify key usage (optional) - see man page for values\n"
+-	  "    -Z  Specify identity by SHA-256 (or SHA-1) hash of certificate (optional)\n",
+-	  "Set the preferred identity to use for a service.",
+-	  false },
+ 
+-	{ "get-identity-preference", get_identity_preference,
+-		"[-h] [-s service] [-u keyUsage] [-p] [-c] [-Z]\n"
+-		"    -s  Specify service (may be a URL, RFC822 email address, DNS host, or\n"
+-		"        other name)\n"
+-		"    -u  Specify key usage (optional) - see man page for values\n"
+-		"    -p  Output identity certificate in pem format\n"
+-		"    -c  Print common name of the preferred identity certificate\n"
+-		"    -Z  Print SHA-256 (and SHA-1) hash of the preferred identity certificate\n",
+-	"Get the preferred identity to use for a service.",
+-    false },
+-
+-	{ "create-db", db_create,
+-	  "[-aho0] [-g dl|cspdl] [-m mode] [name]\n"
+-	  "    -a  Turn off autocommit\n"
+-	  "    -g  Attach to \"guid\" rather than the AppleFileDL\n"
+-	  "    -m  Set the inital mode of the created db to \"mode\"\n"
+-	  "    -o  Force using openparams argument\n"
+-	  "    -0  Force using version 0 openparams\n"
+-	  "If no name is provided, ask the user interactively.",
+-	  "Create a db using the DL.",
+-	  false },
++
+ 
+ 	{ "export" , keychain_export,
+@@ -559,68 +481,6 @@ const command commands[] =
+ 	  false  },
+ 
+-    { "export-smartcard" , ctk_export,
+-        "token [-i id] [-t type] [-e exportPath]\n"
+-        "    -i  id of the smartcard to export (available IDs can be listed by list-smartcards\n"
+-        "        command, default: export/display all smartcards)\n"
+-        "    -t  Type = certs|privKeys|identities|all  (Default: all)\n"
+-        "    -e  Specify path to export certificates and public keys. This option cannot be combined with -t option.\n",
+-        "Export items from a smartcard.",
+-        false },
+ 
+-	{ "cms", cms_util,
+-	  "[-C|-D|-E|-S] [options...]\n"
+-	  "  -C           create a CMS encrypted message\n"
+-	  "  -D           decode a CMS message\n"
+-	  "  -E           create a CMS enveloped message\n"
+-	  "  -S           create a CMS signed message\n"
+-	  "\n"
+-	  "Decoding options:\n"
+-	  "  -c content   use this detached content file\n"
+-	  "  -h level     generate email headers with info about CMS message\n"
+-	  "                 (output level >= 0)\n"
+-	  "  -n           suppress output of content\n"
+-	  "\n"
+-	  "Encoding options:\n"
+-	  "  -r id,...    create envelope for these recipients,\n"
+-	  "               where id can be a certificate nickname or email address\n"
+-	  "  -G           include a signing time attribute\n"
+-	  "  -H hash      hash = MD2|MD4|MD5|SHA1|SHA256|SHA384|SHA512 (default: SHA1)\n"
+-	  "  -N nick      use certificate named \"nick\" for signing\n"
+-	  "  -P           include a SMIMECapabilities attribute\n"
+-	  "  -T           do not include content in CMS message\n"
+-	  "  -Y nick      include an EncryptionKeyPreference attribute with certificate\n"
+-	  "                 (use \"NONE\" to omit)\n"
+-	  "  -Z hash      find a certificate by subject key ID\n"
+-	  "\n"
+-	  "Common options:\n"
+-	  "  -e envelope  specify envelope file (valid with -D or -E)\n"
+-	  "  -k keychain  specify keychain to use\n"
+-	  "  -i infile    use infile as source of data (default: stdin)\n"
+-	  "  -o outfile   use outfile as destination of data (default: stdout)\n"
+-	  "  -p password  use password as key db password (default: prompt). Using -p is insecure\n"
+-	  "  -s           pass data a single byte at a time to CMS\n"
+-	  "  -u certusage set type of certificate usage (default: certUsageEmailSigner)\n"
+-	  "  -v           print debugging information\n"
+-	  "\n"
+-	  "Cert usage codes:\n"
+-	  "                  0 - certUsageSSLClient\n"
+-	  "                  1 - certUsageSSLServer\n"
+-	  "                  2 - certUsageSSLServerWithStepUp\n"
+-	  "                  3 - certUsageSSLCA\n"
+-	  "                  4 - certUsageEmailSigner\n"
+-	  "                  5 - certUsageEmailRecipient\n"
+-	  "                  6 - certUsageObjectSigner\n"
+-	  "                  7 - certUsageUserCertImport\n"
+-	  "                  8 - certUsageVerifyCA\n"
+-	  "                  9 - certUsageProtectedObjectSigner\n"
+-	  "                 10 - certUsageStatusResponder\n"
+-	  "                 11 - certUsageAnyCA",
+-	  "Encode or decode CMS messages.",
+-	  false  },
+ 
+-	{ "install-mds" , mds_install,
+-	  "",		/* no options */
+-	  "Install (or re-install) the MDS database.",
+-	  false  },
+ 
+ 	{ "add-trusted-cert" , trusted_cert_add,
+@@ -656,11 +516,4 @@ const command commands[] =
+ 	  false  },
+ 
+-	{ "user-trust-settings-enable", user_trust_enable,
+-	  "[-d] [-e]\n"
+-	  "    -d                  Disable user-level trust Settings\n"
+-	  "    -e                  Enable user-level trust Settings\n"
+-	  "With no parameters, show current enable state of user-level trust settings.",
+-	  "Display or manipulate user-level trust settings.",
+-	  false },
+ 
+ 	{ "trust-settings-export", trust_settings_export,
+@@ -766,66 +619,12 @@ const command commands[] =
+ 	  false },
+ 
+-	{ "create-filevaultmaster-keychain", keychain_createMFV,
+-	  "[-p password] [keychain name]\n"
+-	  "    -p       Use \"password\" as the password for the keychain being created\n"
+-      "    -s  Specify the keysize in bits (default 2048; 1024 & 4096 are allowed)\n"
+-	  "By default the keychain will be created in ~/Library/Keychains/.\n"
+-	  "Use of the -p option is insecure. Omit it to be prompted.\n",
+-      "Create a keychain containing a key pair for FileVault recovery use.",
+-	  false },
+ 
+-    { "smartcards" , smartcards,
+-        "token [-l] [-e token] [-d token]\n"
+-        "  -l         List disabled smartcard tokens]\n"
+-        "  -e token   Enable specified token\n"
+-        "  -d token   Disable specified token\n",
+-        "Enable, disable or list disabled smartcard tokens.",
+-        false },
+ 
+-    { "translocate-policy-check", translocate_policy,
+-        "<path to check>\n"
+-        "Displays \"Would translocate\" or \"Would not translocate\"\n"
+-        "based on the current state of the path and system policy.",
+-        "Check whether a path would be translocated.",
+-        false },
+ 
+-    { "translocate-status-check", translocate_check,
+-        "<path to check>\n"
+-        "Displays \"TRANSLOCATED\" or \"NOT TRANSLOCATED\"\n"
+-        "for the given path.",
+-        "Check whether a path is translocated.",
+-        false },
+ 
+-    { "translocate-original-path", translocate_original_path,
+-        "<path to check>\n"
+-        "If the provided path is translocated, display the original path\n"
+-        "If the provided path is not translocated, display the passed in path",
+-        "Find the original path for a translocated path.",
+-        false },
+ 
+-    { "requirement-evaluate", requirement_evaluate,
+-        "<requirements> [<DER certificate file> ...]\n"
+-        "Evaluates the given requirement string against the given cert chain.",
+-        "Evaluate a requirement against a cert chain.",
+-        false },
+ 
+ #if TARGET_OS_OSX && TARGET_CPU_ARM64
+-    { "filevault" , fvunlock,
+-        "skip-sc-enforcement <data volume UUID> <operation>\n"
+-        "  data volume UUID can by obtained by running diskutil apfs list"
+-        "  operation is one of the following:"
+-        "     set        Sets SmartCard enforcement to be skipped for the next boot\n"
+-        "     reset      Resets any SmartCard overrides\n"
+-        "     status     Tells the current state of the SmartCard overrides\n",
+-        "Handles FileVault specific settings and overrides.",
+-        false },
+ #endif
+-    { "platformsso", psso,
+-        "bypass-login-policy [-u user] [-v volumeUUID]\n"
+-        "  -u user name\n"
+-        "  -v APFS volume UUID (case insensitive)\n"
+-        "  If any argument is missing, the tool will prompt for it\n",
+-        "Handles Platform SSO specific settings and overrides.",
+-        false },
+     {}
+ };
+@@ -835,13 +634,5 @@ int do_quiet = 0;
+ int do_verbose = 0;
+ 
+-static bool haveInternal() {
+-    static bool checkedInternal = false;
+-    static bool haveInternal = false;
+-    if (!checkedInternal) {
+-        checkedInternal = true;
+-        haveInternal = os_variant_has_internal_content("com.apple.security.cltool");
+-    }
+-    return haveInternal;
+-}
++static bool haveInternal(void) { return false; }
+ 
+ /* Return 1 if name matches command & it's not internal or we can show internal commands. */
+@@ -1080,10 +871,10 @@ const char *
+ sec_errstr(int err)
+ {
+-    const char *errString;
+-    if (IS_SEC_ERROR(err))
+-        errString = SECErrorString(err);
+-    else
+-        errString = cssmErrorString(err);
+-    return errString;
++    static _Thread_local char text[1024];
++    CFStringRef message = SecCopyErrorMessageString(err, NULL);
++    if (!message || !CFStringGetCString(message, text, sizeof(text), kCFStringEncodingUTF8))
++        snprintf(text, sizeof(text), "OSStatus %d", err);
++    if (message) CFRelease(message);
++    return text;
+ }
+ 
+@@ -1120,5 +911,5 @@ main(int argc, char * const *argv)
+ 	optind = 1;
+ 	optreset = 1;
+-	while ((ch = getopt(argc, argv, "hilp:qvR")) != -1)
++	while ((ch = getopt(argc, argv, "hilp:qv")) != -1)
+ 	{
+ 		switch  (ch)
+@@ -1143,12 +934,5 @@ main(int argc, char * const *argv)
+ 			do_verbose = 1;
+ 			break;
+-		case 'R':
+-                // ensure that use of `security -R` during early boot doesn't hang waiting to send CA events at shutdown (rdar://146406899)
+-                SecCoreAnalyticsSetEnabledForProcess(false);
+ 
+-			// "Recovery mode", do NOT ask security-checksystem to run when using keychain APIs
+-			// NOTE: this is a hidden option (not in the usage message)
+-                SecKeychainSystemKeychainCheckWouldDeadlock();
+-			break;
+ 		case '?':
+ 		default:
+diff --git a/SecurityTool/macOS/trust_settings_impexp.c b/SecurityTool/macOS/trust_settings_impexp.c
+index b7b4084..48680a3 100644
+--- a/SecurityTool/macOS/trust_settings_impexp.c
++++ b/SecurityTool/macOS/trust_settings_impexp.c
+@@ -30,5 +30,4 @@
+ #include <errno.h>
+ #include <unistd.h>
+-#include <security_cdsa_utils/cuFileIo.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <utilities/fileIo.h>
+diff --git a/SecurityTool/macOS/trusted_cert_add.c b/SecurityTool/macOS/trusted_cert_add.c
+index fb74c9e..f6d2076 100644
+--- a/SecurityTool/macOS/trusted_cert_add.c
++++ b/SecurityTool/macOS/trusted_cert_add.c
+@@ -77,5 +77,4 @@
+ #include <Security/SecTrust.h>
+ #include <Security/SecTrustSettings.h>
+-#include <Security/SecTrustSettingsPriv.h>
+ #include <Security/oidsalg.h>
+ #include <errno.h>
+diff --git a/SecurityTool/macOS/trusted_cert_dump.c b/SecurityTool/macOS/trusted_cert_dump.c
+index 4123ede..47f3474 100644
+--- a/SecurityTool/macOS/trusted_cert_dump.c
++++ b/SecurityTool/macOS/trusted_cert_dump.c
+@@ -35,5 +35,4 @@
+ #include <Security/SecTrustSettings.h>
+ #include <Security/oidsalg.h>
+-#include <security_cdsa_utils/cuFileIo.h>
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+diff --git a/SecurityTool/macOS/trusted_cert_ssl.m b/SecurityTool/macOS/trusted_cert_ssl.m
+index 3c7f848..af9649b 100644
+--- a/SecurityTool/macOS/trusted_cert_ssl.m
++++ b/SecurityTool/macOS/trusted_cert_ssl.m
+@@ -56,7 +56,5 @@
+ #include <Security/SecProtocolOptions.h>
+ 
+-#include <SecurityFoundation/SFCertificateData.h>
+ 
+-#include <nw/private.h>
+ 
+ 
+@@ -175,5 +173,5 @@ - (nw_connection_t)createConnection
+     };
+     nw_parameters_t parameters = nw_parameters_create_secure_tcp(configure_tls, NW_PARAMETERS_DEFAULT_CONFIGURATION);
+-    nw_parameters_set_indefinite(parameters, false); // so we don't enter the 'waiting' state on TLS failure
++
+     nw_connection_t connection = nw_connection_create(endpoint, parameters);
+     NW_RELEASE(endpoint);
+@@ -195,5 +193,5 @@ - (void)startConnection
+         // note: this code does not handle or expect nw_connection_state_waiting,
+         // since the connection parameters specified a definite connection.
+-        if (state == nw_connection_state_failed) {
++        if (state == nw_connection_state_failed || state == nw_connection_state_waiting) {
+             if (self.verbose > 0) {
+                 fprintf(stderr, "connection to %s port %u (%s) failed\n", host, port, protocol);
+@@ -400,88 +398,10 @@ int evaluate_ssl(const char *urlstr, int verbose, SecTrustRef * CF_RETURNS_RETAI
+ }
+ 
+-static bool isHex(unichar c)
+-{
+-    return ((c >= 0x30 && c <= 0x39) || /* 0..9 */
+-            (c >= 0x41 && c <= 0x46) || /* A..F */
+-            (c >= 0x61 && c <= 0x66));  /* a..f */
+-}
+-
+-static bool isEOL(unichar c)
+-{
+-    return (c == 0x0D || c == 0x0A);
+-}
+-
+ CF_RETURNS_RETAINED CFStringRef CopyCertificateTextRepresentation(SecCertificateRef certificate)
+ {
+-    if (!certificate) {
+-        return NULL;
+-    }
+-    @autoreleasepool {
+-        NSData *certData = [[[SFCertificateData alloc] initWithCertificate:certificate] tabDelimitedTextData];
+-        NSString *certStr = [[NSString alloc] initWithData:certData encoding:NSUnicodeStringEncoding];
+-        NSMutableString *outStr = [NSMutableString stringWithCapacity:0];
+-        [outStr appendString:certStr];
+-
+-        // process the output for readability by changing tabs to spaces
+-        CFIndex index, count = [outStr length];
+-        for (index = 1; index < count; index++) {
+-            unichar c = [outStr characterAtIndex:index];
+-            unichar p = [outStr characterAtIndex:index-1];
+-            if (isEOL(p)) { // start of line
+-                while (c == 0x09) { // convert tabs to spaces until non-tab found
+-                    [outStr replaceCharactersInRange:NSMakeRange(index, 1) withString:@" "];
+-                    c = [outStr characterAtIndex:++index];
+-                }
+-            } else if (c == 0x09) { // tab found between label and value
+-                if (p == 0x20) { // continue the run of spaces
+-                    [outStr replaceCharactersInRange:NSMakeRange(index, 1) withString:@" "];
+-                } else { // insert colon delimiter and space
+-                    [outStr replaceCharactersInRange:NSMakeRange(index, 1) withString:@": "];
+-                    count++; // we inserted an extra character
+-                }
+-            }
+-        }
+-        // remove spaces in hexadecimal data representations for compactness
+-        count = [outStr length];
+-        index = 0;
+-        while (++index < count) {
+-            unichar c = [outStr characterAtIndex:index];
+-            unichar p = [outStr characterAtIndex:index-1];
+-            // possible start of hex data run occurs after colon delimiter
+-            if (p == 0x3A && c == 0x20) {
+-                CFIndex start = index;
+-                CFIndex len = 0;
+-                while ((start+len+3 < count)) {
+-                    // scan for repeating three-character pattern
+-                    unichar first = [outStr characterAtIndex:start+len+0];
+-                    if (first != 0x20) {
+-                        break;
+-                    }
+-                    unichar second = [outStr characterAtIndex:start+len+1];
+-                    unichar third = [outStr characterAtIndex:start+len+2];
+-                    unichar last = [outStr characterAtIndex:start+len+3];
+-                    if (isHex(second) && isHex(third)) {
+-                        len += 3;
+-                    } else if (isEOL(second) && isHex(third) && isHex(last)) {
+-                        len += 4; // pattern continues on next line
+-                    } else {
+-                        break;
+-                    }
+-                }
+-                if (len > 0) {
+-                    // skip over the first space after the colon, which we want to keep
+-                    for (CFIndex idx = start+1; idx < count && idx < start+len; idx++) {
+-                        c = [outStr characterAtIndex:idx];
+-                        if (c == 0x20 || isEOL(c)) {
+-                            [outStr deleteCharactersInRange:NSMakeRange(idx,1)];
+-                            count--; // we removed a character from the total length
+-                            len--; // our substring also has one less character
+-                        }
+-                    }
+-                }
+-            }
+-        }
+-        return CFBridgingRetain(outStr);
+-    }
++    CFDictionaryRef values = SecCertificateCopyValues(certificate, NULL, NULL);
++    if (!values) return CFCopyDescription(certificate);
++    CFStringRef result = CFCopyDescription(values);
++    CFRelease(values);
++    return result;
+ }
+-
+diff --git a/SecurityTool/macOS/trusted_cert_utils.c b/SecurityTool/macOS/trusted_cert_utils.c
+index 4bce13f..df0c2ab 100644
+--- a/SecurityTool/macOS/trusted_cert_utils.c
++++ b/SecurityTool/macOS/trusted_cert_utils.c
+@@ -27,7 +27,4 @@
+ #include "trusted_cert_ssl.h"
+ #include "SecBase64.h"
+-#include <Security/SecCertificatePriv.h>
+-#include <Security/SecPolicyPriv.h>
+-#include <Security/SecBasePriv.h>
+ #include <Security/SecTrustSettings.h>
+ #if TARGET_OS_OSX

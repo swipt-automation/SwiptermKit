@@ -16,6 +16,8 @@ NSString *guest_path(NSString *host);
 NSArray *guest_paths(NSArray *hosts);
 NSURL *url_for_host_path(NSString *host, BOOL directory);
 
+CFURLRef CFCopyHomeDirectoryURLForUser(CFStringRef user);
+
 // Directories of the current process's user, as guest paths.
 NSString *guest_home(void);
 NSString *guest_user_name(void);

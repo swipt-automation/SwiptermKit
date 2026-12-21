@@ -299,12 +299,8 @@ static filter *parse_filters(parser *parser, const node *expression, size_t firs
     return combined;
 }
 
-static filter *parse_path_filter(parser *parser, const node *expression, filter_kind kind) {
-    if (expression->count != 2) {
-        parse_fail(parser, "%s takes one path", expression->items[0]->text);
-        return nullptr;
-    }
-    char *path = evaluate_string(parser, expression->items[1]);
+static filter *parse_single_path(parser *parser, const node *item, filter_kind kind) {
+    char *path = evaluate_string(parser, item);
     if (path == nullptr) {
         return nullptr;
     }
@@ -315,6 +311,26 @@ static filter *parse_path_filter(parser *parser, const node *expression, filter_
     filter *created = filter_create(kind);
     created->path = path;
     return created;
+}
+
+static filter *parse_path_filter(parser *parser, const node *expression, filter_kind kind) {
+    if (expression->count < 2) {
+        parse_fail(parser, "%s needs a path", expression->items[0]->text);
+        return nullptr;
+    }
+    if (expression->count == 2) {
+        return parse_single_path(parser, expression->items[1], kind);
+    }
+    filter *any = filter_create(FILTER_ANY);
+    for (size_t index = 1; index < expression->count; ++index) {
+        filter *created = parse_single_path(parser, expression->items[index], kind);
+        if (created == nullptr) {
+            filter_free(any);
+            return nullptr;
+        }
+        filter_add(any, created);
+    }
+    return any;
 }
 
 static filter *parse_regex(parser *parser, const node *expression) {
@@ -379,16 +395,30 @@ static void sandbox_add(darwin_sandbox *sandbox, bool allow, const char *operati
     sandbox->rules[sandbox->count++] = (rule){.allow = allow, .operation = strdup(operation), .filter = filter};
 }
 
+static bool operation_relevant(const char *rule_operation) {
+    if (strcmp(rule_operation, "default") == 0 || strncmp(rule_operation, "file-write", 10) == 0) {
+        return true;
+    }
+    size_t length = strlen(rule_operation);
+    return length > 0 && rule_operation[length - 1] == '*' && length - 1 <= 10 &&
+           strncmp("file-write", rule_operation, length - 1) == 0;
+}
+
 // (allow|deny operation... filter... (with modifier...)): several filters match a path that matches any of them.
 static bool parse_rule(parser *parser, darwin_sandbox *sandbox, const node *form, bool allow) {
     size_t index = 1;
     size_t first_operation = index;
+    bool relevant = false;
     while (index < form->count && form->items[index]->kind == NODE_SYMBOL) {
+        relevant |= operation_relevant(form->items[index]->text);
         ++index;
     }
     if (index == first_operation) {
         parse_fail(parser, "%s needs an operation", allow ? "allow" : "deny");
         return false;
+    }
+    if (!relevant) {
+        return true;
     }
     size_t operation_end = index;
     filter *filters = filter_create(FILTER_ANY);
@@ -409,7 +439,9 @@ static bool parse_rule(parser *parser, darwin_sandbox *sandbox, const node *form
         filters = nullptr;
     }
     for (index = first_operation; index < operation_end; ++index) {
-        sandbox_add(sandbox, allow, form->items[index]->text, filters);
+        if (operation_relevant(form->items[index]->text)) {
+            sandbox_add(sandbox, allow, form->items[index]->text, filters);
+        }
     }
     return true;
 }
@@ -552,6 +584,9 @@ bool darwin_sandbox_permits(const char *operation, const char *guest) {
 
 enum : uint64_t {
     SANDBOX_NAMED = 0x0001,
+    SANDBOX_NAMED_BUILTIN = 0x0002,
+    SANDBOX_NAMED_EXTERNAL = 0x0003,
+    SANDBOX_NAMED_KERNEL = 0x0004,
     SANDBOX_NAMED_MASK = 0x000f,
 };
 
@@ -566,25 +601,93 @@ static void error_set(char **errorbuf, const char *message) {
     }
 }
 
+static char *read_guest_profile(const char *guest_path) {
+    int fd = shim_open(guest_path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return nullptr;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
+        int saved = errno ? errno : EINVAL;
+        close(fd);
+        errno = saved;
+        return nullptr;
+    }
+    size_t size = (size_t)info.st_size;
+    char *content = malloc(size + 1);
+    if (content == nullptr) {
+        close(fd);
+        errno = ENOMEM;
+        return nullptr;
+    }
+    size_t offset = 0;
+    while (offset < size) {
+        ssize_t count = read(fd, content + offset, size - offset);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int saved = errno;
+            free(content);
+            close(fd);
+            errno = saved;
+            return nullptr;
+        }
+        if (count == 0) {
+            break;
+        }
+        offset += (size_t)count;
+    }
+    close(fd);
+    content[offset] = '\0';
+    return content;
+}
+
+static const char *lookup_named_profile(const char *profile, char **allocated) {
+    for (size_t index = 0; index < sizeof(named_profiles) / sizeof(named_profiles[0]); ++index) {
+        if (strcmp(profile, named_profiles[index].name) == 0) {
+            return named_profiles[index].profile;
+        }
+    }
+    static const char *const directories[] = {"/System/Library/Sandbox/Profiles", "/usr/share/sandbox"};
+    bool has_extension = strlen(profile) > 3 && strcmp(profile + strlen(profile) - 3, ".sb") == 0;
+    for (size_t index = 0; index < sizeof(directories) / sizeof(directories[0]); ++index) {
+        char candidate[DARWIN_PATH_MAX];
+        if (snprintf(candidate, sizeof(candidate), "%s/%s%s", directories[index], profile,
+                     has_extension ? "" : ".sb") < (int)sizeof(candidate)) {
+            *allocated = read_guest_profile(candidate);
+            if (*allocated != nullptr) {
+                return *allocated;
+            }
+        }
+    }
+    return "(version 1) (allow default)";
+}
+
 int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[],
                                       char **errorbuf) {
     if (errorbuf != nullptr) {
         *errorbuf = nullptr;
     }
+    char *loaded = nullptr;
     const char *source = profile;
-    if ((flags & SANDBOX_NAMED_MASK) == SANDBOX_NAMED) {
-        source = nullptr;
-        for (size_t index = 0; index < sizeof(named_profiles) / sizeof(named_profiles[0]); ++index) {
-            if (strcmp(profile, named_profiles[index].name) == 0) {
-                source = named_profiles[index].profile;
+    uint64_t kind = flags & SANDBOX_NAMED_MASK;
+    if (kind == SANDBOX_NAMED || kind == SANDBOX_NAMED_BUILTIN || kind == SANDBOX_NAMED_KERNEL) {
+        source = lookup_named_profile(profile, &loaded);
+    } else if (kind == SANDBOX_NAMED_EXTERNAL) {
+        if (strchr(profile, '/') != nullptr) {
+            loaded = read_guest_profile(profile);
+            if (loaded == nullptr) {
+                int saved = errno;
+                error_set(errorbuf, strerror(saved));
+                errno = saved;
+                return -1;
             }
+            source = loaded;
+        } else {
+            source = lookup_named_profile(profile, &loaded);
         }
-        if (source == nullptr) {
-            error_set(errorbuf, "profile not found");
-            errno = ENOENT;
-            return -1;
-        }
-    } else if ((flags & SANDBOX_NAMED_MASK) != 0) {
+    } else if (kind != 0) {
         error_set(errorbuf, "unsupported profile source");
         errno = EINVAL;
         return -1;
@@ -592,6 +695,7 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
     char *error = nullptr;
     darwin_sandbox *sandbox = compile(source, parameters, &error);
     if (sandbox == nullptr) {
+        free(loaded);
         if (errorbuf != nullptr) {
             *errorbuf = error;
         } else {
@@ -607,6 +711,7 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
     size_t length;
     FILE *stream = open_memstream(&sandbox->profile, &length);
     if (!stream) {
+        free(loaded);
         sandbox_free(sandbox);
         return -1;
     }
@@ -616,6 +721,7 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
         fputs(sandbox->outer->profile, stream);
     }
     fprintf(stream, "%zu:%zu:%s", count, strlen(source), source);
+    free(loaded);
     for (size_t i = 0; i < count; ++i) {
         fprintf(stream, "%zu:%s", strlen(parameters[i]), parameters[i]);
     }

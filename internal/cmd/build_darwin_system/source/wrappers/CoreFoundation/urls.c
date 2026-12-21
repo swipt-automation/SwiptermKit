@@ -16,9 +16,6 @@ static CFStringRef host_path_string(CFStringRef path, CFURLPathStyle style, bool
 
 EXPORT CFURLRef CFURLCreateWithFileSystemPath(CFAllocatorRef allocator, CFStringRef path, CFURLPathStyle style,
                                               Boolean directory) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(CFURLCreateWithFileSystemPath)(allocator, path, style, directory);
-    }
     CFStringRef host = host_path_string(path, style, false);
     if (host == nullptr) {
         return nullptr;
@@ -30,9 +27,6 @@ EXPORT CFURLRef CFURLCreateWithFileSystemPath(CFAllocatorRef allocator, CFString
 
 EXPORT CFURLRef CFURLCreateWithFileSystemPathRelativeToBase(CFAllocatorRef allocator, CFStringRef path,
                                                             CFURLPathStyle style, Boolean directory, CFURLRef base) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(CFURLCreateWithFileSystemPathRelativeToBase)(allocator, path, style, directory, base);
-    }
     CFStringRef host = host_path_string(path, style, base != nullptr);
     if (host == nullptr) {
         return nullptr;
@@ -63,9 +57,6 @@ static const UInt8 *host_representation(const UInt8 *buffer, CFIndex length, boo
 
 EXPORT CFURLRef CFURLCreateFromFileSystemRepresentation(CFAllocatorRef allocator, const UInt8 *buffer, CFIndex length,
                                                         Boolean directory) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(CFURLCreateFromFileSystemRepresentation)(allocator, buffer, length, directory);
-    }
     char host[PATH_MAX];
     CFIndex host_length;
     const UInt8 *translated = host_representation(buffer, length, false, host, &host_length);
@@ -78,9 +69,6 @@ EXPORT CFURLRef CFURLCreateFromFileSystemRepresentation(CFAllocatorRef allocator
 EXPORT CFURLRef CFURLCreateFromFileSystemRepresentationRelativeToBase(CFAllocatorRef allocator, const UInt8 *buffer,
                                                                       CFIndex length, Boolean directory,
                                                                       CFURLRef base) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(CFURLCreateFromFileSystemRepresentationRelativeToBase)(allocator, buffer, length, directory, base);
-    }
     char host[PATH_MAX];
     CFIndex host_length;
     const UInt8 *translated = host_representation(buffer, length, base != nullptr, host, &host_length);
@@ -93,7 +81,7 @@ EXPORT CFURLRef CFURLCreateFromFileSystemRepresentationRelativeToBase(CFAllocato
 
 EXPORT CFStringRef CFURLCopyFileSystemPath(CFURLRef url, CFURLPathStyle style) {
     CFStringRef host = HOST(CFURLCopyFileSystemPath)(url, style);
-    if (host == nullptr || style != kCFURLPOSIXPathStyle || !SWIPTERM_GUEST_CALLER()) {
+    if (host == nullptr || style != kCFURLPOSIXPathStyle) {
         return host;
     }
     CFStringRef guest = guest_string(host);
@@ -102,9 +90,6 @@ EXPORT CFStringRef CFURLCopyFileSystemPath(CFURLRef url, CFURLPathStyle style) {
 }
 
 EXPORT Boolean CFURLGetFileSystemRepresentation(CFURLRef url, Boolean resolve, UInt8 *buffer, CFIndex length) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(CFURLGetFileSystemRepresentation)(url, resolve, buffer, length);
-    }
     char host[PATH_MAX], guest[PATH_MAX];
     if (!HOST(CFURLGetFileSystemRepresentation)(url, resolve, (UInt8 *)host, sizeof(host))) {
         return false;
@@ -121,7 +106,7 @@ EXPORT Boolean CFURLGetFileSystemRepresentation(CFURLRef url, Boolean resolve, U
 EXPORT CFURLRef CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef string, CFURLRef base) {
     CFURLRef url = HOST(CFURLCreateWithString)(allocator, string, base);
     // A URL relative to a base has the path of the base, a host path, before its own.
-    if (url == nullptr || !SWIPTERM_GUEST_CALLER() || CFURLGetBaseURL(url) != nullptr) {
+    if (url == nullptr || CFURLGetBaseURL(url) != nullptr) {
         return url;
     }
     CFStringRef scheme = CFURLCopyScheme(url);

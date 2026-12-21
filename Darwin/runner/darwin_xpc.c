@@ -17,6 +17,11 @@
 #include <xpc/xpc.h>
 
 typedef void (*connection_handler)(xpc_connection_t connection);
+typedef void (*event_handler_f)(xpc_object_t event, void *context);
+
+extern void dispatch_set_qos_class_fallback(dispatch_object_t object, qos_class_t qos_class);
+int shim_kill(pid_t pid, int signal);
+static xpc_object_t shim_xpc_copy(xpc_object_t object);
 
 // The connection errors, which are constant objects.
 #define ERROR_INVALID ((xpc_object_t)XPC_ERROR_CONNECTION_INVALID)
@@ -125,18 +130,28 @@ static xpc_object_t image_entitlements(const darwin_image *image) {
     return nullptr;
 }
 
-static bool identity_of(int fd, identity *out) {
+static void identity_of(int fd, identity *out) {
     pid_t pid = ipc_peer(fd);
     darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
     darwin_cred cred;
-    if (!slot || !darwin_slot_cred(slot, pid, &cred)) {
-        return false;
+    if (slot && darwin_slot_cred(slot, pid, &cred)) {
+        *out = (identity){
+            .pid = pid, .serial = slot->unique_id, .euid = cred.uid, .ruid = cred.ruid, .auid = cred.auid,
+            .egid = cred.groups[0], .rgid = cred.rgid, .asid = getsid(pid),
+        };
+        return;
     }
-    *out = (identity){
-        .pid = pid, .serial = slot->unique_id, .euid = cred.uid, .ruid = cred.ruid, .auid = cred.auid,
-        .egid = cred.groups[0], .rgid = cred.rgid, .asid = getsid(pid),
-    };
-    return true;
+    for (size_t i = 0; pid > 0 && i < DARWIN_SLOT_COUNT; ++i) {
+        const darwin_slot *dead = &darwin_runtime.registry->slots[i];
+        if (darwin_slot_read(dead, pid, &cred)) {
+            *out = (identity){
+                .pid = pid, .serial = dead->unique_id, .euid = cred.uid, .ruid = cred.ruid, .auid = cred.auid,
+                .egid = cred.groups[0], .rgid = cred.rgid,
+            };
+            return;
+        }
+    }
+    *out = (identity){.pid = pid > 0 ? pid : 0, .euid = (uid_t)-1, .egid = (gid_t)-1};
 }
 
 static xpc_object_t remote_entitlements(identity remote) {
@@ -197,12 +212,18 @@ struct conn {
     bool finished;
     xpc_handler_t handler;
     connection_handler function;
+    event_handler_f event_function;
     void *context;
     xpc_finalizer_t finalizer;
     char *name;
     const char *invalidation;
     bool bundle;
     bool privileged;
+    bool non_launching;
+    bool has_instance;
+    uint8_t bs_type;
+    uuid_t instance;
+    xpc_object_t bs_checkin;
     uid_t uid;
     ipc_packet job;
     int control;
@@ -248,6 +269,9 @@ static void conn_destroy(void *raw) {
     conn *c = raw;
     if (c->handler) {
         Block_release(c->handler);
+    }
+    if (c->bs_checkin) {
+        xpc_release(c->bs_checkin);
     }
     if (c->finalizer) {
         dispatch_async_f(c->queue, c->context, c->finalizer);
@@ -344,6 +368,14 @@ static conn *conn_of(xpc_object_t object) {
     return c;
 }
 
+static conn *inactive_conn(xpc_connection_t connection, const char *message) {
+    conn *c = conn_of(connection);
+    if (c->activated) {
+        client_bug(message);
+    }
+    return c;
+}
+
 static void reply_complete(reply *r, xpc_object_t result) {
     if (r->waiter) {
         r->result = result;
@@ -374,6 +406,8 @@ static void event_post_locked(conn *c, xpc_object_t object, bool final) {
         pthread_mutex_lock(&darwin_locks.xpc);
         bool live = c->object && !c->finished && (!c->cancelled || final);
         connection_handler function = live ? c->function : nullptr;
+        event_handler_f event_function = live ? c->event_function : nullptr;
+        void *context = c->context;
         xpc_handler_t handler = live && c->handler ? Block_copy(c->handler) : nullptr;
         xpc_connection_t runtime_ref = nullptr;
         xpc_handler_t finished = nullptr;
@@ -381,6 +415,7 @@ static void event_post_locked(conn *c, xpc_object_t object, bool final) {
             c->finished = true;
             finished = c->handler;
             c->handler = nullptr;
+            c->event_function = nullptr;
             runtime_ref = c->runtime_ref;
             c->runtime_ref = nullptr;
         }
@@ -389,6 +424,8 @@ static void event_post_locked(conn *c, xpc_object_t object, bool final) {
             function(object);
         } else if (handler) {
             handler(object);
+        } else if (event_function) {
+            event_function(object, context);
         } else if (xpc_get_type(object) == XPC_TYPE_CONNECTION) {
             conn *peer = conn_of(object);
             pthread_mutex_lock(&darwin_locks.xpc);
@@ -526,10 +563,7 @@ static void accept_peer(conn *listener, int fd) {
     }
     fcntl(socket, F_SETFL, 0);
     identity remote;
-    if (!identity_of(socket, &remote)) {
-        close(socket);
-        return;
-    }
+    identity_of(socket, &remote);
     conn *peer = conn_create(ROLE_PEER, listener->name, nullptr);
     pthread_mutex_lock(&darwin_locks.xpc);
     peer->remote = remote;
@@ -573,11 +607,11 @@ static int connect_peer(conn *c) {
     } else if (c->endpoint) {
         endpoint = strdup(c->endpoint);
     }
-    fd = endpoint ? ipc_socket(&darwin_runtime, endpoint, false) : -1;
+    bool missing = endpoint && !*endpoint;
+    fd = endpoint && !missing ? ipc_socket(&darwin_runtime, endpoint, false) : -1;
     identity remote;
-    if (fd >= 0 && !identity_of(fd, &remote)) {
-        close(fd);
-        fd = -1;
+    if (fd >= 0) {
+        identity_of(fd, &remote);
     }
     pthread_mutex_lock(&darwin_locks.xpc);
     if (c->ended) {
@@ -585,6 +619,8 @@ static int connect_peer(conn *c) {
             close(fd);
             fd = -1;
         }
+    } else if (missing) {
+        end_locked(c, "Service not found");
     } else if (fd < 0) {
         peer_gone_locked(c);
     } else {
@@ -607,9 +643,13 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
     if (xpc_get_type(message) != XPC_TYPE_DICTIONARY) {
         client_bug("Message must be a dictionary.");
     }
-    __block ipc_packet packet = {.header.kind = IPC_MESSAGE};
-    if (!darwin_xpc_encode(&packet, message)) {
-        ipc_dispose(&packet);
+    __block darwin_xpc_wire wire = {.packet.header.kind = IPC_MESSAGE};
+    bool invalid = false;
+    if (!darwin_xpc_encode(&wire, message, &invalid)) {
+        darwin_xpc_wire_dispose(&wire, true);
+        if (invalid) {
+            client_bug("Message contains an unserializable value.");
+        }
         if (r) {
             reply_complete(r, xpc_retain(ERROR_INVALID));
         }
@@ -619,8 +659,8 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
     pthread_mutex_lock(&darwin_locks.xpc);
     if (info && info->answers && !r) {
         c = conn_of(info->connection);
-        packet.header.kind = IPC_REPLY;
-        packet.header.id = info->answers;
+        wire.packet.header.kind = IPC_REPLY;
+        wire.packet.header.id = info->answers;
         info->answers = 0;
     }
     ++c->refs;
@@ -630,7 +670,7 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
         bool ready = fd >= 0 && c->fd == fd && !c->ended;
         if (r) {
             if (ready) {
-                packet.header.id = r->id = ++c->next_id;
+                wire.packet.header.id = r->id = ++c->next_id;
                 r->next = c->replies;
                 c->replies = r;
             } else {
@@ -638,14 +678,15 @@ static void send_message(conn *c, xpc_object_t message, reply *r) {
             }
         }
         pthread_mutex_unlock(&darwin_locks.xpc);
-        if (ready && !ipc_send(fd, &packet)) {
+        bool sent = ready && ipc_send(fd, &wire.packet);
+        if (ready && !sent) {
             pthread_mutex_lock(&darwin_locks.xpc);
             if (c->fd == fd) {
                 peer_gone_locked(c);
             }
             pthread_mutex_unlock(&darwin_locks.xpc);
         }
-        ipc_dispose(&packet);
+        darwin_xpc_wire_dispose(&wire, !sent);
         conn_release(c);
     });
     pthread_mutex_unlock(&darwin_locks.xpc);
@@ -672,12 +713,20 @@ char *darwin_xpc_endpoint_path(xpc_object_t object) {
 }
 
 xpc_endpoint_t darwin_xpc_endpoint(const char *path) {
-    if (strncmp(path, "xpc/", 4) || strchr(path + 4, '/')) {
+    if (!path || !*path) {
         return nullptr;
     }
-    xpc_connection_t placeholder = host_connection();
-    xpc_endpoint_t endpoint = xpc_endpoint_create(placeholder);
-    xpc_release(placeholder);
+    static pid_t cached_pid;
+    static xpc_connection_t placeholder;
+    pid_t pid = getpid();
+    pthread_mutex_lock(&darwin_locks.xpc);
+    if (cached_pid != pid) {
+        placeholder = host_connection();
+        cached_pid = pid;
+    }
+    xpc_connection_t target = placeholder;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    xpc_endpoint_t endpoint = xpc_endpoint_create(target);
     attach(endpoint, ATTACH_ENDPOINT, strdup(path), free);
     return endpoint;
 }
@@ -713,16 +762,24 @@ xpc_connection_t shim_xpc_connection_create_from_endpoint(xpc_endpoint_t endpoin
 }
 DARWIN_SHIM(xpc_connection_create_from_endpoint)
 
+xpc_connection_t shim_xpc_connection_create_listener(const char *name, dispatch_queue_t queue) {
+    return conn_create(ROLE_LISTENER, name, queue)->object;
+}
+DARWIN_SHIM(xpc_connection_create_listener)
+DARWIN_SHIM_AS(_xpc_connection_create_internal_listener, shim_xpc_connection_create_listener)
+
+xpc_connection_t shim_xpc_connection_create_bs_service_listener(const char *name) {
+    return conn_create(ROLE_LISTENER, name, nullptr)->object;
+}
+DARWIN_SHIM(xpc_connection_create_bs_service_listener)
+
 xpc_endpoint_t shim_xpc_endpoint_create(xpc_connection_t connection) {
     return endpoint_create(conn_of(connection));
 }
 DARWIN_SHIM(xpc_endpoint_create)
 
 void shim_xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t queue) {
-    conn *c = conn_of(connection);
-    if (c->activated) {
-        client_bug("Attempt to set the target queue of an activated connection.");
-    }
+    conn *c = inactive_conn(connection, "Attempt to set the target queue of an activated connection.");
     dispatch_set_target_queue(c->queue, queue);
 }
 DARWIN_SHIM(xpc_connection_set_target_queue)
@@ -736,6 +793,7 @@ void shim_xpc_connection_set_event_handler(xpc_connection_t connection, xpc_hand
         old = copy;
     } else {
         c->handler = copy;
+        c->event_function = nullptr;
     }
     pthread_mutex_unlock(&darwin_locks.xpc);
     if (old) {
@@ -743,6 +801,23 @@ void shim_xpc_connection_set_event_handler(xpc_connection_t connection, xpc_hand
     }
 }
 DARWIN_SHIM(xpc_connection_set_event_handler)
+
+void shim__xpc_connection_set_event_handler_f(xpc_connection_t connection, event_handler_f handler) {
+    conn *c = conn_of(connection);
+    pthread_mutex_lock(&darwin_locks.xpc);
+    xpc_handler_t old = c->handler;
+    if (!c->finished) {
+        c->handler = nullptr;
+        c->event_function = handler;
+    } else {
+        old = nullptr;
+    }
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    if (old) {
+        Block_release(old);
+    }
+}
+DARWIN_SHIM(_xpc_connection_set_event_handler_f)
 
 static int register_service(conn *c) {
     int fd = ipc_socket(&darwin_runtime, "control.sock", false);
@@ -774,7 +849,16 @@ static void activate(conn *c) {
     bool valid = true;
     if (c->role == ROLE_CLIENT && c->name) {
         c->job.header.kind = IPC_LOOKUP;
-        valid = darwin_xpc_job(&c->job, c->name, c->uid, c->bundle, c->privileged);
+        c->job.header.id = c->non_launching ? 1 : 0;
+        if (!darwin_xpc_job(&c->job, c->name, c->uid, c->bundle, c->privileged)) {
+            if (c->bundle) {
+                valid = false;
+            } else {
+                c->job = (ipc_packet){.header = {.kind = IPC_LOOKUP, .id = c->non_launching ? 1 : 0}};
+                ipc_add_string(&c->job, c->name);
+                ipc_add_string(&c->job, "");
+            }
+        }
     } else if (c->role == ROLE_CLIENT) {
         valid = c->endpoint != nullptr;
     } else if (c->role == ROLE_LISTENER) {
@@ -845,6 +929,7 @@ void shim_xpc_connection_send_message(xpc_connection_t connection, xpc_object_t 
     send_message(conn_of(connection), message, nullptr);
 }
 DARWIN_SHIM(xpc_connection_send_message)
+DARWIN_SHIM_AS(xpc_connection_send_notification, shim_xpc_connection_send_message)
 
 void shim_xpc_connection_send_barrier(xpc_connection_t connection, dispatch_block_t barrier) {
     conn *c = conn_of(connection);
@@ -974,6 +1059,294 @@ char *shim_xpc_connection_copy_invalidation_reason(xpc_connection_t connection) 
 }
 DARWIN_SHIM(xpc_connection_copy_invalidation_reason)
 
+void shim_xpc_connection_set_target_uid(xpc_connection_t connection, uid_t uid) {
+    conn *c = inactive_conn(connection, "Attempt to set target UID on an activated connection.");
+    c->uid = uid;
+}
+DARWIN_SHIM(xpc_connection_set_target_uid)
+DARWIN_SHIM_AS(xpc_connection_set_target_user_session_uid, shim_xpc_connection_set_target_uid)
+
+void shim_xpc_connection_set_privileged(xpc_connection_t connection) {
+    conn *c = inactive_conn(connection, "Attempt to set privileged flag on an activated connection.");
+    c->privileged = true;
+}
+DARWIN_SHIM(xpc_connection_set_privileged)
+
+void shim_xpc_connection_set_legacy(xpc_connection_t connection) {
+    (void)inactive_conn(connection, "Attempt to set legacy flag on an activated connection.");
+}
+DARWIN_SHIM(xpc_connection_set_legacy)
+
+void shim_xpc_connection_set_non_launching(xpc_connection_t connection, bool non_launching) {
+    conn *c = inactive_conn(connection, "Attempt to set non-launching flag on an activated connection.");
+    c->non_launching = non_launching;
+}
+DARWIN_SHIM(xpc_connection_set_non_launching)
+
+void shim_xpc_connection_set_instance(xpc_connection_t connection, const uuid_t instance) {
+    conn *c = inactive_conn(connection, "Attempt to set instance on an activated connection.");
+    if (c->role == ROLE_LISTENER) {
+        client_bug("Cannot set instance on a listener connection.");
+    }
+    pthread_mutex_lock(&darwin_locks.xpc);
+    uuid_copy(c->instance, instance);
+    c->has_instance = true;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+}
+DARWIN_SHIM(xpc_connection_set_instance)
+DARWIN_SHIM_AS(xpc_connection_set_oneshot_instance, shim_xpc_connection_set_instance)
+
+void shim_xpc_connection_get_instance(xpc_connection_t connection, uuid_t out) {
+    conn *c = conn_of(connection);
+    pthread_mutex_lock(&darwin_locks.xpc);
+    uuid_copy(out, c->instance);
+    pthread_mutex_unlock(&darwin_locks.xpc);
+}
+DARWIN_SHIM(xpc_connection_get_instance)
+
+bool shim_xpc_connection_get_peer_instance(xpc_connection_t connection, uuid_t out) {
+    conn *c = conn_of(connection);
+    if (c->role != ROLE_PEER) {
+        client_bug("Peer instance can only be queried on a peer connection.");
+    }
+    pthread_mutex_lock(&darwin_locks.xpc);
+    bool present = c->has_instance;
+    if (present) {
+        uuid_copy(out, c->instance);
+    }
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    return present;
+}
+DARWIN_SHIM(xpc_connection_get_peer_instance)
+
+void shim_xpc_connection_set_instance_binpref(xpc_connection_t connection, cpu_type_t cpu) {
+    (void)cpu;
+    (void)inactive_conn(connection, "Attempt to set instance binpref on an activated connection.");
+}
+DARWIN_SHIM(xpc_connection_set_instance_binpref)
+
+void shim_xpc_connection_set_qos_class_floor(xpc_connection_t connection, qos_class_t qos, int relative_priority) {
+    dispatch_set_qos_class_floor(conn_of(connection)->queue, qos, relative_priority);
+}
+DARWIN_SHIM(xpc_connection_set_qos_class_floor)
+
+void shim_xpc_connection_set_qos_class_fallback(xpc_connection_t connection, qos_class_t qos) {
+    dispatch_set_qos_class_fallback(conn_of(connection)->queue, qos);
+}
+DARWIN_SHIM(xpc_connection_set_qos_class_fallback)
+
+void shim_xpc_connection_kill(xpc_connection_t connection, int signal) {
+    pid_t pid = remote_of(connection).pid;
+    if (pid > 0) {
+        shim_kill(pid, signal);
+    }
+}
+DARWIN_SHIM(xpc_connection_kill)
+
+bool shim_xpc_connection_is_extension(xpc_connection_t connection) {
+    (void)conn_of(connection);
+    return false;
+}
+DARWIN_SHIM(xpc_connection_is_extension)
+
+char *shim_xpc_connection_copy_bundle_id(xpc_connection_t connection) {
+    identity remote = remote_of(connection);
+    darwin_slot *slot = darwin_member(darwin_runtime.registry, remote.pid);
+    if (!slot || slot->unique_id != remote.serial) {
+        return nullptr;
+    }
+    darwin_program program;
+    if (darwin_program_read(&darwin_runtime, slot, &program) != 0) {
+        return nullptr;
+    }
+    char *bundle_id = nullptr;
+    const char *marker = strstr(program.path, "/Contents/MacOS/");
+    if (marker != nullptr) {
+        char plist[DARWIN_PATH_MAX];
+        if (snprintf(plist, sizeof(plist), "%.*s/Contents/Info.plist", (int)(marker - program.path), program.path) <
+            (int)sizeof(plist)) {
+            xpc_object_t info = darwin_xpc_plist(plist);
+            if (info) {
+                const char *identifier = xpc_dictionary_get_string(info, "CFBundleIdentifier");
+                if (identifier) {
+                    bundle_id = strdup(identifier);
+                }
+                xpc_release(info);
+            }
+        }
+    }
+    darwin_program_free(&program);
+    return bundle_id;
+}
+DARWIN_SHIM(xpc_connection_copy_bundle_id)
+
+void shim_xpc_connection_enable_termination_imminent_event(xpc_connection_t connection) {
+    (void)inactive_conn(connection, "Attempt to modify an activated connection.");
+}
+DARWIN_SHIM(xpc_connection_enable_termination_imminent_event)
+DARWIN_SHIM_AS(xpc_connection_enable_sim2host_4sim, shim_xpc_connection_enable_termination_imminent_event)
+
+void shim___xpc_connection_set_logging(xpc_connection_t connection, bool enabled) {
+    (void)conn_of(connection);
+    (void)enabled;
+}
+DARWIN_SHIM(__xpc_connection_set_logging)
+
+int shim_xpc_connection_set_peer_code_signing_requirement(xpc_connection_t connection, const char *requirement) {
+    if (!requirement || !*requirement) {
+        return EINVAL;
+    }
+    (void)inactive_conn(connection, "Attempt to set peer requirement on an activated connection.");
+    return 0;
+}
+DARWIN_SHIM(xpc_connection_set_peer_code_signing_requirement)
+DARWIN_SHIM_AS(xpc_connection_set_peer_entitlement_exists_requirement,
+               shim_xpc_connection_set_peer_code_signing_requirement)
+
+int shim_xpc_connection_set_peer_entitlement_matches_value_requirement(xpc_connection_t connection,
+                                                                       const char *entitlement, xpc_object_t value) {
+    xpc_type_t type = value ? xpc_get_type(value) : nullptr;
+    if (!entitlement || !*entitlement ||
+        (type != XPC_TYPE_BOOL && type != XPC_TYPE_STRING && type != XPC_TYPE_INT64)) {
+        return EINVAL;
+    }
+    (void)inactive_conn(connection, "Attempt to set peer requirement on an activated connection.");
+    return 0;
+}
+DARWIN_SHIM(xpc_connection_set_peer_entitlement_matches_value_requirement)
+
+int shim_xpc_connection_set_peer_team_identity_requirement(xpc_connection_t connection, const char *identifier) {
+    (void)identifier;
+    (void)inactive_conn(connection, "Attempt to set peer requirement on an activated connection.");
+    return 0;
+}
+DARWIN_SHIM(xpc_connection_set_peer_team_identity_requirement)
+DARWIN_SHIM_AS(xpc_connection_set_peer_platform_identity_requirement,
+               shim_xpc_connection_set_peer_team_identity_requirement)
+
+int shim_xpc_connection_set_peer_lightweight_code_requirement(xpc_connection_t connection, xpc_object_t lwcr) {
+    if (!lwcr || xpc_get_type(lwcr) != XPC_TYPE_DICTIONARY) {
+        return EINVAL;
+    }
+    (void)inactive_conn(connection, "Attempt to set peer requirement on an activated connection.");
+    return 0;
+}
+DARWIN_SHIM(xpc_connection_set_peer_lightweight_code_requirement)
+
+void shim_xpc_connection_set_peer_requirement(xpc_connection_t connection, void *requirement) {
+    (void)requirement;
+    (void)inactive_conn(connection, "Attempt to set peer requirement on an activated connection.");
+}
+DARWIN_SHIM(xpc_connection_set_peer_requirement)
+
+void shim_xpc_connection_set_bs_type(xpc_connection_t connection, uint32_t type) {
+    conn *c = inactive_conn(connection, "Attempt to set BS type on an activated connection.");
+    pthread_mutex_lock(&darwin_locks.xpc);
+    c->bs_type = (uint8_t)(type & 3);
+    pthread_mutex_unlock(&darwin_locks.xpc);
+}
+DARWIN_SHIM(xpc_connection_set_bs_type)
+
+uint32_t shim_xpc_connection_get_bs_type(xpc_connection_t connection) {
+    conn *c = conn_of(connection);
+    pthread_mutex_lock(&darwin_locks.xpc);
+    uint32_t type = c->bs_type;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    return type;
+}
+DARWIN_SHIM(xpc_connection_get_bs_type)
+
+bool shim_xpc_connection_set_bs_checkin_info(xpc_connection_t connection, xpc_object_t info) {
+    conn *c = inactive_conn(connection, "Attempt to set BS checkin info on an activated connection.");
+    if (c->role != ROLE_CLIENT) {
+        client_bug("BS checkin info can only be set on a client connection.");
+    }
+    xpc_object_t copy = info ? shim_xpc_copy(info) : nullptr;
+    if (info && !copy) {
+        return false;
+    }
+    pthread_mutex_lock(&darwin_locks.xpc);
+    xpc_object_t previous = c->bs_checkin;
+    c->bs_checkin = copy;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    if (previous) {
+        xpc_release(previous);
+    }
+    return true;
+}
+DARWIN_SHIM(xpc_connection_set_bs_checkin_info)
+
+xpc_object_t shim_xpc_connection_consume_bs_checkin_info(xpc_connection_t connection) {
+    conn *c = inactive_conn(connection, "Attempt to consume BS checkin info on an activated connection.");
+    if (c->role == ROLE_LISTENER) {
+        client_bug("BS checkin info cannot be consumed on a listener connection.");
+    }
+    pthread_mutex_lock(&darwin_locks.xpc);
+    xpc_object_t info = c->bs_checkin;
+    c->bs_checkin = nullptr;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    return info;
+}
+DARWIN_SHIM(xpc_connection_consume_bs_checkin_info)
+
+xpc_endpoint_t shim_xpc_connection_bs_seal_listener(xpc_connection_t connection) {
+    conn *c = conn_of(connection);
+    if (c->role != ROLE_LISTENER) {
+        client_bug("Only listener connections can be sealed.");
+    }
+    activate(c);
+    return endpoint_create(c);
+}
+DARWIN_SHIM(xpc_connection_bs_seal_listener)
+
+void shim_xpc_connection_set_bootstrap(xpc_connection_t connection, xpc_object_t bootstrap) {
+    (void)conn_of(connection);
+    (void)bootstrap;
+}
+DARWIN_SHIM(xpc_connection_set_bootstrap)
+
+void shim_xpc_connection_set_event_channel(xpc_connection_t connection, const char *channel) {
+    conn *c = conn_of(connection);
+    if (c->role == ROLE_PEER) {
+        client_bug("Cannot set event channel on a peer connection.");
+    }
+    (void)channel;
+}
+DARWIN_SHIM(xpc_connection_set_event_channel)
+
+void shim_xpc_connection_set_distorter(xpc_connection_t connection, void *distorter) {
+    (void)conn_of(connection);
+    (void)distorter;
+}
+DARWIN_SHIM(xpc_connection_set_distorter)
+
+uint64_t shim_xpc_connection_get_filter_policy_id_4test(xpc_connection_t connection) {
+    conn *c = conn_of(connection);
+    if (c->role != ROLE_PEER) {
+        client_bug("Filter policy ID can only be queried on a peer connection.");
+    }
+    return 0;
+}
+DARWIN_SHIM(xpc_connection_get_filter_policy_id_4test)
+
+mach_port_t shim__xpc_connection_get_recvp_4test(xpc_connection_t connection) {
+    (void)conn_of(connection);
+    return MACH_PORT_NULL;
+}
+DARWIN_SHIM(_xpc_connection_get_recvp_4test)
+
+xpc_connection_t shim__xpc_connection_get_parent_4test(xpc_connection_t connection) {
+    (void)conn_of(connection);
+    return nullptr;
+}
+DARWIN_SHIM(_xpc_connection_get_parent_4test)
+
+bool shim_container_xpc_connection_is_shared(xpc_connection_t connection) {
+    (void)conn_of(connection);
+    return false;
+}
+DARWIN_SHIM(container_xpc_connection_is_shared)
+
 void shim_xpc_main(xpc_connection_handler_t handler) {
     const char *name = getenv("XPC_SERVICE_NAME");
     if (!name) {
@@ -1073,12 +1446,21 @@ DARWIN_SHIM(xpc_array_create_connection)
 
 static xpc_object_t shim_xpc_copy(xpc_object_t object) {
     xpc_type_t type = xpc_get_type(object);
+    if (type == XPC_TYPE_CONNECTION) {
+        return nullptr;
+    }
+    if (type == XPC_TYPE_ENDPOINT) {
+        const char *path = attached(object, ATTACH_ENDPOINT);
+        return path ? darwin_xpc_endpoint(path) : xpc_retain(object);
+    }
     if (type == XPC_TYPE_DICTIONARY) {
         xpc_object_t copy = xpc_dictionary_create(nullptr, nullptr, 0);
         xpc_dictionary_apply(object, ^bool(const char *key, xpc_object_t value) {
           xpc_object_t element = shim_xpc_copy(value);
-          xpc_dictionary_set_value(copy, key, element);
-          xpc_release(element);
+          if (element) {
+              xpc_dictionary_set_value(copy, key, element);
+              xpc_release(element);
+          }
           return true;
         });
         return copy;
@@ -1088,13 +1470,15 @@ static xpc_object_t shim_xpc_copy(xpc_object_t object) {
         xpc_array_apply(object, ^bool(size_t index, xpc_object_t value) {
           (void)index;
           xpc_object_t element = shim_xpc_copy(value);
-          xpc_array_append_value(copy, element);
-          xpc_release(element);
+          if (element) {
+              xpc_array_append_value(copy, element);
+              xpc_release(element);
+          }
           return true;
         });
         return copy;
     }
-    return xpc_retain(object);
+    return xpc_copy(object);
 }
 DARWIN_SHIM(xpc_copy)
 

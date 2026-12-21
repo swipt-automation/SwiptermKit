@@ -5,6 +5,16 @@
 #include <string.h>
 #include <unistd.h>
 
+// CoreFoundation caches the name for its log prefix separately from libSystem's getprogname().
+const char **_CFGetProgname(void);
+
+__attribute__((constructor)) static void process_init(void) {
+    typeof(&_CFGetProgname) progname = HOST(_CFGetProgname);
+    if (progname != nullptr) {
+        *progname() = getprogname();
+    }
+}
+
 // MARK: - Paths
 
 static bool c_string(CFStringRef string, char buffer[PATH_MAX]) {
@@ -53,32 +63,29 @@ bool in_container(const char *host) {
 
 // MARK: - Users
 
-static void current_home(const struct passwd *entry, char home[PATH_MAX]) {
+static bool current_home(const struct passwd *entry, char home[PATH_MAX]) {
     const char *fixed = getenv("CFFIXED_USER_HOME");
     if (fixed != nullptr && fixed[0] == '/') {
-        strlcpy(home, fixed, PATH_MAX);
-        return;
+        return strlcpy(home, fixed, PATH_MAX) < PATH_MAX;
     }
     if (entry == nullptr) {
         entry = getpwuid(geteuid());
     }
-    if (entry != nullptr && entry->pw_dir != nullptr) {
-        strlcpy(home, entry->pw_dir, PATH_MAX);
-    } else {
-        const char *variable = getenv("HOME");
-        strlcpy(home, variable != nullptr ? variable : "/var/root", PATH_MAX);
+    if (entry != nullptr && entry->pw_dir != nullptr && entry->pw_dir[0] != '\0') {
+        return strlcpy(home, entry->pw_dir, PATH_MAX) < PATH_MAX;
     }
+    const char *variable = getenv("HOME");
+    return variable != nullptr && variable[0] != '\0' && strlcpy(home, variable, PATH_MAX) < PATH_MAX;
 }
 
-void guest_home(char home[PATH_MAX]) {
-    current_home(nullptr, home);
+bool guest_home(char home[PATH_MAX]) {
+    return current_home(nullptr, home);
 }
 
 bool user_home(const char *name, char home[PATH_MAX]) {
     struct passwd *current = name == nullptr ? nullptr : getpwuid(geteuid());
     if (name == nullptr || (current != nullptr && current->pw_name != nullptr && strcmp(name, current->pw_name) == 0)) {
-        current_home(current, home);
-        return true;
+        return current_home(current, home);
     }
     struct passwd *entry = getpwnam(name);
     return entry != nullptr && entry->pw_dir != nullptr && strlcpy(home, entry->pw_dir, PATH_MAX) < PATH_MAX;
@@ -86,8 +93,7 @@ bool user_home(const char *name, char home[PATH_MAX]) {
 
 EXPORT CFURLRef CFCopyHomeDirectoryURL(void) {
     char home[PATH_MAX];
-    guest_home(home);
-    return host_url(home, true);
+    return guest_home(home) ? host_url(home, true) : nullptr;
 }
 
 EXPORT CFURLRef CFCopyHomeDirectoryURLForUser(CFStringRef name) {

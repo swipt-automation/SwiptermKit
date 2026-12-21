@@ -1,5 +1,6 @@
 #import "foundation.h"
 
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
 #import <objc/runtime.h>
 #include <sys/sysctl.h>
@@ -17,37 +18,43 @@ static bool os_version_at_least(NSInteger major, NSInteger minor, NSInteger patc
     return _availability_version_check(1, &version);
 }
 
-// The release availability checks compare against, the highest that the check accepts.
-static NSOperatingSystemVersion os_version(void) {
-    NSInteger parts[3] = {0, 0, 0};
-    for (int part = 0; part < 3; ++part) {
-        NSInteger low = 0, high = 255;
-        while (low < high) {
-            NSInteger middle = (low + high + 1) / 2;
-            parts[part] = middle;
-            if (os_version_at_least(parts[0], parts[1], parts[2])) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        parts[part] = low;
-    }
-    return (NSOperatingSystemVersion){parts[0], parts[1], parts[2]};
-}
-
 static NSString *sysctl_string(const char *name) {
     char value[256];
     size_t size = sizeof(value);
     return sysctlbyname(name, value, &size, nullptr, 0) == 0 ? @(value) : @"";
 }
 
+static NSOperatingSystemVersion os_version(void) {
+    static dispatch_once_t once;
+    static NSOperatingSystemVersion version;
+    dispatch_once(&once, ^{
+        long major = 0, minor = 0, patch = 0;
+        sscanf(sysctl_string("kern.osproductversion").UTF8String, "%ld.%ld.%ld", &major, &minor, &patch);
+        version = (NSOperatingSystemVersion){major, minor, patch};
+    });
+    return version;
+}
+
 void process_init(void) {
-    NSArray<Class> *classes = @[ NSProcessInfo.class, object_getClass(NSProcessInfo.processInfo) ];
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    process.processName = @(getprogname());
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    NSMutableArray<NSString *> *values = [NSMutableArray arrayWithCapacity:argc];
+    for (int i = 0; i < argc; ++i) {
+        [values addObject:@(argv[i]) ?: @""];
+    }
+    NSArray *arguments = [values copy];
+    NSArray<Class> *classes = @[ NSProcessInfo.class, object_getClass(process) ];
+    hook_cluster(classes, @selector(arguments), false, ^id(IMP original) {
+        return ^NSArray *(id self) {
+            return arguments;
+        };
+    });
     hook_cluster(classes, @selector(hostName), false, ^id(IMP original) {
         return ^NSString *(id self) {
             char name[256];
-            return gethostname(name, sizeof(name)) == 0 ? @(name) : @"localhost";
+            return gethostname(name, sizeof(name)) == 0 ? @(name) : @"";
         };
     });
     hook_cluster(classes, @selector(operatingSystemVersion), false, ^id(IMP original) {
@@ -181,23 +188,12 @@ void bundles_init(void) {
             return url == nil ? nil : [self bundleWithURL:url];
         };
     });
-    hook(bundle, @selector(bundleWithPath:), true, ^id(IMP original) {
-        return ^NSBundle *(id self, NSString *path) {
-            NSString *host = host_path(path, true);
-            if (host == nil) {
-                return nil;
+    hook(bundle, @selector(initWithURL:), false, ^id(IMP original) {
+        return ^void *(void *self, NSURL *url) {
+            if (!url.isFileURL) {
+                return ((void *(*)(void *, SEL, NSURL *))original)(self, @selector(initWithURL:), url);
             }
-            return ((NSBundle * (*)(id, SEL, NSString *)) original)(self, @selector(bundleWithPath:), host);
-        };
-    });
-    hook(bundle, @selector(initWithPath:), false, ^id(IMP original) {
-        return ^void *(void *self, NSString *path) {
-            NSString *host = host_path(path, true);
-            if (host == nil) {
-                CFRelease(self);
-                return nullptr;
-            }
-            return ((void *(*)(void *, SEL, NSString *))original)(self, @selector(initWithPath:), host);
+            return (__bridge_retained void *)[(__bridge_transfer NSBundle *)self initWithPath:url.path];
         };
     });
     hook(bundle, @selector(pathForResource:ofType:inDirectory:), true, ^id(IMP original) {

@@ -88,30 +88,22 @@ NSArray *guest_paths(NSArray *hosts) {
 
 // MARK: - Users and directories
 
-static struct passwd *current_passwd(void) {
-    return getpwuid(geteuid());
-}
-
 NSString *guest_home(void) {
-    const char *fixed = getenv("CFFIXED_USER_HOME");
-    if (fixed != nullptr && fixed[0] == '/') {
-        return @(fixed);
-    }
-    struct passwd *entry = current_passwd();
-    if (entry != nullptr && entry->pw_dir != nullptr) {
-        return @(entry->pw_dir);
-    }
-    const char *home = getenv("HOME");
-    return home != nullptr ? @(home) : @"/var/root";
+    NSURL *url = CFBridgingRelease(CFCopyHomeDirectoryURLForUser(nullptr));
+    return url.path;
 }
 
 NSString *guest_user_name(void) {
-    struct passwd *entry = current_passwd();
-    return entry != nullptr && entry->pw_name != nullptr ? @(entry->pw_name) : @"root";
+    struct passwd *entry = getpwuid(geteuid());
+    if (entry != nullptr && entry->pw_name != nullptr && entry->pw_name[0] != '\0') {
+        return @(entry->pw_name);
+    }
+    const char *name = getenv("LOGNAME") ?: getenv("USER");
+    return name != nullptr ? @(name) : @"";
 }
 
 NSString *guest_full_user_name(void) {
-    struct passwd *entry = current_passwd();
+    struct passwd *entry = getpwuid(geteuid());
     return entry != nullptr && entry->pw_gecos != nullptr && entry->pw_gecos[0] != '\0' ? @(entry->pw_gecos)
                                                                                          : guest_user_name();
 }
@@ -131,15 +123,8 @@ NSString *expand_tilde(NSString *path) {
     NSRange slash = [path rangeOfString:@"/"];
     NSUInteger end = slash.location == NSNotFound ? path.length : slash.location;
     NSString *user = [path substringWithRange:NSMakeRange(1, end - 1)];
-    NSString *home = guest_home();
-    if (user.length > 0 && ![user isEqualToString:guest_user_name()]) {
-        struct passwd *entry = getpwnam(user.UTF8String);
-        if (entry == nullptr || entry->pw_dir == nullptr) {
-            return path;
-        }
-        home = @(entry->pw_dir);
-    }
-    return [home stringByAppendingString:[path substringFromIndex:end]];
+    NSString *home = user.length == 0 ? guest_home() : NSHomeDirectoryForUser(user);
+    return home != nil ? [home stringByAppendingString:[path substringFromIndex:end]] : path;
 }
 
 typedef struct {
@@ -212,6 +197,9 @@ static void search_paths_append(NSMutableArray<NSString *> *result, NSSearchPath
             NSString *string = @(path);
             if (path[0] == '~' && expand) {
                 home = home ?: guest_home();
+                if (home == nil) {
+                    continue;
+                }
                 string = [home stringByAppendingString:[string substringFromIndex:1]];
             }
             if (![result containsObject:string]) {
@@ -232,11 +220,8 @@ SWIPTERM_EXPORT NSString *NSHomeDirectory(void) {
 }
 
 SWIPTERM_EXPORT NSString *NSHomeDirectoryForUser(NSString *name) {
-    if (name == nil || [name isEqualToString:guest_user_name()]) {
-        return guest_home();
-    }
-    struct passwd *entry = getpwnam(name.UTF8String);
-    return entry != nullptr && entry->pw_dir != nullptr ? @(entry->pw_dir) : nil;
+    NSURL *url = CFBridgingRelease(CFCopyHomeDirectoryURLForUser((__bridge CFStringRef)name));
+    return url.path;
 }
 
 SWIPTERM_EXPORT NSString *NSTemporaryDirectory(void) {

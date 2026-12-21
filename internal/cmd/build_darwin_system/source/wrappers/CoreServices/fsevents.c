@@ -90,9 +90,6 @@ EXPORT FSEventStreamRef FSEventStreamCreate(CFAllocatorRef allocator, FSEventStr
                                             FSEventStreamContext *context, CFArrayRef paths,
                                             FSEventStreamEventId since, CFTimeInterval latency,
                                             FSEventStreamCreateFlags flags) {
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return HOST(FSEventStreamCreate)(allocator, callback, context, paths, since, latency, flags);
-    }
     // Extended data carries paths in dictionaries, which this does not rewrite.
     if ((flags & kFSEventStreamCreateFlagUseExtendedData) != 0) {
         return nullptr;
@@ -130,9 +127,6 @@ EXPORT FSEventStreamRef FSEventStreamCreate(CFAllocatorRef allocator, FSEventStr
 
 EXPORT CFArrayRef FSEventStreamCopyPathsBeingWatched(ConstFSEventStreamRef ref) {
     CFArrayRef paths = HOST(FSEventStreamCopyPathsBeingWatched)(ref);
-    if (!SWIPTERM_GUEST_CALLER()) {
-        return paths;
-    }
     CFIndex count = CFArrayGetCount(paths);
     CFMutableArrayRef result = CFArrayCreateMutable(nullptr, count, &kCFTypeArrayCallBacks);
     for (CFIndex index = 0; index < count; ++index) {

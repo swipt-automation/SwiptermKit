@@ -10,9 +10,9 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <util.h>
 #include <wordexp.h>
 
+extern char *_PathLocale;
 extern int spawn_addfchdir(posix_spawn_file_actions_t *, int) __asm__("_posix_spawn_file_actions_addfchdir_np");
 
 typedef struct {
@@ -167,7 +167,6 @@ int darwin_process_prepare(darwin_program *program) {
     }
     if (!error) {
         darwin_cred_set(&request.cred);
-        darwin_self->proxy = request.program.proxy;
         darwin_program_free(program);
         error = darwin_program_read(&darwin_runtime, darwin_self, program);
     }
@@ -223,12 +222,84 @@ static void fork_parent(void) {
     fork_unlock(false);
 }
 
+// A zero responsible pid makes the process its own responsible process.
+// Keep spawn attributes local to the guest. The host must still attribute
+// every runner process to the application that started the container.
+typedef struct disclaimer {
+    posix_spawnattr_t attributes;
+    struct disclaimer *next;
+} disclaimer;
+
+static disclaimer *disclaimers;
+
+// Protected by the same lock as posix_spawn and the fork handlers.
+static disclaimer **find_disclaimer(const posix_spawnattr_t *attributes) {
+    disclaimer **entry = &disclaimers;
+    while (*entry && (*entry)->attributes != *attributes) {
+        entry = &(*entry)->next;
+    }
+    return entry;
+}
+
+static int shim_responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attributes, int enabled) {
+    if (!attributes || !*attributes) {
+        return EINVAL;
+    }
+    int error = 0;
+    pthread_mutex_lock(&darwin_locks.fd);
+    disclaimer **entry = find_disclaimer(attributes);
+    if (enabled && !*entry) {
+        *entry = calloc(1, sizeof(**entry));
+        if (*entry) {
+            (*entry)->attributes = *attributes;
+        } else {
+            error = ENOMEM;
+        }
+    } else if (!enabled && *entry) {
+        disclaimer *old = *entry;
+        *entry = old->next;
+        free(old);
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
+    return error;
+}
+DARWIN_SHIM(responsibility_spawnattrs_setdisclaim)
+
+static int shim_posix_spawnattr_destroy(posix_spawnattr_t *attributes) {
+    shim_responsibility_spawnattrs_setdisclaim(attributes, 0);
+    return posix_spawnattr_destroy(attributes);
+}
+DARWIN_SHIM(posix_spawnattr_destroy)
+
+static pid_t responsible_pid(const darwin_slot *slot) {
+    pid_t responsible = slot->responsible;
+    return responsible > 0 ? responsible : slot->pid;
+}
+
+static pid_t shim_responsibility_get_responsible_for_pid(pid_t pid) {
+    darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
+    if (!slot) {
+        errno = ESRCH;
+        return -1;
+    }
+    return responsible_pid(slot);
+}
+DARWIN_SHIM(responsibility_get_responsible_for_pid)
+
+static int shim_responsibility_set_caller_responsible_for_self(void) {
+    darwin_self->responsible = 0;
+    return 0;
+}
+DARWIN_SHIM(responsibility_set_caller_responsible_for_self)
+
 static void fork_child(void) {
     darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
     if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot)) {
         _exit(127);
     }
     slot->max_files = darwin_self->max_files;
+    slot->responsible = responsible_pid(darwin_self);
+    slot->quarantine = darwin_self->quarantine;
     darwin_self = slot;
     darwin_xpc_disconnect();
     if (darwin_slot_publish(slot, getpid())) {
@@ -237,37 +308,32 @@ static void fork_child(void) {
     fork_unlock(true);
 }
 
+static const char *guest_env(const char *key) {
+    size_t length = strlen(key);
+    for (char **entry = darwin_guest.envp; entry && *entry; ++entry) {
+        if (strncmp(*entry, key, length) == 0 && (*entry)[length] == '=') {
+            return *entry + length + 1;
+        }
+    }
+    return nullptr;
+}
+
 int darwin_process_init(void) {
+    const char *locale = darwin_cred_current()->sugid ? nullptr : guest_env("PATH_LOCALE");
+    if (!locale || !*locale) {
+        locale = _PATH_LOCALE;
+    }
+    DARWIN_NODE(node);
+    char host[PATH_MAX];
+    if (darwin_node_resolve_at(AT_FDCWD, locale, true, &node) && node.exists &&
+        darwin_node_host_path(&node, host) == 0 && strlen(host) + 64 < sizeof(host)) {
+        _PathLocale = strdup(host);
+    }
     return pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
-DARWIN_SHIM_AS(fork, fork)
+DARWIN_SHIM_AS(__fork, fork)
 DARWIN_SHIM_AS(vfork, fork)
-
-static pid_t shim_forkpty(int *result, char *name, struct termios *attributes, struct winsize *size) {
-    int master, slave;
-    if (openpty(&master, &slave, name, attributes, size)) {
-        return -1;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(master);
-        if (login_tty(slave)) {
-            _exit(1);
-        }
-    } else {
-        int error = errno;
-        close(slave);
-        if (pid < 0) {
-            close(master);
-            errno = error;
-        } else {
-            *result = master;
-        }
-    }
-    return pid;
-}
-DARWIN_SHIM(forkpty)
 
 static int shim_daemon(int keep_directory, int keep_descriptors) {
     struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
@@ -499,7 +565,6 @@ static int run_program(const launch *request, bool replace, bool spawn, pid_t *p
     }
     int error = darwin_program_write(&darwin_runtime, slot, &request->program);
     if (!error) {
-        slot->proxy = request->program.proxy;
         if (replace) {
             darwin_slot_write(slot, &request->cred);
         }
@@ -510,7 +575,19 @@ static int run_program(const launch *request, bool replace, bool spawn, pid_t *p
         if (spawn) {
             pid_t child;
             slot->max_files = darwin_self->max_files;
+            pid_t previous_responsible = slot->responsible;
+            if (attributes && *find_disclaimer(attributes)) {
+                slot->responsible = 0;
+            } else if (!replace) {
+                slot->responsible = responsible_pid(darwin_self);
+            }
+            if (!replace) {
+                slot->quarantine = darwin_self->quarantine;
+            }
             error = posix_spawn(&child, argv[0], actions, attributes, argv, darwin_host_env);
+            if (error && replace) {
+                slot->responsible = previous_responsible;
+            }
             pthread_mutex_unlock(&darwin_locks.fd);
             if (!error) {
                 error = darwin_slot_publish(slot, child);
@@ -525,7 +602,6 @@ static int run_program(const launch *request, bool replace, bool spawn, pid_t *p
         }
         if (replace) {
             darwin_slot_write(slot, darwin_cred_current());
-            slot->proxy = previous.proxy;
             darwin_program_write(&darwin_runtime, slot, &previous);
         }
     }

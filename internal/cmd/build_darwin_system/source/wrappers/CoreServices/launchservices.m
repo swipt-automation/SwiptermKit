@@ -3,6 +3,8 @@
 
 #include "swipterm.h"
 
+extern void swipterm_register_application(NSURL *url, BOOL add);
+
 // Register document packages for the calling process only. The host's Launch Services database
 // knows nothing about applications installed in the container.
 SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
@@ -15,9 +17,11 @@ SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
     if (properties == nil) {
         return kLSNoRegistrationInfoErr;
     }
+    BOOL application = [properties[@"CFBundlePackageType"] isEqual:@"APPL"];
+    if (application) swipterm_register_application(bundle, YES);
     NSArray *declarations = properties[@"UTExportedTypeDeclarations"];
     if (![declarations isKindOfClass:NSArray.class]) {
-        return kLSNoRegistrationInfoErr;
+        return application ? noErr : kLSNoRegistrationInfoErr;
     }
     NSMutableDictionary *types = [NSMutableDictionary dictionary];
     for (NSDictionary *entry in declarations) {
@@ -45,7 +49,7 @@ SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
         }
     }
     if (types.count == 0) {
-        return kLSNoRegistrationInfoErr;
+        return application ? noErr : kLSNoRegistrationInfoErr;
     }
     @synchronized (NSURL.class) {
         NSMutableDictionary *registered = [objc_getAssociatedObject(NSURL.class, SWIPTERM_PACKAGE_TYPES) mutableCopy]

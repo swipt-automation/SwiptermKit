@@ -84,25 +84,11 @@ static void made_free(char **made, size_t made_count) {
 }
 
 int darwin_file_provide(int directory, const char *rel, const void *content, size_t size, mode_t mode) {
-    int fd = openat(directory, rel, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd >= 0) {
-        struct stat info;
-        bool same = fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && (size_t)info.st_size == size &&
-                    (info.st_mode & ALLPERMS) == mode;
-        uint8_t *current = same ? malloc(size + 1) : nullptr;
-        same = same && current != nullptr && read(fd, current, size + 1) == (ssize_t)size &&
-               memcmp(current, content, size) == 0;
-        free(current);
-        close(fd);
-        if (same) {
-            return 0;
-        }
-    }
     char temporary[PATH_MAX];
     if (snprintf(temporary, sizeof(temporary), "%s.%08x%08x", rel, arc4random(), arc4random()) >= PATH_MAX) {
         return ENAMETOOLONG;
     }
-    fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    int fd = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
     if (fd < 0) {
         return errno;
     }
@@ -189,8 +175,6 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
     if (error == 0) {
         mount->guest = strdup(guest);
         mount->guest_length = strlen(guest);
-        mount->marker = options->metadata == DARWIN_METADATA_XATTR && mount->directory &&
-                        (options->flags & MNT_RDONLY) == 0 && darwin_meta_probe_marker(mount->fd);
         mount->volume = options->root_volume ? darwin_mount_covering(atomic_load(&container->vfs.mounts), "") : mount;
         mount->device = options->root_volume ? mount->volume->device : mount_device_base + container->vfs.next_device++;
         error = darwin_mount_replace(container, guest, mount);
@@ -220,8 +204,7 @@ int swipterm_darwin_unmount(darwin_container *container, const char *guest_path)
     int error = EINVAL;
     if (!darwin_namespace_resolve(container, guest_path, false, &node)) {
         error = errno;
-    } else if (node.mount->options.metadata == DARWIN_METADATA_NONE && node.mount->volume == node.mount &&
-               strcmp(node.mount->guest, node.guest) == 0) {
+    } else if (node.guest[0] != '\0' && strcmp(node.mount->guest, node.guest) == 0) {
         error = darwin_mount_replace(container, node.guest, nullptr);
         if (error == 0) {
             mount_point_remove(node.mount);
@@ -248,11 +231,7 @@ static int data_mount_open(const char *data_path, darwin_mount *mount) {
         .guest = strdup(""),
         .options = {.metadata = DARWIN_METADATA_XATTR, .owner = DARWIN_DATA_OWNER, .group = DARWIN_DATA_GROUP},
     };
-    int error = darwin_mount_open(mount);
-    if (error == 0) {
-        mount->marker = darwin_meta_probe_marker(mount->fd);
-    }
-    return error;
+    return darwin_mount_open(mount);
 }
 
 static void data_mount_close(darwin_mount *mount) {
@@ -261,7 +240,7 @@ static void data_mount_close(darwin_mount *mount) {
     }
     free((char *)mount->guest);
     free((char *)mount->host);
-    free(mount->metadata_cache);
+    darwin_meta_cache_free(mount->metadata_cache);
 }
 
 int swipterm_darwin_data_set_attributes(const char *data_path, const char *path, uid_t uid, gid_t gid, mode_t mode) {

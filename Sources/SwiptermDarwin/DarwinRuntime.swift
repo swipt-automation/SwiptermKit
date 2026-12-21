@@ -20,11 +20,8 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     private let handle: OpaquePointer
-    private let stateCondition = NSCondition()
+    private let lock = NSLock()
     private var registeredCommands: [CommandBox] = []
-    private var activeOperations = 0
-    private var isShutDown = false
-    private var isShutdownComplete = false
 
     public static func isSupported(runner: URL) -> Bool {
         swipterm_darwin_supported(runner.path)
@@ -70,41 +67,17 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         self.handle = handle!
     }
 
-    deinit {
-        guard !isShutDown else { return }
-        let container = UnsafeSendable(value: handle)
-        DispatchQueue.global(qos: .utility).async { [registeredCommands] in
-            withExtendedLifetime(registeredCommands) {
-                swipterm_darwin_destroy(container.value)
-            }
-        }
-    }
-
     public func shutdown() {
-        stateCondition.lock()
-        if isShutDown {
-            while !isShutdownComplete {
-                stateCondition.wait()
-            }
-            stateCondition.unlock()
-            return
-        }
-        isShutDown = true
-        while activeOperations > 0 {
-            stateCondition.wait()
-        }
-        stateCondition.unlock()
         swipterm_darwin_destroy(handle)
-        registeredCommands.removeAll()
-        stateCondition.withLock {
-            isShutdownComplete = true
-            stateCondition.broadcast()
+        lock.withLock {
+            registeredCommands.removeAll()
         }
     }
 
     public func spawn(_ configuration: DarwinProcess.Configuration) async throws -> DarwinProcess {
-        try await withActiveHandleBlocking { container in
-            try DarwinProcess(runtime: self, container: container, configuration)
+        let container = UnsafeSendable(value: handle)
+        return try await blocking {
+            try DarwinProcess(container: container.value, configuration)
         }
     }
 
@@ -113,46 +86,29 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     public func mount(
         _ hostDirectory: URL, at guestPath: String, readOnly: Bool, owner: uid_t, group: gid_t
     ) async throws {
+        let container = UnsafeSendable(value: handle)
         let hostPath = hostDirectory.path
-        try await withActiveHandleBlocking { container in
-            try checkDarwin(swipterm_darwin_mount(container, hostPath, guestPath, readOnly, owner, group))
+        try await blocking {
+            try checkDarwin(swipterm_darwin_mount(container.value, hostPath, guestPath, readOnly, owner, group))
         }
     }
 
     public func unmount(at guestPath: String) async throws {
-        try await withActiveHandleBlocking { container in
-            try checkDarwin(swipterm_darwin_unmount(container, guestPath))
+        let container = UnsafeSendable(value: handle)
+        try await blocking {
+            try checkDarwin(swipterm_darwin_unmount(container.value, guestPath))
         }
     }
 
     public func registerCommand(named name: String, handler: @escaping HostCommandHandler) async throws {
         let command = CommandBox(name: name, handler: handler)
-        try await withActiveHandleBlocking { container in
+        let container = UnsafeSendable(value: handle)
+        try await blocking {
             let context = Unmanaged.passUnretained(command).toOpaque()
-            try checkDarwin(swipterm_darwin_register_command(container, name, context))
-            self.stateCondition.withLock {
+            try checkDarwin(swipterm_darwin_register_command(container.value, name, context))
+            self.lock.withLock {
                 self.registeredCommands.append(command)
             }
-        }
-    }
-
-    private func withActiveHandleBlocking<Result: Sendable>(
-        _ body: @escaping @Sendable (OpaquePointer) throws -> Result
-    ) async throws -> Result {
-        try stateCondition.withLock {
-            if isShutDown { throw POSIXError(.ESHUTDOWN) }
-            activeOperations += 1
-        }
-        defer {
-            stateCondition.withLock {
-                activeOperations -= 1
-                if activeOperations == 0 {
-                    stateCondition.broadcast()
-                }
-            }
-        }
-        return try await blocking {
-            try body(self.handle)
         }
     }
 }

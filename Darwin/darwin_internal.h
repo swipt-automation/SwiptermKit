@@ -112,7 +112,8 @@ typedef struct {
     int max_files;
     _Atomic uint64_t unique_id;
     _Atomic uint32_t sequence;
-    _Atomic bool proxy;
+    _Atomic pid_t responsible;
+    _Atomic uint32_t quarantine;
     _Atomic uint32_t credentials[sizeof(darwin_cred) / sizeof(uint32_t)];
 } darwin_slot;
 
@@ -197,6 +198,7 @@ void darwin_mounts_lock(void);
 void darwin_mounts_unlock(bool child);
 extern darwin_container darwin_runtime;
 extern darwin_slot *darwin_self;
+void darwin_quarantine_created(int fd);
 extern darwin_program darwin_guest;
 extern char **darwin_host_env;
 int darwin_process_init(void);

@@ -116,10 +116,15 @@ bool ipc_receive(int fd, ipc_packet *packet) {
         const int *fds = (const int *)CMSG_DATA(rights);
         for (size_t index = 0; index < count; ++index) {
             fcntl(fds[index], F_SETFD, FD_CLOEXEC);
-            ipc_add_fd(packet, fds[index]);
+            int received = darwin_fd_private(fds[index]);
+            if (received < 0) {
+                packet->failed = true;
+            } else {
+                ipc_add_fd(packet, received);
+            }
         }
     }
-    if (!(message.msg_flags & MSG_CTRUNC) &&
+    if (!(message.msg_flags & MSG_CTRUNC) && !packet->failed &&
         transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, false)) {
         packet->data = malloc(packet->header.size);
         if (!packet->header.size || (packet->data && transfer(fd, packet->data, packet->header.size, false))) {

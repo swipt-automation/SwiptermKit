@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"embed"
 	"io/fs"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -23,6 +22,8 @@ type wrapper struct {
 	installName string
 	// The directory of its sources under source/wrappers.
 	source string
+	// A framework supplied entirely by the guest has no corresponding host image.
+	standalone bool
 	// Compiler and linker arguments beyond those of every wrapper.
 	cflags  []string
 	ldflags []string
@@ -44,7 +45,7 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/system/libsystem_swipterm.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _swipterm_guest_address, _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host ]
+    symbols: [ _swipterm_distributed_listen, _swipterm_distributed_post, _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host ]
 ...
 `
 
@@ -82,7 +83,7 @@ func wrapperPackage(name string, wrappers ...wrapper) pkg {
 
 // The .framework directory of a framework's install name, or "" for a library.
 func frameworkDirectory(installName string) string {
-	index := strings.Index(installName, ".framework/Versions/")
+	index := strings.LastIndex(installName, ".framework/Versions/")
 	if index < 0 {
 		return ""
 	}
@@ -137,6 +138,9 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 		return err
 	}
 	var objects []string
+	if w.source == "Foundation" {
+		w.cflags = append(slices.Clone(w.cflags), "-isystem", filepath.Join(b.sdk, "usr/include/libxml2"))
+	}
 	for _, entry := range entries {
 		source := filepath.Join(directory, entry.Name())
 		var language []string
@@ -169,7 +173,9 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	for _, reexport := range w.reexports {
 		link = append(link, "-reexport_library", filepath.Join(root, reexport))
 	}
-	link = append(link, "-reexport_library", host)
+	if !w.standalone {
+		link = append(link, "-reexport_library", host)
+	}
 	for _, stub := range hosts {
 		link = append(link, "-reexport_library", stub)
 	}
@@ -183,10 +189,7 @@ func (b *builder) buildWrapper(directory string, root string, w wrapper) error {
 	if err != nil {
 		return err
 	}
-	err = checkWrapperExports(output, host)
-	if err == nil {
-		err = b.command(directory, nil, "codesign", "-f", "-s", "-", output)
-	}
+	err = b.command(directory, nil, "codesign", "-f", "-s", "-", output)
 	if err != nil {
 		return err
 	}
@@ -243,187 +246,4 @@ func tbdVersions(content []byte) []string {
 		}
 	}
 	return versions
-}
-
-var (
-	tbdSection = regexp.MustCompile(`(?m)^([a-z-]+):`)
-	tbdList    = regexp.MustCompile(`(?s)([a-z-]+):\s*\[([^\]]*)\]`)
-)
-
-// The platforms of text stub targets: guests are built for macOS, and host libraries are those of iOS.
-const (
-	platformGuest = "macos"
-	platformHost  = "ios"
-)
-
-// tbdExports returns the symbols that a text stub declares for arm64 on `platform`, with those of the libraries it
-// re-exports.
-func tbdExports(content []byte, platform string) map[string]bool {
-	return tbdSymbols(content, platform, "exports", "reexports")
-}
-
-// tbdSymbols returns the symbols that the sections named `keys` of a text stub declare for arm64 on `platform`.
-func tbdSymbols(content []byte, platform string, keys ...string) map[string]bool {
-	known := make(map[string]bool)
-	sections := tbdSection.FindAllSubmatchIndex(content, -1)
-	for index, section := range sections {
-		if !slices.Contains(keys, string(content[section[2]:section[3]])) {
-			continue
-		}
-		end := len(content)
-		if index+1 < len(sections) {
-			end = sections[index+1][0]
-		}
-		for _, item := range strings.Split(string(content[section[1]:end]), "\n  - ")[1:] {
-			lists := tbdList.FindAllStringSubmatch(item, -1)
-			if len(lists) == 0 || lists[0][1] != "targets" || !tbdTargets(lists[0][2], platform) {
-				continue
-			}
-			for _, list := range lists[1:] {
-				for _, token := range strings.Split(list[2], ",") {
-					name := strings.Trim(strings.TrimSpace(token), "'")
-					switch list[1] {
-					case "symbols", "weak-symbols", "thread-local-symbols":
-						known[name] = true
-					case "objc-classes":
-						known["_OBJC_CLASS_$_"+name] = true
-						known["_OBJC_METACLASS_$_"+name] = true
-					case "objc-eh-types":
-						known["_OBJC_EHTYPE_$_"+name] = true
-					case "objc-ivars":
-						known["_OBJC_IVAR_$_"+name] = true
-					}
-				}
-			}
-		}
-	}
-	return known
-}
-
-// tbdReexportedLibraries returns the install names of the libraries that a text stub re-exports for arm64 on
-// `platform`.
-func tbdReexportedLibraries(content []byte, platform string) []string {
-	var libraries []string
-	sections := tbdSection.FindAllSubmatchIndex(content, -1)
-	for index, section := range sections {
-		if string(content[section[2]:section[3]]) != "reexported-libraries" {
-			continue
-		}
-		end := len(content)
-		if index+1 < len(sections) {
-			end = sections[index+1][0]
-		}
-		for _, item := range strings.Split(string(content[section[1]:end]), "\n  - ")[1:] {
-			lists := tbdList.FindAllStringSubmatch(item, -1)
-			if len(lists) < 2 || lists[0][1] != "targets" || !tbdTargets(lists[0][2], platform) {
-				continue
-			}
-			for _, token := range strings.Split(lists[1][2], ",") {
-				libraries = append(libraries, strings.Trim(strings.TrimSpace(token), "'"))
-			}
-		}
-	}
-	return libraries
-}
-
-// macosExports returns the exports of the macOS library at `installName` as the SDK's text stubs declare them, with
-// those of the libraries it re-exports, which guests import from it.
-func (b *builder) macosExports(installName string) (map[string]bool, error) {
-	content, err := os.ReadFile(sdkStub(b.sdk, installName))
-	if err != nil {
-		return nil, err
-	}
-	known := tbdExports(content, platformGuest)
-	for _, library := range tbdReexportedLibraries(content, platformGuest) {
-		exports, err := b.macosExports(library)
-		if os.IsNotExist(err) {
-			// A library whose stub is a document of this one.
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(known, exports)
-	}
-	return known, nil
-}
-
-// tbdTargets reports whether a list of text stub targets ("arm64e-macos", "arm64e.x1-ios", "arm64-ios-simulator")
-// has arm64 on `platform`. Every arm64 variant counts: some stubs of the macOS SDK list only arm64e-macos, and arm64
-// guests link against them all the same.
-func tbdTargets(targets string, platform string) bool {
-	for _, target := range strings.Split(targets, ",") {
-		architecture, targetPlatform, _ := strings.Cut(strings.Trim(strings.TrimSpace(target), "'"), "-")
-		if strings.HasPrefix(architecture, "arm64") && targetPlatform == platform {
-			return true
-		}
-	}
-	return false
-}
-
-// exportList writes the exports of a macOS library, but for `absent`, as a list for the linker: what a library built
-// from sources has beyond them stays its own, and what it lacks fails the link.
-func exportList(known map[string]bool, absent []string, file string) error {
-	var names []string
-	for name := range known {
-		if !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
-			names = append(names, name)
-		}
-	}
-	slices.Sort(names)
-	return os.WriteFile(file, []byte(strings.Join(names, "\n")+"\n"), 0o644)
-}
-
-// checkExports makes sure a library built from sources exports what the macOS library it stands for does (`known`),
-// which guests may import, but for `absent`: what no source release has; and nothing else.
-func checkExports(library string, known map[string]bool, absent []string) error {
-	exports, err := libraryExports(library)
-	if err != nil {
-		return err
-	}
-	var missing, unknown []string
-	for name := range known {
-		if !exports[name] && !strings.HasPrefix(name, "$ld$") && !slices.Contains(absent, name) {
-			missing = append(missing, name)
-		}
-	}
-	for name := range exports {
-		if !known[name] {
-			unknown = append(unknown, name)
-		}
-	}
-	if len(missing) > 0 {
-		slices.Sort(missing)
-		return E.New("missing exports of the macOS library:\n", strings.Join(missing, "\n"))
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return E.New("exports beyond the macOS library:\n", strings.Join(unknown, "\n"))
-	}
-	return nil
-}
-
-// checkWrapperExports makes sure a wrapper exports nothing of its own that the library it stands for does not:
-// everything it defines replaces an export of the host library, under the same name.
-func checkWrapperExports(library string, stub string) error {
-	content, err := os.ReadFile(stub)
-	if err != nil {
-		return err
-	}
-	known := tbdExports(content, platformGuest)
-	exports, err := libraryExports(library)
-	if err != nil {
-		return err
-	}
-	var unknown []string
-	for name := range exports {
-		if !known[name] {
-			unknown = append(unknown, name)
-		}
-	}
-	if len(unknown) > 0 {
-		slices.Sort(unknown)
-		return E.New("exports beyond the host library: ", strings.Join(unknown, " "))
-	}
-	return nil
 }

@@ -18,7 +18,6 @@ typedef struct {
     uid_t owner;
     gid_t group;
     bool directory;
-    bool marker;
     bool mount_points;
     uint32_t volume;
 } mount_record;
@@ -39,9 +38,11 @@ int darwin_mount_open(darwin_mount *mount) {
         return errno;
     }
     mount->host_fsid = info.f_fsid;
+#if DARWIN_RUNNER
     if (mount->options.metadata == DARWIN_METADATA_XATTR) {
         mount->metadata_cache = darwin_meta_cache_create();
     }
+#endif
     return 0;
 }
 
@@ -103,6 +104,10 @@ void darwin_mounts_release(darwin_mounts *mounts) {
 }
 
 void darwin_node_release(darwin_node *node) {
+    if (node->directory != nullptr) {
+        atomic_fetch_sub_explicit(&node->directory->readers, 1, memory_order_release);
+        node->directory = nullptr;
+    }
     darwin_mounts_release(node->mounts);
     node->mounts = nullptr;
 }
@@ -160,7 +165,6 @@ static int reload(darwin_container *container, uint64_t generation) {
         mount->host_length = strlen(mount->host);
         mount->directory = entry->directory;
         mount->device = entry->device;
-        mount->marker = entry->marker;
         mount->options = (darwin_mount_options){
             .flags = entry->flags,
             .metadata = entry->metadata,
@@ -234,7 +238,6 @@ static int publish(darwin_container *container, const darwin_mounts *mounts) {
         entry->owner = mount->options.owner;
         entry->group = mount->options.group;
         entry->directory = mount->directory;
-        entry->marker = mount->marker;
         entry->mount_points = mount->options.mount_points;
         entry->volume = (uint32_t)i;
         if (mount->volume != mount) {
@@ -330,7 +333,9 @@ darwin_mounts *darwin_mounts_acquire(darwin_container *container) {
         uint64_t generation = atomic_load(&container->registry->mount_generation);
         if (generation != atomic_load(&vfs->generation)) {
             int saved = errno;
-            reload(container, generation);
+            if (reload(container, generation) != 0) {
+                atomic_store_explicit(&vfs->generation, generation, memory_order_release);
+            }
             errno = saved;
         }
         pthread_mutex_unlock(&vfs->lock);

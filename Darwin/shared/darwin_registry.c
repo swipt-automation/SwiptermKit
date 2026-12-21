@@ -69,10 +69,10 @@ int darwin_registry_map(darwin_container *container, bool create) {
         return code;
     }
     if (create) {
-        registry->version = 2;
+        registry->version = 3;
         registry->magic = magic;
         registry->max_files = maximum;
-    } else if (registry->magic != magic || registry->version != 2) {
+    } else if (registry->magic != magic || registry->version != 3) {
         munmap(registry, sizeof(*registry));
         return EINVAL;
     }
@@ -173,7 +173,8 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->max_files = container->registry->max_files;
         slot->unique_id = 0;
         slot->sequence = 0;
-        slot->proxy = false;
+        slot->responsible = 0;
+        slot->quarantine = 0;
         darwin_slot_write(slot, cred);
         return slot;
     }

@@ -7,17 +7,6 @@
 
 #define SECURITY_FRAMEWORK "/System/Library/Frameworks/Security.framework/Versions/A/Security"
 
-// There is no desktop keychain in a container. Never subscribe guest callbacks to host keychain changes.
-static OSStatus keychain_add_callback(void *, uint32_t, void *) {
-    return errSecUnimplemented;
-}
-DARWIN_OVERRIDE(SECURITY_FRAMEWORK, "_SecKeychainAddCallback", .address = keychain_add_callback)
-
-static OSStatus keychain_remove_callback(void *) {
-    return errSecUnimplemented;
-}
-DARWIN_OVERRIDE(SECURITY_FRAMEWORK, "_SecKeychainRemoveCallback", .address = keychain_remove_callback)
-
 #if TARGET_OS_IPHONE
 // iOS has no desktop login session. On macOS the asset tools need the actual
 // session attributes to select how they start the Interface Builder service.

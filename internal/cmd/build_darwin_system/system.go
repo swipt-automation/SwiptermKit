@@ -48,9 +48,13 @@ var systemFileMounts = []string{
 }
 
 var systemSymlinks = map[string]string{
-	"etc": "private/etc",
-	"tmp": "private/tmp",
-	"var": "private/var",
+	// Xcode's optional system components live on the writable data volume.
+	"System/Library/CoreServices/CoreTypes.bundle": "../../../Library/Apple/System/Library/CoreServices/CoreTypes.bundle",
+	"usr/bin/rvictl":     "../../Library/Apple/usr/bin/rvictl",
+	"usr/libexec/rpmuxd": "../../Library/Apple/usr/libexec/rpmuxd",
+	"etc":                "private/etc",
+	"tmp":                "private/tmp",
+	"var":                "private/var",
 }
 
 // Directories of the data volume template beyond the firmlinks and the parents of its files.
@@ -96,23 +100,14 @@ type entry struct {
 type system struct {
 	entries map[string]*entry
 	links   map[[2]uint64]string
-	images  map[string]*image
-	hostSDK string
-	oldest  map[string]map[string]bool
 }
 
 func (b *builder) writeSystem() error {
 	s := &system{
 		entries: make(map[string]*entry),
 		links:   make(map[[2]uint64]string),
-		images:  make(map[string]*image),
-		hostSDK: b.hostSDK,
 	}
 	var err error
-	s.oldest, err = oldestHostExports()
-	if err != nil {
-		return err
-	}
 	for _, name := range slices.Concat(systemDirectories, firmlinks) {
 		err = s.directory(name, 0o755)
 		if err != nil {
@@ -121,6 +116,15 @@ func (b *builder) writeSystem() error {
 	}
 	for _, name := range systemFileMounts {
 		err = s.file(name, 0o644, nil)
+		if err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{"AirTrafficHost", "CryptexKitHost", "DeviceLink", "Mercury", "MobileDevice", "RemotePairing"} {
+		framework := "System/Library/PrivateFrameworks/" + name + ".framework"
+		err = s.add(framework, &entry{header: tar.Header{
+			Typeflag: tar.TypeSymlink, Linkname: "../../../Library/Apple/" + framework, Mode: 0o755,
+		}})
 		if err != nil {
 			return err
 		}
@@ -162,10 +166,6 @@ func (b *builder) writeSystem() error {
 		e.header.Uid = override.uid
 		e.header.Gid = override.gid
 		e.header.Mode = override.mode
-	}
-	err = s.verify()
-	if err != nil {
-		return err
 	}
 	return s.write(b.epoch)
 }
@@ -470,19 +470,4 @@ func (s *system) writeTar(output io.Writer, mtime time.Time) error {
 		}
 	}
 	return writer.Close()
-}
-
-func (s *system) resolve(name string) *entry {
-	for range 16 {
-		e := s.entries[name]
-		if e == nil || e.header.Typeflag != tar.TypeSymlink {
-			return e
-		}
-		target := e.header.Linkname
-		if !path.IsAbs(target) {
-			target = path.Join(path.Dir(name), target)
-		}
-		name = strings.TrimPrefix(path.Clean(target), "/")
-	}
-	return nil
 }

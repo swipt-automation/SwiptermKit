@@ -37,7 +37,7 @@ static swift_string database_path(swift_string path, bool to_host) {
         return path;
     }
     swift_bridgeObjectRelease(path.object);
-    return from_cf((__bridge CFStringRef)(translated ?: @SWIPTERM_UNRESOLVABLE_PATH));
+    return from_cf((__bridge CFStringRef)(translated ?: @"/dev/null/"));
 }
 
 #define DATABASE_INIT(name, symbol)                                                                                    \

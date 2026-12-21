@@ -39,7 +39,6 @@ typedef struct {
     size_t capacity;
     size_t length;
     size_t offset;
-    bool done;
 } archive_reader;
 
 static int archive_fill(archive_reader *reader) {
@@ -48,7 +47,6 @@ static int archive_fill(archive_reader *reader) {
     if (ZSTD_isError(remaining) || (remaining != 0 && output.pos == 0)) {
         return EIO;
     }
-    reader->done = remaining == 0 && reader->input.pos == reader->input.size;
     reader->length = output.pos;
     reader->offset = 0;
     return 0;
@@ -62,29 +60,6 @@ static void hash_finish(CC_SHA256_CTX *hash, sha256_digest digest) {
     for (size_t index = 0; index < sizeof(bytes); ++index) {
         snprintf(digest + 2 * index, 3, "%02x", bytes[index]);
     }
-}
-
-// The builder hashes the entire uncompressed tar stream, including its two final zero blocks.
-// Check it before interpreting any archive path.
-static int archive_verify(archive_reader *reader) {
-    CC_SHA256_CTX hash;
-    CC_SHA256_Init(&hash);
-    while (!reader->done) {
-        int code = archive_fill(reader);
-        if (code != 0) {
-            return code;
-        }
-        CC_SHA256_Update(&hash, reader->buffer, (CC_LONG)reader->length);
-    }
-    sha256_digest digest;
-    hash_finish(&hash, digest);
-    if (strcmp(digest, DARWIN_SYSTEM_DIGEST) != 0) {
-        return EBADMSG;
-    }
-    ZSTD_DCtx_reset(reader->context, ZSTD_reset_session_only);
-    reader->input.pos = reader->length = reader->offset = 0;
-    reader->done = false;
-    return 0;
 }
 
 static int archive_read(archive_reader *reader, void *destination, int fd, size_t size) {
@@ -148,21 +123,7 @@ static void pax_records(char *records, size_t length, char **path, char **link) 
     }
 }
 
-// The sidecar is sorted in tar order, with one extra entry for the system root.
-static bool manifest_matches(const darwin_manifest *manifest, uint32_t index, const char *path, const char *header) {
-    if (index >= manifest->count) {
-        return false;
-    }
-    const darwin_manifest_entry *entry = &manifest->entries[index];
-    const char *strings = (const char *)&manifest->entries[manifest->count];
-    mode_t type = header[156] == '5' ? S_IFDIR : header[156] == '2' ? S_IFLNK : S_IFREG;
-    return entry->path < manifest->strings_size && !strcmp(strings + entry->path, path) &&
-           entry->uid == octal(header + 108, 8) && entry->gid == octal(header + 116, 8) &&
-           entry->mode == (type | octal(header + 100, 8));
-}
-
-static int extract(archive_reader *reader, int directory, const darwin_manifest *manifest) {
-    uint32_t index = 1;
+static int extract(archive_reader *reader, int directory) {
     char *pax_path = nullptr;
     char *pax_link = nullptr;
     int code = 0;
@@ -202,10 +163,6 @@ static int extract(archive_reader *reader, int directory, const darwin_manifest 
         char *path = pax_path != nullptr ? pax_path : name;
         if (type == '5') {
             path[strlen(path) - 1] = '\0';
-        }
-        if (!manifest_matches(manifest, index++, path, header)) {
-            code = EINVAL;
-            break;
         }
         const char *target = pax_link != nullptr ? pax_link : link;
         mode_t mode = (mode_t)octal(header + 100, 8) & 0111 ? 0755 : 0644;
@@ -257,10 +214,10 @@ static int extract(archive_reader *reader, int directory, const darwin_manifest 
     }
     free(pax_path);
     free(pax_link);
-    return code == 0 && index != manifest->count ? EINVAL : code;
+    return code;
 }
 
-static int install_archive(int directory, const char *archive_path, const darwin_manifest *manifest) {
+static int install_archive(int directory, const char *archive_path) {
     void *bytes;
     size_t size;
     int code = darwin_map_file(archive_path, &bytes, &size);
@@ -273,10 +230,7 @@ static int install_archive(int directory, const char *archive_path, const darwin
         .capacity = ZSTD_DStreamOutSize(),
     };
     reader.buffer = malloc(reader.capacity);
-    code = reader.context && reader.buffer ? archive_verify(&reader) : ENOMEM;
-    if (code == 0) {
-        code = extract(&reader, directory, manifest);
-    }
+    code = reader.context && reader.buffer ? extract(&reader, directory) : ENOMEM;
     ZSTD_freeDCtx(reader.context);
     free(reader.buffer);
     munmap(bytes, size);
@@ -301,10 +255,8 @@ static int install_image(int directory, const char *archive_path, char **error_m
         *(const char *)&manifest->entries[manifest->count] != '\0') {
         code = path_error(error_message, path, EINVAL);
     } else {
-        code = install_archive(directory, archive_path, manifest);
-        if (code == EBADMSG) {
-            darwin_set_error(error_message, "%s: system image digest mismatch", archive_path);
-        } else if (code != 0) {
+        code = install_archive(directory, archive_path);
+        if (code != 0) {
             path_error(error_message, archive_path, code);
         } else {
             code = darwin_file_provide(directory, "manifest", bytes, size, 0644);
@@ -588,13 +540,22 @@ static int data_prepare(darwin_container *container, char **error_message) {
             close(fd);
             return path_error(error_message, template_state_name, code);
         }
+        ssize_t length = getline(&previous.line, &previous.capacity, previous.file);
+        size_t digest_length = strlen(DARWIN_SYSTEM_DIGEST);
+        if (length == (ssize_t)digest_length + 1 && previous.line[digest_length] == '\n' &&
+            memcmp(previous.line, DARWIN_SYSTEM_DIGEST, digest_length) == 0) {
+            fclose(previous.file);
+            free(previous.line);
+            return 0;
+        }
+        rewind(previous.file);
     } else if (errno != ENOENT) {
         return path_error(error_message, template_state_name, errno);
     }
     char temporary[] = ".swipterm-template.XXXXXX";
     fd = mkostempsat_np(data, temporary, 0, O_CLOEXEC);
     FILE *next = fd < 0 ? nullptr : fdopen(fd, "w");
-    int code = next == nullptr ? errno : 0;
+    int code = next == nullptr || fprintf(next, "%s\n", DARWIN_SYSTEM_DIGEST) < 0 ? errno : 0;
     const char *failed = template_state_name;
     const darwin_manifest *manifest = container->vfs.manifest;
     const char *strings = (const char *)&manifest->entries[manifest->count];

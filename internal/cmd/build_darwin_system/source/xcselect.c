@@ -16,18 +16,10 @@ static const char *const default_directories[] = {
     "/Applications/Xcode.app/Contents/Developer",
     "/Library/Developer/CommandLineTools",
 };
-static const char no_tools_message[] =
-    "xcode-select: note: No developer tools were found. Import Xcode or the Command Line Tools, or use `sudo "
-    "xcode-select --switch path/to/Xcode.app` to select developer tools in a non-default location.\n";
 
 static bool is_directory(const char *path) {
     struct stat info;
     return stat(path, &info) == 0 && S_ISDIR(info.st_mode);
-}
-
-static bool is_executable(const char *path) {
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISREG(info.st_mode) && access(path, X_OK) == 0;
 }
 
 // An Xcode bundle stands for its Contents/Developer directory.
@@ -40,23 +32,63 @@ static bool developer_path(const char *path, char out[PATH_MAX]) {
     return is_directory(path) && realpath(path, out) != nullptr;
 }
 
-static bool developer_directory(char out[PATH_MAX]) {
+typedef enum {
+    NO_DEVELOPER_DIRECTORY,
+    DEVELOPER_ENVIRONMENT,
+    DEVELOPER_SELECTION,
+    DEVELOPER_DEFAULT,
+} developer_source;
+
+static developer_source developer_directory(char out[PATH_MAX]) {
     const char *environment = getenv("DEVELOPER_DIR");
     if (environment != nullptr && environment[0] != '\0') {
-        return developer_path(environment, out);
+        return developer_path(environment, out) ? DEVELOPER_ENVIRONMENT : NO_DEVELOPER_DIRECTORY;
     }
     char target[PATH_MAX];
     ssize_t length = readlink(link_path, target, sizeof(target) - 1);
     if (length > 0) {
         target[length] = '\0';
-        return developer_path(target, out);
+        return developer_path(target, out) ? DEVELOPER_SELECTION : NO_DEVELOPER_DIRECTORY;
     }
     for (size_t index = 0; index < sizeof(default_directories) / sizeof(default_directories[0]); ++index) {
         if (developer_path(default_directories[index], out)) {
-            return true;
+            return DEVELOPER_DEFAULT;
         }
     }
-    return false;
+    return NO_DEVELOPER_DIRECTORY;
+}
+
+#ifdef XCSELECT_LIBRARY
+
+bool xcselect_get_developer_dir_path(char *path, size_t size, bool *from_environment, bool *command_line_tools,
+                                     bool *from_default) {
+    char directory[PATH_MAX];
+    developer_source source = developer_directory(directory);
+    if (source == NO_DEVELOPER_DIRECTORY) {
+        return false;
+    }
+    if (from_environment) {
+        *from_environment = source == DEVELOPER_ENVIRONMENT;
+    }
+    if (command_line_tools) {
+        *command_line_tools = strcmp(directory, "/Library/Developer/CommandLineTools") == 0;
+    }
+    if (from_default) {
+        *from_default = source == DEVELOPER_DEFAULT;
+    }
+    strlcpy(path, directory, size);
+    return true;
+}
+
+#endif
+
+static const char no_tools_message[] =
+    "xcode-select: note: No developer tools were found. Import Xcode or the Command Line Tools, or use `sudo "
+    "xcode-select --switch path/to/Xcode.app` to select developer tools in a non-default location.\n";
+
+static bool is_executable(const char *path) {
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) && access(path, X_OK) == 0;
 }
 
 // MARK: - SDKs
@@ -110,6 +142,7 @@ static bool json_string(const char *json, const char *key, char *out, size_t siz
     return true;
 }
 
+#ifndef XCSELECT_LIBRARY
 // The string value of `<key>key</key><string>value</string>` in a property list.
 static bool plist_string(const char *plist, const char *key, char *out, size_t size) {
     char pattern[128];
@@ -127,6 +160,8 @@ static bool plist_string(const char *plist, const char *key, char *out, size_t s
     out[end - found] = '\0';
     return true;
 }
+
+#endif
 
 static int compare_versions(const char *left, const char *right) {
     while (*left != '\0' || *right != '\0') {
@@ -312,6 +347,36 @@ static int shim_main(const char *tool, char **argv) {
     sdk storage;
     return run_tool(developer, default_sdk(developer, &storage), tool, false, argv);
 }
+
+#ifdef XCSELECT_LIBRARY
+
+// genwrap passes the argument vector after the wrapper name. Use the same
+// lookup as /usr/bin's tools so a PATH entry cannot recurse into the wrapper.
+_Noreturn void xcselect_invoke_xcrun(const char *tool, int argc, char *const argv[], bool is_shim) {
+    if (argc < 0 || !tool || !tool[0] || (argc && !argv)) {
+        exit(64);
+    }
+    char **arguments = calloc((size_t)argc + 2, sizeof(*arguments));
+    if (!arguments) {
+        perror("xcrun");
+        exit(71);
+    }
+    if (argc) {
+        memcpy(arguments + 1, argv, (size_t)argc * sizeof(*argv));
+    }
+    if (is_shim) {
+        exit(shim_main(tool, arguments));
+    }
+    char developer[PATH_MAX];
+    if (!developer_directory(developer)) {
+        fputs(no_tools_message, stderr);
+        exit(1);
+    }
+    sdk storage;
+    exit(run_tool(developer, default_sdk(developer, &storage), tool, true, arguments));
+}
+
+#else
 
 static void xcrun_usage(FILE *stream) {
     fputs("Usage: xcrun [options] <tool name> ... arguments ...\n\n"
@@ -542,3 +607,4 @@ int main(int argc, char **argv) {
     }
     return shim_main(name, argv);
 }
+#endif

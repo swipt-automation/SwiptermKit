@@ -1,18 +1,6 @@
-// Distributed notifications between the processes of a container. Every process that observes them listens on a
-// socket in a directory that all processes of the container share; posting sends the notification to each of them.
 #import "foundation.h"
 
 #import <objc/message.h>
-#include <dirent.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <unistd.h>
-
-static const char directory[] = "/private/tmp/.distributed-notifications";
 
 // MARK: - Observers
 
@@ -45,44 +33,22 @@ static void deliver(SwiptermDistributedObserver *record, NSNotification *notific
     }
 }
 
-// MARK: - Sockets
-
-static bool socket_address(const char *name, struct sockaddr_un *address) {
-    *address = (struct sockaddr_un){.sun_family = AF_UNIX};
-    return (size_t)snprintf(address->sun_path, sizeof(address->sun_path), "%s/%s", directory, name) <
-           sizeof(address->sun_path);
-}
-
-static bool write_all(int fd, const void *bytes, size_t length) {
-    for (size_t offset = 0; offset < length;) {
-        ssize_t count = write(fd, (const char *)bytes + offset, length - offset);
-        if (count <= 0) {
-            return false;
-        }
-        offset += (size_t)count;
-    }
-    return true;
-}
-
-static NSData *read_all(int fd) {
-    NSMutableData *data = [NSMutableData data];
-    char buffer[16384];
-    ssize_t count;
-    while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
-        [data appendBytes:buffer length:(NSUInteger)count];
-    }
-    return data;
-}
-
 // MARK: - Center
 
 @interface SwiptermDistributedNotificationCenter : NSNotificationCenter
+- (void)receive:(NSData *)data;
 @end
+
+static void distributed_receive(const void *bytes, size_t length) {
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:bytes length:length];
+        [(SwiptermDistributedNotificationCenter *)[SwiptermDistributedNotificationCenter defaultCenter] receive:data];
+    }
+}
 
 @implementation SwiptermDistributedNotificationCenter {
     NSMutableArray<SwiptermDistributedObserver *> *_observers;
     BOOL _suspended;
-    BOOL _listening;
 }
 
 + (instancetype)defaultCenter {
@@ -112,7 +78,6 @@ static NSData *read_all(int fd) {
     }
 }
 
-// Delivers a notification that arrived to the observers of the process, on its main queue.
 - (void)receive:(NSData *)data {
     NSDictionary *message = [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil];
     NSString *name = message[@"name"];
@@ -137,55 +102,8 @@ static NSData *read_all(int fd) {
     });
 }
 
-static void *listen_main(void *argument) {
-    int server = (int)(intptr_t)argument;
-    SwiptermDistributedNotificationCenter *center =
-        (SwiptermDistributedNotificationCenter *)[SwiptermDistributedNotificationCenter defaultCenter];
-    for (;;) {
-        int client = accept(server, nullptr, nullptr);
-        if (client < 0) {
-            continue;
-        }
-        @autoreleasepool {
-            NSData *data = read_all(client);
-            close(client);
-            [center receive:data];
-        }
-    }
-    return nullptr;
-}
-
-// Starts receiving the notifications of the container, once.
-- (void)listen {
-    @synchronized(self) {
-        if (_listening) {
-            return;
-        }
-        _listening = YES;
-    }
-    mode_t mask = umask(0);
-    mkdir(directory, 01777);
-    umask(mask);
-    char name[32];
-    snprintf(name, sizeof(name), "%d", getpid());
-    struct sockaddr_un address;
-    int server = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server < 0 || !socket_address(name, &address)) {
-        return;
-    }
-    unlink(address.sun_path);
-    if (bind(server, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(server, 16) != 0) {
-        close(server);
-        return;
-    }
-    fcntl(server, F_SETFD, FD_CLOEXEC);
-    pthread_t thread;
-    pthread_create(&thread, nullptr, listen_main, (void *)(intptr_t)server);
-    pthread_detach(thread);
-}
-
 - (void)addRecord:(SwiptermDistributedObserver *)record {
-    [self listen];
+    swipterm_distributed_listen(distributed_receive);
     @synchronized(self) {
         [_observers addObject:record];
     }
@@ -240,7 +158,6 @@ static void *listen_main(void *argument) {
     [self removeObserver:observer name:nil object:nil];
 }
 
-// Sends the notification to every process that listens, removing the sockets of processes that are gone.
 - (void)postNotification:(NSNotification *)notification {
     NSMutableDictionary *message = [NSMutableDictionary dictionaryWithObject:notification.name forKey:@"name"];
     message[@"object"] = notification.object;
@@ -249,29 +166,9 @@ static void *listen_main(void *argument) {
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
                                                                error:nil];
-    DIR *listing = data == nil ? nullptr : opendir(directory);
-    if (listing == nullptr) {
-        return;
+    if (data != nil) {
+        swipterm_distributed_post(data.bytes, data.length);
     }
-    for (struct dirent *entry = readdir(listing); entry != nullptr; entry = readdir(listing)) {
-        struct sockaddr_un address;
-        if (entry->d_name[0] == '.' || !socket_address(entry->d_name, &address)) {
-            continue;
-        }
-        int client = socket(AF_UNIX, SOCK_STREAM, 0);
-        if (client < 0) {
-            continue;
-        }
-        if (connect(client, (struct sockaddr *)&address, sizeof(address)) == 0) {
-            int enabled = 1;
-            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-            write_all(client, data.bytes, data.length);
-        } else if (errno == ECONNREFUSED) {
-            unlink(address.sun_path);
-        }
-        close(client);
-    }
-    closedir(listing);
 }
 
 - (void)postNotificationName:(NSNotificationName)name object:(id)object {

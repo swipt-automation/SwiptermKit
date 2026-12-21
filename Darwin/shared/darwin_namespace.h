@@ -35,7 +35,7 @@ typedef struct {
     struct timespec change;
 } directory_id;
 
-typedef struct {
+typedef struct directory_entry {
     darwin_mount *mount;
     directory_id parent;
     uint64_t used;
@@ -44,6 +44,14 @@ typedef struct {
     char name[NAME_MAX + 1];
     char target[DARWIN_PATH_MAX];
 } directory_entry;
+
+static inline darwin_at darwin_node_location(const darwin_node *node) {
+    if (node->directory == nullptr) {
+        return (darwin_at){.fd = node->mount->fd, .name = node->rel};
+    }
+    const char *slash = strrchr(node->rel, '/');
+    return (darwin_at){.fd = node->directory->fd, .name = slash == nullptr ? node->rel : slash + 1};
+}
 
 typedef struct {
     _Atomic bool busy;

@@ -22,7 +22,7 @@ IMP darwin_route_target(size_t index, uintptr_t caller) {
     return darwin_image_containing(caller) != nullptr ? entry->guest : entry->original;
 }
 
-static IMP shim_swipterm_objc_route(Class cls, SEL selector, IMP guest) {
+IMP darwin_objc_route(Class cls, SEL selector, IMP guest) {
     Method method = class_getInstanceMethod(cls, selector);
     pthread_mutex_lock(&darwin_locks.route);
     size_t index = 0;
@@ -48,4 +48,4 @@ static IMP shim_swipterm_objc_route(Class cls, SEL selector, IMP guest) {
     pthread_mutex_unlock(&darwin_locks.route);
     return original;
 }
-DARWIN_SHIM_AS(swipterm_objc_route, shim_swipterm_objc_route)
+DARWIN_SHIM_AS(swipterm_objc_route, darwin_objc_route)

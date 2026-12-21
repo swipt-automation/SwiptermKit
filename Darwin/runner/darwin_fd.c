@@ -29,10 +29,7 @@ int darwin_fd_enter(void) {
 
 static int reserve_fd(int fd) {
     // XNU checks the soft limit for F_DUPFD and dup2, including already-open targets.
-    struct rlimit previous;
-    if (getrlimit(RLIMIT_NOFILE, &previous)) {
-        return -1;
-    }
+    struct rlimit previous = {soft_limit, full_limit.rlim_max};
     bool raise = previous.rlim_cur < full_limit.rlim_cur;
     if (raise && setrlimit(RLIMIT_NOFILE, &full_limit)) {
         return -1;
@@ -156,16 +153,6 @@ int shim_fcntl(int fd, int command, ...) {
     if (!darwin_fd_visible(fd)) {
         return -1;
     }
-    switch (command) {
-    case F_GETFD:
-    case F_GETFL:
-    case F_GETOWN:
-    case F_GETNOSIGPIPE:
-    case F_GETPROTECTIONCLASS:
-    case F_FULLFSYNC:
-    case F_BARRIERFSYNC:
-        return fcntl(fd, command);
-    }
     va_list arguments;
     va_start(arguments, command);
     intptr_t argument = va_arg(arguments, intptr_t);
@@ -182,11 +169,13 @@ int shim_fcntl(int fd, int command, ...) {
     case F_GETPATH:
     case F_GETPATH_MTMINFO:
     case F_GETPATH_NOFIRMLINK: {
-        DARWIN_NODE(node);
-        if (darwin_fd_resolve(fd, &node) != DARWIN_FD_MOUNTED) {
+        char host[PATH_MAX];
+        if (fcntl(fd, command, host) != 0) {
             return -1;
         }
-        strcpy((char *)argument, node.guest);
+        if (!darwin_guest_path_from_host(&darwin_runtime, host, (char *)argument)) {
+            strcpy((char *)argument, host);
+        }
         return 0;
     }
     }
@@ -200,7 +189,7 @@ int shim_fstat(int fd, struct stat *info) {
     }
     int saved = errno;
     DARWIN_NODE(node);
-    if (darwin_fd_resolve(fd, &node) == DARWIN_FD_MOUNTED) {
+    if (darwin_fd_resolve(fd, &node)) {
         darwin_meta_stat(node.mount, fd, node.rel, info);
     } else {
         const darwin_cred *cred = darwin_cred_current();

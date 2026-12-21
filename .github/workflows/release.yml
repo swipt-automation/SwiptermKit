@@ -149,15 +149,18 @@ jobs:
 
       - name: Select Xcode
         run: |
-          build="$(go run ./internal/cmd/build_darwin_system xcode-build-version)"
-          for app in /Applications/Xcode*.app; do
-            if [ "$(DEVELOPER_DIR="$app/Contents/Developer" xcodebuild -version | tail -n 1)" = "Build version $build" ]; then
-              sudo xcode-select --switch "$app"
-              exit 0
-            fi
-          done
-          echo "Xcode build $build is not installed" >&2
-          exit 1
+          XCODE=$(
+            for app in /Applications/Xcode*.app; do
+              [ -L "$app" ] && continue
+              [[ "$(plutil -extract licenseType raw "$app/Contents/Resources/LicenseInfo.plist")" == *Beta* ]] && continue
+              printf '%s\t%s\n' "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/version.plist")" "$app"
+            done | sort -V | tail -1 | cut -f 2
+          )
+          if [ -z "$XCODE" ]; then
+            echo "no stable Xcode found" >&2
+            exit 1
+          fi
+          sudo xcode-select --switch "$XCODE"
 
       - name: Build Darwin System
         run: go run ./internal/cmd/build_darwin_system

@@ -165,9 +165,30 @@ static int peer_cred(int fd, darwin_cred *cred) {
     if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) != 0) {
         return -1;
     }
-    if (!darwin_pid_cred(pid, cred)) {
-        *cred = (darwin_cred){.ngroups = 1};
+    if (darwin_pid_cred(pid, cred)) {
+        return 0;
     }
+    for (size_t i = 0; pid > 0 && i < DARWIN_SLOT_COUNT; ++i) {
+        if (darwin_slot_read(&darwin_runtime.registry->slots[i], pid, cred)) {
+            return 0;
+        }
+    }
+    struct xucred peer;
+    size = sizeof(peer);
+    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERCRED, &peer, &size) != 0) {
+        return -1;
+    }
+    uid_t uid = peer.cr_uid == getuid() ? DARWIN_DATA_OWNER : peer.cr_uid;
+    uint32_t ngroups = peer.cr_ngroups > 0 ? (uint32_t)peer.cr_ngroups : 1;
+    if (ngroups > DARWIN_NGROUPS) {
+        ngroups = DARWIN_NGROUPS;
+    }
+    *cred = (darwin_cred){.uid = uid, .ruid = uid, .svuid = uid, .auid = uid, .ngroups = ngroups};
+    for (uint32_t i = 0; i < ngroups; ++i) {
+        gid_t gid = i < (uint32_t)peer.cr_ngroups ? peer.cr_groups[i] : DARWIN_DATA_GROUP;
+        cred->groups[i] = gid == getgid() ? DARWIN_DATA_GROUP : gid;
+    }
+    cred->rgid = cred->svgid = cred->groups[0];
     return 0;
 }
 

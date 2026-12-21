@@ -146,8 +146,15 @@ int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
 }
 DARWIN_SHIM(csops)
 
+enum {
+    XNU_PT_TRACE_ME = 0,
+    XNU_PT_SIGEXC = 12,
+    XNU_PT_DENY_ATTACH = 31,
+};
+
 int shim_ptrace(int request, pid_t pid, caddr_t address, int data) {
-    return pid == 0 || member(pid) ? ptrace(request, pid, address, data) : fail(ESRCH);
+    bool self_only = request == XNU_PT_TRACE_ME || request == XNU_PT_SIGEXC || request == XNU_PT_DENY_ATTACH;
+    return self_only || pid == 0 || member(pid) ? ptrace(request, pid, address, data) : fail(ESRCH);
 }
 DARWIN_SHIM(ptrace)
 
@@ -184,3 +191,36 @@ kern_return_t shim_pid_for_task(mach_port_name_t task, pid_t *pid) {
     return KERN_SUCCESS;
 }
 DARWIN_SHIM(pid_for_task)
+
+// Keep the kernel's pid-version checks on audit tokens after checking the
+// target against the container registry, as for the other libproc calls.
+extern int csops_audittoken(pid_t, unsigned int, void *, size_t, audit_token_t *);
+extern int proc_get_cpumon_params(pid_t, int *, int *);
+extern int proc_set_wakemon_params(pid_t, int, int);
+extern int proc_get_dirty(pid_t, uint32_t *);
+extern int proc_list_uptrs(pid_t, uint64_t *, uint32_t);
+
+static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer, size_t size, audit_token_t *token) {
+    return pid == 0 || member(pid) ? csops_audittoken(pid, operation, buffer, size, token) : fail(ESRCH);
+}
+DARWIN_SHIM(csops_audittoken)
+
+static int shim_proc_get_cpumon_params(pid_t pid, int *percentage, int *interval) {
+    return pid == 0 || member(pid) ? proc_get_cpumon_params(pid, percentage, interval) : fail(ESRCH);
+}
+DARWIN_SHIM(proc_get_cpumon_params)
+
+static int shim_proc_set_wakemon_params(pid_t pid, int rate, int flags) {
+    return pid == 0 || member(pid) ? proc_set_wakemon_params(pid, rate, flags) : fail(ESRCH);
+}
+DARWIN_SHIM(proc_set_wakemon_params)
+
+static int shim_proc_get_dirty(pid_t pid, uint32_t *flags) {
+    return pid == 0 || member(pid) ? proc_get_dirty(pid, flags) : fail(ESRCH);
+}
+DARWIN_SHIM(proc_get_dirty)
+
+static int shim_proc_list_uptrs(pid_t pid, uint64_t *buffer, uint32_t size) {
+    return pid == 0 || member(pid) ? proc_list_uptrs(pid, buffer, size) : fail(ESRCH);
+}
+DARWIN_SHIM(proc_list_uptrs)

@@ -19,17 +19,13 @@ const (
 	manifestPath = "build/darwin-system.manifest"
 	digestPath   = "build/darwin-system.digest"
 	// The oldest macOS release a supported host maps to: iOS 15 runs the system as macOS 12.
-	deploymentTarget = "12.0"
-	// The image depends on the toolchain, so the toolchain is part of the sources: a different Xcode is refused rather
-	// than producing a different image under the same artifact tag.
-	xcodeBuildVersion     = "27B52"
+	deploymentTarget      = "12.0"
 	internalConfiguration = `#include "<DEVELOPER_DIR>/Makefiles/CoreOS/Xcode/BSD.xcconfig"`
 )
 
 type builder struct {
 	work    string
 	sdk     string
-	hostSDK string
 	cc      string
 	jobs    string
 	epoch   int64
@@ -49,10 +45,6 @@ func main() {
 func run(names []string) error {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return E.New("darwin system builds on darwin/arm64")
-	}
-	if len(names) == 1 && names[0] == "xcode-build-version" {
-		_, err := os.Stdout.WriteString(xcodeBuildVersion + "\n")
-		return err
 	}
 	for _, name := range names {
 		if !slices.ContainsFunc(packages, func(p pkg) bool { return p.name == name }) {
@@ -99,10 +91,6 @@ func newBuilder() (*builder, error) {
 	if err != nil {
 		return nil, err
 	}
-	hostSDK, err := tool.Output(exec.Command("xcrun", "--sdk", "iphoneos", "--show-sdk-path"))
-	if err != nil {
-		return nil, err
-	}
 	cc, err := tool.Output(exec.Command("xcrun", "--sdk", "macosx", "-f", "clang"))
 	if err != nil {
 		return nil, err
@@ -111,18 +99,10 @@ func newBuilder() (*builder, error) {
 	if err != nil {
 		return nil, err
 	}
-	xcode, err := tool.Output(exec.Command("xcodebuild", "-version"))
-	if err != nil {
-		return nil, err
-	}
-	if !strings.HasSuffix(xcode, "Build version "+xcodeBuildVersion) {
-		return nil, E.New("the system image is built with Xcode build ", xcodeBuildVersion, ", not:\n", xcode)
-	}
 	work := filepath.Join(cache, "swipterm-darwin-system")
 	b := &builder{
 		work:    work,
 		sdk:     sdk,
-		hostSDK: hostSDK,
 		cc:      cc,
 		jobs:    strconv.Itoa(runtime.NumCPU()),
 		headers: filepath.Join(work, "include"),

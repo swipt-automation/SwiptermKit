@@ -12,62 +12,50 @@ static bool mount_root(const darwin_node *node) {
 }
 
 static bool node_permits(const darwin_node *node, darwin_access access) {
-    const darwin_cred *cred = darwin_cred_current();
-    bool read_only = (node->mount->options.flags & MNT_RDONLY) != 0;
+    if (access == DARWIN_ACCESS_READ) {
+        return true;
+    }
     if (access == DARWIN_ACCESS_CREATE) {
         if (node->exists) {
             errno = EEXIST;
             return false;
         }
-        if (read_only || !node->has_parent) {
-            errno = EROFS;
+    } else if (!node->exists) {
+        errno = ENOENT;
+        return false;
+    }
+    if ((node->mount->options.flags & MNT_RDONLY) != 0) {
+        errno = EROFS;
+        return false;
+    }
+    const darwin_cred *cred = darwin_cred_current();
+    bool check_owner = access == DARWIN_ACCESS_OWNER;
+    if (access == DARWIN_ACCESS_CREATE || access == DARWIN_ACCESS_REMOVE) {
+        if (access == DARWIN_ACCESS_REMOVE && mount_root(node)) {
+            errno = EBUSY;
+            return false;
+        }
+        if (!node->has_parent) {
+            errno = access == DARWIN_ACCESS_CREATE ? EROFS : EPERM;
             return false;
         }
         if (!darwin_cred_permits(cred, &node->parent, W_OK | X_OK, true)) {
             errno = EACCES;
             return false;
         }
-    } else if (access != DARWIN_ACCESS_READ) {
-        if (!node->exists) {
-            errno = ENOENT;
-            return false;
-        }
-        if (read_only) {
-            errno = EROFS;
-            return false;
-        }
+        check_owner = access == DARWIN_ACCESS_REMOVE && (node->parent.mode & S_ISVTX) != 0 &&
+                      cred->uid != node->parent.uid;
+    }
+    if (cred->uid != 0 && (check_owner || access == DARWIN_ACCESS_WRITE)) {
         darwin_attr attr;
         darwin_node_attr(node, &attr);
-        switch (access) {
-        case DARWIN_ACCESS_WRITE:
-            if (!darwin_cred_permits(cred, &attr, W_OK, true)) {
-                errno = EACCES;
-                return false;
-            }
-            break;
-        case DARWIN_ACCESS_OWNER:
-            if (cred->uid != 0 && cred->uid != attr.uid) {
-                errno = EPERM;
-                return false;
-            }
-            break;
-        case DARWIN_ACCESS_REMOVE:
-            if (mount_root(node)) {
-                errno = EBUSY;
-                return false;
-            }
-            if (!node->has_parent || !darwin_cred_permits(cred, &node->parent, W_OK | X_OK, true)) {
-                errno = node->has_parent ? EACCES : EPERM;
-                return false;
-            }
-            if ((node->parent.mode & S_ISVTX) != 0 && cred->uid != 0 && cred->uid != attr.uid &&
-                cred->uid != node->parent.uid) {
-                errno = EPERM;
-                return false;
-            }
-            break;
-        default:
-            break;
+        if (check_owner && cred->uid != attr.uid) {
+            errno = EPERM;
+            return false;
+        }
+        if (access == DARWIN_ACCESS_WRITE && !darwin_cred_permits(cred, &attr, W_OK, true)) {
+            errno = EACCES;
+            return false;
         }
     }
     static const char *const operations[] = {
@@ -76,14 +64,14 @@ static bool node_permits(const darwin_node *node, darwin_access access) {
         [DARWIN_ACCESS_CREATE] = "file-write-create",
         [DARWIN_ACCESS_REMOVE] = "file-write-unlink",
     };
-    return access == DARWIN_ACCESS_READ || darwin_sandbox_permits(operations[access], node->guest);
+    return darwin_sandbox_permits(operations[access], node->guest);
 }
 
 bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at) {
     if (!node_permits(node, access)) {
         return false;
     }
-    *at = (darwin_at){.fd = node->mount->fd, .name = node->rel};
+    *at = darwin_node_location(node);
     return true;
 }
 
@@ -98,8 +86,8 @@ int darwin_node_stat(const darwin_node *node, struct stat *info) {
 }
 
 int darwin_node_access(const darwin_node *node, int mode, bool effective) {
-    struct stat info;
-    if (darwin_node_stat(node, &info) != 0) {
+    if (!node->exists) {
+        errno = ENOENT;
         return -1;
     }
     if (mode == F_OK) {
@@ -109,7 +97,8 @@ int darwin_node_access(const darwin_node *node, int mode, bool effective) {
         errno = EROFS;
         return -1;
     }
-    darwin_attr attr = {.uid = info.st_uid, .gid = info.st_gid, .mode = info.st_mode};
+    darwin_attr attr;
+    darwin_node_attr(node, &attr);
     if (!darwin_cred_permits(darwin_cred_current(), &attr, mode, effective)) {
         errno = EACCES;
         return -1;
@@ -119,16 +108,33 @@ int darwin_node_access(const darwin_node *node, int mode, bool effective) {
 
 static const int guest_only_flags = O_RESOLVE_BENEATH | O_NOFOLLOW | O_NOFOLLOW_ANY | O_CREAT | O_EXCL;
 
-static int create_file(const darwin_node *node, int flags, mode_t mode) {
-    if (!node_permits(node, DARWIN_ACCESS_CREATE)) {
-        return -1;
+typedef struct {
+    int protection_class;
+    int flags;
+} protection_options;
+
+static int open_location(darwin_at at, int flags, mode_t mode, const protection_options *protection) {
+    if (protection) {
+        return openat_dprotected_np(at.fd, at.name, flags, protection->protection_class, protection->flags, mode);
     }
-    int fd = openat(node->mount->fd, node->rel, (flags & ~guest_only_flags) | O_CREAT | O_EXCL | O_NOFOLLOW_ANY,
-                    darwin_meta_host_mode(mode));
-    if (fd < 0) {
-        return -1;
+    return openat(at.fd, at.name, flags, mode);
+}
+
+static int create_file(const darwin_node *node, int flags, mode_t mode, const protection_options *protection) {
+    darwin_at at = darwin_node_location(node);
+    int fd = -1;
+    if (node_permits(node, DARWIN_ACCESS_CREATE)) {
+        fd = open_location(at, (flags & ~guest_only_flags) | O_CREAT | O_EXCL | O_NOFOLLOW_ANY,
+                           darwin_meta_host_mode(mode), protection);
     }
     struct stat info;
+    if (fd < 0) {
+        if ((flags & O_EXCL) != 0 && errno != EEXIST) {
+            int saved = errno;
+            errno = fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0 ? EEXIST : saved;
+        }
+        return -1;
+    }
     if (fstat(fd, &info) == 0) {
         darwin_attr attr = {
             .uid = darwin_cred_current()->uid,
@@ -137,10 +143,11 @@ static int create_file(const darwin_node *node, int flags, mode_t mode) {
         };
         darwin_meta_set(node->mount, fd, node->rel, &info, &attr);
     }
+    darwin_quarantine_created(fd);
     return fd;
 }
 
-static int open_existing(const darwin_node *node, int flags) {
+static int open_existing(const darwin_node *node, int flags, const protection_options *protection) {
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         errno = EEXIST;
         return -1;
@@ -168,11 +175,14 @@ static int open_existing(const darwin_node *node, int flags) {
     int wanted = (flags & O_EXEC) != 0 ? X_OK
                                        : (access_mode == O_RDONLY || access_mode == O_RDWR ? R_OK : 0) |
                                              (writing ? W_OK : 0);
-    darwin_attr attr;
-    darwin_node_attr(node, &attr);
-    if (!S_ISLNK(info->st_mode) && !darwin_cred_permits(darwin_cred_current(), &attr, wanted, true)) {
-        errno = EACCES;
-        return -1;
+    const darwin_cred *cred = darwin_cred_current();
+    if (!S_ISLNK(info->st_mode) && (cred->uid != 0 || (wanted & X_OK) != 0)) {
+        darwin_attr attr;
+        darwin_node_attr(node, &attr);
+        if (!darwin_cred_permits(cred, &attr, wanted, true)) {
+            errno = EACCES;
+            return -1;
+        }
     }
     if (writing && !darwin_sandbox_permits("file-write-data", node->guest)) {
         return -1;
@@ -193,22 +203,22 @@ static int open_existing(const darwin_node *node, int flags) {
     if ((flags & O_SYMLINK) == 0) {
         host_flags |= O_NOFOLLOW_ANY;
     }
-    return openat(node->mount->fd, node->rel, host_flags);
+    darwin_at at = darwin_node_location(node);
+    return open_location(at, host_flags, 0, protection);
 }
 
-int darwin_open_at(int dirfd, const char *path, int flags, mode_t mode) {
-    bool follow = (flags & (O_NOFOLLOW | O_SYMLINK)) == 0 && (flags & (O_CREAT | O_EXCL)) != (O_CREAT | O_EXCL);
+static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const protection_options *protection) {
     bool create_or_open = (flags & (O_CREAT | O_EXCL)) == O_CREAT;
     for (;;) {
         DARWIN_NODE(node);
-        if (!darwin_node_resolve_at(dirfd, path, follow, &node)) {
+        if (!darwin_node_resolve_open_at(dirfd, path, flags, &node)) {
             return -1;
         }
         if ((flags & O_RESOLVE_BENEATH) != 0) {
             DARWIN_NODE(base);
             if (path[0] == '/' ||
                 (dirfd == AT_FDCWD ? shim_getcwd(base.guest, sizeof(base.guest)) == nullptr
-                                   : darwin_fd_resolve(dirfd, &base) != DARWIN_FD_MOUNTED) ||
+                                   : !darwin_fd_resolve(dirfd, &base)) ||
                 (strcmp(base.guest, "/") != 0 && !path_within(node.guest, base.guest, strlen(base.guest)))) {
                 errno = ENOTCAPABLE;
                 return -1;
@@ -218,12 +228,29 @@ int darwin_open_at(int dirfd, const char *path, int flags, mode_t mode) {
             errno = ENOENT;
             return -1;
         }
-        int fd = node.exists ? open_existing(&node, flags) : create_file(&node, flags, mode);
+        int fd = node.exists ? open_existing(&node, flags, protection)
+                             : create_file(&node, flags, mode, protection);
         if (fd >= 0 || !create_or_open || errno != (node.exists ? ENOENT : EEXIST)) {
             return darwin_fd_created(fd);
         }
     }
 }
+
+int darwin_open_at(int dirfd, const char *path, int flags, mode_t mode) {
+    return open_guest(dirfd, path, flags, mode, nullptr);
+}
+
+static int shim_open_dprotected_np(const char *path, int flags, int protection_class, int dpflags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, dpflags);
+        mode = (mode_t)va_arg(args, int);
+        va_end(args);
+    }
+    return open_guest(AT_FDCWD, path, flags, mode, &(protection_options){protection_class, dpflags});
+}
+DARWIN_SHIM(open_dprotected_np)
 
 // MARK: - File systems
 
@@ -261,7 +288,7 @@ int darwin_fd_statfs(int fd, struct statfs *info) {
         return -1;
     }
     DARWIN_NODE(node);
-    if (darwin_fd_resolve(fd, &node) == DARWIN_FD_MOUNTED) {
+    if (darwin_fd_resolve(fd, &node)) {
         statfs_place(node.mount, info);
     }
     return 0;

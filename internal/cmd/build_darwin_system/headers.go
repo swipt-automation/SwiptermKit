@@ -14,6 +14,7 @@ import (
 
 var (
 	xnuSource          = appleSource("xnu-12377.121.6")
+	securitySource     = appleSource("Security-61901.0.87.0.1")
 	libcSource         = appleSource("Libc-1752.120.2")
 	libplatformSource  = appleSource("libplatform-375.120.2")
 	commonCryptoSource = appleSource("CommonCrypto-600035")
@@ -26,7 +27,7 @@ var (
 )
 
 var headerSources = []source{
-	xnuSource, libcSource, libplatformSource, commonCryptoSource, libinfoSource,
+	xnuSource, securitySource, libcSource, libplatformSource, commonCryptoSource, libinfoSource,
 	libutilSource, libmdSource, launchdSource, libxoSource, xzSource,
 }
 
@@ -56,6 +57,10 @@ var headers = []header{
 	{libcSource, "nls/FreeBSD/msgcat.h", "msgcat.h"},
 	{libinfoSource, "membership.subproj/membershipPriv.h", "membershipPriv.h"},
 	{launchdSource, "liblaunch/vproc_priv.h", "vproc_priv.h"},
+	{securitySource, "OSX/libsecurity_codesigning/lib/CSCommonPriv.h", "Security/CSCommonPriv.h"},
+	{securitySource, "OSX/libsecurity_codesigning/lib/SecCodePriv.h", "Security/SecCodePriv.h"},
+	{securitySource, "OSX/libsecurity_codesigning/lib/SecCodeSigner.h", "Security/SecCodeSigner.h"},
+	{securitySource, "OSX/libsecurity_codesigning/lib/SecStaticCodePriv.h", "Security/SecStaticCodePriv.h"},
 	{xnuSource, "libkern/os/base_private.h", "os/base_private.h"},
 	{xnuSource, "osfmk/kern/cs_blobs.h", "kern/cs_blobs.h"},
 	{xnuSource, "bsd/sys/fsctl.h", "System/sys/fsctl.h"},

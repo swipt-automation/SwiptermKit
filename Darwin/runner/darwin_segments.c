@@ -74,11 +74,14 @@ static int parse_header(darwin_image *image, size_t available) {
             const struct segment_command_64 *seg = (const void *)lc;
             if (lc->cmdsize < sizeof(*seg) || seg->nsects > (lc->cmdsize - sizeof(*seg)) / sizeof(struct section_64) ||
                 seg->vmaddr > UINT64_MAX - seg->vmsize || seg->fileoff > image->slice_size ||
-                seg->filesize > image->slice_size - seg->fileoff || seg->filesize > seg->vmsize) {
+                seg->filesize > image->slice_size - seg->fileoff) {
                 return ENOEXEC;
             }
             image->section_count += seg->nsects;
             if (seg->initprot != 0 && seg->vmsize != 0) {
+                if (seg->filesize > seg->vmsize) {
+                    return ENOEXEC;
+                }
                 if (seg->vmaddr < low) {
                     low = seg->vmaddr;
                 }
@@ -115,9 +118,8 @@ static int parse_header(darwin_image *image, size_t available) {
     }
     image->macos |= !platform;
     const struct linkedit_data_command *signature = image->signature;
-    if (signature == nullptr || signature->datasize == 0 ||
-        (uint64_t)signature->dataoff + signature->datasize > image->slice_size) {
-        return EBADEXEC;
+    if (signature != nullptr && (uint64_t)signature->dataoff + signature->datasize > image->slice_size) {
+        return ENOEXEC;
     }
     image->vm_base = low;
     image->size = DARWIN_PAGE_ROUND(high - low);
@@ -202,12 +204,15 @@ static int map_exec_anonymous(const darwin_image *image, uint8_t *address, const
 
 int darwin_map_segments(darwin_image *image, int fd) {
     const struct linkedit_data_command *signature = image->signature;
-    fsignatures_t sig = {
-        .fs_file_start = image->slice - image->file,
-        .fs_blob_start = (void *)(uintptr_t)signature->dataoff,
-        .fs_blob_size = signature->datasize,
-    };
-    bool file_exec = fcntl(fd, F_ADDFILESIGS_RETURN, &sig) == 0;
+    bool file_exec = false;
+    if (signature != nullptr && signature->datasize != 0) {
+        fsignatures_t sig = {
+            .fs_file_start = image->slice - image->file,
+            .fs_blob_start = (void *)(uintptr_t)signature->dataoff,
+            .fs_blob_size = signature->datasize,
+        };
+        file_exec = fcntl(fd, F_ADDFILESIGS_RETURN, &sig) == 0;
+    }
     void *base = mmap(nullptr, image->size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (base == MAP_FAILED) {
         return errno;
@@ -277,29 +282,4 @@ int darwin_map_segments(darwin_image *image, int fd) {
         }
     }
     return 0;
-}
-
-bool darwin_loader_supported(const char *probe_path) {
-    int fd = open(probe_path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return false;
-    }
-    darwin_image image = {.has_objc = true};
-    int error = darwin_read_image(&image, fd);
-    if (error == 0) {
-        error = darwin_map_segments(&image, fd);
-    }
-    close(fd);
-    bool supported = false;
-    if (error == 0) {
-        int (*entry)(void) = (void *)(image.base + image.entry_offset);
-        supported = entry() == 42;
-    }
-    if (image.base != 0) {
-        munmap((void *)image.base, image.size);
-    }
-    if (image.file != nullptr) {
-        munmap(image.file, image.file_size);
-    }
-    return supported;
 }

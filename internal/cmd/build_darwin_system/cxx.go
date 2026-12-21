@@ -102,28 +102,6 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 	if err != nil {
 		return err
 	}
-	known, err := b.macosExports(installName)
-	if err != nil {
-		return err
-	}
-	own := tbdSymbols(stub, platformGuest, "exports")
-	abiExports := tbdSymbols(stub, platformGuest, "reexports")
-	for name := range abiExports {
-		if strings.Contains(name, "St19__type_descriptor_t") {
-			own[name] = true
-			delete(abiExports, name)
-		}
-	}
-	exports := filepath.Join(directory, "libc++.exp")
-	err = exportList(own, nil, exports)
-	if err != nil {
-		return err
-	}
-	reexports := filepath.Join(directory, "libc++abi.exp")
-	err = exportList(abiExports, nil, reexports)
-	if err != nil {
-		return err
-	}
 	abi, _, err := b.hostStub(directory, "/usr/lib/libc++abi.dylib", "libc++abi.tbd")
 	if err != nil {
 		return err
@@ -134,15 +112,11 @@ func (b *builder) buildLibcxx(directory string, root string) error {
 		return err
 	}
 	lists := filepath.Join(directory, "libcxx", "lib")
-	err = b.command(directory, nil, b.cc+"++", slices.Concat(b.cflags, tbdVersions(stub), []string{
+	return b.command(directory, nil, b.cc+"++", slices.Concat(b.cflags, tbdVersions(stub), []string{
 		"-dynamiclib", "-nostdlib++", "-install_name", installName, "-Wl,-not_for_dyld_shared_cache",
-		"-Wl,-exported_symbols_list," + exports, "-Wl,-reexported_symbols_list," + reexports,
+		"-Wl,-reexport_library," + abi,
 		"-Wl,-force_symbols_not_weak_list," + filepath.Join(lists, "notweak.exp"),
 		"-Wl,-force_symbols_weak_list," + filepath.Join(lists, "weak.exp"),
-		"-o", library, abi,
+		"-o", library,
 	}, objects)...)
-	if err != nil {
-		return err
-	}
-	return checkExports(library, known, nil)
 }

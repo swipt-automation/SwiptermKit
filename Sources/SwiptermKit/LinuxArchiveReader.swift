@@ -6,6 +6,8 @@ public final class LinuxArchiveReader {
         public let name: String
         public let type: LinuxFileType
         public let permissions: UInt32
+        public let userID: UInt32
+        public let groupID: UInt32
         public let size: Int64
         public let symbolicLinkTarget: String?
         public let hardLinkTarget: String?
@@ -14,6 +16,10 @@ public final class LinuxArchiveReader {
     }
 
     private let handle: OpaquePointer
+
+    public var progress: Double {
+        swipterm_archive_progress(handle)
+    }
 
     public convenience init(contentsOf url: URL) throws {
         try self.init(url, decompress: false)
@@ -46,6 +52,8 @@ public final class LinuxArchiveReader {
                 name: String(cString: entry.name),
                 type: LinuxFileType(mode: entry.mode),
                 permissions: entry.mode & 0o7777,
+                userID: entry.uid,
+                groupID: entry.gid,
                 size: max(entry.size, 0),
                 symbolicLinkTarget: entry.symlink.map { String(cString: $0) },
                 hardLinkTarget: entry.hardlink.map { String(cString: $0) },

@@ -139,9 +139,8 @@ bool command_receive(client *peer, ipc_packet *packet) {
     swipterm_darwin_invocation *invocation = peer->invocation;
     darwin_services *server = peer->server;
     if (!invocation) {
-        darwin_slot *slot = darwin_member(server->container->registry, peer->pid);
         swipterm_darwin_callbacks callbacks = server->container->callbacks;
-        if (!slot || !slot->proxy || packet->count != 3) {
+        if (packet->count != 3) {
             return false;
         }
         const char *path = ipc_string(packet);

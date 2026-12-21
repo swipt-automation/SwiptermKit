@@ -51,12 +51,11 @@ public final class DarwinProcess: Sendable {
     }
 
     public let id: pid_t
-    private let runtime: DarwinRuntime
     private let state = TerminationState()
     private let queue = DispatchQueue(label: "SwiptermDarwin.Process")
     private let source: DispatchSourceProcess
 
-    init(runtime: DarwinRuntime, container: OpaquePointer, _ configuration: Configuration) throws {
+    init(container: OpaquePointer, _ configuration: Configuration) throws {
         let arguments = [configuration.executablePath] + configuration.arguments
         let environment = configuration.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         var pid: pid_t = 0
@@ -85,7 +84,6 @@ public final class DarwinProcess: Sendable {
         }
         try checkDarwin(code, message: message)
         id = pid
-        self.runtime = runtime
         source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
         source.setEventHandler { [source, state, pid] in
             source.cancel()
