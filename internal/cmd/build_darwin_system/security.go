@@ -18,13 +18,20 @@ var securityToolPatch []byte
 //go:embed source/security/requirements
 var requirementSources embed.FS
 
-func (b *builder) buildRequirements(directory string) ([]string, error) {
-	port := filepath.Join(directory, "requirements")
+func securityUtilities(directory, port string) error {
 	sources, err := fs.Sub(requirementSources, "source/security/requirements")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	err = os.CopyFS(port, sources)
+	if err = os.CopyFS(port, sources); err != nil {
+		return err
+	}
+	return os.Symlink(filepath.Join(directory, "OSX/utilities/simulatecrash_assert.h"), filepath.Join(port, "security_utilities/simulatecrash_assert.h"))
+}
+
+func (b *builder) buildRequirements(directory string) ([]string, error) {
+	port := filepath.Join(directory, "requirements")
+	err := securityUtilities(directory, port)
 	if err != nil {
 		return nil, err
 	}
@@ -37,9 +44,6 @@ func (b *builder) buildRequirements(directory string) ([]string, error) {
 		return nil, err
 	}
 	err = os.Symlink("security_utilities", filepath.Join(port, "utilities"))
-	if err == nil {
-		err = os.Symlink(filepath.Join(osx, "utilities/simulatecrash_assert.h"), filepath.Join(port, "security_utilities/simulatecrash_assert.h"))
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -113,8 +117,19 @@ func (b *builder) buildSecurityTool(directory, root string) error {
 		err = os.WriteFile(filepath.Join(tool, "compat.h"), securityToolHeader, 0o644)
 	}
 	if err == nil {
+		err = securityUtilities(directory, filepath.Join(directory, "requirements"))
+	}
+	if err == nil {
+		err = os.Mkdir(filepath.Join(tool, "Security"), 0o755)
+	}
+	if err == nil {
+		err = os.Symlink(filepath.Join(directory, "OSX/include/security_keychain/TrustSettingsSchema.h"), filepath.Join(tool, "Security/TrustSettingsSchema.h"))
+	}
+	if err == nil {
 		err = b.command(tool, nil, b.cc, slices.Concat(b.cflags, []string{
-			"-c", "../../OSX/libsecurity_cdsa_utils/lib/cuPem.cpp", "-o", "cuPem.o",
+			"-c", "-DNDEBUG", "-std=c++17", "-Wno-deprecated-declarations", "-I.", "-I../../requirements", "-I../../OSX/include", "-isystem", b.headers,
+			"../../OSX/libsecurity_cdsa_utils/lib/cuPem.cpp", "../../OSX/include/security_utilities/simpleprefs.cpp",
+			"../../OSX/include/security_utilities/errors.cpp", "user_trust_enable.cpp",
 		})...)
 	}
 	if err != nil {
@@ -122,14 +137,15 @@ func (b *builder) buildSecurityTool(directory, root string) error {
 	}
 	return b.command(tool, nil, b.cc, slices.Concat(b.cflags, []string{
 		"-fobjc-arc", "-DNDEBUG", "-Wno-deprecated-declarations", "-I../../OSX", "-I../../OSX/include",
-		"-I../../OSX/sec/Security", "-isystem", b.headers, "-include", "compat.h", "-Wl,-dead_strip",
+		"-I.", "-I../../OSX/sec/Security", "-isystem", b.headers, "-include", "compat.h", "-Wl,-dead_strip",
 		"security.c", "readline.c", "leaks.c", "display_error_code.c", "access_utils.c",
 		"keychain_add.c", "keychain_create.c", "keychain_delete.c", "keychain_list.c", "keychain_lock.c",
 		"keychain_set_settings.c", "keychain_show_info.c", "keychain_unlock.c", "keychain_utilities.c",
 		"keychain_find.c", "keychain_import.c", "keychain_export.m", "identity_find.m", "trusted_cert_add.c",
 		"trusted_cert_dump.c", "trusted_cert_utils.c", "trusted_cert_ssl.m", "trust_settings_impexp.c",
 		"verify_cert.c", "authz.c", "requirement.c", "../../OSX/utilities/fileIo.c", "../../OSX/sec/Security/SecBase64.c",
-		"../../OSX/libsecurity_cdsa_utils/lib/cuEnc64.c", "cuPem.o", "-lc++", "-framework", "Security",
+		"../../OSX/libsecurity_cdsa_utils/lib/cuEnc64.c", "cuPem.o", "simpleprefs.o", "errors.o", "user_trust_enable.o", "smartcards.m",
+		"-lc++", "-framework", "Security",
 		"-framework", "Foundation", "-framework", "CoreFoundation", "-framework", "Network", "-o", target,
 	})...)
 }

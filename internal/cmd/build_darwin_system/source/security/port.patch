@@ -204,17 +204,6 @@ index 608e577..1dd1097 100644
 -#include <security_cdsa_utils/cuFileIo.h>
  #include <CoreFoundation/CoreFoundation.h>
  #include <stdio.h>
-@@ -448,4 +444,5 @@ static int do_keychain_export(
- }
- 
-+#if TARGET_OS_OSX && defined(HAVE_CRYPTOTOKENKIT)
- typedef struct {
-     CFMutableStringRef str;
-@@ -785,2 +782,4 @@ static int do_keychain_export(
-     return stat;
- }
-+
-+#endif
 diff --git a/SecurityTool/macOS/keychain_find.c b/SecurityTool/macOS/keychain_find.c
 index dd3c1b7..05a6ccf 100644
 --- a/SecurityTool/macOS/keychain_find.c
@@ -375,7 +364,7 @@ index c00fe65..9588cb4 100644
  	}
  
 diff --git a/SecurityTool/macOS/security.c b/SecurityTool/macOS/security.c
-index e6fa414..193bf78 100644
+index e6fa414..aeff872 100644
 --- a/SecurityTool/macOS/security.c
 +++ b/SecurityTool/macOS/security.c
 @@ -70,9 +70,4 @@
@@ -388,16 +377,7 @@ index e6fa414..193bf78 100644
 -#include <os/variant_private.h>
  
  /* Maximum length of an input line in interactive mode. */
-@@ -118,8 +113,4 @@ const command commands[] =
- 	  false },
- 
--    { "list-smartcards", ctk_list,
--      "Display IDs of available smartcards.",
--      "Display available smartcards.",
--      false },
- 
- 	{ "default-keychain", keychain_default,
-@@ -197,50 +188,11 @@ const command commands[] =
+@@ -197,50 +192,8 @@ const command commands[] =
  
  #ifndef NDEBUG
 -	{ "recode-keychain", keychain_recode,
@@ -419,18 +399,18 @@ index e6fa414..193bf78 100644
 -	  "If no options are provided, ask the user interactively.",
 -	  "Create an asymmetric key pair.",
 -	  false },
- 
+-
 -    { "create-key-loop", key_create_loop,
 -      "[-h] -k keychain [description]\n"
 -      "    -k  Use the specified keychain rather than the default\n",
 -      "Create a symmetric key and destroy it, in a loop.",
 -      true },
- 
+-
 -    { "wait-for-notifications", wait_for_notifications,
 -      "[-h]\n",
 -      "Call SecKeychainAddCallback() and then run the runloop.",
 -      true },
- 
+-
  	#if 0
  	/* this was added in mb's integration of PR-3420772, but this is an unimplemented command */
 -	{ "create-csr", csr_create,
@@ -448,7 +428,7 @@ index e6fa414..193bf78 100644
 -	  true },
  	#endif
  
-@@ -497,36 +449,6 @@ const command commands[] =
+@@ -497,36 +450,3 @@ const command commands[] =
  	  false },
  
 -	{ "set-identity-preference", set_identity_preference,
@@ -461,7 +441,7 @@ index e6fa414..193bf78 100644
 -	  "    -Z  Specify identity by SHA-256 (or SHA-1) hash of certificate (optional)\n",
 -	  "Set the preferred identity to use for a service.",
 -	  false },
- 
+-
 -	{ "get-identity-preference", get_identity_preference,
 -		"[-h] [-s service] [-u keyUsage] [-p] [-c] [-Z]\n"
 -		"    -s  Specify service (may be a URL, RFC822 email address, DNS host, or\n"
@@ -483,20 +463,10 @@ index e6fa414..193bf78 100644
 -	  "If no name is provided, ask the user interactively.",
 -	  "Create a db using the DL.",
 -	  false },
-+
- 
+-
  	{ "export" , keychain_export,
-@@ -559,68 +481,6 @@ const command commands[] =
- 	  false  },
- 
--    { "export-smartcard" , ctk_export,
--        "token [-i id] [-t type] [-e exportPath]\n"
--        "    -i  id of the smartcard to export (available IDs can be listed by list-smartcards\n"
--        "        command, default: export/display all smartcards)\n"
--        "    -t  Type = certs|privKeys|identities|all  (Default: all)\n"
--        "    -e  Specify path to export certificates and public keys. This option cannot be combined with -t option.\n",
--        "Export items from a smartcard.",
--        false },
+@@ -568,59 +488,3 @@ const command commands[] =
+         false },
  
 -	{ "cms", cms_util,
 -	  "[-C|-D|-E|-S] [options...]\n"
@@ -548,26 +518,14 @@ index e6fa414..193bf78 100644
 -	  "                 11 - certUsageAnyCA",
 -	  "Encode or decode CMS messages.",
 -	  false  },
- 
+-
 -	{ "install-mds" , mds_install,
 -	  "",		/* no options */
 -	  "Install (or re-install) the MDS database.",
 -	  false  },
- 
+-
  	{ "add-trusted-cert" , trusted_cert_add,
-@@ -656,11 +516,4 @@ const command commands[] =
- 	  false  },
- 
--	{ "user-trust-settings-enable", user_trust_enable,
--	  "[-d] [-e]\n"
--	  "    -d                  Disable user-level trust Settings\n"
--	  "    -e                  Enable user-level trust Settings\n"
--	  "With no parameters, show current enable state of user-level trust settings.",
--	  "Display or manipulate user-level trust settings.",
--	  false },
- 
- 	{ "trust-settings-export", trust_settings_export,
-@@ -766,66 +619,17 @@ const command commands[] =
+@@ -766,13 +630,4 @@ const command commands[] =
  	  false },
  
 -	{ "create-filevaultmaster-keychain", keychain_createMFV,
@@ -578,14 +536,11 @@ index e6fa414..193bf78 100644
 -	  "Use of the -p option is insecure. Omit it to be prompted.\n",
 -      "Create a keychain containing a key pair for FileVault recovery use.",
 -	  false },
- 
--    { "smartcards" , smartcards,
--        "token [-l] [-e token] [-d token]\n"
--        "  -l         List disabled smartcard tokens]\n"
--        "  -e token   Enable specified token\n"
--        "  -d token   Disable specified token\n",
--        "Enable, disable or list disabled smartcard tokens.",
--        false },
+-
+     { "smartcards" , smartcards,
+         "token [-l] [-e token] [-d token]\n"
+@@ -783,25 +638,4 @@ const command commands[] =
+         false },
  
 -    { "translocate-policy-check", translocate_policy,
 -        "<path to check>\n"
@@ -593,26 +548,24 @@ index e6fa414..193bf78 100644
 -        "based on the current state of the path and system policy.",
 -        "Check whether a path would be translocated.",
 -        false },
- 
+-
 -    { "translocate-status-check", translocate_check,
 -        "<path to check>\n"
 -        "Displays \"TRANSLOCATED\" or \"NOT TRANSLOCATED\"\n"
 -        "for the given path.",
 -        "Check whether a path is translocated.",
 -        false },
- 
+-
 -    { "translocate-original-path", translocate_original_path,
 -        "<path to check>\n"
 -        "If the provided path is translocated, display the original path\n"
 -        "If the provided path is not translocated, display the passed in path",
 -        "Find the original path for a translocated path.",
 -        false },
- 
+-
      { "requirement-evaluate", requirement_evaluate,
          "<requirements> [<DER certificate file> ...]\n"
-         "Evaluates the given requirement string against the given cert chain.",
-         "Evaluate a requirement against a cert chain.",
-         false },
+@@ -811,21 +645,5 @@ const command commands[] =
  
  #if TARGET_OS_OSX && TARGET_CPU_ARM64
 -    { "filevault" , fvunlock,
@@ -634,7 +587,7 @@ index e6fa414..193bf78 100644
 -        false },
      {}
  };
-@@ -835,13 +639,5 @@ int do_quiet = 0;
+@@ -835,13 +653,5 @@ int do_quiet = 0;
  int do_verbose = 0;
  
 -static bool haveInternal() {
@@ -649,7 +602,7 @@ index e6fa414..193bf78 100644
 +static bool haveInternal(void) { return false; }
  
  /* Return 1 if name matches command & it's not internal or we can show internal commands. */
-@@ -1080,10 +876,10 @@ const char *
+@@ -1080,10 +890,10 @@ const char *
  sec_errstr(int err)
  {
 -    const char *errString;
@@ -666,14 +619,13 @@ index e6fa414..193bf78 100644
 +    return text;
  }
  
-@@ -1120,5 +916,5 @@ main(int argc, char * const *argv)
+@@ -1120,4 +930,4 @@ main(int argc, char * const *argv)
  	optind = 1;
  	optreset = 1;
 -	while ((ch = getopt(argc, argv, "hilp:qvR")) != -1)
 +	while ((ch = getopt(argc, argv, "hilp:qv")) != -1)
  	{
- 		switch  (ch)
-@@ -1143,12 +939,5 @@ main(int argc, char * const *argv)
+@@ -1143,11 +953,4 @@ main(int argc, char * const *argv)
  			do_verbose = 1;
  			break;
 -		case 'R':
@@ -685,7 +637,6 @@ index e6fa414..193bf78 100644
 -                SecKeychainSystemKeychainCheckWouldDeadlock();
 -			break;
  		case '?':
- 		default:
 diff --git a/SecurityTool/macOS/trust_settings_impexp.c b/SecurityTool/macOS/trust_settings_impexp.c
 index b7b4084..48680a3 100644
 --- a/SecurityTool/macOS/trust_settings_impexp.c

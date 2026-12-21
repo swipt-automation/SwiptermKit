@@ -31,6 +31,7 @@ enum { kSecRevocationOnlineCheck = 1 << 5, kAuthorizationFlagLeastPrivileged = 1
 extern OSStatus SecPolicyCopy(CSSM_CERT_TYPE, const CSSM_OID *, SecPolicyRef *);
 extern OSStatus SecIdentitySearchCreateWithPolicy(SecPolicyRef, CFStringRef, uint32, CFTypeRef, Boolean, SecIdentitySearchRef *);
 #include <AssertMacros.h>
+#define require_quiet __Require_Quiet
 extern CFDictionaryRef SecAccessControlGetConstraints(SecAccessControlRef);
 extern CFTypeRef SecAccessControlGetProtection(SecAccessControlRef);
 extern CFDataRef SecKeyCopySubjectPublicKeyInfo(SecKeyRef);
