@@ -200,6 +200,8 @@ static pthread_mutex_t *const fork_locks[] = {
     &darwin_locks.images,
 };
 
+static int fork_barrier[2];
+
 static void fork_prepare(void) {
     darwin_loader_lock();
     for (size_t i = 0; i < sizeof(fork_locks) / sizeof(*fork_locks); ++i) {
@@ -207,9 +209,24 @@ static void fork_prepare(void) {
     }
     darwin_mounts_lock();
     pthread_mutex_lock(&darwin_locks.fd);
+    if (pipe(fork_barrier) < 0) {
+        fork_barrier[0] = -1;
+    }
 }
 
 static void fork_unlock(bool child) {
+    // The parent's registry slot can be reused as soon as it exits. Keep it live until the child publishes its own.
+    if (fork_barrier[0] >= 0) {
+        int saved = errno;
+        close(fork_barrier[1]);
+        if (!child) {
+            char byte;
+            while (read(fork_barrier[0], &byte, 1) < 0 && errno == EINTR) {
+            }
+        }
+        close(fork_barrier[0]);
+        errno = saved;
+    }
     pthread_mutex_unlock(&darwin_locks.fd);
     darwin_mounts_unlock(child);
     for (size_t i = sizeof(fork_locks) / sizeof(*fork_locks); i > 0; --i) {
