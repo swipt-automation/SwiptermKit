@@ -37,6 +37,7 @@ static void guest_error(void *slot) {
     }
 }
 
+static NSString *(*physical_path)(NSURL *, SEL);
 static NSURL *(*file_url)(id, SEL, NSString *, BOOL);
 
 NSURL *url_for_host_path(NSString *host, BOOL directory) {
@@ -91,6 +92,7 @@ static const path_hook path_hooks[] = {
     {"NSFileManager", "removeItemAtURL:error:", false, 0, 1, ERR(1)},
     {"NSFileManager", "moveItemAtURL:toURL:error:", false, 0, 3, ERR(2)},
     {"NSFileManager", "copyItemAtURL:toURL:error:", false, 0, 3, ERR(2)},
+    {"NSFileWrapper", "writeToURL:options:originalContentsURL:error:", false, 0, 5, ERR(3)},
     {"NSFileCoordinator", "coordinateReadingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
     {"NSFileCoordinator", "coordinateWritingItemAtURL:options:error:byAccessor:", false, 1, 0, ERR(2)},
     {"NSFileHandle", "fileHandleForReadingFromURL:error:", true, 1, 0, ERR(1)},
@@ -124,13 +126,16 @@ static const path_hook path_hooks[] = {
 };
 
 // A host implementation can tail-call another routed method with the guest's
-// return address. Only the actual objects forwarded by this call are mapped.
+// return address. A URL method may also pass the physical path of its URL
+// to a path method. Recognize that path only within this forwarding call.
 static thread_local id __strong *forwarded_paths;
 
 static bool already_forwarded(id value) {
     if (forwarded_paths != nullptr && value != nil) {
         for (int index = 0; index < 6; ++index) {
-            if (value == forwarded_paths[index]) {
+            id mapped = forwarded_paths[index];
+            if (value == mapped || ([mapped isKindOfClass:NSURL.class] && [value isKindOfClass:NSString.class] &&
+                                    [value isEqualToString:physical_path(mapped, @selector(path))])) {
                 return true;
             }
         }
@@ -489,6 +494,7 @@ static void urls_init(void) {
     Class url = NSURL.class;
     urls_file_init(url);
     IMP path = method_getImplementation(class_getInstanceMethod(url, @selector(path)));
+    physical_path = (typeof(physical_path))path;
     hook(url, @selector(getResourceValue:forKey:error:), false, ^id(IMP original) {
         return ^BOOL(NSURL *self, void *value, NSString *key, void *error) {
             NSURL *resource = resource_url(self, true);

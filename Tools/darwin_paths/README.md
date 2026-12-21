@@ -45,9 +45,9 @@ offline. The guest never examines caller symbol names.
 * The table covers file operations on exported classes and their class clusters. Argument labels select the
   path slots. The generator checks the arm64 method encoding before emitting register masks and an error slot.
   The target text of a symlink is preserved. Atomic writes replace the link, ordinary writes follow it.
-* A convenience method may tail-call a second routed method. Only the exact path objects being forwarded on
-  that call can pass through without another translation. Host-internal paths with the same spelling do not
-  change how subsequent guest calls are handled.
+* A convenience method may tail-call a second routed method. During that call, the forwarded objects and
+  the physical path strings of forwarded file URLs have already been translated. The scope ends when the
+  original method returns. A matching path in a later guest call goes through normal translation.
 * NSFileManager executable checks and directory changes use the guest POSIX implementation. NSBundle resource
   searches have separate handling for relative resource names. URL arguments, path formatting, delegate
   callbacks, document keys and internal helper classes without a public class symbol are outside this table.
