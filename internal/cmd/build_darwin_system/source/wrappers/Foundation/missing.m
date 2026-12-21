@@ -179,8 +179,30 @@ static BOOL not_equal_to(id self, SEL, id other) {
     return ![self isEqual:other];
 }
 
+static BOOL less_than(id self, SEL, id other) {
+    return [self compare:other] == NSOrderedAscending;
+}
+
+static BOOL less_than_or_equal_to(id self, SEL, id other) {
+    NSComparisonResult order = [self compare:other];
+    return order == NSOrderedAscending || order == NSOrderedSame;
+}
+
+static BOOL greater_than(id self, SEL, id other) {
+    return [self compare:other] == NSOrderedDescending;
+}
+
+static BOOL greater_than_or_equal_to(id self, SEL, id other) {
+    NSComparisonResult order = [self compare:other];
+    return order == NSOrderedDescending || order == NSOrderedSame;
+}
+
 __attribute__((constructor)) static void comparisons_init(void) {
     const char *types = method_getTypeEncoding(class_getInstanceMethod(NSObject.class, @selector(isEqual:)));
     class_addMethod(NSObject.class, @selector(isEqualTo:), (IMP)equal_to, types);
     class_addMethod(NSObject.class, @selector(isNotEqualTo:), (IMP)not_equal_to, types);
+    class_addMethod(NSObject.class, @selector(isLessThan:), (IMP)less_than, types);
+    class_addMethod(NSObject.class, @selector(isLessThanOrEqualTo:), (IMP)less_than_or_equal_to, types);
+    class_addMethod(NSObject.class, @selector(isGreaterThan:), (IMP)greater_than, types);
+    class_addMethod(NSObject.class, @selector(isGreaterThanOrEqualTo:), (IMP)greater_than_or_equal_to, types);
 }
