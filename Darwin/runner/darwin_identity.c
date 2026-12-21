@@ -6,7 +6,6 @@
 #include <string.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
-#include <unistd.h>
 
 int shim_uname(struct utsname *name) {
     memset(name, 0, sizeof(*name));
@@ -98,7 +97,7 @@ static CFStringRef model_string(const char *text) {
 }
 
 static CFStringRef copy_computer_model_name(unsigned format) {
-    return model_string(format == 1 ? darwin_identity_current()->model : "MacBook Air");
+    return model_string(format ? darwin_identity_current()->model : "MacBook Air");
 }
 DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_CopyComputerModelName", .address = copy_computer_model_name)
 
@@ -112,13 +111,11 @@ static CFStringRef cpu_description_with_format(unsigned) {
 }
 DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_GetCurrentCPUDescriptionWithFormat", .address = cpu_description_with_format)
 
-static CFStringRef copy_serial_number(void) {
-    return nullptr;
-}
-DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_CopyFormattedSerialNumber", .address = copy_serial_number)
-
 static unsigned number_of_cpus(void) {
-    return (unsigned)sysconf(_SC_NPROCESSORS_CONF);
+    // AppleSystemInfo reports CPU packages separately from physical and logical core counts.
+    unsigned packages;
+    size_t size = sizeof(packages);
+    return sysctlbyname("hw.packages", &packages, &size, nullptr, 0) == 0 ? packages : 1;
 }
 DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_NumberOfCPUs", .address = number_of_cpus)
 
@@ -129,7 +126,10 @@ static uint64_t hardware_value(const char *name) {
 }
 
 static unsigned cpu_frequency(void) {
-    return (unsigned)hardware_value("hw.cpufrequency");
+    uint64_t current = hardware_value("hw.cpufrequency");
+    uint64_t maximum = hardware_value("hw.cpufrequency_max");
+    uint64_t frequency = current > maximum ? current : maximum;
+    return frequency > UINT32_MAX ? UINT32_MAX : (unsigned)frequency;
 }
 DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_CPUSpeedInHz", .address = cpu_frequency)
 
