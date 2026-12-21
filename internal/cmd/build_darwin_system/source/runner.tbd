@@ -33,7 +33,8 @@ install-name: '/System/Library/PrivateFrameworks/AppleSystemInfo.framework/Apple
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _ASI_BusSpeedInHz, _ASI_CPUSpeedInHz, _ASI_CopyComputerModelName, _ASI_CopyCurrentCPUDescription,
-               _ASI_GetCurrentCPUDescriptionWithFormat, _ASI_NumberOfCPUs, _ASI_PhysicalMemorySize ]
+               _ASI_CopyFormattedSerialNumber, _ASI_GetCurrentCPUDescriptionWithFormat, _ASI_NumberOfCPUs,
+               _ASI_PhysicalMemorySize ]
 --- !tapi-tbd
 tbd-version: 4
 targets: [ arm64-ios ]

@@ -111,6 +111,24 @@ static CFStringRef cpu_description_with_format(unsigned) {
 }
 DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_GetCurrentCPUDescriptionWithFormat", .address = cpu_description_with_format)
 
+static CFStringRef copy_serial_number(void) {
+    darwin_host_library *iokit = darwin_host_library_open("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit");
+    if (!iokit) return nullptr;
+    void *handle = darwin_host_library_handle(iokit);
+    mach_port_t (*from_path)(mach_port_t, const char *) = dlsym(handle, "IORegistryEntryFromPath");
+    kern_return_t (*property)(mach_port_t, const char *, char *, unsigned *) = dlsym(handle, "IORegistryEntryGetProperty");
+    kern_return_t (*release)(mach_port_t) = dlsym(handle, "IOObjectRelease");
+    if (!from_path || !property || !release) return nullptr;
+    mach_port_t platform = from_path(MACH_PORT_NULL, "IOService:/");
+    if (!platform) return nullptr;
+    char serial[1024] = {};
+    unsigned size = sizeof(serial) - 1;
+    kern_return_t result = property(platform, "IOPlatformSerialNumber", serial, &size);
+    release(platform);
+    return result == KERN_SUCCESS && serial[0] ? model_string(serial) : nullptr;
+}
+DARWIN_OVERRIDE(APPLE_SYSTEM_INFO, "_ASI_CopyFormattedSerialNumber", .address = copy_serial_number)
+
 static unsigned number_of_cpus(void) {
     // AppleSystemInfo reports CPU packages separately from physical and logical core counts.
     unsigned packages;
