@@ -9,36 +9,6 @@
 #include <unistd.h>
 #include <uuid/uuid.h>
 
-static char **bundles;
-static size_t bundle_count;
-static pthread_once_t bundle_once = PTHREAD_ONCE_INIT;
-
-static void bundles_init(void) {
-    const char *path = darwin_guest.path;
-    const char *executable = strrchr(path, '/');
-    static const char marker[] = "/Contents/MacOS";
-    if (executable && executable - path > (ptrdiff_t)sizeof(marker) - 1 &&
-        !strncmp(executable - sizeof(marker) + 1, marker, sizeof(marker) - 1)) {
-        bundles = malloc(sizeof(char *));
-        bundles[bundle_count++] = strndup(path, (size_t)(executable - path) - sizeof(marker) + 1);
-    }
-}
-
-static void shim_xpc_init_services(void) {
-    pthread_once(&bundle_once, bundles_init);
-}
-DARWIN_SHIM(xpc_init_services)
-
-static void shim_xpc_add_bundle(const char *path, int flags) {
-    (void)flags;
-    shim_xpc_init_services();
-    pthread_mutex_lock(&darwin_locks.bundles);
-    bundles = realloc(bundles, (bundle_count + 1) * sizeof(char *));
-    bundles[bundle_count++] = strdup(path);
-    pthread_mutex_unlock(&darwin_locks.bundles);
-}
-DARWIN_SHIM(xpc_add_bundle)
-
 xpc_object_t darwin_xpc_plist(const char *path) {
     int fd = darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -207,6 +177,22 @@ static bool build_job(job_search *search, const char *path, xpc_object_t info, j
     return true;
 }
 
+static xpc_object_t pending_images;
+static xpc_object_t bundle_services;
+
+static void publish_service(const char *path, xpc_object_t info) {
+    const char *label = xpc_dictionary_get_string(info, "CFBundleIdentifier");
+    if (!label || !xpc_dictionary_get_string(info, "CFBundleExecutable") ||
+        xpc_dictionary_get_value(bundle_services, label)) {
+        return;
+    }
+    xpc_object_t service = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(service, "path", path);
+    xpc_dictionary_set_value(service, "info", info);
+    xpc_dictionary_set_value(bundle_services, label, service);
+    xpc_release(service);
+}
+
 static bool search_jobs(job_search *search, const char *directory, job_domain domain) {
     int fd = darwin_namespace_open(&darwin_runtime, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
@@ -229,7 +215,11 @@ static bool search_jobs(job_search *search, const char *directory, job_domain do
         snprintf(plist, sizeof(plist), "%s%s", path, domain == PROCESS ? "/Contents/Info.plist" : "");
         xpc_object_t info = darwin_xpc_plist(plist);
         if (info) {
-            found = build_job(search, path, info, domain);
+            if (domain == PROCESS) {
+                publish_service(path, info);
+            } else {
+                found = build_job(search, path, info, domain);
+            }
             xpc_release(info);
         }
     }
@@ -237,22 +227,108 @@ static bool search_jobs(job_search *search, const char *directory, job_domain do
     return found;
 }
 
+static void add_image(const char *path) {
+    char root[DARWIN_PATH_MAX];
+    strlcpy(root, path, sizeof(root));
+    char *file = strrchr(root, '/');
+    *file++ = '\0';
+
+    const char *metadata = "Info.plist";
+    char *last = strrchr(root, '/');
+    if (last) {
+        *last = '\0';
+        char *parent = strrchr(root, '/');
+        if (parent && !strcmp(parent, "/Versions")) {
+            // Loading another version still publishes services from the framework root.
+            *parent = '\0';
+            metadata = "Resources/Info.plist";
+        } else if (!parent || strcmp(parent, "/Contents") || strcmp(last + 1, "MacOS")) {
+            *last = '/';
+        }
+    }
+
+    char plist[DARWIN_PATH_MAX];
+    snprintf(plist, sizeof(plist), "%s/%s", root, metadata);
+    xpc_object_t info = darwin_xpc_plist(plist);
+    if (!info) {
+        return;
+    }
+    const char *executable = xpc_dictionary_get_string(info, "CFBundleExecutable");
+    bool matches = executable && !strcmp(file, executable);
+    if (!executable) {
+        const char *stem = strrchr(root, '/');
+        stem = stem ? stem + 1 : root;
+        const char *extension = strrchr(stem, '.');
+        size_t length = extension ? (size_t)(extension - stem) : strlen(stem);
+        matches = strlen(file) == length && !strncmp(file, stem, length);
+    }
+    xpc_release(info);
+    if (matches) {
+        char directory[DARWIN_PATH_MAX];
+        snprintf(directory, sizeof(directory), "%s/XPCServices", root);
+        search_jobs(nullptr, directory, PROCESS);
+    }
+}
+
+// libxpc queues image paths until first use. Neither these paths nor the services
+// already published to the process are withdrawn by dlclose.
+void darwin_xpc_images_added(darwin_image *const *images, size_t count) {
+    pthread_mutex_lock(&darwin_locks.bundles);
+    for (size_t i = 0; i < count; ++i) {
+        char path[DARWIN_PATH_MAX];
+        if (!darwin_guest_path_from_host(&darwin_runtime, images[i]->host_path, path)) {
+            continue;
+        }
+        if (bundle_services) {
+            add_image(path);
+        } else {
+            if (!pending_images) {
+                pending_images = xpc_array_create_empty();
+            }
+            xpc_array_set_string(pending_images, XPC_ARRAY_APPEND, path);
+        }
+    }
+    pthread_mutex_unlock(&darwin_locks.bundles);
+}
+
+static void shim_xpc_init_services(void) {
+    pthread_mutex_lock(&darwin_locks.bundles);
+    if (!bundle_services) {
+        bundle_services = xpc_dictionary_create_empty();
+        if (pending_images) {
+            add_image(xpc_array_get_string(pending_images, 0));
+            for (size_t i = xpc_array_get_count(pending_images); i > 1; --i) {
+                add_image(xpc_array_get_string(pending_images, i - 1));
+            }
+            xpc_release(pending_images);
+            pending_images = nullptr;
+        }
+    }
+    pthread_mutex_unlock(&darwin_locks.bundles);
+}
+DARWIN_SHIM(xpc_init_services)
+
+static void shim_xpc_add_bundle(const char *path, int flags) {
+    (void)flags;
+    shim_xpc_init_services();
+    pthread_mutex_lock(&darwin_locks.bundles);
+    char directory[DARWIN_PATH_MAX];
+    snprintf(directory, sizeof(directory), "%s/Contents/XPCServices", path);
+    search_jobs(nullptr, directory, PROCESS);
+    snprintf(directory, sizeof(directory), "%s/XPCServices", path);
+    search_jobs(nullptr, directory, PROCESS);
+    pthread_mutex_unlock(&darwin_locks.bundles);
+}
+DARWIN_SHIM(xpc_add_bundle)
+
 static void find_job(job_search *search, bool privileged) {
     if (!privileged) {
         shim_xpc_init_services();
         pthread_mutex_lock(&darwin_locks.bundles);
-        bool found = false;
-        for (size_t i = bundle_count; !found && i > 0; --i) {
-            char directory[DARWIN_PATH_MAX];
-            snprintf(directory, sizeof(directory), "%s/Contents/XPCServices", bundles[i - 1]);
-            found = search_jobs(search, directory, PROCESS);
-            if (!found) {
-                snprintf(directory, sizeof(directory), "%s/XPCServices", bundles[i - 1]);
-                found = search_jobs(search, directory, PROCESS);
-            }
-        }
+        xpc_object_t service = xpc_dictionary_get_dictionary(bundle_services, search->name);
         pthread_mutex_unlock(&darwin_locks.bundles);
-        if (found) {
+        if (service && build_job(search, xpc_dictionary_get_string(service, "path"),
+                                 xpc_dictionary_get_dictionary(service, "info"), PROCESS)) {
             return;
         }
         char home[DARWIN_PATH_MAX];

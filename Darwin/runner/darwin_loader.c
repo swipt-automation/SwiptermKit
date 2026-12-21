@@ -1,5 +1,6 @@
 #include "darwin_internal.h"
 #include "darwin_dyld_process.h"
+#include "darwin_xpc_service.h"
 
 #include <TargetConditionals.h>
 #include <crt_externs.h>
@@ -1596,6 +1597,7 @@ static int link_images(size_t first, char **error_message) {
     pthread_mutex_lock(&darwin_locks.images);
     published = end;
     pthread_mutex_unlock(&darwin_locks.images);
+    darwin_xpc_images_added(images.items + first, end - first);
     darwin_dyld_added(images.items + first, end - first, first == 0);
 
     if (mapped < count) {

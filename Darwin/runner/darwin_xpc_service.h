@@ -7,6 +7,7 @@ extern xpc_connection_t host_mach_service(const char *, dispatch_queue_t, uint64
     __asm__("_xpc_connection_create_mach_service");
 
 xpc_object_t xpc_create_from_plist(const void *bytes, size_t length);
+void darwin_xpc_images_added(darwin_image *const *images, size_t count);
 xpc_object_t darwin_xpc_plist(const char *path);
 xpc_connection_t darwin_xpc_broker(void);
 xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool privileged, bool non_launching,
