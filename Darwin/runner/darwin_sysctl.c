@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -15,8 +16,8 @@ enum {
 
 typedef enum {
     AUTO_OSPRODUCTVERSION,
-    AUTO_OSPRODUCTVERSIONCOMPAT,
     AUTO_IOSSUPPORTVERSION,
+    AUTO_TARGETTYPE,
     AUTO_PAGESIZE,
     AUTO_CPU_BRAND,
     AUTO_COUNT,
@@ -34,8 +35,8 @@ static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static void lookup_auto_mibs(void) {
     static const char *const names[AUTO_COUNT] = {
         [AUTO_OSPRODUCTVERSION] = "kern.osproductversion",
-        [AUTO_OSPRODUCTVERSIONCOMPAT] = "kern.osproductversioncompat",
         [AUTO_IOSSUPPORTVERSION] = "kern.iossupportversion",
+        [AUTO_TARGETTYPE] = "hw.targettype",
         [AUTO_PAGESIZE] = "hw.pagesize",
         [AUTO_CPU_BRAND] = "machdep.cpu.brand_string",
     };
@@ -164,7 +165,11 @@ static bool override_value(const int *name, u_int length, darwin_sysctl_request 
             *error = string_out(request, identity->machine);
             return true;
         case HW_MODEL:
+        case HW_PRODUCT:
             *error = string_out(request, identity->model);
+            return true;
+        case HW_TARGET:
+            *error = string_out(request, identity->target);
             return true;
         case HW_PAGESIZE:
             *error = int_out(request, DARWIN_PAGE_SIZE);
@@ -175,12 +180,12 @@ static bool override_value(const int *name, u_int length, darwin_sysctl_request 
         *error = string_out(request, identity->product_version);
         return true;
     }
-    if (mib_equals(AUTO_OSPRODUCTVERSIONCOMPAT, name, length)) {
-        *error = string_out(request, "10.16");
-        return true;
-    }
     if (mib_equals(AUTO_IOSSUPPORTVERSION, name, length)) {
         *error = string_out(request, identity->ios_support_version);
+        return true;
+    }
+    if (mib_equals(AUTO_TARGETTYPE, name, length)) {
+        *error = string_out(request, identity->target_type);
         return true;
     }
     if (mib_equals(AUTO_PAGESIZE, name, length)) {
@@ -216,6 +221,16 @@ int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_
     int error = 0;
     if (override_meta(name, length, &request, new_value, new_size, &error)) {
         return finish_override(&request, old_size, error);
+    }
+    if (!new_value && length == 2 && name[0] == CTL_KERN && name[1] == KERN_PROCNAME) {
+        // XNU truncates p_name to fit any nonempty output buffer, including the NUL.
+        char program[2 * MAXCOMLEN + 1];
+        size_t size = sizeof(program);
+        if (old && request.capacity && request.capacity < size) {
+            size = request.capacity;
+        }
+        strlcpy(program, darwin_proc_name(darwin_guest.path), size);
+        return finish_override(&request, old_size, string_out(&request, program));
     }
     if (override_value(name, length, &request, &error)) {
         if (new_value != nullptr) {

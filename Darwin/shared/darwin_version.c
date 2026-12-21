@@ -67,6 +67,8 @@ static void identity_init(void) {
              identity.kernel_release, details == nullptr ? "" : details);
     strcpy(identity.machine, "arm64");
     strcpy(identity.model, "Mac14,2");
+    strcpy(identity.target_type, "J413");
+    snprintf(identity.target, sizeof(identity.target), "%sAP", identity.target_type);
     strcpy(identity.cpu_brand, "Apple M2");
 }
 
