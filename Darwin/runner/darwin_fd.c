@@ -29,7 +29,10 @@ int darwin_fd_enter(void) {
 
 static int reserve_fd(int fd) {
     // XNU checks the soft limit for F_DUPFD and dup2, including already-open targets.
-    struct rlimit previous = {soft_limit, full_limit.rlim_max};
+    struct rlimit previous;
+    if (getrlimit(RLIMIT_NOFILE, &previous)) {
+        return -1;
+    }
     bool raise = previous.rlim_cur < full_limit.rlim_cur;
     if (raise && setrlimit(RLIMIT_NOFILE, &full_limit)) {
         return -1;
