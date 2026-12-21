@@ -21,10 +21,15 @@
 @@ -414 +420 @@
 -            image = CGImageSourceCreateImageAtIndex(imageSource, (size_t)frameIndex, NULL);
 +            image = CGImageSourceCreateImageAtIndex(imageSource, (size_t)frameIndex, PNG_OPTIONS);
-@@ -466 +472 @@
+@@ -416,0 +423,4 @@
++            }
++            // iOS ImageIO otherwise forces fax compression for bilevel sources even when LZW was requested.
++            if (image != NULL) {
++                properties[(id)kCGImagePropertyDepth] = @(CGImageGetBitsPerComponent(image));
+@@ -466 +476 @@
 -        NSURL *fileURL;
 +        NSData *data;
-@@ -470,6 +476,2 @@
+@@ -470,6 +480,2 @@
 -        fileURL = [NSURL fileURLWithPath:pathString];
 -        if (fileURL == nil) {
 -            continue;
@@ -33,13 +38,13 @@
 -        imageSource = CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
 +        data = [NSData dataWithContentsOfFile:pathString options:NSDataReadingMappedIfSafe error:NULL];
 +        imageSource = data ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
-@@ -691,0 +694,4 @@
+@@ -691,0 +698,4 @@
 +            if (imageSources.count != (NSUInteger)inputCount) {
 +                fprintf(stderr, "Error: Can't read from file %s.\nNo output file created due to errors.\n", inputPaths[0]);
 +                return 5;
 +            }
-@@ -775 +780,0 @@
+@@ -775 +784,0 @@
 -                CGImageDestinationFinalize(destination);
-@@ -777 +782 @@
+@@ -777 +786 @@
 -                if ([outputData writeToFile:outputPathString atomically:YES]) {
 +                if (CGImageDestinationFinalize(destination) && [outputData writeToFile:outputPathString atomically:YES]) {
