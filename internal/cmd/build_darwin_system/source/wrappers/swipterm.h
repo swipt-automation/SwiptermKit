@@ -36,6 +36,7 @@ static inline const char *host_cpath(const char *guest, bool follow, char host[P
 // Writes the guest path when visible and the original host path otherwise.
 bool swipterm_path_to_guest(const char *host, char guest[PATH_MAX]);
 
+int swipterm_crash_reporting(bool enabled);
 void swipterm_distributed_listen(void (*handler)(const void *bytes, size_t length));
 void swipterm_distributed_post(const void *bytes, size_t length);
 

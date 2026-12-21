@@ -46,7 +46,7 @@ targets: [ arm64-macos ]
 install-name: '/usr/lib/system/libsystem_swipterm.dylib'
 exports:
   - targets: [ arm64-macos ]
-    symbols: [ _swipterm_distributed_listen, _swipterm_distributed_post, _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_xpc_register_listener ]
+    symbols: [ _swipterm_crash_reporting, _swipterm_distributed_listen, _swipterm_distributed_post, _swipterm_missing_symbol, _swipterm_objc_route, _swipterm_path_to_guest, _swipterm_path_to_host, _swipterm_xpc_register_listener ]
 ...
 `
 

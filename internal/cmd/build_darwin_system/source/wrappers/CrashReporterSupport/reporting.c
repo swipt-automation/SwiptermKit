@@ -1,3 +1,4 @@
+#include <pthread.h>
 #include <stdint.h>
 
 #include "swipterm.h"
@@ -10,12 +11,24 @@ static struct {
     volatile uint8_t disabled;
 } crash_info __attribute__((section("__DATA,__crash_info"))) = {.version = 7};
 
+static int set_disabled(bool disabled) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    int result = 0;
+    if (crash_info.disabled != disabled) {
+        result = swipterm_crash_reporting(!disabled);
+        if (!result) {
+            crash_info.disabled = disabled;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
 SWIPTERM_EXPORT int CRDisableCrashReporting(void) {
-    crash_info.disabled = 1;
-    return 0;
+    return set_disabled(true);
 }
 
 SWIPTERM_EXPORT int CREnableCrashReporting(void) {
-    crash_info.disabled = 0;
-    return 0;
+    return set_disabled(false);
 }
