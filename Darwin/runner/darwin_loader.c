@@ -484,7 +484,7 @@ darwin_host_library *darwin_host_library_open(const char *name) {
     if (library != nullptr) {
         return library;
     }
-    void *handle = _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_GLOBAL) : nullptr;
+    void *handle = _dyld_shared_cache_contains_path(path) ? dlopen(path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST) : nullptr;
     if (handle == nullptr) {
         return nullptr;
     }

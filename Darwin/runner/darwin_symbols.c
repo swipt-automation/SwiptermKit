@@ -227,16 +227,6 @@ static bool runtime_symbol_resolve(const char *library, const char *mangled, con
     return darwin_override_resolve(library, mangled, address);
 }
 
-static void *dlsym_variant(void *handle, const char *raw, const char *base, bool has_variant) {
-    // `$` belongs to the names of some symbols, such as ObjC classes, so the variant is dropped only when the full name
-    // does not exist.
-    void *symbol = dlsym(handle, raw);
-    if (symbol == nullptr && has_variant) {
-        symbol = dlsym(handle, base);
-    }
-    return symbol;
-}
-
 bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, uintptr_t *address) {
     if (strcmp(mangled, "dyld_stub_binder") == 0) {
         return darwin_shim_resolve(mangled, address);
@@ -261,12 +251,9 @@ bool darwin_host_symbol_resolve(void *handle, const char *library, const char *m
         strcmp(unprefixed, "container_xpc_connection_is_shared") == 0) {
         return false;
     }
-    void *symbol = nullptr;
-    if (handle != RTLD_DEFAULT) {
-        symbol = dlsym_variant(handle, mangled + 1, base, variant != nullptr);
-    }
-    if (symbol == nullptr) {
-        symbol = dlsym_variant(RTLD_DEFAULT, mangled + 1, base, variant != nullptr);
+    void *symbol = dlsym(handle, mangled + 1);
+    if (symbol == nullptr && variant != nullptr) {
+        symbol = dlsym(handle, base);
     }
     if (symbol == nullptr) {
         return false;
@@ -275,11 +262,18 @@ bool darwin_host_symbol_resolve(void *handle, const char *library, const char *m
     return true;
 }
 
+static void *libsystem;
+
 bool darwin_libsystem_resolve(const char *mangled, uintptr_t *address) {
-    return darwin_host_symbol_resolve(RTLD_DEFAULT, nullptr, mangled, address);
+    return darwin_host_symbol_resolve(libsystem, nullptr, mangled, address);
 }
 
 int darwin_symbols_init(void) {
+    libsystem = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_FIRST);
+    if (!libsystem) {
+        darwin_log("dyld: %s\n", dlerror());
+        return ENOENT;
+    }
     shims_load();
     overrides_load();
     void *range = mmap(nullptr, MISSING_SLOTS * MISSING_SLOT_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
