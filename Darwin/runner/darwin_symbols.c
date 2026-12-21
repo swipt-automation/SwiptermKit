@@ -148,12 +148,19 @@ static Class missing_class_for(const char *library, const char *name, const clas
     return cls;
 }
 
-uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version) {
+const char *darwin_class_symbol(const char *name, bool *meta) {
     static const char class_prefix[] = "_OBJC_CLASS_$_";
     static const char meta_prefix[] = "_OBJC_METACLASS_$_";
-    bool meta = strncmp(name, meta_prefix, sizeof(meta_prefix) - 1) == 0;
-    if (meta || strncmp(name, class_prefix, sizeof(class_prefix) - 1) == 0) {
-        const char *class_name = name + (meta ? sizeof(meta_prefix) : sizeof(class_prefix)) - 1;
+    *meta = strncmp(name, meta_prefix, sizeof(meta_prefix) - 1) == 0;
+    if (*meta) return name + sizeof(meta_prefix) - 1;
+    if (strncmp(name, class_prefix, sizeof(class_prefix) - 1) == 0) return name + sizeof(class_prefix) - 1;
+    return nullptr;
+}
+
+uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version) {
+    bool meta;
+    const char *class_name = darwin_class_symbol(name, &meta);
+    if (class_name) {
         darwin_loader_lock();
         const class_record *definition = class_definition(library, class_name);
         Class cls = missing_class_for(library, class_name, definition);

@@ -307,7 +307,21 @@ static darwin_image *image_loaded(const char *name, size_t count) {
 
 static void unmap_host(darwin_host_library *host);
 
+typedef struct class_fixup {
+    struct class_fixup *next;
+    const char *library;
+    const char *name;
+    uint64_t *slot;
+    uint64_t addend;
+    bool authenticated;
+} class_fixup;
+
 static void image_discard_record(darwin_image *image) {
+    while (image->class_fixups) {
+        class_fixup *fixup = image->class_fixups;
+        image->class_fixups = fixup->next;
+        free(fixup);
+    }
     if (image->base != 0) {
         munmap((void *)image->base, image->size);
     }
@@ -897,13 +911,25 @@ bool darwin_image_lookup(darwin_image *image, const char *name, uintptr_t *addre
     return false;
 }
 
+static Class host_class(const char *library, const char *name) {
+    Class cls = objc_lookUpClass(name);
+    const char *owner = cls ? class_getImageName(cls) : nullptr;
+    if (!owner) return Nil;
+    char path[DARWIN_PATH_MAX];
+    host_library_path(is_host_name(library) ? library + 5 : library, path, sizeof(path));
+    return strcmp(owner, path) == 0 ? cls : Nil;
+}
+
 Class darwin_superclass(const char *library, const char *name) {
     darwin_image *image = image_loaded(library, images.count);
-    if (!image) return objc_lookUpClass(name);
+    if (!image) return host_class(library, name);
     char symbol[strlen(name) + sizeof("_OBJC_CLASS_$_")];
     snprintf(symbol, sizeof(symbol), "_OBJC_CLASS_$_%s", name);
     uintptr_t address;
     if (!darwin_image_lookup(image, symbol, &address)) return Nil;
+    // iOS 17 requires an already realized superclass in objc_allocateClassPair.
+    // Looking it up realizes the class without sending +initialize.
+    objc_lookUpClass(name);
     return (Class)address;
 }
 
@@ -995,7 +1021,14 @@ static void audit_unresolved(darwin_image *image, const darwin_dep *dep, const c
     import_audit.imports[import_audit.count++] = (audit_import){reason, image->path, library, name, weak};
 }
 
-static uintptr_t resolve_bind(darwin_image *image, int64_t ordinal, const char *name, bool weak_import) {
+typedef struct {
+    uintptr_t address;
+    const char *library;
+    const char *name;
+    int64_t addend;
+} bind_target;
+
+static void resolve_bind(darwin_image *image, int64_t ordinal, const char *name, bool weak_import, bind_target *target) {
     uintptr_t address = 0;
     bool found = false;
     const char *library = "flat namespace";
@@ -1014,13 +1047,28 @@ static uintptr_t resolve_bind(darwin_image *image, int64_t ordinal, const char *
         found = resolve_flat(image, name, &address);
     }
     if (found) {
-        return address;
+        target->address = address;
+        return;
+    }
+    bool meta;
+    const char *class_name = weak_import ? nullptr : darwin_class_symbol(name, &meta);
+    if (class_name) {
+        // Some host frameworks register classes that they do not export. Only strong
+        // imports may use them, and only from the framework that owns the class.
+        Class cls = host_class(library, class_name);
+        if (cls) {
+            target->address = (uintptr_t)(meta ? object_getClass((id)cls) : cls);
+            return;
+        }
     }
     if (import_audit.active) {
         audit_unresolved(image, dep, library, name, weak_import);
-        return 0;
+    } else if (class_name) {
+        target->library = library;
+        target->name = name;
+    } else if (!weak_import) {
+        target->address = darwin_missing_symbol(library, name, image->minimum_version);
     }
-    return weak_import ? 0 : darwin_missing_symbol(library, name, image->minimum_version);
 }
 
 // MARK: - Fixups
@@ -1046,6 +1094,19 @@ static uint64_t sign_fixup(uint64_t value, const struct dyld_chained_ptr_arm64e_
         break;
     }
     return value;
+}
+
+static void bind_slot(darwin_image *image, uint64_t *slot, const bind_target *target, int64_t addend,
+                      const struct dyld_chained_ptr_arm64e_auth_rebase *signing) {
+    uint64_t offset = (uint64_t)target->addend + (uint64_t)addend;
+    if (target->library) {
+        class_fixup *fixup = malloc(sizeof(*fixup));
+        *fixup = (class_fixup){image->class_fixups, target->library, target->name, slot, offset, signing != nullptr};
+        image->class_fixups = fixup;
+        return;
+    }
+    uint64_t value = target->address ? target->address + offset : 0;
+    *slot = signing ? sign_fixup(value, signing, (uintptr_t)slot) : value;
 }
 
 static const char *chained_import(const struct dyld_chained_fixups_header *header, uint32_t index, int64_t *ordinal,
@@ -1088,20 +1149,18 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
         return false;
     }
     uint32_t import_count = header->imports_count;
-    uintptr_t *targets = calloc(import_count, sizeof(uintptr_t));
-    int64_t *addends = calloc(import_count, sizeof(int64_t));
+    bind_target *targets = calloc(import_count, sizeof(*targets));
     for (uint32_t index = 0; index < import_count; ++index) {
         int64_t ordinal;
         bool weak;
-        const char *name = chained_import(header, index, &ordinal, &weak, &addends[index]);
+        const char *name = chained_import(header, index, &ordinal, &weak, &targets[index].addend);
         if (name == nullptr) {
             darwin_set_error(error_message, "%s: unsupported chained import format %u", image->path,
                              header->imports_format);
             free(targets);
-            free(addends);
             return false;
         }
-        targets[index] = resolve_bind(image, ordinal, name, weak);
+        resolve_bind(image, ordinal, name, weak, &targets[index]);
     }
     const struct dyld_chained_starts_in_image *starts = (const void *)(data + header->starts_offset);
     bool ok = true;
@@ -1180,10 +1239,7 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
                         ok = false;
                         break;
                     }
-                    uintptr_t target = targets[ordinal];
-                    uint64_t value = target == 0 ? 0 : target + (uint64_t)addends[ordinal] + (uint64_t)addend;
-                    *(uint64_t *)(image->base + offset) =
-                        signing != nullptr ? sign_fixup(value, signing, image->base + offset) : value;
+                    bind_slot(image, (uint64_t *)(image->base + offset), &targets[ordinal], addend, signing);
                 } else {
                     if (vmaddr_target) {
                         rebase_target -= image->vm_base;
@@ -1203,7 +1259,6 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
         }
     }
     free(targets);
-    free(addends);
     return ok;
 }
 
@@ -1369,8 +1424,9 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
                     *(uint64_t *)(image->base + location) = target + (uint64_t)addend;
                 }
             } else {
-                uintptr_t target = resolve_bind(image, ordinal, name, weak_import);
-                *(uint64_t *)(image->base + location) = target == 0 ? 0 : target + (uint64_t)addend;
+                bind_target target = {};
+                resolve_bind(image, ordinal, name, weak_import, &target);
+                bind_slot(image, (uint64_t *)(image->base + location), &target, addend, nullptr);
             }
             offset += 8 + skip;
         }
@@ -1488,17 +1544,18 @@ static void shim__dyld_register_for_bulk_image_loads(bulk_callback callback) {
 }
 DARWIN_SHIM(_dyld_register_for_bulk_image_loads)
 
-// objc_allocateClassPair realizes its superclass immediately. Bind the dependencies that may
-// define that superclass before fixing up an image with missing class imports.
-static bool link_image(darwin_image *image, char **error_message) {
+// Finish all fallible fixups before exposing any image to libobjc. A failed dlopen
+// must still be able to discard the entire group of images.
+static bool link_image(darwin_image *image, darwin_image **order, size_t *count, char **error_message) {
     if (image->linked || image->visiting) return true;
     image->visiting = true;
     for (uint32_t i = 0; i < image->dep_count; ++i) {
         darwin_dep *dep = &image->deps[i];
-        if (dep->kind == DARWIN_DEP_IMAGE && !link_image(dep->image, error_message)) return false;
+        if (dep->kind == DARWIN_DEP_IMAGE && !link_image(dep->image, order, count, error_message)) return false;
     }
     if (!apply_fixups(image, error_message)) return false;
     prepare_runtime_sections(image);
+    order[(*count)++] = image;
     image->linked = true;
     image->visiting = false;
     return true;
@@ -1506,29 +1563,46 @@ static bool link_image(darwin_image *image, char **error_message) {
 
 static int link_images(size_t first, char **error_message) {
     size_t end = images.count;
+    darwin_image *order[end - first];
+    size_t linked = 0;
     for (size_t i = first; i < end; ++i) {
-        if (!link_image(images.items[i], error_message)) return ENOEXEC;
+        if (!link_image(images.items[i], order, &linked, error_message)) return ENOEXEC;
+    }
+    const char *paths[linked];
+    const struct mach_header *headers[linked];
+    unsigned mapped = 0, count = 0;
+    for (size_t i = 0; i < linked; ++i) {
+        darwin_image *image = order[i];
+        // A missing class may derive from a real class in any of its dependencies.
+        if (image->class_fixups && mapped < count) {
+            objc_map_images(count - mapped, paths + mapped, headers + mapped);
+            mapped = count;
+        }
+        while (image->class_fixups) {
+            class_fixup *fixup = image->class_fixups;
+            image->class_fixups = fixup->next;
+            uint64_t value = darwin_missing_symbol(fixup->library, fixup->name, image->minimum_version) + fixup->addend;
+            if (fixup->authenticated) {
+                value = sign_fixup(value, (const void *)fixup->slot, (uintptr_t)fixup->slot);
+            }
+            *fixup->slot = value;
+            free(fixup);
+        }
+        if (image->has_objc) {
+            paths[count] = image->host_path;
+            headers[count++] = (const struct mach_header *)image->base;
+        }
     }
     pthread_mutex_lock(&darwin_locks.images);
     published = end;
     pthread_mutex_unlock(&darwin_locks.images);
     darwin_dyld_added(images.items + first, end - first, first == 0);
 
-    const char *paths[end - first];
-    const struct mach_header *headers[end - first];
-    unsigned count = 0;
-    for (size_t i = first; i < end; ++i) {
-        darwin_image *image = images.items[i];
-        if (image->has_objc) {
-            paths[count] = image->host_path;
-            headers[count++] = (const struct mach_header *)image->base;
-        }
+    if (mapped < count) {
+        objc_map_images(count - mapped, paths + mapped, headers + mapped);
     }
-    if (count != 0) {
-        objc_map_images(count, paths, headers);
-        for (unsigned i = 0; i < count; ++i) {
-            objc_load_image(paths[i], headers[i]);
-        }
+    for (unsigned i = 0; i < count; ++i) {
+        objc_load_image(paths[i], headers[i]);
     }
     size_t bulk_end = bulk_count;
     for (size_t i = 0; i < bulk_end; ++i) {

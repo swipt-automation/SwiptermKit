@@ -66,6 +66,7 @@ struct darwin_image {
     uint32_t minimum_version;
     uint32_t sdk_version;
     bool macos;
+    struct class_fixup *class_fixups;
     bool has_objc;
     bool visiting;
     bool linked;
@@ -105,6 +106,7 @@ extern void *darwin_libsystem_handle;
 bool darwin_host_symbol_resolve(void *handle, const char *library, const char *mangled, bool flat, uintptr_t *address);
 bool darwin_override_resolve(const char *library, const char *name, bool flat, uintptr_t *address);
 int darwin_symbols_init(void);
+const char *darwin_class_symbol(const char *name, bool *meta);
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version);
 bool darwin_missing_symbol_range(uintptr_t address);
 [[noreturn]] void darwin_missing_symbol_trap(uintptr_t address);
