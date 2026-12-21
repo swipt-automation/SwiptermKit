@@ -1,0 +1,33 @@
+diff --git a/SecIdentity.cpp b/SecIdentity.cpp
+index 2dd8640..5d1ecf5 100644
+--- a/SecIdentity.cpp
++++ b/SecIdentity.cpp
+@@ -23,0 +24,4 @@
++#include <CoreFoundation/CoreFoundation.h>
++#include <utilities/SecCFRelease.h>
++
++#if 0
+@@ -283,0 +288,2 @@ SecIdentityCreate(
++#endif
++
+@@ -298,2 +304 @@ bool _SecIdentityNameIsURL(CFStringRef name)
+-static
+-CFArrayRef _SecIdentityCopyPossiblePaths(
++extern "C" CFArrayRef _SecIdentityCopyPossiblePaths(
+@@ -415,0 +421 @@ CFArrayRef _SecIdentityCopyPossiblePaths(
++#if 0
+@@ -475 +481,3 @@ OSStatus _SecIdentityCopyPreferenceMatchingName(
+-static CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef name)
++#endif
++
++extern "C" CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef name, CFStringRef identifier)
+@@ -480,2 +488 @@ static CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef name)
+-    if (_SecIdentityNameIsURL(name) && !SecXPCClientCanEditPreferenceOwnership()) {
+-        CFStringRef identifier = SecXPCCopyClientApplicationIdentifier();
++    if (_SecIdentityNameIsURL(name)) {
+@@ -486 +492,0 @@ static CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef name)
+-        CFReleaseNull(identifier);
+@@ -494,0 +501 @@ static CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef name)
++#if 0
+@@ -1377,0 +1385 @@ const CFStringRef kSecIdentityDomainKerberosKDC = CFSTR("com.apple.kerberos.kdc"
++#endif

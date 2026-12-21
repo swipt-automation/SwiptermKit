@@ -15,6 +15,9 @@ var securityToolHeader []byte
 //go:embed source/security/port.patch
 var securityToolPatch []byte
 
+//go:embed source/security/keychain.patch
+var keychainPatch []byte
+
 //go:embed source/security/requirements
 var requirementSources embed.FS
 
@@ -29,13 +32,20 @@ func securityUtilities(directory, port string) error {
 	return os.Symlink(filepath.Join(directory, "OSX/utilities/simulatecrash_assert.h"), filepath.Join(port, "security_utilities/simulatecrash_assert.h"))
 }
 
-func (b *builder) buildRequirements(directory string) ([]string, error) {
+func (b *builder) buildSecuritySupport(directory string) ([]string, error) {
 	port := filepath.Join(directory, "requirements")
 	err := securityUtilities(directory, port)
 	if err != nil {
 		return nil, err
 	}
 	osx := filepath.Join(directory, "OSX")
+	keychain := filepath.Join(osx, "libsecurity_keychain/lib")
+	if err = os.WriteFile(filepath.Join(port, "keychain.patch"), keychainPatch, 0o644); err != nil {
+		return nil, err
+	}
+	if err = b.command(keychain, nil, "patch", "-p1", "-i", filepath.Join(port, "keychain.patch")); err != nil {
+		return nil, err
+	}
 	utilities := filepath.Join(osx, "include/security_utilities")
 	signing := filepath.Join(osx, "libsecurity_codesigning/lib")
 	antlr := filepath.Join(osx, "libsecurity_codesigning/antlr2")
@@ -58,6 +68,7 @@ func (b *builder) buildRequirements(directory string) ([]string, error) {
 	for _, name := range []string{"alloc", "errors", "cfutilities", "threading", "globalizer", "hashing", "unix++", "blob"} {
 		files = append(files, filepath.Join(utilities, name+".cpp"))
 	}
+	files = append(files, filepath.Join(keychain, "SecIdentity.cpp"))
 	files = append(files, filepath.Join(osx, "include/security_cdsa_utilities/cssmdata.cpp"), "api.cpp")
 	err = b.command(port, nil, b.cc, slices.Concat(b.cflags, []string{
 		"-DNDEBUG", "-DSECURITY_REQUIREMENTS_ONLY", "-std=c++17", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
@@ -82,7 +93,7 @@ func securityFramework() pkg {
 			if err != nil {
 				return err
 			}
-			objects, err := b.buildRequirements(directory)
+			objects, err := b.buildSecuritySupport(directory)
 			if err != nil {
 				return err
 			}

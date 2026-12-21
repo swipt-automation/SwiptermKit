@@ -565,6 +565,15 @@ static id legacyKey(EVP_PKEY *key, bool priv) {
 }
 
 static id generatePair(CSSM_ALGORITHMS algorithm, uint32 bits) {
+    if (algorithm == CSSM_ALGID_RSA) {
+        NSDictionary *params = @{Obj(kSecAttrKeyType): Obj(kSecAttrKeyTypeRSA), Obj(kSecAttrKeySizeInBits): @(bits),
+                                 Obj(kSecAttrIsPermanent): @NO};
+        CFErrorRef error = NULL;
+        id key = CFBridgingRelease(SecKeyCreateRandomKey(Ref(CFDictionaryRef, params), &error));
+        BOOL legacySize = error && CFErrorGetCode(error) == errSecParam;
+        if (error) CFRelease(error);
+        if (key || !legacySize) return key;
+    }
     EVP_PKEY *pair = EVP_PKEY_new();
     if (!pair) return nil;
     bool ok = false;

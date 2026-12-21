@@ -1,32 +1,10 @@
 #import "store.h"
 
-static NSString *preferenceName(NSString *name) {
-    NSURL *url = [NSURL URLWithString:name];
-    if (!url.scheme || !url.host) return name;
-    NSString *identifier = NSBundle.mainBundle.bundleIdentifier;
-    return identifier ? [NSString stringWithFormat:@"%@ (%@)", name, identifier] : name;
-}
+extern CFArrayRef _SecIdentityCopyPossiblePaths(CFStringRef, CFStringRef);
+extern CFStringRef SecIdentityCopyPerAppNameForName(CFStringRef, CFStringRef);
 
-static NSArray *preferenceNames(NSString *name) {
-    NSURLComponents *parts = [NSURLComponents componentsWithString:name];
-    if (!parts.host) return @[name];
-    parts.query = nil;
-    NSMutableArray *names = [NSMutableArray array];
-    NSURL *url = parts.URL;
-    while (url) {
-        [names addObject:preferenceName(url.absoluteString)];
-        NSURL *parent = url.URLByDeletingLastPathComponent;
-        if (parent.absoluteString.length >= url.absoluteString.length ||
-            ![name hasPrefix:parent.absoluteString]) break;
-        url = parent;
-    }
-    NSString *host = parts.host;
-    NSRange dot;
-    while ((dot = [host rangeOfString:@"."]).location != NSNotFound) {
-        host = [host substringFromIndex:NSMaxRange(dot)];
-        if (host.length) [names addObject:[@"*." stringByAppendingString:host]];
-    }
-    return names;
+static CFStringRef applicationIdentifier(void) {
+    return Ref(CFStringRef, NSBundle.mainBundle.bundleIdentifier);
 }
 
 static NSMutableDictionary *preferenceAttributes(NSString *service, CSSM_KEYUSE usage) {
@@ -39,7 +17,8 @@ static NSMutableDictionary *preferenceAttributes(NSString *service, CSSM_KEYUSE 
 
 SEC OSStatus SecIdentityCopyPreference(CFStringRef name, CSSM_KEYUSE usage, CFArrayRef issuers __unused, SecIdentityRef *out) {
     if (!name || !out) return errSecParam;
-    for (NSString *service in preferenceNames(Obj(name))) {
+    NSArray *names = CFBridgingRelease(_SecIdentityCopyPossiblePaths(name, applicationIdentifier()));
+    for (NSString *service in names) {
         NSMutableArray *items = [NSMutableArray array];
         OSStatus status = itemSearch(NULL, kSecGenericPasswordItemClass, preferenceAttributes(service, usage), items);
         if (status == errSecItemNotFound) continue;
@@ -64,7 +43,9 @@ SEC OSStatus SecIdentityCopyPreference(CFStringRef name, CSSM_KEYUSE usage, CFAr
 
 SEC OSStatus SecIdentitySetPreference(SecIdentityRef identity, CFStringRef name, CSSM_KEYUSE usage) {
     if (!name || !CFStringGetLength(name)) return errSecParam;
-    NSMutableDictionary *attrs = preferenceAttributes(preferenceName(Obj(name)), usage);
+    NSString *service = CFBridgingRelease(SecIdentityCopyPerAppNameForName(name, applicationIdentifier()));
+    if (!service) return errSecAllocate;
+    NSMutableDictionary *attrs = preferenceAttributes(service, usage);
     NSMutableArray *items = [NSMutableArray array];
     OSStatus status = itemSearch(NULL, kSecGenericPasswordItemClass, attrs, items);
     if (status && status != errSecItemNotFound) return status;
