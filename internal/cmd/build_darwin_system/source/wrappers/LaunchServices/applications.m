@@ -1,6 +1,10 @@
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
+#import <Security/Security.h>
+#include <fcntl.h>
 #include <libproc.h>
+#include <mach-o/utils.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include "swipterm.h"
 
@@ -30,6 +34,7 @@ LS_KEY(PID);
 LS_KEY(PermittedFrontASNsArray);
 LS_KEY(SessionAttributes);
 
+static NSString *const signatures = @"LSTrustedCodeSignatures";
 static NSString *const registered = @"LSRegisteredApplications";
 static NSString *const handlers = @"LSURLSchemeHandlers";
 
@@ -44,21 +49,60 @@ static NSDictionary *info_for(NSString *path) {
     return [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Contents/Info.plist"]];
 }
 
-void swipterm_register_application(NSURL *url, BOOL add) {
-    @synchronized (preferences()) {
-        NSMutableOrderedSet *paths = [NSMutableOrderedSet orderedSetWithArray:[preferences() arrayForKey:registered] ?: @[]];
-        if (add) [paths addObject:url.path];
-        else [paths removeObject:url.path];
-        [preferences() setObject:paths.array forKey:registered];
+static NSArray *code_hashes(NSURL *url) {
+    NSMutableOrderedSet *hashes = [NSMutableOrderedSet orderedSet];
+    void (^collect)(uint64_t) = ^(uint64_t offset) {
+        NSDictionary *attributes = offset ? @{(__bridge NSString *)kSecCodeAttributeUniversalFileOffset: @(offset)} : nil;
+        SecStaticCodeRef code = nullptr;
+        if (SecStaticCodeCreateWithPathAndAttributes((__bridge CFURLRef)url, 0, (__bridge CFDictionaryRef)attributes, &code)) return;
+        CFDictionaryRef result = nullptr;
+        OSStatus status = SecCodeCopySigningInformation(code, 0, &result);
+        CFRelease(code);
+        if (status) return;
+        NSDictionary *info = CFBridgingRelease(result);
+        NSData *hash = info[(__bridge NSString *)kSecCodeInfoUnique];
+        if (hash) [hashes addObject:hash];
+    };
+    if (@available(macOS 13, *)) {
+        macho_for_each_slice(url.fileSystemRepresentation, ^(const struct mach_header *, uint64_t offset, size_t, bool *) {
+            collect(offset);
+        });
+    } else {
+        collect(0);
     }
+    return hashes.count ? hashes.array : nil;
 }
 
-SWIPTERM_EXPORT OSStatus _LSRegisterURLWithOptions(CFURLRef url, NSUInteger options) {
-    return LSRegisterURL(url, (options & 1) != 0);
+OSStatus swipterm_register_application(NSURL *url, BOOL add, NSString *trustedExecutable) {
+    NSString *path = url.path;
+    if (!url.isFileURL || !path.length) return paramErr;
+    NSArray *hashes = nil;
+    if (trustedExecutable.length) {
+        NSURL *binary = [[url URLByAppendingPathComponent:@"Contents/MacOS"] URLByAppendingPathComponent:trustedExecutable];
+        hashes = code_hashes(binary);
+    }
+    int lock = open(NSHomeDirectory().fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (lock < 0) return permErr;
+    if (flock(lock, LOCK_EX)) {
+        close(lock);
+        return permErr;
+    }
+    NSMutableOrderedSet *paths = [NSMutableOrderedSet orderedSetWithArray:[preferences() arrayForKey:registered] ?: @[]];
+    NSMutableDictionary *trustedCodes = [[preferences() dictionaryForKey:signatures] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (add) [paths addObject:path];
+    else [paths removeObject:path];
+    trustedCodes[path] = hashes;
+    NSDictionary *values = @{registered: paths.array, signatures: trustedCodes};
+    CFPreferencesSetMultiple((__bridge CFDictionaryRef)values, nullptr, CFSTR("com.apple.LaunchServices"),
+                             kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+    BOOL saved = [[preferences() arrayForKey:registered] isEqual:paths.array] &&
+                 [[preferences() dictionaryForKey:signatures] isEqual:trustedCodes];
+    close(lock);
+    return saved ? noErr : permErr;
 }
+
 SWIPTERM_EXPORT OSStatus _LSUnregisterURL(CFURLRef url) {
-    swipterm_register_application((__bridge NSURL *)url, NO);
-    return noErr;
+    return swipterm_register_application((__bridge NSURL *)url, NO, nil);
 }
 
 static NSArray<NSString *> *applications(void) {

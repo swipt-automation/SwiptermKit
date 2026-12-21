@@ -102,6 +102,7 @@ func coreServicesPackage() pkg {
 			ldflags:     []string{"-framework", "CoreFoundation", "-framework", "Foundation", "-lobjc"},
 		}
 		if name == "LaunchServices" {
+			child.ldflags = append(child.ldflags, "-framework", "Security")
 			child.links = []string{base + "Frameworks/CarbonCore.framework/Versions/A/CarbonCore"}
 		}
 		if name == "OSServices" {

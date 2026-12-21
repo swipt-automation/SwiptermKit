@@ -3,11 +3,11 @@
 
 #include "swipterm.h"
 
-extern void swipterm_register_application(NSURL *url, BOOL add);
+extern OSStatus swipterm_register_application(NSURL *url, BOOL add, NSString *trustedExecutable);
 
-// Register document packages for the calling process only. The host's Launch Services database
-// knows nothing about applications installed in the container.
-SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
+// macOS lsregister passes -f as bit 0 and -trusted as bit 1.
+SWIPTERM_EXPORT OSStatus _LSRegisterURLWithOptions(CFURLRef url, NSUInteger options) {
+    BOOL update = (options & 1) != 0;
     NSURL *bundle = (__bridge NSURL *)url;
     if (!bundle.isFileURL) {
         return paramErr;
@@ -18,7 +18,12 @@ SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
         return kLSNoRegistrationInfoErr;
     }
     BOOL application = [properties[@"CFBundlePackageType"] isEqual:@"APPL"];
-    if (application) swipterm_register_application(bundle, YES);
+    if (application) {
+        NSString *executable = properties[@"CFBundleExecutable"];
+        BOOL trusted = (options & 2) && [executable isKindOfClass:NSString.class] && [executable.lastPathComponent isEqual:executable];
+        OSStatus status = swipterm_register_application(bundle, YES, trusted ? executable : nil);
+        if (status != noErr) return status;
+    }
     NSArray *declarations = properties[@"UTExportedTypeDeclarations"];
     if (![declarations isKindOfClass:NSArray.class]) {
         return application ? noErr : kLSNoRegistrationInfoErr;
@@ -62,4 +67,8 @@ SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
         objc_setAssociatedObject(NSURL.class, SWIPTERM_PACKAGE_TYPES, registered, OBJC_ASSOCIATION_COPY);
     }
     return noErr;
+}
+
+SWIPTERM_EXPORT OSStatus LSRegisterURL(CFURLRef url, Boolean update) {
+    return _LSRegisterURLWithOptions(url, update ? 1 : 0);
 }
