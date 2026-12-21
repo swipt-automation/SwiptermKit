@@ -73,16 +73,24 @@ SWIPTERM_EXPORT
     return self;
 }
 
-- (instancetype)initForURL:(NSURL *)url withContentsOfURL:(NSURL *)source ofType:(NSString *)type error:(NSError **)error {
-    if (!(self = [self initWithType:type error:error])) return nil;
+// Subclasses see the destination and its modification date while reading from a different source URL.
+- (instancetype)initWithDocumentURL:(NSURL *)url source:(NSURL *)source type:(NSString *)type error:(NSError **)error {
+    if (!(self = [self init])) return nil;
     self.fileURL = url;
-    if (![self readFromURL:source ofType:type error:error]) return nil;
-    self.fileModificationDate = [[NSFileManager.defaultManager attributesOfItemAtPath:source.path error:nil] fileModificationDate];
-    return self;
+    self.fileType = type;
+    if (url) {
+        NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+        self.fileModificationDate = attributes.fileModificationDate;
+    }
+    return [self readFromURL:source ofType:type error:error] ? self : nil;
+}
+
+- (instancetype)initForURL:(NSURL *)url withContentsOfURL:(NSURL *)source ofType:(NSString *)type error:(NSError **)error {
+    return [self initWithDocumentURL:url source:source type:type error:error];
 }
 
 - (instancetype)initWithContentsOfURL:(NSURL *)url ofType:(NSString *)type error:(NSError **)error {
-    return [self initForURL:url withContentsOfURL:url ofType:type error:error];
+    return [self initWithDocumentURL:url source:url type:type error:error];
 }
 
 - (BOOL)readFromURL:(NSURL *)url ofType:(NSString *)type error:(NSError **)error {
