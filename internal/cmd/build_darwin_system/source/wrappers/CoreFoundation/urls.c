@@ -1,6 +1,7 @@
 // File URLs that guests make hold host paths, which the host's CoreFoundation and Foundation read and write files by;
 // guests read guest paths back from them.
 #include "corefoundation.h"
+#include "url_append.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -102,33 +103,22 @@ EXPORT Boolean CFURLGetFileSystemRepresentation(CFURLRef url, Boolean resolve, U
     return length > 0 && strlcpy((char *)buffer, guest, (size_t)length) < (size_t)length;
 }
 
-// A file URL that a guest writes as a string names a guest path, which becomes the host path in its place.
-EXPORT CFURLRef CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef string, CFURLRef base) {
-    CFURLRef url = HOST(CFURLCreateWithString)(allocator, string, base);
-    // A URL relative to a base has the path of the base, a host path, before its own.
-    if (url == nullptr || CFURLGetBaseURL(url) != nullptr) {
-        return url;
-    }
+static bool file_url(CFURLRef url) {
     CFStringRef scheme = CFURLCopyScheme(url);
     bool file = scheme != nullptr && CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == 0;
     if (scheme != nullptr) {
         CFRelease(scheme);
     }
-    char path[PATH_MAX], host[PATH_MAX];
-    if (!file) {
-        return url;
-    }
-    if (!HOST(CFURLGetFileSystemRepresentation)(url, false, (UInt8 *)path, sizeof(path)) ||
-        !swipterm_path_to_host(path, host, false)) {
-        CFRelease(url);
-        return nullptr;
-    }
-    if (strcmp(path, host) == 0) {
-        return url;
-    }
+    return file;
+}
+
+static CFURLRef url_with_path(CFAllocatorRef allocator, CFURLRef url, const char *host) {
     // The bytes of the URL with those of the host path's URL in place of its path.
     CFURLRef host_url = HOST(CFURLCreateFromFileSystemRepresentation)(nullptr, (const UInt8 *)host,
                                                                       (CFIndex)strlen(host), CFURLHasDirectoryPath(url));
+    if (host_url == nullptr) {
+        return nullptr;
+    }
     CFIndex size = CFURLGetBytes(url, nullptr, 0), host_size = CFURLGetBytes(host_url, nullptr, 0);
     UInt8 *bytes = malloc((size_t)(size + host_size));
     UInt8 *host_bytes = bytes + size;
@@ -149,6 +139,47 @@ EXPORT CFURLRef CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef stri
     }
     free(bytes);
     CFRelease(host_url);
+    return translated;
+}
+
+EXPORT CFURLRef CFURLCreateCopyAppendingPathComponent(CFAllocatorRef allocator, CFURLRef base, CFStringRef part,
+                                                      Boolean directory) {
+    CFURLRef result = HOST(CFURLCreateCopyAppendingPathComponent)(allocator, base, part, directory);
+    if (result == nullptr || !file_url(result)) {
+        return result;
+    }
+    char child[PATH_MAX], parent[PATH_MAX], guest[PATH_MAX], mapped[PATH_MAX];
+    if (!HOST(CFURLGetFileSystemRepresentation)(result, true, (UInt8 *)child, sizeof(child)) ||
+        !hidden_path(child, guest) ||
+        !HOST(CFURLGetFileSystemRepresentation)(base, true, (UInt8 *)parent, sizeof(parent)) ||
+        !appended_path(parent, child, guest, mapped)) {
+        return result;
+    }
+    CFURLRef translated = url_with_path(allocator, result, mapped);
+    CFRelease(result);
+    return translated;
+}
+
+// A file URL that a guest writes as a string names a guest path, which becomes the host path in its place.
+EXPORT CFURLRef CFURLCreateWithString(CFAllocatorRef allocator, CFStringRef string, CFURLRef base) {
+    CFURLRef url = HOST(CFURLCreateWithString)(allocator, string, base);
+    // A URL relative to a base has the path of the base, a host path, before its own.
+    if (url == nullptr || CFURLGetBaseURL(url) != nullptr) {
+        return url;
+    }
+    if (!file_url(url)) {
+        return url;
+    }
+    char path[PATH_MAX], host[PATH_MAX];
+    if (!HOST(CFURLGetFileSystemRepresentation)(url, false, (UInt8 *)path, sizeof(path)) ||
+        !swipterm_path_to_host(path, host, false)) {
+        CFRelease(url);
+        return nullptr;
+    }
+    if (strcmp(path, host) == 0) {
+        return url;
+    }
+    CFURLRef translated = url_with_path(allocator, url, host);
     CFRelease(url);
     return translated;
 }

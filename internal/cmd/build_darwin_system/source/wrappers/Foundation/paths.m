@@ -1,4 +1,5 @@
 #import "foundation.h"
+#include "url_append.h"
 
 #import <objc/runtime.h>
 #include <errno.h>
@@ -487,7 +488,47 @@ static bool link_directory_hint(NSString *path, BOOL *directory) {
     return true;
 }
 
+static NSURL *appended_url(NSURL *base, NSURL *result, bool check_directory) {
+    if (!base.isFileURL || !result.isFileURL) {
+        return result;
+    }
+    NSString *child = physical_path(result, @selector(path));
+    char guest[PATH_MAX], mapped[PATH_MAX];
+    if (!hidden_path(child.fileSystemRepresentation, guest) ||
+        !appended_path(physical_path(base, @selector(path)).fileSystemRepresentation, child.fileSystemRepresentation,
+                       guest, mapped)) {
+        return result;
+    }
+    NSString *host = @(mapped);
+    NSURLComponents *components = [NSURLComponents componentsWithURL:result resolvingAgainstBaseURL:YES];
+    BOOL directory = result.hasDirectoryPath;
+    if (check_directory) {
+        // The overload without a hint checked the shadowed directory.
+        struct stat info;
+        directory = stat(guest, &info) == 0 && S_ISDIR(info.st_mode);
+    }
+    if (directory && ![host hasSuffix:@"/"]) {
+        host = [host stringByAppendingString:@"/"];
+    }
+    components.path = host;
+    return components.URL ?: result;
+}
+
 static void urls_file_init(Class url) {
+    hook(url, @selector(URLByAppendingPathComponent:), false, ^id(IMP original) {
+        return ^NSURL *(NSURL *self, NSString *part) {
+            NSURL *child = ((NSURL *(*)(id, SEL, NSString *))original)(
+                self, @selector(URLByAppendingPathComponent:), part);
+            return appended_url(self, child, true);
+        };
+    });
+    hook(url, @selector(URLByAppendingPathComponent:isDirectory:), false, ^id(IMP original) {
+        return ^NSURL *(NSURL *self, NSString *part, BOOL directory) {
+            NSURL *child = ((NSURL *(*)(id, SEL, NSString *, BOOL))original)(
+                self, @selector(URLByAppendingPathComponent:isDirectory:), part, directory);
+            return appended_url(self, child, false);
+        };
+    });
     hook(url, @selector(fileURLWithPath:), true, ^id(IMP original) {
         return ^NSURL *(id self, NSString *path) {
             NSString *host = url_host_path(path, false);
