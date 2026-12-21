@@ -136,6 +136,7 @@ SWIPTERM_EXPORT
 
 SWIPTERM_EXPORT
 @interface NSCatalogColor : NSColor
++ (id)newWithCoder:(NSCoder *)coder zone:(NSZone *)zone;
 @property(nonatomic, readonly, copy) NSString *catalogNameComponent;
 @property(nonatomic, readonly, copy) NSString *colorNameComponent;
 - (instancetype)initWithCatalogName:(NSString *)catalog colorName:(NSString *)name genericColor:(NSColor *)color;
@@ -458,7 +459,7 @@ static BOOL ignores_alpha;
         return [NSColor colorWithCalibratedRed:r green:g blue:b alpha:a];
     }
     int code = [coder decodeIntForKey:@"NSColorSpace"];
-    if (code == 6) return [[NSCatalogColor alloc] initWithCoder:coder];
+    if (code == 6) return [NSCatalogColor newWithCoder:coder zone:NSDefaultMallocZone()];
     BOOL gray = code == 3 || code == 4;
     NSColorSpace *space = [coder decodeObjectOfClass:NSColorSpace.class forKey:@"NSCustomColorSpace"];
     if (!space) space = [NSColorSpace specialColorSpaceWithID:code == 2 ? 4 : code == 4 ? 5 : gray ? 2 : 1];
