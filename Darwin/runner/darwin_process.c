@@ -302,7 +302,6 @@ static void fork_child(void) {
     slot->quarantine = darwin_self->quarantine;
     slot->dyld_info = darwin_self->dyld_info;
     darwin_self = slot;
-    darwin_xpc_disconnect();
     if (darwin_slot_publish(slot, getpid())) {
         _exit(127);
     }

@@ -6,6 +6,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
+
+extern xpc_connection_t host_mach_service(const char *, dispatch_queue_t, uint64_t)
+    __asm__("_xpc_connection_create_mach_service");
 
 static char **bundles;
 static size_t bundle_count;
@@ -69,8 +73,16 @@ typedef enum {
 typedef struct {
     const char *name;
     uid_t uid;
-    ipc_packet *request;
+    const unsigned char *instance;
+    xpc_object_t request;
 } job_search;
+
+static void add_variable(xpc_object_t environment, const char *key, const char *value) {
+    char *entry;
+    asprintf(&entry, "%s=%s", key, value);
+    xpc_array_set_string(environment, XPC_ARRAY_APPEND, entry);
+    free(entry);
+}
 
 static bool build_job(job_search *search, const char *path, xpc_object_t info, job_domain domain) {
     bool bundle = domain == PROCESS;
@@ -126,66 +138,74 @@ static bool build_job(job_search *search, const char *path, xpc_object_t info, j
     } else {
         return false;
     }
-    char key[DARWIN_PATH_MAX];
+    xpc_object_t request = search->request;
+    uuid_string_t instance = {};
+    if (search->instance) {
+        uuid_unparse(search->instance, instance);
+    }
+    char *key;
     switch (domain) {
     case PROCESS:
-        snprintf(key, sizeof(key), "pid/%llu/%s", (unsigned long long)darwin_self->unique_id, label);
+        asprintf(&key, "pid/%llu/%s/%s", (unsigned long long)darwin_self->unique_id, instance, label);
         break;
     case USER:
-        snprintf(key, sizeof(key), "user/%u/%s", search->uid, label);
+        asprintf(&key, "user/%u/%s/%s", search->uid, instance, label);
         break;
     case SYSTEM:
-        snprintf(key, sizeof(key), "system/%s", label);
+        asprintf(&key, "system/%s/%s", instance, label);
         break;
     }
-    ipc_packet *request = search->request;
-    ipc_add_string(request, search->name);
-    ipc_add_string(request, key);
-    ipc_add_string(request, label);
-    ipc_add_string(request, user);
-    ipc_add_string(request, version);
-    ipc_add_string(request, program);
-    const char *directory = options ? xpc_dictionary_get_string(options, "WorkingDirectory") : nullptr;
-    ipc_add_string(request, directory ? directory : "/");
-    static const char *const stdio[] = {"StandardInPath", "StandardOutPath", "StandardErrorPath"};
-    for (size_t index = 0; index < 3; ++index) {
-        ipc_add_string(request, options ? xpc_dictionary_get_string(options, stdio[index]) : nullptr);
+    xpc_dictionary_set_string(request, "key", key);
+    xpc_dictionary_set_bool(request, "isolated", domain == PROCESS || search->instance);
+    free(key);
+    xpc_dictionary_set_string(request, "label", label);
+    xpc_dictionary_set_string(request, "user", user);
+    if (version) {
+        xpc_dictionary_set_string(request, "version", version);
     }
-    uint32_t argc = arguments ? (uint32_t)xpc_array_get_count(arguments) : 0;
-    if (!argc) {
-        ipc_add_strings(request, (char *[]){(char *)program, nullptr});
-    } else {
-        ipc_append(request, &argc, sizeof(argc));
-        for (uint32_t index = 0; index < argc; ++index) {
-            ipc_add_string(request, xpc_array_get_string(arguments, index));
+    xpc_dictionary_set_string(request, "path", program);
+    if (options) {
+        static const char *const paths[] = {"WorkingDirectory", "StandardInPath", "StandardOutPath", "StandardErrorPath"};
+        for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+            const char *value = xpc_dictionary_get_string(options, paths[i]);
+            if (value) {
+                xpc_dictionary_set_string(request, paths[i], value);
+            }
         }
     }
+    if (arguments && xpc_array_get_count(arguments)) {
+        xpc_dictionary_set_value(request, "argv", arguments);
+    } else {
+        xpc_object_t argv = xpc_array_create_empty();
+        xpc_array_set_string(argv, XPC_ARRAY_APPEND, program);
+        xpc_dictionary_set_value(request, "argv", argv);
+        xpc_release(argv);
+    }
     xpc_object_t variables = options ? xpc_dictionary_get_dictionary(options, "EnvironmentVariables") : nullptr;
-    char **environment = calloc(8 + (variables ? xpc_dictionary_get_count(variables) : 0), sizeof(char *));
-    __block size_t count = 0;
+    xpc_object_t environment = xpc_array_create_empty();
     if (variables) {
         xpc_dictionary_apply(variables, ^bool(const char *key, xpc_object_t value) {
-            if (xpc_get_type(value) == XPC_TYPE_STRING) {
-                asprintf(&environment[count++], "%s=%s", key, xpc_string_get_string_ptr(value));
+            if (xpc_get_type(value) == XPC_TYPE_STRING && strcmp(key, "XPC_SERVICE_INSTANCE")) {
+                add_variable(environment, key, xpc_string_get_string_ptr(value));
             }
             return true;
         });
     }
-    environment[count++] = strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin");
-    asprintf(&environment[count++], "USER=%s", user);
-    asprintf(&environment[count++], "LOGNAME=%s", user);
+    add_variable(environment, "PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+    add_variable(environment, "USER", user);
+    add_variable(environment, "LOGNAME", user);
     char home[DARWIN_PATH_MAX], shell[DARWIN_PATH_MAX];
     if (darwin_users_home(&darwin_runtime, uid, home, shell)) {
-        asprintf(&environment[count++], "HOME=%s", home);
-        asprintf(&environment[count++], "SHELL=%s", shell);
+        add_variable(environment, "HOME", home);
+        add_variable(environment, "SHELL", shell);
     }
-    asprintf(&environment[count++], "XPC_SERVICE_NAME=%s", label);
-    environment[count++] = strdup("XPC_FLAGS=0x0");
-    ipc_add_strings(request, environment);
-    for (size_t i = 0; i < count; ++i) {
-        free(environment[i]);
+    add_variable(environment, "XPC_SERVICE_NAME", label);
+    add_variable(environment, "XPC_FLAGS", "0x0");
+    if (search->instance) {
+        add_variable(environment, "XPC_SERVICE_INSTANCE", instance);
     }
-    free(environment);
+    xpc_dictionary_set_value(request, "envp", environment);
+    xpc_release(environment);
     return true;
 }
 
@@ -219,8 +239,7 @@ static bool search_jobs(job_search *search, const char *directory, job_domain do
     return found;
 }
 
-bool darwin_xpc_job(ipc_packet *request, const char *name, uid_t uid, bool bundle, bool privileged) {
-    job_search search = {name, uid, request};
+static bool find_job(job_search *search, bool bundle, bool privileged) {
     if (!privileged) {
         shim_xpc_init_services();
         pthread_mutex_lock(&darwin_locks.bundles);
@@ -228,10 +247,10 @@ bool darwin_xpc_job(ipc_packet *request, const char *name, uid_t uid, bool bundl
         for (size_t i = bundle_count; !found && i > 0; --i) {
             char directory[DARWIN_PATH_MAX];
             snprintf(directory, sizeof(directory), "%s/Contents/XPCServices", bundles[i - 1]);
-            found = search_jobs(&search, directory, PROCESS);
+            found = search_jobs(search, directory, PROCESS);
             if (!found) {
                 snprintf(directory, sizeof(directory), "%s/XPCServices", bundles[i - 1]);
-                found = search_jobs(&search, directory, PROCESS);
+                found = search_jobs(search, directory, PROCESS);
             }
         }
         pthread_mutex_unlock(&darwin_locks.bundles);
@@ -239,43 +258,56 @@ bool darwin_xpc_job(ipc_packet *request, const char *name, uid_t uid, bool bundl
             return found;
         }
         char home[DARWIN_PATH_MAX];
-        if (darwin_users_home(&darwin_runtime, uid, home, nullptr)) {
+        if (darwin_users_home(&darwin_runtime, search->uid, home, nullptr)) {
             char agents[DARWIN_PATH_MAX];
             snprintf(agents, sizeof(agents), "%s/Library/LaunchAgents", home);
-            if (search_jobs(&search, agents, USER)) {
+            if (search_jobs(search, agents, USER)) {
                 return true;
             }
         }
-        if (search_jobs(&search, "/Library/LaunchAgents", USER) ||
-            search_jobs(&search, "/System/Library/LaunchAgents", USER)) {
+        if (search_jobs(search, "/Library/LaunchAgents", USER) ||
+            search_jobs(search, "/System/Library/LaunchAgents", USER)) {
             return true;
         }
     }
-    return search_jobs(&search, "/Library/LaunchDaemons", SYSTEM) ||
-           search_jobs(&search, "/System/Library/LaunchDaemons", SYSTEM);
+    return search_jobs(search, "/Library/LaunchDaemons", SYSTEM) ||
+           search_jobs(search, "/System/Library/LaunchDaemons", SYSTEM);
 }
 
-char *darwin_xpc_request(int fd, ipc_packet *request) {
-    ipc_packet reply;
-    if (!ipc_send(fd, request) || !ipc_receive(fd, &reply)) {
+xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool bundle, bool privileged, bool non_launching,
+                            const unsigned char *instance) {
+    xpc_object_t request = xpc_dictionary_create_empty();
+    job_search search = {name, uid, instance, request};
+    if (!find_job(&search, bundle, privileged) && bundle) {
+        xpc_release(request);
         return nullptr;
     }
-    const char *value = reply.header.kind == request->header.kind ? ipc_string(&reply) : nullptr;
-    char *result = value ? strdup(value) : nullptr;
-    ipc_dispose(&reply);
-    return result;
+    xpc_dictionary_set_string(request, "lookup", name);
+    xpc_dictionary_set_bool(request, "non_launching", non_launching);
+    return request;
+}
+
+xpc_connection_t darwin_xpc_broker(void) {
+    return host_mach_service(darwin_runtime.registry->broker_name, nullptr, 0);
 }
 
 static char *shim_launch_version_for_user_service_4coresim(const char *name) {
-    int fd = ipc_socket(&darwin_runtime, "control.sock", false);
-    if (fd < 0) {
-        return nullptr;
-    }
-    ipc_packet request = {.header.kind = IPC_VERSION};
-    ipc_add_string(&request, name);
-    char *version = darwin_xpc_request(fd, &request);
-    ipc_dispose(&request);
-    close(fd);
-    return version;
+    xpc_connection_t broker = darwin_xpc_broker();
+    xpc_connection_set_event_handler(broker, ^(xpc_object_t event) {
+        (void)event;
+    });
+    xpc_connection_activate(broker);
+    xpc_object_t request = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(request, "version", name);
+    xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
+    const char *version = xpc_get_type(reply) == XPC_TYPE_DICTIONARY
+                              ? xpc_dictionary_get_string(reply, "version")
+                              : nullptr;
+    char *result = version ? strdup(version) : nullptr;
+    xpc_release(reply);
+    xpc_release(request);
+    xpc_connection_cancel(broker);
+    xpc_release(broker);
+    return result;
 }
 DARWIN_SHIM(launch_version_for_user_service_4coresim)

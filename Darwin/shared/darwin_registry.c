@@ -40,7 +40,7 @@ static int registry_create(int fd, int *maximum) {
 }
 
 int darwin_registry_map(darwin_container *container, bool create) {
-    const uint32_t magic = 0x53575247, version = 4;
+    const uint32_t magic = 0x53575247, version = 5;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/registry", container->run_path);
     int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0), 0600);

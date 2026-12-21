@@ -129,6 +129,7 @@ typedef struct {
     _Atomic uint64_t command_generation;
     int jetsam_band;
     char socket_dir[80];
+    char broker_name[80];
     char system_path[PATH_MAX];
     char data_path[PATH_MAX];
     char runner_path[PATH_MAX];
@@ -196,7 +197,6 @@ extern struct darwin_runtime_locks {
     pthread_mutex_t exec;
     pthread_mutex_t fd;
 } darwin_locks;
-void darwin_xpc_disconnect(void);
 void darwin_mounts_lock(void);
 void darwin_mounts_unlock(bool child);
 extern darwin_container darwin_runtime;

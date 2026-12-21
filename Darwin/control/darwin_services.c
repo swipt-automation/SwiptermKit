@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-void client_close(client *peer) {
+static void client_close(client *peer) {
     darwin_services *server = peer->server;
     for (client **link = &server->clients; *link; link = &(*link)->next) {
         if (*link == peer) {
@@ -35,7 +35,7 @@ static bool client_receive(client *peer, ipc_packet *packet) {
         ipc_send(peer->fd, &(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = error}});
         return false;
     }
-    return broker_receive(peer, packet);
+    return false;
 }
 
 static void client_open(darwin_services *server, int fd) {
@@ -66,8 +66,6 @@ static void client_open(darwin_services *server, int fd) {
     dispatch_source_set_cancel_handler(peer->reader, ^{
         close(fd);
         dispatch_release(peer->reader);
-        free(peer->name);
-        free(peer->endpoint);
         free(peer);
         dispatch_group_leave(server->group);
     });
@@ -75,11 +73,6 @@ static void client_open(darwin_services *server, int fd) {
 }
 
 int darwin_services_start(darwin_container *container) {
-    char path[DARWIN_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/xpc", container->run_path);
-    if (mkdir(path, 0700) != 0) {
-        return errno;
-    }
     int fd = ipc_socket(container, "control.sock", true);
     if (fd < 0) {
         return errno;
@@ -111,7 +104,11 @@ int darwin_services_start(darwin_container *container) {
     });
     container->services = server;
     dispatch_activate(server->listener);
-    return 0;
+    error = broker_start(server);
+    if (error) {
+        darwin_services_stop(container);
+    }
+    return error;
 }
 
 void darwin_services_stop(darwin_container *container) {

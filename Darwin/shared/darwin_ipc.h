@@ -10,11 +10,6 @@ typedef enum : uint32_t {
     IPC_TERMINAL_RAW,
     IPC_TERMINAL_SIZE,
     IPC_FINISH,
-    IPC_LOOKUP,
-    IPC_REGISTER,
-    IPC_VERSION,
-    IPC_MESSAGE,
-    IPC_REPLY,
     IPC_UNMOUNT,
 } ipc_kind;
 
