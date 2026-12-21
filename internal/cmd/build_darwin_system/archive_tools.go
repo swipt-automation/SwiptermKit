@@ -48,13 +48,9 @@ var archiveTools = []pkg{
 			if err != nil {
 				return err
 			}
-			files, err := filepath.Glob(filepath.Join(directory, "src/libbom/*.c"))
-			if err != nil {
-				return err
-			}
-			return b.command(directory, nil, b.cc, slices.Concat(flags, files, []string{
-				"src/mkbom/mkbom.c", "-framework", "CoreFoundation", "-o", filepath.Join(bin, "mkbom"),
-			})...)
+			return b.command(directory, nil, b.cc, append(flags, "-o", filepath.Join(bin, "mkbom"),
+				"src/mkbom/mkbom.c", "src/libbom/bom_btree.c", "src/libbom/bom_cksum.c",
+				"src/libbom/bom_writer.c", "src/libbom/fs_walk.c")...)
 		},
 		ship: []string{"usr/bin/lsbom", "usr/bin/mkbom"},
 	},
