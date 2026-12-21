@@ -24,7 +24,7 @@ enum : uint32_t {
 @end
 
 @implementation NSView {
-    struct { float horizontal, vertical; } _compressionPriorities, _huggingPriorities;
+    struct { float horizontal, vertical; BOOL specified; } _compressionPriorities, _huggingPriorities;
     BOOL _customBounds;
     BOOL _integralLayout;
     BOOL _compactMetrics;
@@ -80,6 +80,12 @@ enum : uint32_t {
         _wantsBestResolutionOpenGLSurface = [coder decodeBoolForKey:@"NSViewWantsBestResolutionOpenGLSurface"];
         _touchBar = [coder decodeObjectForKey:@"NSNibTouchBar"];
         _identifier = [coder decodeObjectForKey:@"NSReuseIdentifierKey"];
+        if ([coder containsValueForKey:@"NSHuggingPriority"]) {
+            [self _setContentHuggingPriorities:[coder decodeCGSizeForKey:@"NSHuggingPriority"]];
+        }
+        if ([coder containsValueForKey:@"NSAntiCompressionPriority"]) {
+            [self _setContentCompressionResistancePriorities:[coder decodeCGSizeForKey:@"NSAntiCompressionPriority"]];
+        }
         _subviews = [[coder decodeObjectForKey:@"NSSubviews"] copy] ?: @[];
         for (NSView *child in _subviews) {
             child.superview = self;
@@ -100,9 +106,18 @@ enum : uint32_t {
     [coder encodeInt32:flags forKey:@"NSvFlags"];
     [coder encodeBool:_wantsBestResolutionOpenGLSurface forKey:@"NSViewWantsBestResolutionOpenGLSurface"];
     [coder encodeObject:_touchBar forKey:@"NSNibTouchBar"];
-    [coder encodeObject:_identifier forKey:@"NSReuseIdentifierKey"];
-    [coder encodeObject:_subviews.count ? _subviews : nil forKey:@"NSSubviews"];
-    [coder encodeConditionalObject:_superview forKey:@"NSSuperview"];
+    if (_identifier) [coder encodeObject:_identifier forKey:@"NSReuseIdentifierKey"];
+    // AppKit distinguishes an explicitly set default from an unspecified priority.
+    if (_huggingPriorities.specified) {
+        [coder encodeCGSize:CGSizeMake(_huggingPriorities.horizontal, _huggingPriorities.vertical)
+                    forKey:@"NSHuggingPriority"];
+    }
+    if (_compressionPriorities.specified) {
+        [coder encodeCGSize:CGSizeMake(_compressionPriorities.horizontal, _compressionPriorities.vertical)
+                    forKey:@"NSAntiCompressionPriority"];
+    }
+    if (_subviews.count) [coder encodeObject:_subviews forKey:@"NSSubviews"];
+    if (_superview) [coder encodeConditionalObject:_superview forKey:@"NSSuperview"];
     [coder encodeConditionalObject:_superview forKey:@"NSNextResponder"];
 }
 
@@ -265,11 +280,13 @@ static CGAffineTransform transform_between(NSView *source, NSView *target) {
 }
 
 - (void)_setContentHuggingPriorities:(CGSize)values {
+    _huggingPriorities.specified = YES;
     _huggingPriorities.horizontal = values.width;
     _huggingPriorities.vertical = values.height;
 }
 
 - (void)_setContentCompressionResistancePriorities:(CGSize)values {
+    _compressionPriorities.specified = YES;
     _compressionPriorities.horizontal = values.width;
     _compressionPriorities.vertical = values.height;
 }
@@ -286,6 +303,7 @@ static CGAffineTransform transform_between(NSView *source, NSView *target) {
 }
 
 - (void) setContentCompressionResistancePriority: (float)priority forOrientation: (NSInteger)orientation {
+    _compressionPriorities.specified = YES;
     if (orientation == 0) {
       _compressionPriorities.horizontal = priority;
     } else {
@@ -303,6 +321,7 @@ static CGAffineTransform transform_between(NSView *source, NSView *target) {
 
 - (void) setContentHuggingPriority: (float)priority forOrientation: (NSInteger)orientation
 {
+    _huggingPriorities.specified = YES;
     if (orientation == 0) {
       _huggingPriorities.horizontal = priority;
     } else {
