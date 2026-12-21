@@ -432,6 +432,10 @@ static bool is_libsystem(const char *name) {
     return strncmp(name, "/usr/lib/libSystem.", 19) == 0 || strncmp(name, "/usr/lib/system/", 16) == 0;
 }
 
+static bool is_host_name(const char *name) {
+    return strncmp(name, "@host/", 6) == 0;
+}
+
 void darwin_library_flat_name(const char *name, char *out, size_t size) {
     size_t length = 0;
     while (*name != '\0' && length + 1 < size) {
@@ -476,6 +480,7 @@ struct darwin_host_library {
     unsigned mappings;
     unsigned opens;
     bool local;
+    char private_handle;
     TAILQ_ENTRY(darwin_host_library) mapping;
 };
 
@@ -538,11 +543,15 @@ darwin_host_library *darwin_host_library_open(const char *name) {
     return library;
 }
 
-bool darwin_host_library_is(const void *handle) {
+darwin_host_library *darwin_host_library_for_handle(const void *handle) {
     pthread_mutex_lock(&darwin_locks.host_library);
-    bool found = false;
-    for (size_t index = 0; index < host_library_count && !found; ++index) {
-        found = host_libraries[index] == handle;
+    darwin_host_library *found = nullptr;
+    for (size_t index = 0; index < host_library_count; ++index) {
+        darwin_host_library *host = host_libraries[index];
+        if (handle == host || handle == &host->private_handle) {
+            found = host;
+            break;
+        }
     }
     pthread_mutex_unlock(&darwin_locks.host_library);
     return found;
@@ -698,7 +707,7 @@ static library_location find_library(darwin_image *image, const load_chain *chai
         strlcpy(path, "/usr/lib/libSystem.B.dylib", size);
         return LIBRARY_HOST;
     }
-    if (strncmp(name, "@host/", 6) == 0) {
+    if (is_host_name(name)) {
         return strlcpy(path, name + 5, size) < size ? LIBRARY_HOST : LIBRARY_NONE;
     }
     library_location location = LIBRARY_NONE;
@@ -772,8 +781,12 @@ static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_c
     }
     case LIBRARY_HOST:
         dep->host = darwin_host_library_open(file.path);
-        dep->kind = dep->host != nullptr ? DARWIN_DEP_HOST : DARWIN_DEP_MISSING;
-        if (dep->host) {
+        if (!dep->host) {
+            dep->kind = DARWIN_DEP_MISSING;
+        } else if (is_host_name(dep->name) && !dep->reexport) {
+            dep->kind = DARWIN_DEP_PRIVATE_HOST;
+        } else {
+            dep->kind = DARWIN_DEP_HOST;
             map_host(dep->host, false);
         }
         return 0;
@@ -892,6 +905,7 @@ bool darwin_dep_lookup(darwin_dep *dep, const char *name, uintptr_t *address) {
     case DARWIN_DEP_IMAGE:
         return darwin_image_lookup(dep->image, name, address);
     case DARWIN_DEP_HOST:
+    case DARWIN_DEP_PRIVATE_HOST:
         return darwin_host_library_lookup(dep->host, name, address);
     case DARWIN_DEP_MISSING:
         // Some macOS frameworks have no host image on iOS. Their guest implementations still bind by install name.
@@ -1602,25 +1616,27 @@ void *darwin_open_library(const char *path, darwin_image *caller, int mode, char
         }
         if (location == LIBRARY_HOST) {
             darwin_host_library *host;
+            bool internal = is_host_name(path);
             if (mode & RTLD_NOLOAD) {
-                char path[DARWIN_PATH_MAX];
-                host_library_path(file.path, path, sizeof(path));
-                TAILQ_FOREACH(host, &mapped_hosts, mapping) {
-                    if (strcmp(host->path, path) == 0) {
-                        break;
-                    }
+                char canonical[DARWIN_PATH_MAX];
+                host_library_path(file.path, canonical, sizeof(canonical));
+                pthread_mutex_lock(&darwin_locks.host_library);
+                host = host_library_named_locked(canonical);
+                pthread_mutex_unlock(&darwin_locks.host_library);
+                if (host && !internal && !host->mappings) {
+                    host = nullptr;
                 }
             } else {
                 darwin_loader_unlock();
                 host = darwin_host_library_open(file.path);
                 darwin_loader_lock();
             }
-            if (host) {
+            if (host && !internal) {
                 ++host->opens;
                 map_host(host, (mode & RTLD_LOCAL) != 0);
             }
             darwin_loader_unlock();
-            return host;
+            return host && internal ? &host->private_handle : (void *)host;
         }
         if (location == LIBRARY_FILE) {
             image = darwin_load_library(&file, &chain, mode, error_message);
@@ -1655,9 +1671,12 @@ static void mark_dependencies(darwin_image *image) {
 extern void __cxa_finalize(void *dso);
 
 int darwin_close_library(void *handle) {
+    darwin_host_library *host = darwin_host_library_for_handle(handle);
+    if (host && handle == &host->private_handle) {
+        return 0;
+    }
     darwin_loader_lock();
-    if (darwin_host_library_is(handle)) {
-        darwin_host_library *host = handle;
+    if (host) {
         int result = host->opens ? 0 : -1;
         if (host->opens) {
             --host->opens;

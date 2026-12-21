@@ -172,9 +172,9 @@ static void *shim_dlsym(void *handle, const char *name) {
         void *symbol = darwin_lookup_default(mangled);
         return symbol != nullptr ? symbol : lookup_error("symbol not found");
     }
-    if (darwin_host_library_is(handle)) {
-        return darwin_host_library_lookup(handle, mangled, &address) ? (void *)address
-                                                                     : lookup_error("symbol not found");
+    darwin_host_library *host = darwin_host_library_for_handle(handle);
+    if (host) {
+        return darwin_host_library_lookup(host, mangled, &address) ? (void *)address : lookup_error("symbol not found");
     }
     size_t count = darwin_image_count();
     for (size_t index = 0; index < count; ++index) {
@@ -186,7 +186,8 @@ static void *shim_dlsym(void *handle, const char *name) {
             return (void *)address;
         }
         for (uint32_t i = 0; i < image->dep_count; ++i) {
-            if (darwin_dep_lookup(&image->deps[i], mangled, &address)) {
+            darwin_dep *dep = &image->deps[i];
+            if (dep->kind != DARWIN_DEP_PRIVATE_HOST && darwin_dep_lookup(dep, mangled, &address)) {
                 return (void *)address;
             }
         }
@@ -260,9 +261,10 @@ DARWIN_SHIM(dyld_get_active_platform)
 
 static const struct mach_header *shim__dyld_get_dlopen_image_header(void *handle) {
     if (handle == RTLD_MAIN_ONLY || handle == RTLD_DEFAULT) return shim__NSGetMachExecuteHeader();
-    if (darwin_host_library_is(handle)) {
+    darwin_host_library *host = darwin_host_library_for_handle(handle);
+    if (host) {
         const struct mach_header *(*header)(void *) = dlsym(RTLD_DEFAULT, "_dyld_get_dlopen_image_header");
-        return header ? header(darwin_host_library_handle(handle)) : nullptr;
+        return header ? header(darwin_host_library_handle(host)) : nullptr;
     }
     size_t count = darwin_image_count();
     for (size_t index = 0; index < count; ++index) {

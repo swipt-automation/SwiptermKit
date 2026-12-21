@@ -14,6 +14,7 @@ typedef struct darwin_host_library darwin_host_library;
 typedef enum {
     DARWIN_DEP_IMAGE,
     DARWIN_DEP_HOST,
+    DARWIN_DEP_PRIVATE_HOST,
     DARWIN_DEP_MISSING,
 } darwin_dep_kind;
 
@@ -92,7 +93,7 @@ void *darwin_open_library(const char *path, darwin_image *caller, int mode, char
 int darwin_close_library(void *handle);
 
 darwin_host_library *darwin_host_library_open(const char *name);
-bool darwin_host_library_is(const void *handle);
+darwin_host_library *darwin_host_library_for_handle(const void *handle);
 void *darwin_host_library_handle(const darwin_host_library *library);
 bool darwin_host_library_lookup(darwin_host_library *library, const char *name, uintptr_t *address);
 void darwin_library_flat_name(const char *name, char *out, size_t size);
