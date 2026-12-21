@@ -364,16 +364,16 @@ index c00fe65..9588cb4 100644
  	}
  
 diff --git a/SecurityTool/macOS/security.c b/SecurityTool/macOS/security.c
-index e6fa414..117e152 100644
+index e6fa414..48a94eb 100644
 --- a/SecurityTool/macOS/security.c
 +++ b/SecurityTool/macOS/security.c
-@@ -72,5 +71,0 @@
+@@ -72,3 +71,0 @@
 -#include <Security/SecBasePriv.h>
 -#include <Security/SecKeychainPriv.h>
 -#include <Security/SecCoreAnalytics.h>
--#include <security_asn1/secerr.h>
+@@ -76 +72,0 @@
 -#include <os/variant_private.h>
-@@ -198,7 +192,0 @@ const command commands[] =
+@@ -198,7 +193,0 @@ const command commands[] =
 -#ifndef NDEBUG
 -	{ "recode-keychain", keychain_recode,
 -	  "keychain_to_recode keychain_to_get_secrets_from",
@@ -381,7 +381,7 @@ index e6fa414..117e152 100644
 -	  false },
 -#endif
 -
-@@ -219,28 +206,0 @@ const command commands[] =
+@@ -219,28 +207,0 @@ const command commands[] =
 -    { "create-key-loop", key_create_loop,
 -      "[-h] -k keychain [description]\n"
 -      "    -k  Use the specified keychain rather than the default\n",
@@ -410,7 +410,7 @@ index e6fa414..117e152 100644
 -	  true },
 -	#endif
 -
-@@ -521,11 +480,0 @@ const command commands[] =
+@@ -521,11 +481,0 @@ const command commands[] =
 -	{ "create-db", db_create,
 -	  "[-aho0] [-g dl|cspdl] [-m mode] [name]\n"
 -	  "    -a  Turn off autocommit\n"
@@ -422,64 +422,13 @@ index e6fa414..117e152 100644
 -	  "Create a db using the DL.",
 -	  false },
 -
-@@ -570,56 +518,0 @@ const command commands[] =
--	{ "cms", cms_util,
--	  "[-C|-D|-E|-S] [options...]\n"
--	  "  -C           create a CMS encrypted message\n"
--	  "  -D           decode a CMS message\n"
--	  "  -E           create a CMS enveloped message\n"
--	  "  -S           create a CMS signed message\n"
--	  "\n"
--	  "Decoding options:\n"
--	  "  -c content   use this detached content file\n"
--	  "  -h level     generate email headers with info about CMS message\n"
--	  "                 (output level >= 0)\n"
--	  "  -n           suppress output of content\n"
--	  "\n"
--	  "Encoding options:\n"
--	  "  -r id,...    create envelope for these recipients,\n"
--	  "               where id can be a certificate nickname or email address\n"
--	  "  -G           include a signing time attribute\n"
--	  "  -H hash      hash = MD2|MD4|MD5|SHA1|SHA256|SHA384|SHA512 (default: SHA1)\n"
--	  "  -N nick      use certificate named \"nick\" for signing\n"
--	  "  -P           include a SMIMECapabilities attribute\n"
--	  "  -T           do not include content in CMS message\n"
--	  "  -Y nick      include an EncryptionKeyPreference attribute with certificate\n"
--	  "                 (use \"NONE\" to omit)\n"
--	  "  -Z hash      find a certificate by subject key ID\n"
--	  "\n"
--	  "Common options:\n"
--	  "  -e envelope  specify envelope file (valid with -D or -E)\n"
--	  "  -k keychain  specify keychain to use\n"
--	  "  -i infile    use infile as source of data (default: stdin)\n"
--	  "  -o outfile   use outfile as destination of data (default: stdout)\n"
--	  "  -p password  use password as key db password (default: prompt). Using -p is insecure\n"
--	  "  -s           pass data a single byte at a time to CMS\n"
--	  "  -u certusage set type of certificate usage (default: certUsageEmailSigner)\n"
--	  "  -v           print debugging information\n"
--	  "\n"
--	  "Cert usage codes:\n"
--	  "                  0 - certUsageSSLClient\n"
--	  "                  1 - certUsageSSLServer\n"
--	  "                  2 - certUsageSSLServerWithStepUp\n"
--	  "                  3 - certUsageSSLCA\n"
--	  "                  4 - certUsageEmailSigner\n"
--	  "                  5 - certUsageEmailRecipient\n"
--	  "                  6 - certUsageObjectSigner\n"
--	  "                  7 - certUsageUserCertImport\n"
--	  "                  8 - certUsageVerifyCA\n"
--	  "                  9 - certUsageProtectedObjectSigner\n"
--	  "                 10 - certUsageStatusResponder\n"
--	  "                 11 - certUsageAnyCA",
--	  "Encode or decode CMS messages.",
--	  false  },
--
+@@ -621,5 +570,0 @@ const command commands[] =
 -	{ "install-mds" , mds_install,
 -	  "",		/* no options */
 -	  "Install (or re-install) the MDS database.",
 -	  false  },
 -
-@@ -768,9 +660,0 @@ const command commands[] =
+@@ -768,9 +712,0 @@ const command commands[] =
 -	{ "create-filevaultmaster-keychain", keychain_createMFV,
 -	  "[-p password] [keychain name]\n"
 -	  "    -p       Use \"password\" as the password for the keychain being created\n"
@@ -489,7 +438,7 @@ index e6fa414..117e152 100644
 -      "Create a keychain containing a key pair for FileVault recovery use.",
 -	  false },
 -
-@@ -785,21 +668,0 @@ const command commands[] =
+@@ -785,21 +720,0 @@ const command commands[] =
 -    { "translocate-policy-check", translocate_policy,
 -        "<path to check>\n"
 -        "Displays \"Would translocate\" or \"Would not translocate\"\n"
@@ -511,7 +460,7 @@ index e6fa414..117e152 100644
 -        "Find the original path for a translocated path.",
 -        false },
 -
-@@ -812,18 +674,0 @@ const command commands[] =
+@@ -812,18 +726,0 @@ const command commands[] =
 -#if TARGET_OS_OSX && TARGET_CPU_ARM64
 -    { "filevault" , fvunlock,
 -        "skip-sc-enforcement <data volume UUID> <operation>\n"
@@ -530,7 +479,7 @@ index e6fa414..117e152 100644
 -        "  If any argument is missing, the tool will prompt for it\n",
 -        "Handles Platform SSO specific settings and overrides.",
 -        false },
-@@ -837,9 +682 @@ int do_verbose = 0;
+@@ -837,9 +734 @@ int do_verbose = 0;
 -static bool haveInternal() {
 -    static bool checkedInternal = false;
 -    static bool haveInternal = false;
@@ -541,27 +490,29 @@ index e6fa414..117e152 100644
 -    return haveInternal;
 -}
 +static bool haveInternal(void) { return false; }
-@@ -1082,6 +919,6 @@ sec_errstr(int err)
+@@ -1082,6 +971,8 @@ sec_errstr(int err)
 -    const char *errString;
 -    if (IS_SEC_ERROR(err))
 -        errString = SECErrorString(err);
 -    else
 -        errString = cssmErrorString(err);
 -    return errString;
++    if (IS_SEC_ERROR(err)) return SECErrorString(err);
 +    static _Thread_local char text[1024];
 +    CFStringRef message = SecCopyErrorMessageString(err, NULL);
-+    if (!message || !CFStringGetCString(message, text, sizeof(text), kCFStringEncodingUTF8))
-+        snprintf(text, sizeof(text), "OSStatus %d", err);
++    if (!message || !CFStringGetCString(message, text, sizeof(text), kCFStringEncodingUTF8) ||
++        CFStringHasPrefix(message, CFSTR("OSStatus ")))
++        snprintf(text, sizeof(text), "unknown error %ld=%lx", (long)err, (unsigned long)(long)err);
 +    if (message) CFRelease(message);
 +    return text;
-@@ -1122 +959 @@ main(int argc, char * const *argv)
+@@ -1122 +1013 @@ main(int argc, char * const *argv)
 -	while ((ch = getopt(argc, argv, "hilp:qvR")) != -1)
 +	while ((ch = getopt(argc, argv, "hilp:qv")) != -1)
-@@ -1145,3 +981,0 @@ main(int argc, char * const *argv)
+@@ -1145,3 +1035,0 @@ main(int argc, char * const *argv)
 -		case 'R':
 -                // ensure that use of `security -R` during early boot doesn't hang waiting to send CA events at shutdown (rdar://146406899)
 -                SecCoreAnalyticsSetEnabledForProcess(false);
-@@ -1149,4 +982,0 @@ main(int argc, char * const *argv)
+@@ -1149,4 +1036,0 @@ main(int argc, char * const *argv)
 -			// "Recovery mode", do NOT ask security-checksystem to run when using keychain APIs
 -			// NOTE: this is a hidden option (not in the usage message)
 -                SecKeychainSystemKeychainCheckWouldDeadlock();

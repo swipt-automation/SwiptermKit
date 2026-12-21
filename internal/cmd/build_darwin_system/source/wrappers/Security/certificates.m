@@ -84,18 +84,34 @@ SEC OSStatus SecCertificateAddToKeychain(SecCertificateRef cert, SecKeychainRef 
     return addSecurityObject(keychainPath(keychain), Obj(cert), nil, NULL);
 }
 
+static NSString *normalizedAlias(NSString *name) {
+    NSRange at = [name rangeOfString:@"@"];
+    if (at.location == NSNotFound) return name;
+    return [[name substringToIndex:NSMaxRange(at)] stringByAppendingString:[name substringFromIndex:NSMaxRange(at)].lowercaseString];
+}
+
 SEC OSStatus SecKeychainSearchCreateForCertificateByEmail(CFTypeRef refs, const char *email, SecKeychainSearchRef *out) {
     NSMutableArray *results = [NSMutableArray array];
     OSStatus status = itemSearch(refs, kSecCertificateItemClass, @{}, results);
     if (status && status != errSecItemNotFound) return status;
     NSMutableArray *matches = [NSMutableArray array];
+    NSString *alias = email ? normalizedAlias(@(email)) : nil;
     for (id ref in results) {
         itemRead(ref, false, ^OSStatus(NSMutableDictionary *record) {
-            id cert = itemObject(record);
+            SecCertificateRef cert = Ref(SecCertificateRef, itemObject(record));
+            if (!cert) return errSecDecode;
             CFArrayRef emails = NULL;
-            if (cert && !SecCertificateCopyEmailAddresses(Ref(SecCertificateRef, cert), &emails)) {
-                if ([Obj(emails) containsObject:@(email)]) [matches addObject:ref];
-                CFRelease(emails);
+            SecCertificateCopyEmailAddresses(cert, &emails);
+            NSArray *names = CFBridgingRelease(emails);
+            if (!names.count) {
+                NSString *label = CFBridgingRelease(SecCertificateCopySubjectSummary(cert));
+                names = @[label ?: @"X509 Certificate"];
+            }
+            for (NSString *name in names) {
+                if (!alias || [normalizedAlias(name) isEqual:alias]) {
+                    [matches addObject:ref];
+                    break;
+                }
             }
             return 0;
         });

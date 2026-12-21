@@ -86,6 +86,11 @@ func securityFramework() pkg {
 			if err != nil {
 				return err
 			}
+			cms, err := b.buildSMIME(directory)
+			if err != nil {
+				return err
+			}
+			objects = append(objects, cms...)
 			return b.buildWrapper(filepath.Join(directory, "wrapper"), root, wrapper{
 				installName: installName,
 				source:      "Security",
@@ -120,13 +125,10 @@ func (b *builder) buildSecurityTool(directory, root string) error {
 		err = securityUtilities(directory, filepath.Join(directory, "requirements"))
 	}
 	if err == nil {
-		err = os.Mkdir(filepath.Join(tool, "Security"), 0o755)
+		err = securityCMSHeaders(directory, tool)
 	}
 	if err == nil {
 		err = os.Symlink(filepath.Join(directory, "OSX/include/security_keychain/TrustSettingsSchema.h"), filepath.Join(tool, "Security/TrustSettingsSchema.h"))
-	}
-	if err == nil {
-		err = os.Symlink("../compat.h", filepath.Join(tool, "Security/SecCertificatePriv.h"))
 	}
 	if err == nil {
 		err = b.command(tool, nil, b.cc, slices.Concat(b.cflags, []string{
@@ -144,7 +146,7 @@ func (b *builder) buildSecurityTool(directory, root string) error {
 		"security.c", "readline.c", "leaks.c", "display_error_code.c", "access_utils.c",
 		"keychain_add.c", "keychain_create.c", "keychain_delete.c", "keychain_list.c", "keychain_lock.c",
 		"keychain_set_settings.c", "keychain_show_info.c", "keychain_unlock.c", "keychain_utilities.c",
-		"key_create.c", "identity_prefs.c",
+		"key_create.c", "identity_prefs.c", "cmsutil.c", "../../OSX/include/security_asn1/secErrorStr.c",
 		"keychain_find.c", "keychain_import.c", "keychain_export.m", "identity_find.m", "trusted_cert_add.c",
 		"trusted_cert_dump.c", "trusted_cert_utils.c", "trusted_cert_ssl.m", "trust_settings_impexp.c",
 		"verify_cert.c", "authz.c", "requirement.c", "../../OSX/utilities/fileIo.c", "../../OSX/sec/Security/SecBase64.c",

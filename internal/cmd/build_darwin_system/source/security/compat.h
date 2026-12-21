@@ -41,3 +41,4 @@ extern OSStatus SecRequirementEvaluate(SecRequirementRef, CFArrayRef, CFDictiona
 extern Boolean SecTranslocateIsTranslocatedURL(CFURLRef, Boolean *, CFErrorRef *);
 extern Boolean SecTranslocateURLShouldRunTranslocated(CFURLRef, Boolean *, CFErrorRef *);
 extern CFURLRef SecTranslocateCreateOriginalPathForURL(CFURLRef, CFErrorRef *);
+extern OSStatus SecCertificateFindBySubjectKeyID(CFTypeRef, const CSSM_DATA *, SecCertificateRef *);

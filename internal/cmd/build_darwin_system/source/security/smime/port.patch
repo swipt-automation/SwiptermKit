@@ -1,0 +1,272 @@
+diff --git a/cert.c b/cert.c
+index 8ffc90a..500d6c1 100644
+--- a/cert.c
++++ b/cert.c
+@@ -746,17 +746,4 @@ SECStatus CERT_FindSubjectKeyIDExtension(SecCertificateRef cert, SECItem* retIte
+-    CSSM_DATA_PTR fieldValue = NULL;
+-    OSStatus ortn;
+-    CSSM_X509_EXTENSION* extp;
+-    CE_SubjectKeyID* skid;
+-
+-    ortn = SecCertificateCopyFirstFieldValue(cert, &CSSMOID_SubjectKeyIdentifier, &fieldValue);
+-    if (ortn || (fieldValue == NULL)) {
+-        /* this cert doesn't have that extension */
+-        return SECFailure;
+-    }
+-    extp = (CSSM_X509_EXTENSION*)fieldValue->Data;
+-    skid = (CE_SubjectKeyID*)extp->value.parsedValue;
+-    retItem->Data = (uint8*)PORT_Alloc(skid->Length);
+-    retItem->Length = skid->Length;
+-    memmove(retItem->Data, skid->Data, retItem->Length);
+-    SecCertificateReleaseFirstFieldValue(cert, &CSSMOID_SubjectKeyIdentifier, fieldValue);
+-    return SECSuccess;
++    CFDataRef skid = SecCertificateGetSubjectKeyID(cert);
++    if (!skid) return SECFailure;
++    SECItem item = {(size_t)CFDataGetLength(skid), (uint8_t*)CFDataGetBytePtr(skid)};
++    return SECITEM_CopyItem(NULL, retItem, &item);
+diff --git a/cmscinfo.c b/cmscinfo.c
+index 86ec04c..430831e 100644
+--- a/cmscinfo.c
++++ b/cmscinfo.c
+@@ -405,2 +405,5 @@ void SecCmsContentInfoSetBulkKey(SecCmsContentInfoRef cinfo, SecSymmetricKeyRef
+-    const CSSM_KEY* cssmKey = NULL;
+-
++    if (!bulkkey || !cinfo || CFGetTypeID(bulkkey) != CFDataGetTypeID()) {
++        return;
++    }
++    CFRetainSafe(bulkkey);
++    CFReleaseNull(cinfo->bulkkey);
+@@ -408,3 +411,7 @@ void SecCmsContentInfoSetBulkKey(SecCmsContentInfoRef cinfo, SecSymmetricKeyRef
+-    CFRetainSafe(cinfo->bulkkey);
+-    SecKeyGetCSSMKey(cinfo->bulkkey, &cssmKey);
+-    cinfo->keysize = cssmKey && cssmKey->KeyHeader.LogicalKeySizeInBits < INT_MAX ? (int)cssmKey->KeyHeader.LogicalKeySizeInBits : 0;
++    long long bulkKeySize = CFDataGetLength((CFDataRef)bulkkey) * 8;
++    if (bulkKeySize < INT_MAX) {
++        cinfo->keysize = (int)bulkKeySize;
++    } else {
++        CFReleaseNull(cinfo->bulkkey);
++        cinfo->keysize = 0;
++    }
+diff --git a/cmscipher.c b/cmscipher.c
+index afca24a..beec4f0 100644
+--- a/cmscipher.c
++++ b/cmscipher.c
+@@ -110 +110 @@ SecCmsCipherContextStart(PRArenaPool* poolp, SecSymmetricKeyRef key, SECAlgorith
+-    if (!key || CFDataGetLength(key) < 0) {
++    if (!key || CFGetTypeID(key) != CFDataGetTypeID() || CFDataGetLength((CFDataRef)key) < 0) {
+@@ -218,2 +218,2 @@ SecCmsCipherContextStart(PRArenaPool* poolp, SecSymmetricKeyRef key, SECAlgorith
+-                        CFDataGetBytePtr(key),
+-                        (size_t)CFDataGetLength(key),
++                        CFDataGetBytePtr((CFDataRef)key),
++                        (size_t)CFDataGetLength((CFDataRef)key),
+@@ -279,2 +279,2 @@ void SecCmsCipherContextDestroy(SecCmsCipherContextRef cc)
+-static unsigned int SecCmsCipherContextLength(
+-                                     SecCmsCipherContextRef cc, unsigned int input_len, Boolean final, Boolean encrypt)
++static size_t SecCmsCipherContextLength(
++                                     SecCmsCipherContextRef cc, size_t input_len, Boolean final, Boolean encrypt)
+@@ -307,2 +307,2 @@ static unsigned int SecCmsCipherContextLength(
+-unsigned int SecCmsCipherContextDecryptLength(
+-                                              SecCmsCipherContextRef cc, unsigned int input_len, Boolean final)
++size_t SecCmsCipherContextDecryptLength(
++                                              SecCmsCipherContextRef cc, size_t input_len, Boolean final)
+@@ -330,2 +330,2 @@ unsigned int SecCmsCipherContextDecryptLength(
+-unsigned int SecCmsCipherContextEncryptLength(
+-                                              SecCmsCipherContextRef cc, unsigned int input_len, Boolean final)
++size_t SecCmsCipherContextEncryptLength(
++                                              SecCmsCipherContextRef cc, size_t input_len, Boolean final)
+@@ -339,2 +339,2 @@ static OSStatus SecCmsCipherContextCrypt(SecCmsCipherContextRef cc,
+-                                         unsigned int* output_len_p,
+-                                         unsigned int max_output_len,
++                                         size_t* output_len_p,
++                                         size_t max_output_len,
+@@ -342 +342 @@ static OSStatus SecCmsCipherContextCrypt(SecCmsCipherContextRef cc,
+-                                         unsigned int input_len,
++                                         size_t input_len,
+@@ -361 +361 @@ static OSStatus SecCmsCipherContextCrypt(SecCmsCipherContextRef cc,
+-        *output_len_p = (unsigned int)bytes_output; /* This cast is safe since bytes_output can't be bigger than max_output_len */
++        *output_len_p = bytes_output;
+@@ -399,2 +399,2 @@ static OSStatus SecCmsCipherContextCrypt(SecCmsCipherContextRef cc,
+-                                        unsigned int* output_len_p,
+-                                        unsigned int max_output_len,
++                                        size_t* output_len_p,
++                                        size_t max_output_len,
+@@ -402 +402 @@ static OSStatus SecCmsCipherContextCrypt(SecCmsCipherContextRef cc,
+-                                        unsigned int input_len,
++                                        size_t input_len,
+@@ -446,2 +446,2 @@ OSStatus SecCmsCipherContextEncrypt(SecCmsCipherContextRef cc,
+-                                    unsigned int* output_len_p,
+-                                    unsigned int max_output_len,
++                                    size_t* output_len_p,
++                                    size_t max_output_len,
+@@ -449 +449 @@ OSStatus SecCmsCipherContextEncrypt(SecCmsCipherContextRef cc,
+-                                    unsigned int input_len,
++                                    size_t input_len,
+diff --git a/cmsdigest.c b/cmsdigest.c
+index 71912ce..105ea78 100644
+--- a/cmsdigest.c
++++ b/cmsdigest.c
+@@ -42 +42 @@
+-#include "SecAsn1Item.h"
++#include "secitem.h"
+diff --git a/cmsenvdata.c b/cmsenvdata.c
+index a6b4f1c..51bc346 100644
+--- a/cmsenvdata.c
++++ b/cmsenvdata.c
+@@ -163 +163 @@ OSStatus SecCmsEnvelopedDataEncodeBeforeStart(SecCmsEnvelopedDataRef envd)
+-    CSSM_ALGORITHMS algorithm;
++
+@@ -208 +208 @@ OSStatus SecCmsEnvelopedDataEncodeBeforeStart(SecCmsEnvelopedDataRef envd)
+-            (SecArenaPoolRef)poolp, cinfo, SEC_OID_DES_EDE3_CBC, NULL, 168);
++            (SecArenaPoolRef)poolp, cinfo, SEC_OID_DES_EDE3_CBC, NULL, 192);
+@@ -215,2 +215,6 @@ OSStatus SecCmsEnvelopedDataEncodeBeforeStart(SecCmsEnvelopedDataRef envd)
+-    algorithm = SECOID_FindyCssmAlgorithmByTag(bulkalgtag);
+-    if (!algorithm  || SecCmsContentInfoGetBulkKeySize(cinfo) < 0) {
++    CFIndex keysize = ((CFIndex)cinfo->keysize + 7) / 8;
++    if (keysize <= 0) {
++        goto loser;
++    }
++    uint8_t* key_material = (uint8_t*)malloc((size_t)keysize);
++    if (!key_material) {
+@@ -219,8 +223 @@ OSStatus SecCmsEnvelopedDataEncodeBeforeStart(SecCmsEnvelopedDataRef envd)
+-    rv = SecKeyGenerate(NULL, /* keychainRef */
+-                        algorithm,
+-                        (uint32_t)SecCmsContentInfoGetBulkKeySize(cinfo),
+-                        0, /* contextHandle */
+-                        CSSM_KEYUSE_ENCRYPT | CSSM_KEYUSE_DECRYPT,
+-                        CSSM_KEYATTR_EXTRACTABLE,
+-                        NULL, /* initialAccess */
+-                        &bulkkey);
++    rv = SecRandomCopyBytes(kSecRandomDefault, (size_t)keysize, key_material);
+@@ -227,0 +225,7 @@ OSStatus SecCmsEnvelopedDataEncodeBeforeStart(SecCmsEnvelopedDataRef envd)
++        free(key_material);
++        goto loser;
++    }
++    bulkkey = (SecSymmetricKeyRef)CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, key_material, keysize, kCFAllocatorMalloc);
++
++    if (!bulkkey) {
++        free(key_material);
+diff --git a/cmspubkey.c b/cmspubkey.c
+index 1bab70e..45c571e 100644
+--- a/cmspubkey.c
++++ b/cmspubkey.c
+@@ -40 +40 @@
+-#include "SecAsn1Item.h"
++#include "secitem.h"
+@@ -97,8 +96,0 @@ OSStatus SecCmsUtilEncryptSymKeyRSAPubKey(PLArenaPool* poolp,
+-#if TARGET_OS_OSX
+-    rv = SecKeyGetStrengthInBits(publickey, NULL, &data_len);
+-    if (rv) {
+-        goto loser;
+-    }
+-    // Convert length to bytes;
+-    data_len = data_len / 8;
+-#else
+@@ -106 +97,0 @@ OSStatus SecCmsUtilEncryptSymKeyRSAPubKey(PLArenaPool* poolp,
+-#endif
+@@ -472 +463 @@ OSStatus SecCmsUtilEncryptSymKeyECDH(PLArenaPool* poolp,
+-    if (CFDataGetLength(key) < 0) {
++    if (CFDataGetLength((CFDataRef)key) < 0) {
+@@ -475 +466 @@ OSStatus SecCmsUtilEncryptSymKeyECDH(PLArenaPool* poolp,
+-    size_t expectedEncKeyLength = CCCryptorGetOutputLength(ciphercc, (size_t)CFDataGetLength(key), true);
++    size_t expectedEncKeyLength = CCCryptorGetOutputLength(ciphercc, (size_t)CFDataGetLength((CFDataRef)key), true);
+@@ -479 +470 @@ OSStatus SecCmsUtilEncryptSymKeyECDH(PLArenaPool* poolp,
+-        ciphercc, CFDataGetBytePtr(key), (size_t)CFDataGetLength(key), encKey->Data, expectedEncKeyLength, &bytes_output);
++        ciphercc, CFDataGetBytePtr((CFDataRef)key), (size_t)CFDataGetLength((CFDataRef)key), encKey->Data, expectedEncKeyLength, &bytes_output);
+diff --git a/cmssiginfo.c b/cmssiginfo.c
+index 13f1734..46b8d1a 100644
+--- a/cmssiginfo.c
++++ b/cmssiginfo.c
+@@ -57 +57 @@
+-#include <libDER/asn1Types.h>
++
+diff --git a/crypto-embedded.c b/crypto-embedded.c
+index 1aff275..25d9014 100644
+--- a/crypto-embedded.c
++++ b/crypto-embedded.c
+@@ -0,0 +1,3 @@
++#include "cmslocal.h"
++#include "cryptohi.h"
++#if 0
+@@ -493,0 +497 @@ SecCertificateRef CERT_DupCertificate(SecCertificateRef cert)
++#endif
+@@ -496 +500 @@ SECStatus WRAP_PubWrapSymKey(SecPublicKeyRef publickey, SecSymmetricKeyRef bulkk
+-    if (CFDataGetLength(bulkkey) < 0) {
++    if (CFDataGetLength((CFDataRef)bulkkey) < 0) {
+@@ -501,2 +505,2 @@ SECStatus WRAP_PubWrapSymKey(SecPublicKeyRef publickey, SecSymmetricKeyRef bulkk
+-                         CFDataGetBytePtr(bulkkey),
+-                         (size_t)CFDataGetLength(bulkkey),
++                         CFDataGetBytePtr((CFDataRef)bulkkey),
++                         (size_t)CFDataGetLength((CFDataRef)bulkkey),
+@@ -519,0 +524 @@ SecSymmetricKeyRef WRAP_PubUnwrapSymKey(SecPrivateKeyRef privkey, const SecAsn1I
++        free(bulkkey_buffer);
+@@ -524,0 +530 @@ SecSymmetricKeyRef WRAP_PubUnwrapSymKey(SecPrivateKeyRef privkey, const SecAsn1I
++    if (!bulkkey) free(bulkkey_buffer);
+@@ -528,0 +535 @@ SecSymmetricKeyRef WRAP_PubUnwrapSymKey(SecPrivateKeyRef privkey, const SecAsn1I
++#if 0
+@@ -555,0 +563,2 @@ bool CERT_CheckIssuerAndSerial(SecCertificateRef cert, SecAsn1Item* issuer, SecA
++
++#endif
+diff --git a/cryptohi.c b/cryptohi.c
+index ea48685..6ffaa3a 100644
+--- a/cryptohi.c
++++ b/cryptohi.c
+@@ -57,0 +58 @@
++#if USE_CDSA_CRYPTO
+@@ -155,0 +157,2 @@ loser:
++#endif
++
+@@ -461,0 +465 @@ SECStatus VFY_VerifyDigest(SECItem* digest,
++#if USE_CDSA_CRYPTO
+@@ -526,0 +531 @@ out:
++#endif
+diff --git a/cryptohi.h b/cryptohi.h
+index 1039015..d51283e 100644
+--- a/cryptohi.h
++++ b/cryptohi.h
+@@ -144 +144 @@ extern SecSymmetricKeyRef
+-WRAP_PubUnwrapSymKey(SecPrivateKeyRef privkey, CSSM_DATA_PTR encKey, SECOidTag bulkalgtag);
++WRAP_PubUnwrapSymKey(SecPrivateKeyRef privkey, const CSSM_DATA *encKey, SECOidTag bulkalgtag);
+diff --git a/smimeutil.c b/smimeutil.c
+index 575852f..3158954 100644
+--- a/smimeutil.c
++++ b/smimeutil.c
+@@ -236 +236 @@ static OSStatus nss_smime_get_cipher_for_alg_and_key(SECAlgorithmID* algid,
+-    unsigned int keylen_bits;
++    CFIndex keylen_bits;
+@@ -242,2 +242,2 @@ static OSStatus nss_smime_get_cipher_for_alg_and_key(SECAlgorithmID* algid,
+-            if (SecKeyGetStrengthInBits(key, algid, &keylen_bits))
+-                return SECFailure;
++            if (!key || CFGetTypeID(key) != CFDataGetTypeID()) return SECFailure;
++            keylen_bits = CFDataGetLength((CFDataRef)key) * 8;
+diff --git a/tsaSupport.c b/tsaSupport.c
+index 47168f6..0303330 100644
+--- a/tsaSupport.c
++++ b/tsaSupport.c
+@@ -46 +46 @@
+-#include <Security/SecFramework.h>
++
+@@ -424 +424 @@ void displayTSTInfo(SecAsn1TSATSTInfo* tstInfo)
+-#include <xpc/private.h>
++#include <xpc/xpc.h>
+@@ -523,4 +523,4 @@ static OSStatus sendTSARequestWithXPC(const unsigned char* tsaReq,
+-    xpc_object_t message = xpc_create_with_format(
+-        "{operation: TimeStampRequest, ServerURL: %value, TimeStampRequest: %value}",
+-        url_as_xpc_string,
+-        tsaReqData);
++    xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
++    xpc_dictionary_set_string(message, "operation", "TimeStampRequest");
++    xpc_dictionary_set_value(message, "ServerURL", url_as_xpc_string);
++    xpc_dictionary_set_value(message, "TimeStampRequest", tsaReqData);
+@@ -647 +647 @@ CFMutableDictionaryRef SecCmsTSAGetDefaultContext(CFErrorRef* error)
+-    require_action(secFWbundle = SecFrameworkGetBundle(),
++    require_action(secFWbundle = CFBundleGetBundleWithIdentifier(CFSTR("com.apple.security")),
+@@ -914 +914 @@ static OSStatus SecTSAValidateTimestamp(const SecAsn1TSATSTInfo* tstInfo,
+-    if (SecCertificateIsValidX(signerCert, genTime)) {  // iOS?
++    if (SecCertificateIsValid(signerCert, genTime)) {  // iOS?
+@@ -1076 +1076 @@ static OSStatus verifySigners(SecCmsSignedDataRef signedData, int numberOfSigner
+-        require(policy = SecPolicyCreateWithOID(kSecPolicyAppleTimeStamping), xit);
++        require(policy = SecPolicyCreateWithProperties(kSecPolicyAppleTimeStamping, NULL), xit);
+@@ -1135,0 +1136 @@ static OSStatus verifySigners(SecCmsSignedDataRef signedData, int numberOfSigner
++#ifndef NDEBUG
+@@ -1147,0 +1149 @@ static OSStatus verifySigners(SecCmsSignedDataRef signedData, int numberOfSigner
++#endif
