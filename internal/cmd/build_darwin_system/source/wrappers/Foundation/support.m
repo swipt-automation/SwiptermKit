@@ -173,15 +173,12 @@ static const search_path search_paths[] = {
 
 static void search_paths_append(NSMutableArray<NSString *> *result, NSSearchPathDirectory directory,
                                 NSUInteger domains, BOOL expand) {
-    if (directory == NSAllApplicationsDirectory) {
-        for (NSSearchPathDirectory each = NSApplicationDirectory; each <= NSAdminApplicationDirectory; ++each) {
-            search_paths_append(result, each, domains, expand);
+    if (directory == NSApplicationScriptsDirectory && (domains & NSUserDomainMask)) {
+        NSString *name = NSBundle.mainBundle.bundleIdentifier ?: NSProcessInfo.processInfo.processName;
+        NSString *base = [guest_home() stringByAppendingPathComponent:@"Library/Application Scripts"];
+        if (name.length && base) {
+            [result addObject:[base stringByAppendingPathComponent:name]];
         }
-        return;
-    }
-    if (directory == NSAllLibrariesDirectory) {
-        search_paths_append(result, NSLibraryDirectory, domains, expand);
-        search_paths_append(result, NSDeveloperDirectory, domains, expand);
         return;
     }
     NSString *home = nil;
@@ -211,7 +208,28 @@ static void search_paths_append(NSMutableArray<NSString *> *result, NSSearchPath
 
 NSArray<NSString *> *guest_search_paths(NSUInteger directory, NSUInteger domains, BOOL expand) {
     NSMutableArray<NSString *> *result = [NSMutableArray array];
-    search_paths_append(result, directory, domains, expand);
+    // macOS also accepts bit 16 for the user home outside the app sandbox. A guest has one home.
+    // Aggregate searches visit each domain in turn, with a different order for bit 16 alone.
+    const NSUInteger outside = 1U << 16;
+    BOOL reverseUser = (domains & outside) && !(domains & NSUserDomainMask);
+    if (domains & outside) domains |= NSUserDomainMask;
+    if (directory != NSAllApplicationsDirectory && directory != NSAllLibrariesDirectory) {
+        search_paths_append(result, directory, domains, expand);
+        return result;
+    }
+    const NSSearchPathDirectory applications[] = {NSApplicationDirectory, NSAdminApplicationDirectory,
+                                                  NSDeveloperApplicationDirectory, NSDemoApplicationDirectory};
+    const NSSearchPathDirectory libraries[] = {NSLibraryDirectory, NSDeveloperDirectory};
+    BOOL apps = directory == NSAllApplicationsDirectory;
+    const NSSearchPathDirectory *entries = apps ? applications : libraries;
+    NSUInteger count = apps ? 4 : 2;
+    for (NSUInteger bit = NSUserDomainMask; bit <= NSSystemDomainMask; bit <<= 1) {
+        if (!(domains & bit)) continue;
+        for (NSUInteger i = 0; i < count; i++) {
+            NSUInteger index = bit == NSUserDomainMask && reverseUser ? count - i - 1 : i;
+            search_paths_append(result, entries[index], bit, expand);
+        }
+    }
     return result;
 }
 
