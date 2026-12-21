@@ -423,7 +423,25 @@ static bool resolve_at(int dirfd, const char *path, lookup_mode mode, darwin_nod
     if (path[0] != '/' && dirfd != AT_FDCWD && !darwin_fd_visible(dirfd)) {
         return false;
     }
-    return resolve_from(&darwin_runtime, darwin_cred_current(), dirfd, path, mode, node);
+    const darwin_cred *cred = darwin_cred_current();
+    bool resolved = resolve_from(&darwin_runtime, cred, dirfd, path, mode, node);
+    if (path[0] != '/' || (resolved ? node->exists : errno != ENOENT)) {
+        return resolved;
+    }
+
+    // Host frameworks can return the backing paths of mounted files in bundle URLs.
+    char guest[DARWIN_PATH_MAX];
+    if (!darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
+        return resolved;
+    }
+    if (resolved && mode == LOOKUP_EXCLUSIVE) {
+        darwin_at at = darwin_node_location(node);
+        struct stat info;
+        if (fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+            return true;
+        }
+    }
+    return resolve_from(&darwin_runtime, cred, AT_FDCWD, guest, mode, node);
 }
 
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node) {
