@@ -267,6 +267,8 @@ static uint8_t *adhoc_signature_blob(const uint8_t *signature, size_t length, si
     }
     if (has_cms) {
         total -= 8;
+    } else {
+        total += 8;
     }
     uint8_t *output = calloc(1, total);
     if (output == nullptr) {
