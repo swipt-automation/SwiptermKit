@@ -399,6 +399,19 @@ static char *shim_launch_version_for_user_service_4coresim(const char *name) {
     xpc_release(request);
     xpc_connection_cancel(broker);
     xpc_release(broker);
+    // xpc_init_services publishes user services before their first request starts a process.
+    if (!result) {
+        pthread_mutex_lock(&darwin_locks.bundles);
+        xpc_object_t service = bundle_services ? xpc_dictionary_get_dictionary(bundle_services, name) : nullptr;
+        xpc_object_t info = service ? xpc_dictionary_get_dictionary(service, "info") : nullptr;
+        xpc_object_t options = info ? xpc_dictionary_get_dictionary(info, "XPCService") : nullptr;
+        const char *type = options ? xpc_dictionary_get_string(options, "ServiceType") : nullptr;
+        if (type && !strcmp(type, "User")) {
+            const char *declared = xpc_dictionary_get_string(info, "CFBundleVersion");
+            result = declared ? strdup(declared) : nullptr;
+        }
+        pthread_mutex_unlock(&darwin_locks.bundles);
+    }
     return result;
 }
 DARWIN_SHIM(launch_version_for_user_service_4coresim)
