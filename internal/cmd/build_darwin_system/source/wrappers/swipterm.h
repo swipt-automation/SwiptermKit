@@ -8,6 +8,7 @@
 
 #ifdef __OBJC__
 #include <objc/runtime.h>
+#include <xpc/xpc.h>
 #define SWIPTERM_PACKAGE_TYPES sel_registerName("swiptermRegisteredPackageTypes")
 #else
 typedef struct objc_class *Class;
@@ -39,6 +40,10 @@ void swipterm_distributed_listen(void (*handler)(const void *bytes, size_t lengt
 void swipterm_distributed_post(const void *bytes, size_t length);
 
 void *swipterm_missing_symbol(const char *library, const char *name);
+
+#ifdef __OBJC__
+xpc_connection_t swipterm_xpc_register_listener(const char *name, xpc_connection_t listener) XPC_RETURNS_RETAINED;
+#endif
 
 IMP swipterm_objc_route(Class cls, SEL selector, IMP guest_caller);
 

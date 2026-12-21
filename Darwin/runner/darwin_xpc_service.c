@@ -92,20 +92,6 @@ static bool build_job(job_search *search, const char *path, xpc_object_t info, j
             return false;
         }
     }
-    uid_t uid = domain == SYSTEM ? 0 : search->uid;
-    char username[256];
-    const char *user = options ? xpc_dictionary_get_string(options, "UserName") : nullptr;
-    if (user) {
-        darwin_cred cred;
-        if (!darwin_users_login(&darwin_runtime, user, &cred)) {
-            return false;
-        }
-        uid = cred.uid;
-    } else if (darwin_users_name(&darwin_runtime, uid, username, sizeof(username))) {
-        user = username;
-    } else {
-        return false;
-    }
     xpc_object_t request = search->request;
     uuid_string_t instance = {};
     if (search->instance) {
@@ -117,16 +103,31 @@ static bool build_job(job_search *search, const char *path, xpc_object_t info, j
         asprintf(&key, "pid/%llu/%s/%s", (unsigned long long)darwin_self->unique_id, instance, label);
         break;
     case USER:
-        asprintf(&key, "user/%u/%s/%s", search->uid, instance, label);
+        asprintf(&key, bundle ? "user/%u/%s/%s" : "agent/%u/%s/%s", search->uid, instance, label);
         break;
     case SYSTEM:
-        asprintf(&key, "system/%s/%s", instance, label);
+        asprintf(&key, bundle ? "system/%s/%s" : "daemon/%s/%s", instance, label);
         break;
     }
     xpc_dictionary_set_string(request, "key", key);
     xpc_dictionary_set_bool(request, "isolated", domain == PROCESS || search->instance);
     free(key);
     xpc_dictionary_set_string(request, "label", label);
+    // A declared job owns its name even when its configured user cannot be resolved.
+    uid_t uid = domain == SYSTEM ? 0 : search->uid;
+    char username[256];
+    const char *user = options ? xpc_dictionary_get_string(options, "UserName") : nullptr;
+    if (user) {
+        darwin_cred cred;
+        if (!darwin_users_login(&darwin_runtime, user, &cred)) {
+            return true;
+        }
+        uid = cred.uid;
+    } else if (darwin_users_name(&darwin_runtime, uid, username, sizeof(username))) {
+        user = username;
+    } else {
+        return true;
+    }
     xpc_dictionary_set_string(request, "user", user);
     if (version) {
         xpc_dictionary_set_string(request, "version", version);
@@ -321,16 +322,20 @@ static void shim_xpc_add_bundle(const char *path, int flags) {
 }
 DARWIN_SHIM(xpc_add_bundle)
 
-static void find_job(job_search *search, bool privileged) {
-    if (!privileged) {
+static void find_job(job_search *search, darwin_xpc_scope scope) {
+    if (scope == DARWIN_XPC_BOOTSTRAP || scope == DARWIN_XPC_BUNDLE) {
         shim_xpc_init_services();
         pthread_mutex_lock(&darwin_locks.bundles);
         xpc_object_t service = xpc_dictionary_get_dictionary(bundle_services, search->name);
         pthread_mutex_unlock(&darwin_locks.bundles);
-        if (service && build_job(search, xpc_dictionary_get_string(service, "path"),
-                                 xpc_dictionary_get_dictionary(service, "info"), PROCESS)) {
+        if (service) {
+            build_job(search, xpc_dictionary_get_string(service, "path"),
+                      xpc_dictionary_get_dictionary(service, "info"), PROCESS);
             return;
         }
+        if (scope == DARWIN_XPC_BUNDLE) return;
+    }
+    if (scope != DARWIN_XPC_PRIVILEGED) {
         char home[DARWIN_PATH_MAX];
         if (darwin_users_home(&darwin_runtime, search->uid, home, nullptr)) {
             char agents[DARWIN_PATH_MAX];
@@ -349,11 +354,14 @@ static void find_job(job_search *search, bool privileged) {
     }
 }
 
-xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool privileged, bool non_launching,
+xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope, bool non_launching,
                             const unsigned char *instance) {
     xpc_object_t request = xpc_dictionary_create_empty();
     job_search search = {name, uid, instance, request};
-    find_job(&search, privileged);
+    find_job(&search, scope);
+    if (scope == DARWIN_XPC_BUNDLE || scope == DARWIN_XPC_PRIVILEGED) {
+        xpc_dictionary_set_bool(request, "isolated", true);
+    }
     xpc_dictionary_set_string(request, "lookup", name);
     xpc_dictionary_set_bool(request, "non_launching", non_launching);
     return request;
@@ -415,7 +423,8 @@ static bool guest_service(const char *name, mach_port_t *port, uid_t uid, pid_t 
     if ((flags & BOOTSTRAP_PER_PID_SERVICE) && pid != getpid()) {
         return false;
     }
-    xpc_object_t request = darwin_xpc_job(name, uid, flags & BOOTSTRAP_PRIVILEGED_SERVER, false,
+    darwin_xpc_scope scope = flags & BOOTSTRAP_PRIVILEGED_SERVER ? DARWIN_XPC_PRIVILEGED : DARWIN_XPC_BOOTSTRAP;
+    xpc_object_t request = darwin_xpc_job(name, uid, scope, false,
                                           flags & BOOTSTRAP_SPECIFIC_INSTANCE ? instance : nullptr);
     xpc_connection_t broker = darwin_xpc_broker();
     xpc_connection_activate(broker);

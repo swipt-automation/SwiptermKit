@@ -10,7 +10,15 @@ xpc_object_t xpc_create_from_plist(const void *bytes, size_t length);
 void darwin_xpc_images_added(darwin_image *const *images, size_t count);
 xpc_object_t darwin_xpc_plist(const char *path);
 xpc_connection_t darwin_xpc_broker(void);
-xpc_object_t darwin_xpc_job(const char *name, uid_t uid, bool privileged, bool non_launching,
+
+typedef enum {
+    DARWIN_XPC_BOOTSTRAP,
+    DARWIN_XPC_BUNDLE,
+    DARWIN_XPC_MACH,
+    DARWIN_XPC_PRIVILEGED,
+} darwin_xpc_scope;
+
+xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope, bool non_launching,
                             const unsigned char *instance);
 // Only a confirmed miss returns nullptr. A failed guest job still owns its name.
 xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request);

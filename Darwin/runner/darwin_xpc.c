@@ -192,6 +192,7 @@ typedef struct {
     uint64_t flags;
     bool target_uid;
     bool host;
+    bool transient;
     bool non_launching;
     bool has_instance;
     uint8_t bs_type;
@@ -367,6 +368,11 @@ static xpc_connection_t connect_service(conn *c, xpc_connection_t broker) {
     if (service || ended) {
         return service;
     }
+    // A dynamic Mach registration dies with its endpoint. Only managed jobs restart.
+    if (c->transient) {
+        disconnect_service(c, nullptr, "Registered service exited");
+        return nullptr;
+    }
     xpc_object_t reply = darwin_xpc_lookup(broker, c->job);
     identity remote = {.euid = (uid_t)-1, .egid = (gid_t)-1};
     bool host = !reply;
@@ -407,6 +413,7 @@ static xpc_connection_t connect_service(conn *c, xpc_connection_t broker) {
     ended = c->invalidation != nullptr;
     if (!ended) {
         c->host = host;
+        c->transient = !host && !xpc_dictionary_get_string(c->job, "key");
         c->service = xpc_retain(service);
         c->remote = remote;
     }
@@ -519,25 +526,23 @@ void shim__xpc_connection_set_event_handler_f(xpc_connection_t connection, event
 }
 DARWIN_SHIM(_xpc_connection_set_event_handler_f)
 
-static bool register_service(conn *c, xpc_connection_t listener) {
+static xpc_connection_t register_service(const char *name, xpc_connection_t listener) {
     xpc_connection_t broker = darwin_xpc_broker();
     xpc_connection_activate(broker);
     xpc_object_t request = xpc_dictionary_create(nullptr, nullptr, 0);
-    xpc_dictionary_set_string(request, "register", c->name);
+    xpc_dictionary_set_string(request, "register", name);
     xpc_dictionary_set_connection(request, "endpoint", listener);
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
     bool ok = xpc_get_type(reply) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_bool(reply, "ok");
     xpc_release(reply);
     xpc_release(request);
-    pthread_mutex_lock(&darwin_locks.xpc);
-    if (ok && !c->invalidation) {
-        c->registration = broker;
-        broker = nullptr;
+    if (!ok) {
+        close_connection(broker);
+        return nullptr;
     }
-    pthread_mutex_unlock(&darwin_locks.xpc);
-    close_connection(broker);
-    return ok;
+    return broker;
 }
+DARWIN_SHIM_AS(swipterm_xpc_register_listener, register_service)
 
 void shim_xpc_connection_activate(xpc_connection_t connection) {
     conn *c = conn_of(connection);
@@ -550,8 +555,9 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
     }
     xpc_connection_activate(connection);
     if (c->send_queue) {
-        c->job = darwin_xpc_job(c->name, c->uid, c->flags & MACH_SERVICE_PRIVILEGED, c->non_launching,
-                                c->has_instance ? c->instance : nullptr);
+        darwin_xpc_scope scope = c->bundle ? DARWIN_XPC_BUNDLE : DARWIN_XPC_MACH;
+        if (c->flags & MACH_SERVICE_PRIVILEGED) scope = DARWIN_XPC_PRIVILEGED;
+        c->job = darwin_xpc_job(c->name, c->uid, scope, c->non_launching, c->has_instance ? c->instance : nullptr);
         // Native clients report unknown names on activation, even without a
         // first send. Leave declared guest jobs cold until a message arrives.
         if (!xpc_dictionary_get_string(c->job, "key")) {
@@ -566,8 +572,19 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
         }
         dispatch_activate(c->queue);
         dispatch_activate(c->send_queue);
-    } else if (c->role == ROLE_LISTENER && c->name && !register_service(c, connection)) {
-        xpc_connection_cancel(connection);
+    } else if (c->role == ROLE_LISTENER && c->name) {
+        xpc_connection_t registration = register_service(c->name, connection);
+        if (!registration) {
+            xpc_connection_cancel(connection);
+            return;
+        }
+        pthread_mutex_lock(&darwin_locks.xpc);
+        if (!c->invalidation) {
+            c->registration = registration;
+            registration = nullptr;
+        }
+        pthread_mutex_unlock(&darwin_locks.xpc);
+        close_connection(registration);
     }
 }
 DARWIN_SHIM(xpc_connection_activate)
