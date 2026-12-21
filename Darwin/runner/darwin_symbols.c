@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <objc/runtime.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -21,6 +22,7 @@ typedef struct {
     const char *name;
     char *message;
     size_t length;
+    Class superclass;
 } missing_symbol;
 
 static uintptr_t missing_base;
@@ -76,6 +78,35 @@ bool darwin_missing_symbol_range(uintptr_t address) {
     missing_symbol *slot = &missing[(address - missing_base) / MISSING_SLOT_SIZE];
     write(STDERR_FILENO, slot->message, slot->length);
     _exit(127);
+}
+
+Class darwin_missing_superclass(uintptr_t address) {
+    size_t index = (address - missing_base) / MISSING_SLOT_SIZE;
+    missing_symbol *slot = &missing[index];
+    if (slot->superclass) {
+        return slot->superclass;
+    }
+    const char *name = strstr(slot->name, "$_");
+    char *label;
+    if (asprintf(&label, "__SwiptermMissing_%zu_%s", index, name ? name + 2 : slot->name) < 0) {
+        return Nil;
+    }
+    Class cls = objc_allocateClassPair(objc_lookUpClass("NSObject"), label, 0);
+    free(label);
+    if (!cls) {
+        return Nil;
+    }
+    IMP initialize = imp_implementationWithBlock((id)^(id) {
+        darwin_missing_symbol_trap(address);
+    });
+    if (!class_addMethod(object_getClass((id)cls), sel_registerName("initialize"), initialize, "v@:")) {
+        imp_removeBlock(initialize);
+        objc_disposeClassPair(cls);
+        return Nil;
+    }
+    objc_registerClassPair(cls);
+    slot->superclass = cls;
+    return cls;
 }
 
 typedef struct {
