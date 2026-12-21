@@ -2,7 +2,8 @@
 #import "swipterm.h"
 #include <dlfcn.h>
 
-extern id MTLCreateSystemDefaultDevice(void) NS_RETURNS_RETAINED;
+void metal_device_storage(id device);
+static id (*create_device)(void) NS_RETURNS_RETAINED;
 typedef void (^DeviceHandler)(id device, NSString *notification);
 
 SWIPTERM_EXPORT NSString *const MTLDeviceWasAddedNotification = @"MTLDeviceWasAdded";
@@ -19,6 +20,7 @@ static void load_devices(void) {
     dispatch_once(&once, ^{
         void *metal = dlopen("@host/System/Library/Frameworks/Metal.framework/Versions/A/Metal", RTLD_LAZY);
         if (metal) {
+            create_device = dlsym(metal, "MTLCreateSystemDefaultDevice");
             copy_devices = dlsym(metal, "MTLCopyAllDevices");
             observe_devices = dlsym(metal, "MTLCopyAllDevicesWithObserver");
             remove_observer = dlsym(metal, "MTLRemoveDeviceObserver");
@@ -29,16 +31,28 @@ static void load_devices(void) {
     });
 }
 
+SWIPTERM_EXPORT id MTLCreateSystemDefaultDevice(void) NS_RETURNS_RETAINED {
+    load_devices();
+    id device = create_device();
+    metal_device_storage(device);
+    return device;
+}
+
+static NSArray *prepare_devices(NSArray *devices) {
+    for (id device in devices) metal_device_storage(device);
+    return devices;
+}
+
 SWIPTERM_EXPORT NSArray *MTLCopyAllDevices(void) NS_RETURNS_RETAINED {
     load_devices();
-    if (copy_devices) return copy_devices();
+    if (copy_devices) return prepare_devices(copy_devices());
     id device = MTLCreateSystemDefaultDevice();
     return device ? @[device] : @[];
 }
 
 SWIPTERM_EXPORT NSArray *MTLCopyAllDevicesWithObserver(id __strong *observer, DeviceHandler handler) NS_RETURNS_RETAINED {
     load_devices();
-    if (!observers) return observe_devices(observer, handler);
+    if (!observers) return prepare_devices(observe_devices(observer, handler));
     id token = [NSObject new];
     @synchronized (observers) {
         [observers setObject:[handler copy] forKey:token];
