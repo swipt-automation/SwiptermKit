@@ -54,6 +54,9 @@ var browserInfo []byte
 
 var systemSymlinks = map[string]string{
 	browserContents + "MacOS/open": "/usr/local/bin/open",
+	"usr/bin/open":                 "../local/bin/open",
+	"usr/bin/pbcopy":               "../local/bin/pbcopy",
+	"usr/bin/pbpaste":              "../local/bin/pbpaste",
 	// Xcode's optional system components live on the writable data volume.
 	"System/Library/CoreServices/CoreTypes.bundle": "../../../Library/Apple/System/Library/CoreServices/CoreTypes.bundle",
 	"usr/bin/rvictl":     "../../Library/Apple/usr/bin/rvictl",
