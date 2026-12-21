@@ -710,6 +710,11 @@ var packages = slices.Concat([]pkg{
 		source:      "AppServerSupport",
 		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
 	}),
+	wrapperPackage("DiskManagement", wrapper{
+		installName: "/System/Library/PrivateFrameworks/DiskManagement.framework/Versions/A/DiskManagement",
+		source:      "DiskManagement",
+		ldflags:     []string{"-framework", "DiskArbitration", "-framework", "Foundation", "-lobjc"},
+	}),
 	wrapperPackage("DiskArbitration", wrapper{
 		installName: "/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration",
 		source:      "DiskArbitration",
