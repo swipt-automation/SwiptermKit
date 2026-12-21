@@ -664,6 +664,16 @@ var packages = []pkg{
 		source:      "TCC",
 		ldflags:     []string{"-framework", "CoreFoundation"},
 	}),
+	wrapperPackage("SecurityFoundation", wrapper{
+		installName: "/System/Library/Frameworks/SecurityFoundation.framework/Versions/A/SecurityFoundation",
+		source:      "SecurityFoundation",
+		standalone:  true,
+		ldflags: []string{
+			"-Wl,-reexport_framework,Security", "-framework", "Foundation", "-framework", "CoreFoundation", "-lobjc",
+			"-Wl,-alias,_OBJC_CLASS_$_SwiptermCertificateData,_OBJC_CLASS_$_SFCertificateData",
+			"-Wl,-alias,_OBJC_METACLASS_$_SwiptermCertificateData,_OBJC_METACLASS_$_SFCertificateData",
+		},
+	}),
 	wrapperPackage("CrashReporterSupport", wrapper{
 		installName: "/System/Library/PrivateFrameworks/CrashReporterSupport.framework/Versions/A/CrashReporterSupport",
 		source:      "CrashReporterSupport",

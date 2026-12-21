@@ -96,10 +96,6 @@ __attribute__((visibility("default"))) const unsigned char CocoaVersionString[] 
 		},
 	},
 	{
-		installName: "/System/Library/Frameworks/SecurityFoundation.framework/Versions/A/SecurityFoundation",
-		reexports:   []string{"/System/Library/Frameworks/Security.framework/Versions/A/Security"},
-	},
-	{
 		installName: "/System/Library/Frameworks/CoreMIDIServer.framework/Versions/A/CoreMIDIServer",
 		reexports:   []string{"/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI"},
 	},
