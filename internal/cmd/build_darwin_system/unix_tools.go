@@ -10,6 +10,9 @@ import (
 //go:embed source/sh.c
 var shSource []byte
 
+//go:embed source/sh.1
+var shManual []byte
+
 //go:embed source/su.patch
 var suPatch []byte
 
@@ -26,7 +29,10 @@ var unixTools = []pkg{
 			if err != nil {
 				return err
 			}
-			return b.compileTool(directory, root, "usr/bin/su", "-std=gnu17", "su/su.c")
+			if err = b.compileTool(directory, root, "usr/bin/su", "-std=gnu17", "su/su.c"); err != nil {
+				return err
+			}
+			return copyFiles(root, map[string]string{filepath.Join(directory, "su/su.1"): "usr/share/man/man1/su.1"})
 		},
 		ship: []string{"usr/bin/su"},
 	},
@@ -40,7 +46,10 @@ var unixTools = []pkg{
 			if err != nil {
 				return err
 			}
-			return b.compileTool(directory, root, "usr/bin/iconv", "iconv/iconv.c", "-liconv")
+			if err = b.compileTool(directory, root, "usr/bin/iconv", "iconv/iconv.c", "-liconv"); err != nil {
+				return err
+			}
+			return copyFiles(root, map[string]string{filepath.Join(directory, "iconv/iconv.1"): "usr/share/man/man1/iconv.1"})
 		},
 		ship: []string{"usr/bin/iconv"},
 	},

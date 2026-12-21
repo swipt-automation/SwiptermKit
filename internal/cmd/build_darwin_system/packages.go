@@ -171,7 +171,10 @@ var packages = slices.Concat([]pkg{
 			if err != nil {
 				return err
 			}
-			return hardlink(root, "usr/bin/less", "usr/bin/more")
+			if err = hardlink(root, "usr/bin/less", "usr/bin/more"); err != nil {
+				return err
+			}
+			return hardlink(root, "usr/share/man/man1/less.1", "usr/share/man/man1/more.1")
 		},
 		ship: []string{"usr/bin/*"},
 	},
@@ -245,7 +248,10 @@ var packages = slices.Concat([]pkg{
 			if err != nil {
 				return err
 			}
-			return b.compileTool(directory, root, "bin/sh", "sh.c")
+			if err = b.compileTool(directory, root, "bin/sh", "sh.c"); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(root, "usr/share/man/man1/sh.1"), shManual, 0o644)
 		},
 		ship: []string{"bin/dash", "bin/sh"},
 	},
@@ -369,7 +375,10 @@ var packages = slices.Concat([]pkg{
 			if err != nil {
 				return err
 			}
-			return tool.CopyFile(filepath.Join(source, "src/ixar"), filepath.Join(root, "usr/bin/xar"), 0o755)
+			if err = tool.CopyFile(filepath.Join(source, "src/ixar"), filepath.Join(root, "usr/bin/xar"), 0o755); err != nil {
+				return err
+			}
+			return copyFiles(root, map[string]string{filepath.Join(source, "src/xar.1"): "usr/share/man/man1/xar.1"})
 		},
 		ship: []string{"usr/lib/libxar.1.dylib", "usr/bin/xar"},
 	},

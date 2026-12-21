@@ -1,0 +1,28 @@
+.Dd December 21, 2026
+.Dt SH 1
+.Os
+.Sh NAME
+.Nm sh
+.Nd run the selected shell in POSIX mode
+.Sh SYNOPSIS
+.Nm
+.Op Ar options
+.Op Ar script Op Ar arguments ...
+.Sh DESCRIPTION
+.Nm
+passes its arguments and environment to the shell selected by
+.Pa /private/var/select/sh .
+The shell sees the invocation name
+.Nm
+and applies its compatibility rules.
+The selector must be a symbolic link to
+.Pa /bin/bash ,
+.Pa /bin/dash ,
+or
+.Pa /bin/zsh .
+A missing or invalid selector falls back to
+.Pa /bin/bash .
+.Sh SEE ALSO
+.Xr bash 1 ,
+.Xr dash 1 ,
+.Xr zsh 1

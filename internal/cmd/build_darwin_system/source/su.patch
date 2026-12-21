@@ -1,19 +1,10 @@
 --- a/su/su.c
 +++ b/su/su.c
-@@ -83,9 +83,6 @@
- #define	ARGSTR	"-flm"
- #endif
- 
+@@ -86,3 +85,0 @@
 -#ifndef	SUGROUP
 -#define	SUGROUP	"wheel"
 -#endif
- 
- 
- int main __P((int, char **));
-@@ -183,60 +180,23 @@
- 	    && (!use_kerberos || kerberos(username, user, pwd->pw_uid))
- #endif
- 	   ) {
+@@ -186,36 +183,13 @@
 -                gid_t groups[NGROUPS_MAX];
 -                int   numgroups;
 -
@@ -63,8 +54,7 @@
 +				errx(1, "you are not a member of admin or wheel");
 +		}
 +
- 		if (*pwd->pw_passwd) {
- 			p = getpass("Password:");
+@@ -224,16 +198,2 @@
 -#ifdef SKEY
 -			if (strcasecmp(p, "s/key") == 0) {
 -				if (skey_haskey(user))
@@ -83,6 +73,67 @@
 -#endif
 +			const char *result = p ? crypt(p, pwd->pw_passwd) : NULL;
 +			if (!result || strcmp(pwd->pw_passwd, result)) {
- 				fprintf(stderr, "Sorry\n");
- 				syslog(LOG_AUTH|LOG_WARNING,
- 					"BAD SU %s to %s%s", username,
+--- a/su/su.1
++++ b/su/su.1
+@@ -43 +43 @@
+-.Op Fl Kflm
++.Op Fl flm
+@@ -47,24 +47,5 @@
+-requests the Kerberos password for
+-.Ar login
+-(or for
+-.Dq Ar login Ns .root ,
+-if no login is provided), and switches to
+-that user and group ID after obtaining a Kerberos ticket granting ticket.
+-A shell is then executed, and any additional
+-.Ar "shell arguments"
+-after the login name
+-are passed to the shell.
+-.Nm
+-will resort to the local password file to find the password for
+-.Ar login
+-if there is a Kerberos error.
+-If
+-.Nm
+-is executed by root, no password is requested and a shell
+-with the appropriate user ID is executed; no additional Kerberos tickets
+-are obtained.
+-.Pp
+-Alternatively, if the user enters the password "s/key", authentication
+-will use the S/Key one-time password system as described in
+-.Xr skey 1 .
+-S/Key is a Trademark of Bellcore.
++runs a shell with the user and group IDs of
++.Ar login ,
++which defaults to root.
++Unless invoked by root, it verifies the local account password.
++Additional arguments after the login name are passed to the shell.
+@@ -90,2 +70,0 @@
+-.It Fl K
+-Do not attempt to use Kerberos to authenticate the user.
+@@ -140 +119,3 @@
+-Only users in group
++Switching to root requires membership in the
++.Dq admin
++or
+@@ -142,12 +123 @@
+-(normally gid 0),
+-as listed in
+-.Pa /etc/group ,
+-can
+-.Nm
+-to
+-.Dq root .
+-.Pp
+-By default (unless the prompt is reset by a startup file) the super-user
+-prompt is set to
+-.Dq Sy \&#
+-to remind one of its awesome power.
++group.
+@@ -158,5 +128 @@
+-.Xr skey 1 ,
+-.Xr kinit 1 ,
+-.Xr kerberos 1 ,
+-.Xr passwd 5 ,
+-.Xr group 5 ,
++.Xr passwd 1 ,
