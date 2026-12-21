@@ -16,6 +16,7 @@
 @property(copy) NSString *URI;
 @property(copy) NSString *value;
 @property(weak) SwiptermXMLNode *parent;
+@property(strong) SwiptermXMLNode *onlyChild;
 @property(strong) NSMutableArray<SwiptermXMLNode *> *items;
 @property(strong) NSMutableArray<SwiptermXMLNode *> *properties;
 @property(strong) NSMutableArray<SwiptermXMLNode *> *bindings;
@@ -147,7 +148,7 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
         xmlSetNs(result, namespace_for(result, node));
         for (SwiptermXMLNode *attribute in node.properties) write_node(doc, result, attribute, target, context);
     }
-    for (SwiptermXMLNode *item in node.items) write_node(doc, result, item, target, context);
+    for (SwiptermXMLNode *item in node.children) write_node(doc, result, item, target, context);
     return result;
 }
 
@@ -157,7 +158,6 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
     if ((self = [super init])) {
         _kind = kind;
         _options = options;
-        _items = [NSMutableArray array];
         _properties = [NSMutableArray array];
         _bindings = [NSMutableArray array];
     }
@@ -217,7 +217,7 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 - (NSString *)stringValue {
     if (_kind != NSXMLElementKind && _kind != NSXMLDocumentKind) return _value ?: @"";
     NSMutableString *result = [NSMutableString string];
-    for (SwiptermXMLNode *child in _items) {
+    for (SwiptermXMLNode *child in self.children) {
         if (child.kind == NSXMLElementKind || child.kind == NSXMLTextKind) [result appendString:child.stringValue];
     }
     return result;
@@ -231,9 +231,9 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 }
 - (id)objectValue { return self.stringValue; }
 - (void)setObjectValue:(id)value { self.stringValue = [value description]; }
-- (NSUInteger)childCount { return _items.count; }
-- (id)childAtIndex:(NSUInteger)index { return _items[index]; }
-- (NSArray *)children { return [_items copy]; }
+- (NSUInteger)childCount { return _onlyChild ? 1 : _items.count; }
+- (id)childAtIndex:(NSUInteger)index { return _onlyChild ? @[_onlyChild][index] : _items[index]; }
+- (NSArray *)children { return _onlyChild ? @[_onlyChild] : [_items copy]; }
 - (NSArray *)attributes { return [_properties copy]; }
 - (NSArray *)namespaces { return [_bindings copy]; }
 - (NSUInteger)index {
@@ -246,21 +246,38 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 - (id)previousSibling { return self.index > 0 ? _parent.items[self.index - 1] : nil; }
 - (id)nextSibling { return self.index + 1 < _parent.items.count ? _parent.items[self.index + 1] : nil; }
 - (void)detach {
-    [_parent.items removeObjectIdenticalTo:self];
-    [_parent.properties removeObjectIdenticalTo:self];
-    [_parent.bindings removeObjectIdenticalTo:self];
+    SwiptermXMLNode *parent = _parent;
     _parent = nil;
+    if (parent.onlyChild == self) parent.onlyChild = nil;
+    else if (_kind == NSXMLAttributeKind) [parent.properties removeObjectIdenticalTo:self];
+    else if (_kind == NSXMLNamespaceKind) [parent.bindings removeObjectIdenticalTo:self];
+    else [parent.items removeObjectIdenticalTo:self];
 }
 - (void)insertChild:(SwiptermXMLNode *)child atIndex:(NSUInteger)index {
+    if (!child) return;
     for (SwiptermXMLNode *ancestor = self; ancestor; ancestor = ancestor.parent) {
         if (ancestor == child) [NSException raise:NSInvalidArgumentException format:@"Cyclic XML tree"];
     }
+    if (index && child.parent == self && index == self.childCount) index--;
     [child detach];
-    [_items insertObject:child atIndex:MIN(index, _items.count)];
+    // Foundation returns nil after removing an element's sole child, but an empty
+    // array once the element has held multiple children. Documents always use an array.
+    if (_kind == NSXMLElementKind && !_items && !_onlyChild && index == 0) {
+        _onlyChild = child;
+    } else {
+        if (!_items) {
+            _items = _onlyChild ? [NSMutableArray arrayWithObject:_onlyChild] : [NSMutableArray array];
+            _onlyChild = nil;
+        }
+        [_items insertObject:child atIndex:index];
+    }
     child.parent = self;
 }
-- (void)addChild:(SwiptermXMLNode *)child { [self insertChild:child atIndex:_items.count]; }
-- (void)removeChildAtIndex:(NSUInteger)index { [_items[index] detach]; }
+- (void)addChild:(SwiptermXMLNode *)child { [self insertChild:child atIndex:self.childCount]; }
+- (void)removeChildAtIndex:(NSUInteger)index {
+    if (_onlyChild && index == 0) [_onlyChild detach];
+    else [_items[index] detach];
+}
 - (void)replaceChildAtIndex:(NSUInteger)index withNode:(SwiptermXMLNode *)node {
     [self removeChildAtIndex:index];
     [self insertChild:node atIndex:index];
@@ -284,6 +301,7 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 }
 - (void)removeAttributeForName:(NSString *)name { [[self attributeForName:name] detach]; }
 - (void)addAttribute:(SwiptermXMLNode *)attr {
+    if (attr.kind != NSXMLAttributeKind) [NSException raise:NSInternalInconsistencyException format:@"Not an attribute"];
     [attr detach];
     [self removeAttributeForName:attr.name];
     [_properties addObject:attr];
@@ -316,14 +334,14 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 }
 - (NSArray *)elementsForName:(NSString *)name {
     NSMutableArray *result = [NSMutableArray array];
-    for (SwiptermXMLNode *item in _items) {
+    for (SwiptermXMLNode *item in self.children) {
         if (item.kind == NSXMLElementKind && [item.name isEqual:name]) [result addObject:item];
     }
     return result;
 }
 - (NSArray *)elementsForLocalName:(NSString *)name URI:(NSString *)uri {
     NSMutableArray *result = [NSMutableArray array];
-    for (SwiptermXMLNode *item in _items) {
+    for (SwiptermXMLNode *item in self.children) {
         if (item.kind == NSXMLElementKind && [item.localName isEqual:name] &&
             (item.URI == uri || [item.URI isEqual:uri])) [result addObject:item];
     }
@@ -334,7 +352,7 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
     copy.name = _name;
     copy.URI = _URI;
     copy.value = _value;
-    for (SwiptermXMLNode *item in _items) [copy addChild:[item copy]];
+    for (SwiptermXMLNode *item in self.children) [copy addChild:[item copy]];
     for (SwiptermXMLNode *attr in _properties) [copy addAttribute:[attr copy]];
     for (SwiptermXMLNode *ns in _bindings) [copy addNamespace:[ns copy]];
     return copy;
@@ -479,6 +497,7 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
     return nil;
 }
 - (void)setRootElement:(SwiptermXMLElement *)root {
+    if (!root) return;
     SwiptermXMLElement *current = self.rootElement;
     if (current) [self replaceChildAtIndex:current.index withNode:root];
     else [self addChild:root];
