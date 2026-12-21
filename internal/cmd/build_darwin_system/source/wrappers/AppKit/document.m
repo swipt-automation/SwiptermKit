@@ -1,4 +1,5 @@
 #import "appkit.h"
+#import <CoreServices/CoreServices.h>
 
 SWIPTERM_EXPORT
 @interface NSDocument : NSObject
@@ -14,6 +15,7 @@ SWIPTERM_EXPORT
 @interface NSDocumentController : NSObject
 + (instancetype)sharedDocumentController;
 - (void)removeDocument:(NSDocument *)document;
+- (NSArray<NSString *> *)fileExtensionsFromType:(NSString *)type;
 @end
 
 @implementation NSDocumentController {
@@ -40,6 +42,15 @@ SWIPTERM_EXPORT
 
 - (void)removeDocument:(NSDocument *)document {
     [_documents removeObjectIdenticalTo:document];
+}
+
+- (NSArray<NSString *> *)fileExtensionsFromType:(NSString *)type {
+    for (NSDictionary *entry in NSBundle.mainBundle.infoDictionary[@"CFBundleDocumentTypes"]) {
+        if ([entry[@"CFBundleTypeName"] isEqual:type] || [entry[@"LSItemContentTypes"] containsObject:type]) {
+            return entry[@"CFBundleTypeExtensions"];
+        }
+    }
+    return nil;
 }
 @end
 
@@ -113,11 +124,16 @@ SWIPTERM_EXPORT
 }
 
 - (NSString *)fileNameExtensionForType:(NSString *)type saveOperation:(NSUInteger)operation {
-    for (NSDictionary *entry in NSBundle.mainBundle.infoDictionary[@"CFBundleDocumentTypes"]) {
-        if ([entry[@"CFBundleTypeName"] isEqual:type] || [entry[@"LSItemContentTypes"] containsObject:type])
-            return [entry[@"CFBundleTypeExtensions"] firstObject];
+    if (!type.length) return nil;
+    CFStringRef identifier = (__bridge CFStringRef)type;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (UTTypeIsDeclared(identifier) || UTTypeIsDynamic(identifier)) {
+        return CFBridgingRelease(UTTypeCopyPreferredTagWithClass(identifier, kUTTagClassFilenameExtension));
     }
-    return self.fileURL.pathExtension;
+#pragma clang diagnostic pop
+    // The application's shared controller can supply extensions for its own non-UTI document types.
+    return [[NSDocumentController.sharedDocumentController fileExtensionsFromType:type] firstObject];
 }
 
 - (NSUndoManager *)undoManager {
