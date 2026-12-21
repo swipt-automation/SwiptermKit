@@ -105,6 +105,7 @@ SWIPTERM_EXPORT
 @property(nonatomic, readonly) NSColorSpace *colorSpace;
 @property(nonatomic, readonly) NSString *colorSpaceName;
 @property(nonatomic, readonly) NSInteger numberOfComponents;
++ (NSColor *)colorWithSRGBRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a;
 - (CGFloat)alphaComponent;
 - (void)getComponents:(CGFloat *)components;
 - (NSColor *)colorUsingColorSpace:(NSColorSpace *)space;
@@ -209,6 +210,26 @@ SWIPTERM_EXPORT
 @end
 @implementation NSDynamicNamedColor
 - (CGColorRef)CGColor { return self.resolvedColor.CGColor; }
+@end
+
+@interface NSDynamicSystemColor : NSDynamicNamedColor
+@end
+
+@implementation NSDynamicSystemColor
+- (NSColor *)resolvedColor {
+    static NSColor *light, *dark, *vibrantDark;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        light = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:1];
+        dark = [NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:63.0 / 255];
+        CGFloat gray = 60.0 / 255;
+        vibrantDark = [NSColor colorWithSRGBRed:gray green:gray blue:gray alpha:1];
+    });
+    NSString *name = NSAppearance.currentDrawingAppearance.name;
+    if ([name hasSuffix:@"VibrantDark"]) return vibrantDark;
+    if ([name hasSuffix:@"DarkAqua"]) return dark;
+    return light;
+}
 @end
 
 static void encode_components(NSCoder *coder, NSString *key, const CGFloat *v, NSInteger count) {
@@ -373,9 +394,13 @@ static BOOL ignores_alpha;
 }
 
 + (NSColor *)colorWithCatalogName:(NSString *)catalog colorName:(NSString *)name {
-    if ([catalog isEqual:@"System"] && [name isEqual:@"controlColor"])
-        return [[NSCatalogColor alloc] initWithCatalogName:catalog colorName:name genericColor:self.lightGrayColor];
-    return nil;
+    if (![catalog isEqual:@"System"] || ![name isEqual:@"controlColor"]) return nil;
+    static NSDynamicSystemColor *control;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        control = [[NSDynamicSystemColor alloc] initWithCatalogName:@"System" colorName:@"controlColor" genericColor:nil];
+    });
+    return control;
 }
 
 + (NSColor *)controlColor { return [self colorWithCatalogName:@"System" colorName:@"controlColor"]; }
