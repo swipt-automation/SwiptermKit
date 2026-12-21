@@ -72,6 +72,9 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
 @property(copy) NSData *name;
 @property(copy) NSData *data;
 @property Handle handle;
+@property uint32_t dataOffset;
+@property uint16_t nameOffset;
+@property uint32_t index;
 @end
 @implementation SwiptermResource
 - (void)dealloc { if (_handle) DisposeHandle(_handle); }
@@ -79,6 +82,7 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
 
 @interface SwiptermResourceMap : NSObject
 @property FSIORefNum fd;
+@property ResFileRefNum reference;
 @property ResFileAttributes attributes;
 @property BOOL dirty;
 @property(strong) NSMutableArray<SwiptermResource *> *entries;
@@ -121,6 +125,7 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
             resource.number = get16(ref);
             resource.type = get32(type);
             resource.attributes = ref[4];
+            resource.dataOffset = body;
             resource.data = [data subdataWithRange:NSMakeRange(base + body + 4, n)];
             uint16_t index = get16(ref + 2);
             if (index != UINT16_MAX) {
@@ -131,6 +136,9 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
             [_entries addObject:resource];
         }
     }
+    [_entries sortUsingComparator:^NSComparisonResult(SwiptermResource *a, SwiptermResource *b) {
+        return [@(a.dataOffset) compare:@(b.dataOffset)];
+    }];
     return YES;
 }
 - (OSErr)save {
@@ -144,6 +152,20 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
     NSMutableData *data = [NSMutableData dataWithLength:256];
     NSMutableData *names = [NSMutableData data];
     uint8_t *m = map.mutableBytes;
+    // Resource data and names follow insertion order, but references are grouped by type.
+    // The map's file reference and handle slots retain their native byte order.
+    uint32_t index = 0;
+    for (SwiptermResource *item in _entries) {
+        if (data.length - 256 > 0xffffff || names.length >= UINT16_MAX || item.data.length > UINT32_MAX) return mapReadErr;
+        item.index = ++index;
+        item.dataOffset = (uint32_t)(data.length - 256);
+        item.nameOffset = item.name.length > 1 ? names.length : UINT16_MAX;
+        if (item.nameOffset != UINT16_MAX) [names appendData:item.name];
+        uint32_t length = CFSwapInt32HostToBig((uint32_t)item.data.length);
+        [data appendBytes:&length length:4];
+        [data appendData:item.data];
+    }
+    if (index) memcpy(m + 20, &_reference, sizeof(_reference));
     put16(m + 22, _attributes);
     put16(m + 24, 28);
     put16(m + 26, namesOffset);
@@ -157,14 +179,11 @@ static void put32(uint8_t *p, uint32_t value) { put16(p, value >> 16); put16(p +
         unsigned count = 0;
         for (SwiptermResource *item in _entries) {
             if (item.type != type) continue;
-            if (data.length - 256 > 0xffffff || names.length >= UINT16_MAX || item.data.length > UINT32_MAX) return mapReadErr;
             put16(m + ref, item.number);
-            put16(m + ref + 2, item.name ? names.length : UINT16_MAX);
-            if (item.name) [names appendData:item.name];
-            put32(m + ref + 4, ((uint32_t)item.attributes << 24) | (uint32_t)(data.length - 256));
-            uint32_t length = CFSwapInt32HostToBig((uint32_t)item.data.length);
-            [data appendBytes:&length length:4];
-            [data appendData:item.data];
+            put16(m + ref + 2, item.nameOffset);
+            put32(m + ref + 4, ((uint32_t)item.attributes << 24) | item.dataOffset);
+            uint32_t handle = item.index;
+            memcpy(m + ref + 8, &handle, sizeof(handle));
             ref += 12;
             ++count;
         }
@@ -218,6 +237,9 @@ static Handle load(SwiptermResource *item) {
     if (!item.handle) {
         Handle handle = nullptr;
         last_error = PtrToHand(item.data.bytes, &handle, load_data ? (long)item.data.length : 0);
+        if (handle && load_data) {
+            CoreEndianFlipData(kCoreEndianResourceManagerDomain, item.type, item.number, *handle, item.data.length, false);
+        }
         item.handle = handle;
     }
     return item.handle;
@@ -232,7 +254,7 @@ EXPORT void SetResLoad(Boolean value) { load_data = value; }
 EXPORT ResFileAttributes GetResFileAttrs(ResFileRefNum fd) { return file_map(fd).attributes; }
 EXPORT ResFileRefNum HomeResFile(Handle handle) {
     SwiptermResourceMap *owner = nil;
-    return resource_for(handle, &owner) ? owner.fd : -1;
+    return resource_for(handle, &owner) ? owner.reference : -1;
 }
 EXPORT OSErr FSOpenResourceFile(const FSRef *ref, UniCharCount length, const UniChar *name, SInt8 access, ResFileRefNum *out) {
     FSIORefNum fd;
@@ -252,8 +274,19 @@ EXPORT OSErr FSOpenResourceFile(const FSRef *ref, UniCharCount length, const Uni
         return last_error = error;
     }
     map.fd = fd;
-    @synchronized (maps()) { maps()[@(fd)] = map; }
-    current = *out = fd;
+    // Carbon allocates resource references independently of the backing POSIX descriptors.
+    @synchronized (maps()) {
+        static ResFileRefNum next = 8;
+        if (maps().count >= INT16_MAX - 7) {
+            FSCloseFork(fd);
+            return last_error = tmfoErr;
+        }
+        while (maps()[@(next)]) next = next == INT16_MAX ? 8 : next + 1;
+        map.reference = next;
+        maps()[@(next)] = map;
+        next = next == INT16_MAX ? 8 : next + 1;
+    }
+    current = *out = map.reference;
     return last_error = noErr;
 }
 EXPORT OSErr FSCreateResourceFork(const FSRef *ref, UniCharCount length, const UniChar *name, UInt32 flags) {
@@ -283,7 +316,7 @@ EXPORT void CloseResFile(ResFileRefNum fd) {
     SwiptermResourceMap *map = file_map(fd);
     if (!map) { last_error = resFNotFound; return; }
     last_error = [map save];
-    OSErr error = FSCloseFork(fd);
+    OSErr error = FSCloseFork(map.fd);
     if (!last_error) last_error = error;
     @synchronized (maps()) { [maps() removeObjectForKey:@(fd)]; }
     if (current == fd) current = -1;
@@ -342,6 +375,13 @@ EXPORT void SetResInfo(Handle handle, ResID number, ConstStr255Param name) {
     if (name) item.name = pascal_name(name);
     map.dirty = YES;
 }
+
+static NSData *disk_data(Handle handle, ResType type, ResID number) {
+    NSMutableData *data = [NSMutableData dataWithBytes:*handle length:GetHandleSize(handle)];
+    CoreEndianFlipData(kCoreEndianResourceManagerDomain, type, number, data.mutableBytes, data.length, true);
+    return data;
+}
+
 EXPORT void AddResource(Handle handle, ResType type, ResID number, ConstStr255Param name) {
     SwiptermResourceMap *map = file_map(current);
     if (!map || !handle) { last_error = addResFailed; return; }
@@ -352,7 +392,7 @@ EXPORT void AddResource(Handle handle, ResType type, ResID number, ConstStr255Pa
     item.number = number;
     item.type = type;
     item.handle = handle;
-    item.data = [NSData dataWithBytes:*handle length:GetHandleSize(handle)];
+    item.data = disk_data(handle, item.type, item.number);
     item.name = pascal_name(name);
     [map.entries addObject:item];
     map.dirty = YES;
@@ -370,7 +410,7 @@ EXPORT void WriteResource(Handle handle) {
     SwiptermResourceMap *map = nil;
     SwiptermResource *item = resource_for(handle, &map);
     if (!item) return;
-    item.data = [NSData dataWithBytes:*handle length:GetHandleSize(handle)];
+    item.data = disk_data(handle, item.type, item.number);
     map.dirty = YES;
     last_error = [map save];
 }
@@ -420,7 +460,7 @@ EXPORT OSErr RMFSOpenResourceFile(const FSRef *ref, UniCharCount length, const U
 EXPORT OSErr RMCloseResourceFileByFileRef(void *ref) {
     SwiptermResourceMap *map = CFBridgingRelease(ref);
     if (!map) return resFNotFound;
-    CloseResFile(map.fd);
+    CloseResFile(map.reference);
     return last_error;
 }
 EXPORT OSErr RMGetResourceByFileRef(void *ref, ResType type, ResID number, Handle *out) {
@@ -434,13 +474,13 @@ EXPORT OSErr RMGetResourceByFileRef(void *ref, ResType type, ResID number, Handl
 }
 EXPORT OSErr RMAddResourceByFileRef(void *ref, Handle handle, ResType type, ResID number, ConstStr255Param name) {
     ResFileRefNum saved = current;
-    current = ((__bridge SwiptermResourceMap *)ref).fd;
+    current = ((__bridge SwiptermResourceMap *)ref).reference;
     AddResource(handle, type, number, name);
     current = saved;
     return last_error;
 }
 EXPORT OSErr RMRemoveResourceByFileRef(void *ref, Handle handle) {
-    if (HomeResFile(handle) != ((__bridge SwiptermResourceMap *)ref).fd) return resNotFound;
+    if (HomeResFile(handle) != ((__bridge SwiptermResourceMap *)ref).reference) return resNotFound;
     RemoveResource(handle);
     return last_error;
 }
