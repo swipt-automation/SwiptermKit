@@ -481,8 +481,9 @@ var packages = slices.Concat([]pkg{
 			return copyFiles(root, map[string]string{filepath.Join(certificates, filepath.Base(caSource.url)): "private/etc/ssl/cert.pem"})
 		},
 		// curl and Security.framework link the libraries statically.
-		ship: []string{"usr/bin/openssl", "private/etc/ssl/cert.pem", "private/etc/ssl/*.cnf"},
+		ship: []string{"usr/bin/openssl", "private/etc/ssl/cert.pem", "private/etc/ssl/certs/", "private/etc/ssl/*.cnf"},
 	},
+	libreSSL28Package(),
 	{
 		name:   "curl",
 		source: appleSource("curl-166.0.0.0.1"),
