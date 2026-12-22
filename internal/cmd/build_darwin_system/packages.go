@@ -614,7 +614,7 @@ var packages = slices.Concat([]pkg{
 			cflags:      []string{"-Wno-unused-parameter"},
 			ldflags: []string{
 				"-framework", "CoreFoundation", "-lobjc",
-				"-lxml2", "-larchive",
+				"-lxml2", "-lxslt", "-larchive",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermZipFileArchive,_OBJC_CLASS_$_NSZipFileArchive",
 				"-Wl,-alias,_OBJC_METACLASS_$_SwiptermZipFileArchive,_OBJC_METACLASS_$_NSZipFileArchive",
 				"-Wl,-alias,_OBJC_CLASS_$_SwiptermXMLNode,_OBJC_CLASS_$_NSXMLNode",

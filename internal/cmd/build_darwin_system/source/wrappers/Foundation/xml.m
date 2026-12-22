@@ -5,6 +5,8 @@
 #include <libxml/xmlsave.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
+#include <libxslt/transform.h>
+#include <libxslt/xsltutils.h>
 
 // Keep node identity and ownership on the Objective-C side. Build a transient
 // libxml tree for XPath and serialization so detached nodes outlive the document.
@@ -106,6 +108,66 @@ static SwiptermXMLNode *read_node(xmlNodePtr node) {
         SwiptermXMLNode *item = read_node(child);
         if (item) [result addChild:item];
     }
+    return result;
+}
+
+// Foundation evaluates XPath as XQuery, where the default element namespace
+// applies to unprefixed element tests, including those inside predicates.
+static NSString *xpath_with_default_namespace(xmlXPathContextPtr xpath, NSString *path, const xmlChar *uri) {
+    NSString *prefix = @"_default";
+    while (xmlXPathNsLookup(xpath, xml_bytes(prefix)) || [path containsString:[prefix stringByAppendingString:@":"]]) {
+        prefix = [prefix stringByAppendingString:@"_"];
+    }
+    xmlXPathRegisterNs(xpath, xml_bytes(prefix), uri);
+    xmlXPathParserContextPtr parser = xmlXPathNewParserContext(xml_bytes(path), xpath);
+    xmlBufferPtr output = xmlBufferCreate();
+    const xmlChar *start = parser->cur;
+    enum { element, otherName, operator } expected = element;
+    while (*parser->cur) {
+        const xmlChar *token = parser->cur;
+        xmlChar *name = xmlXPathParseNCName(parser);
+        if (name) {
+            const xmlChar *next = parser->cur;
+            while (*next && strchr(" \t\r\n", *next)) next++;
+            if (next[0] == ':' && next[1] == ':') {
+                expected = xmlStrEqual(name, BAD_CAST "attribute") || xmlStrEqual(name, BAD_CAST "namespace")
+                               ? otherName : element;
+                parser->cur = next + 2;
+            } else if (*next == ':') {
+                expected = otherName;
+                parser->cur = next + 1;
+            } else if (expected == operator) {
+                expected = element;
+            } else {
+                if (expected == element && *next != '(') {
+                    xmlBufferAdd(output, start, (int)(token - start));
+                    xmlBufferCat(output, xml_bytes(prefix));
+                    xmlBufferCat(output, BAD_CAST ":");
+                    start = token;
+                }
+                expected = operator;
+            }
+            xmlFree(name);
+            continue;
+        }
+        xmlChar c = *parser->cur++;
+        if (strchr(" \t\r\n", c)) continue;
+        if (c == '\'' || c == '"') {
+            while (*parser->cur && *parser->cur != c) parser->cur++;
+            if (*parser->cur) parser->cur++;
+            expected = operator;
+        } else if (c == '@' || c == '$') {
+            expected = otherName;
+        } else if (strchr(".)]0123456789", c) || (c == '*' && expected != operator)) {
+            expected = operator;
+        } else {
+            expected = element;
+        }
+    }
+    xmlBufferCat(output, start);
+    NSString *result = xml_string(xmlBufferContent(output));
+    xmlBufferFree(output);
+    xmlXPathFreeParserContext(parser);
     return result;
 }
 
@@ -365,11 +427,17 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
     write_node(doc, (xmlNodePtr)doc, root, self, &context);
     xmlXPathContextPtr xpath = xmlXPathNewContext(doc);
     xpath->node = context;
-    for (SwiptermXMLNode *node = self; node; node = node.parent) {
+    SwiptermXMLNode *scope = self.kind == NSXMLDocumentKind ? [(SwiptermXMLDocument *)self rootElement] : self;
+    NSString *defaultURI = nil;
+    for (SwiptermXMLNode *node = scope; node; node = node.parent) {
         for (SwiptermXMLNode *binding in node.bindings) {
-            if (binding.name.length) xmlXPathRegisterNs(xpath, xml_bytes(binding.name), xml_bytes(binding.value));
+            if (!binding.name.length) defaultURI = defaultURI ?: binding.value;
+            else if (!xmlXPathNsLookup(xpath, xml_bytes(binding.name))) {
+                xmlXPathRegisterNs(xpath, xml_bytes(binding.name), xml_bytes(binding.value));
+            }
         }
     }
+    if (defaultURI.length) path = xpath_with_default_namespace(xpath, path, xml_bytes(defaultURI));
     xmlXPathObjectPtr result = xmlXPathEvalExpression(xml_bytes(path), xpath);
     NSMutableArray *nodes = nil;
     if (result && result->type == XPATH_NODESET) {
@@ -424,6 +492,15 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
 @end
 
 @implementation SwiptermXMLElement
+- (NSString *)URI {
+    NSString *uri = super.URI;
+    if (uri || self.prefix) return uri;
+    for (SwiptermXMLNode *node = self; node; node = node.parent) {
+        SwiptermXMLNode *binding = [node namespaceForPrefix:@""];
+        if (binding) return binding.value.length ? binding.value : nil;
+    }
+    return nil;
+}
 - (instancetype)initWithName:(NSString *)name URI:(NSString *)uri {
     if ((self = [super initWithKind:NSXMLElementKind])) {
         self.name = name;
@@ -454,6 +531,19 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
     return self;
 }
 - (instancetype)init { return [self initWithRootElement:nil]; }
+- (instancetype)initWithDocument:(xmlDocPtr)doc options:(NSUInteger)options {
+    if ((self = [self init])) {
+        _version = xml_string(doc->version) ?: @"1.0";
+        _characterEncoding = xml_string(doc->encoding);
+        _standalone = doc->standalone == 1;
+        self.options = options;
+        for (xmlNodePtr item = doc->children; item; item = item->next) {
+            SwiptermXMLNode *child = read_node(item);
+            if (child) [self addChild:child];
+        }
+    }
+    return self;
+}
 - (instancetype)initWithData:(NSData *)data options:(NSUInteger)options error:(NSError **)error {
     if (!data.length || data.length > INT_MAX) {
         xml_error(error, XML_ERR_DOCUMENT_EMPTY, @"Missing or oversized XML document");
@@ -472,18 +562,48 @@ static xmlNodePtr write_node(xmlDocPtr doc, xmlNodePtr parent, SwiptermXMLNode *
                   failure && failure->message ? [NSString stringWithUTF8String:failure->message] : nil);
         return nil;
     }
-    if ((self = [self init])) {
-        _version = xml_string(doc->version) ?: @"1.0";
-        _characterEncoding = xml_string(doc->encoding);
-        _standalone = doc->standalone == 1;
-        self.options = options;
-        for (xmlNodePtr item = doc->children; item; item = item->next) {
-            SwiptermXMLNode *child = read_node(item);
-            if (child) [self addChild:child];
-        }
-    }
+    self = [self initWithDocument:doc options:options];
     xmlFreeDoc(doc);
     return self;
+}
+- (id)objectByApplyingXSLTString:(NSString *)string arguments:(NSDictionary<NSString *, NSString *> *)arguments
+                          error:(NSError **)error {
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length > INT_MAX) return nil;
+    xmlDocPtr sheet = xmlReadMemory(data.bytes, (int)data.length, nullptr, "UTF-8", XML_PARSE_NONET);
+    if (!sheet) return nil;
+    xsltStylesheetPtr style = xsltParseStylesheetDoc(sheet);
+    if (!style) {
+        xmlFreeDoc(sheet);
+        return nil;
+    }
+    const char **params = calloc(arguments.count * 2 + 1, sizeof(*params));
+    NSUInteger index = 0;
+    for (NSString *key in arguments) {
+        params[index++] = key.UTF8String;
+        params[index++] = arguments[key].UTF8String;
+    }
+    xmlDocPtr input = xmlNewDoc(xml_bytes(self.version ?: @"1.0"));
+    write_node(input, (xmlNodePtr)input, self, nil, nullptr);
+    xmlDocPtr output = xsltApplyStylesheet(style, input, params);
+    free(params);
+    id result = nil;
+    if (output) {
+        if (xmlDocGetRootElement(output)) {
+            result = [[SwiptermXMLDocument alloc] initWithDocument:output options:0];
+        } else {
+            xmlChar *bytes = nullptr;
+            int length = 0;
+            if (xsltSaveResultToString(&bytes, &length, output, style) == 0) {
+                result = [NSData dataWithBytes:bytes length:length];
+            }
+            xmlFree(bytes);
+        }
+        xmlFreeDoc(output);
+    }
+    xmlFreeDoc(input);
+    xsltFreeStylesheet(style);
+    return result;
 }
 - (instancetype)initWithXMLString:(NSString *)string options:(NSUInteger)options error:(NSError **)error {
     return [self initWithData:[string dataUsingEncoding:NSUTF8StringEncoding] options:options error:error];
