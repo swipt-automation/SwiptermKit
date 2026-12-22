@@ -1,0 +1,62 @@
+diff --git a/CPP/7zip/Archive/ApfsHandler.cpp b/CPP/7zip/Archive/ApfsHandler.cpp
+index 32957b9..9161fd4 100644
+--- a/CPP/7zip/Archive/ApfsHandler.cpp
++++ b/CPP/7zip/Archive/ApfsHandler.cpp
+@@ -3270,9 +3270,7 @@ HRESULT CVol::FillRefs()
+       inode.NumCalcedLinks++;
+ 
+      #ifdef APFS_SHOW_ALT_STREAMS
+-      if (!isDir)
+       {
+-        // we use alt streams only for files
+         const unsigned numAttrs = inode.Attrs.Size();
+         if (numAttrs != 0)
+         {
+@@ -3318,8 +3316,23 @@ HRESULT CVol::FillRefs()
+       if (Nodes[i].NumCalcedLinks != 0)
+         continue;
+       const UInt64 id = NodeIDs[i];
+-      if (id == ROOT_DIR_INO_NUM ||
+-          id == PRIV_DIR_INO_NUM)
++      if (id == ROOT_DIR_INO_NUM)
++      {
++       #ifdef APFS_SHOW_ALT_STREAMS
++        // The volume root has no directory entry in Refs.
++        CRef stream = ref;
++        stream.NodeIndex = i;
++        FOR_VECTOR (k, Nodes[i].Attrs)
++          if (Nodes[i].Attrs[k].NeedShow)
++          {
++            stream.AttrIndex = k;
++            NumAltStreams++;
++            Refs.Add(stream);
++          }
++       #endif
++        continue;
++      }
++      if (id == PRIV_DIR_INO_NUM)
+         continue;
+       ThereAreUnlinkedNodes = true;
+       ref.NodeIndex = i;
+@@ -3718,7 +3731,7 @@ void CDatabase::GetItemPath(unsigned index, const CNode *inode, NWindows::NCOM::
+     UString s2;
+     if (IsViNotDef(cur))
+     {
+-      if (inode)
++      if (inode && vol.NodeIDs[ref.NodeIndex] != ROOT_DIR_INO_NUM)
+         AddNodeName(s, *inode, vol.NodeIDs[ref.NodeIndex]);
+     }
+     else
+@@ -4133,7 +4146,11 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
+     const CRef &ref = vol.Refs[ref2.RefIndex];
+     bool isDir = false;
+     if (IsViDef(ref.NodeIndex))
+-      isDir = vol.Nodes[ref.NodeIndex].IsDir();
++      isDir =
++        #ifdef APFS_SHOW_ALT_STREAMS
++          !ref.IsAltStream() &&
++        #endif
++          vol.Nodes[ref.NodeIndex].IsDir();
+     else if (IsViDef(ref.ItemIndex))
+       isDir =
+         #ifdef APFS_SHOW_ALT_STREAMS

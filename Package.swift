@@ -9,6 +9,7 @@ let package = Package(
         .library(name: "SwiptermKit", targets: ["SwiptermKit"]),
         .library(name: "SwiptermRuntime", type: .dynamic, targets: ["SwiptermKit", "SwiptermKernel"]),
         .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
+        .library(name: "SwiptermDarwin", targets: ["SwiptermDarwin"]),
     ],
     targets: [
         .binaryTarget(
@@ -18,6 +19,10 @@ let package = Package(
         .binaryTarget(
             name: "LibSwiptermKernel",
             path: "Frameworks/LibSwiptermKernel.xcframework"
+        ),
+        .binaryTarget(
+            name: "LibSwiptermDarwin",
+            path: "Frameworks/LibSwiptermDarwin.xcframework"
         ),
         .target(
             name: "CSwiptermKit",
@@ -40,6 +45,17 @@ let package = Package(
         .target(
             name: "SwiptermKernel",
             dependencies: ["SwiptermKit", "LibSwiptermKernel"]
+        ),
+        .target(
+            name: "SwiptermDarwin",
+            dependencies: ["LibSwiptermDarwin", "SwiptermSupport"],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("Foundation"),
+                .linkedFramework("Security"),
+                .linkedLibrary("AppleArchive"),
+                .linkedLibrary("archive"),
+            ]
         ),
     ]
 )

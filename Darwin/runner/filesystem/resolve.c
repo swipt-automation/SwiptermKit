@@ -1,0 +1,107 @@
+#include "runner/filesystem/resolve.h"
+
+#include "runner/runtime.h"
+#include "shared/descriptors.h"
+
+#include <errno.h>
+#include <fcntl.h>
+
+static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin_node *node) {
+    if (path == nullptr) {
+        errno = EFAULT;
+        return false;
+    }
+    if (path[0] != '/' && dirfd != AT_FDCWD && !darwin_fd_visible(dirfd)) {
+        return false;
+    }
+    const darwin_cred *cred = darwin_cred_current();
+    bool resolved = darwin_node_resolve(&darwin_runtime, cred, dirfd, path, lookup, node);
+    if (path[0] != '/' || (resolved ? node->exists : errno != ENOENT)) {
+        return resolved;
+    }
+
+    // Host frameworks can return the backing paths of mounted files in bundle URLs.
+    char guest[DARWIN_PATH_MAX];
+    if (!darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
+        return resolved;
+    }
+    if (resolved && lookup == LOOKUP_EXCLUSIVE) {
+        darwin_at at = darwin_node_location(node);
+        struct stat info;
+        if (fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT) {
+            return true;
+        }
+    }
+    return darwin_node_resolve(&darwin_runtime, cred, AT_FDCWD, guest, lookup, node);
+}
+
+bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node) {
+    return resolve_at(dirfd, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
+}
+
+bool darwin_node_resolve_at_flags(int dirfd, const char *path, int flags, darwin_node *node) {
+    if ((flags & AT_SYMLINK_NOFOLLOW_ANY) != 0) {
+        return resolve_at(dirfd, path, LOOKUP_NOFOLLOW_ANCESTORS, node);
+    }
+    return darwin_node_resolve_at(dirfd, path, (flags & AT_SYMLINK_NOFOLLOW) == 0, node);
+}
+
+bool darwin_node_resolve_open_at(int dirfd, const char *path, int flags, darwin_node *node) {
+    darwin_lookup lookup = (flags & (O_NOFOLLOW | O_SYMLINK)) != 0 ? LOOKUP_NOFOLLOW : LOOKUP_FOLLOW;
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        lookup = LOOKUP_EXCLUSIVE;
+    }
+    if ((flags & O_NOFOLLOW_ANY) != 0) {
+        if ((flags & O_NOFOLLOW) != 0) {
+            errno = EINVAL;
+            return false;
+        }
+        lookup = lookup == LOOKUP_FOLLOW ? LOOKUP_NOFOLLOW_ANY : LOOKUP_NOFOLLOW_ANCESTORS;
+    }
+    return resolve_at(dirfd, path, lookup, node);
+}
+
+static const char *leaf_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *name = slash == nullptr ? path : slash + 1;
+    return *name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ? nullptr : name;
+}
+
+bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char *to, bool follow, darwin_node *source,
+                              darwin_node *target) {
+    if (!darwin_node_resolve_at(fromfd, from, follow, source)) {
+        return false;
+    }
+    const char *old_name = leaf_name(from);
+    const char *new_name = to != nullptr && strnlen(to, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? leaf_name(to) : nullptr;
+    if (follow || old_name == nullptr || new_name == nullptr || old_name - from != new_name - to ||
+        memcmp(from, to, (size_t)(old_name - from)) != 0 ||
+        (from[0] == '/' ? strcmp(from, source->guest) != 0 : fromfd != tofd) || !source->has_parent ||
+        !source->mount->directory || source->guest[source->mount->guest_length] == '\0') {
+        return darwin_node_resolve_at(tofd, to, false, target);
+    }
+    return darwin_node_sibling(source, new_name, target);
+}
+
+bool darwin_fd_resolve(int fd, darwin_node *node) {
+    if (node->mounts == nullptr) {
+        node->mounts = darwin_mounts_acquire(&darwin_runtime);
+    }
+    return darwin_node_locate(fd, node);
+}
+
+dev_t darwin_mount_device(const char *path, int flags) {
+    DARWIN_NODE(node);
+    if (!resolve_at(AT_FDCWD, path, (flags & MNT_NOFOLLOW) ? LOOKUP_NOFOLLOW_ANY : LOOKUP_FOLLOW, &node)) {
+        return -1;
+    }
+    if (!node.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (strcmp(node.guest, node.mount->volume->guest) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return node.mount->device;
+}

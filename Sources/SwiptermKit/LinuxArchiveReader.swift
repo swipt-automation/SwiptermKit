@@ -5,13 +5,21 @@ public final class LinuxArchiveReader {
     public struct Entry: Hashable, Sendable {
         public let name: String
         public let type: LinuxFileType
+        public let permissions: UInt32
+        public let userID: UInt32
+        public let groupID: UInt32
         public let size: Int64
         public let symbolicLinkTarget: String?
         public let hardLinkTarget: String?
         public let dataOffset: UInt64?
+        public let modificationTime: Int64
     }
 
     private let handle: OpaquePointer
+
+    public var progress: Double {
+        swipterm_archive_progress(handle)
+    }
 
     public convenience init(contentsOf url: URL) throws {
         try self.init(url, decompress: false)
@@ -43,10 +51,14 @@ public final class LinuxArchiveReader {
             return Entry(
                 name: String(cString: entry.name),
                 type: LinuxFileType(mode: entry.mode),
+                permissions: entry.mode & 0o7777,
+                userID: entry.uid,
+                groupID: entry.gid,
                 size: max(entry.size, 0),
                 symbolicLinkTarget: entry.symlink.map { String(cString: $0) },
                 hardLinkTarget: entry.hardlink.map { String(cString: $0) },
-                dataOffset: entry.data_offset >= 0 ? UInt64(entry.data_offset) : nil
+                dataOffset: entry.data_offset >= 0 ? UInt64(entry.data_offset) : nil,
+                modificationTime: entry.mtime
             )
         default:
             throw MessageError(consuming: message)
