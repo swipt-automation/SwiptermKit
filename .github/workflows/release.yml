@@ -145,6 +145,7 @@ jobs:
           gh release download "$BINARY_TAG" --pattern Bindings.swift --dir Frameworks/Sources/LibSwipterm
           ditto -x -k build/CLibSwipterm.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
+          ditto -x -k build/LibSwiptermDarwin.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
@@ -162,6 +163,7 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release create "$BINARY_TAG" Frameworks/Sources/LibSwipterm/Bindings.swift build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+            build/LibSwiptermDarwin.xcframework.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
@@ -179,7 +181,8 @@ jobs:
           git add --force Frameworks/Sources/LibSwipterm/Bindings.swift
           git commit -m "release: $VERSION"
           git push origin "HEAD:refs/tags/$VERSION"
-          gh release create "$VERSION" --verify-tag --title "$VERSION" \
+          gh release create "$VERSION" \
+            --verify-tag --title "$VERSION" \
             --notes "SwiptermKit $VERSION ($BINARY_TAG)"
         env:
           VERSION: ${{ needs.resolve.outputs.version }}

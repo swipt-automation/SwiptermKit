@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,7 @@ import (
 
 const (
 	frameworkName = "CLibSwipterm"
+	darwinName    = "LibSwiptermDarwin"
 	buildPath     = "build"
 	slicesPath    = buildPath + "/frameworks"
 
@@ -151,6 +153,7 @@ func main() {
 		return bind()
 	})
 	buildGroup.Go(buildKernel)
+	buildGroup.Go(assembleDarwin)
 	err = buildGroup.Wait()
 	if err != nil {
 		log.Fatal(err)
@@ -415,9 +418,44 @@ func bind() error {
 	return archiveXCFramework(frameworkName)
 }
 
-// createFramework links objects into a static framework for platform under slicesPath, and lets
-// populate add Headers and Modules to its contents directory.
-func createFramework(name string, platform platform, objects []string, populate func(contents string) error) (string, error) {
+const darwinModuleMap = `framework module LibSwiptermDarwin {
+    umbrella header "LibSwiptermDarwin.h"
+    export *
+}
+`
+
+func assembleDarwin() error {
+	frameworks := make([]string, len(platforms))
+	for index, platform := range platforms {
+		err := tool.Run(exec.Command("make", "-C", "Darwin", "SDK="+platform.sdk, "-j"+strconv.Itoa(runtime.NumCPU()), "all"))
+		if err != nil {
+			return err
+		}
+		directory := filepath.Join(buildPath, platform.sdk)
+		frameworks[index], err = createFramework(darwinName, platform, []string{filepath.Join(directory, "libdarwin.a")}, func(contents, resources string) error {
+			err := tool.CopyFile("Darwin/include/"+darwinName+".h", filepath.Join(contents, "Headers", darwinName+".h"), 0o644)
+			if err != nil {
+				return err
+			}
+			err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
+			if err != nil {
+				return err
+			}
+			err = os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(darwinModuleMap), 0o644)
+			if err != nil || platform.sdk == "iphonesimulator" {
+				return err
+			}
+			const runner = "swipterm-darwin-runner"
+			return tool.CopyFile(filepath.Join(directory, runner), filepath.Join(resources, runner), 0o755)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return createXCFramework(darwinName, frameworks)
+}
+
+func createFramework(name string, platform platform, objects []string, populate func(contents, resources string) error) (string, error) {
 	libtool, err := tool.Output(exec.Command("xcrun", "--find", "libtool"))
 	if err != nil {
 		return "", err
@@ -440,7 +478,7 @@ func createFramework(name string, platform platform, objects []string, populate 
 	if err != nil {
 		return "", err
 	}
-	err = populate(contents)
+	err = populate(contents, resources)
 	if err != nil {
 		return "", err
 	}
