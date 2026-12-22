@@ -140,9 +140,9 @@ int darwin_sysctl_procargs(const int *name, u_int length, bool with_argc, darwin
         ++argc;
     }
     int error = with_argc ? darwin_sysctl_out(request, &argc, sizeof(argc)) : 0;
-    size_t path_size = strlen(program.path) + 1;
+    size_t path_size = strlen(program.exec_path) + 1;
     if (!error) {
-        error = darwin_sysctl_out(request, program.path, path_size);
+        error = darwin_sysctl_out(request, program.exec_path, path_size);
     }
     if (!error) {
         error = darwin_sysctl_out(request, &(uintptr_t){0}, roundup(path_size, sizeof(uintptr_t)) - path_size);
@@ -163,7 +163,7 @@ int darwin_sysctl_procargs(const int *name, u_int length, bool with_argc, darwin
         if (!request->old || end <= request->capacity) {
             darwin_sysctl_out(request, &(uint32_t){0}, aligned - request->index);
             darwin_sysctl_out(request, marker, sizeof(marker));
-            darwin_sysctl_out(request, program.path, path_size);
+            darwin_sysctl_out(request, program.exec_path, path_size);
             darwin_sysctl_out(request, &(uint64_t){0}, end - request->index);
         }
     }

@@ -40,7 +40,7 @@ static int registry_create(int fd, int *maximum) {
 }
 
 int darwin_registry_map(darwin_container *container, bool create) {
-    const uint32_t magic = 0x53575247, version = 5;
+    const uint32_t magic = 0x53575247, version = 6;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/registry", container->run_path);
     int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0), 0600);
@@ -216,9 +216,10 @@ static size_t vector_size(char **values, uint32_t *count) {
 
 int darwin_program_write(darwin_container *container, const darwin_slot *slot, const darwin_program *program) {
     program_header header = {.session = program->session, .proxy = program->proxy, .prepared = program->prepared};
+    const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
     size_t size = sizeof(header) + vector_size(program->argv, &header.argc) + vector_size(program->envp, &header.envc);
-    size += strlen(program->path) + strlen(sandbox) + 2;
+    size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + 3;
     char *buffer = malloc(size);
     if (!buffer) {
         return ENOMEM;
@@ -226,6 +227,7 @@ int darwin_program_write(darwin_container *container, const darwin_slot *slot, c
     memcpy(buffer, &header, sizeof(header));
     char *cursor = buffer + sizeof(header);
     cursor = stpcpy(cursor, program->path) + 1;
+    cursor = stpcpy(cursor, exec_path) + 1;
     cursor = stpcpy(cursor, sandbox) + 1;
     for (uint32_t i = 0; i < header.argc; ++i) {
         cursor = stpcpy(cursor, program->argv[i]) + 1;
@@ -284,7 +286,8 @@ int darwin_program_read(darwin_container *container, const darwin_slot *slot, da
     char **envp = argv + header->argc + 1;
     char *name = (char *)(argv + pointers);
     memcpy(name, header + 1, size - sizeof(*header));
-    char *sandbox = name + strlen(name) + 1;
+    char *exec_path = name + strlen(name) + 1;
+    char *sandbox = exec_path + strlen(exec_path) + 1;
     char *cursor = sandbox + strlen(sandbox) + 1;
     for (uint32_t i = 0; i < header->argc; ++i) {
         argv[i] = cursor;
@@ -296,6 +299,7 @@ int darwin_program_read(darwin_container *container, const darwin_slot *slot, da
     }
     *program = (darwin_program){
         .path = name,
+        .exec_path = *exec_path ? exec_path : name,
         .argv = argv,
         .envp = envp,
         .sandbox = *sandbox ? sandbox : nullptr,

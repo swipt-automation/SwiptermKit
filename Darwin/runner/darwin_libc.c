@@ -11,7 +11,7 @@ const struct mach_header *shim__NSGetMachExecuteHeader(void) {
 DARWIN_SHIM(_NSGetMachExecuteHeader)
 
 int shim__NSGetExecutablePath(char *buffer, uint32_t *size) {
-    const char *path = darwin_guest.path;
+    const char *path = darwin_guest.exec_path;
     uint32_t length = (uint32_t)strlen(path) + 1;
     if (*size < length) {
         *size = length;

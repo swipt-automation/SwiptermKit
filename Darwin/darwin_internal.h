@@ -140,6 +140,7 @@ typedef struct {
 
 typedef struct {
     char *path;
+    char *exec_path;
     char **argv;
     char **envp;
     char *sandbox;

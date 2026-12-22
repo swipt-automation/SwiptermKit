@@ -124,14 +124,26 @@ int main(int argc, char **argv) {
     while (darwin_guest.envp[variables]) {
         ++variables;
     }
-    if (asprintf(&darwin_guest.envp[variables + 1], "executable_path=%s", darwin_guest.path) < 0) {
+    if (asprintf(&darwin_guest.envp[variables + 1], "executable_path=%s", darwin_guest.exec_path) < 0) {
         return 126;
+    }
+    // macOS dyld's getMainUnrealPath strips a single leading "./" and preserves symlinks and internal components.
+    if (*darwin_guest.exec_path != '/') {
+        static char absolute[DARWIN_PATH_MAX];
+        if (strncmp(darwin_guest.exec_path, "./", 2) == 0) {
+            darwin_guest.exec_path += 2;
+        }
+        if (shim_getcwd(absolute, sizeof(absolute))) {
+            strlcat(absolute, "/", sizeof(absolute));
+            strlcat(absolute, darwin_guest.exec_path, sizeof(absolute));
+            darwin_guest.exec_path = absolute;
+        }
     }
     darwin_host_env = *_NSGetEnviron();
     *_NSGetEnviron() = darwin_guest.envp;
     *_NSGetArgc() = count;
     *_NSGetArgv() = darwin_guest.argv;
-    char *name = strrchr(darwin_guest.path, '/');
-    *_NSGetProgname() = name ? name + 1 : darwin_guest.path;
+    char *name = strrchr(darwin_guest.exec_path, '/');
+    *_NSGetProgname() = name ? name + 1 : darwin_guest.exec_path;
     return darwin_loader_run(count, darwin_guest.argv, darwin_guest.envp);
 }

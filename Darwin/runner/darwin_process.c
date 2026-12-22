@@ -19,6 +19,7 @@ typedef struct {
     darwin_cred cred;
     darwin_program program;
     char executable[DARWIN_PATH_MAX];
+    char candidate[DARWIN_PATH_MAX];
     char script[DARWIN_PATH_MAX];
     char line[DARWIN_PATH_MAX];
     char **arguments;
@@ -127,6 +128,7 @@ static int executable_at(launch *request, int dirfd, const char *path, bool shel
         }
         strlcpy(request->executable, node.guest, sizeof(request->executable));
         request->program.path = request->executable;
+        request->program.exec_path = (char *)path;
         request->program.proxy = proxy;
         request->program.prepared = true;
         darwin_cred_exec(&request->cred, &attr);
@@ -141,10 +143,10 @@ static int find_executable(launch *request, int dirfd, const char *file, const c
     int failure = ENOENT;
     for (;;) {
         size_t length = strcspn(path, ":");
-        char candidate[DARWIN_PATH_MAX];
-        if (length < sizeof(candidate) && snprintf(candidate, sizeof(candidate), "%.*s%s%s", (int)length, path,
-                                                   length ? "/" : "", file) < (int)sizeof(candidate)) {
-            int error = executable_at(request, dirfd, candidate, true);
+        if (length < sizeof(request->candidate) &&
+            snprintf(request->candidate, sizeof(request->candidate), "%.*s%s%s", (int)length, path,
+                     length ? "/" : "", file) < (int)sizeof(request->candidate)) {
+            int error = executable_at(request, dirfd, request->candidate, true);
             if (request->arguments || (error != ENOENT && error != ENOTDIR && error != EACCES)) {
                 return error;
             }
