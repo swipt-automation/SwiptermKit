@@ -56,8 +56,28 @@ static void release_responder(__unsafe_unretained NSResponder *object, SEL selec
 @end
 
 @implementation NSObject (AppKitBindings)
+static char bindingNamesKey;
+
++ (void)exposeBinding:(NSString *)name {
+    @synchronized (self) {
+        NSMutableArray *names = objc_getAssociatedObject(self, &bindingNamesKey);
+        if (!names) {
+            names = [NSMutableArray array];
+            objc_setAssociatedObject(self, &bindingNamesKey, names, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (![names containsObject:name]) [names addObject:name];
+    }
+}
+
 - (NSArray *)exposedBindings {
-    return [NSArray array];
+    NSMutableSet *names = [NSMutableSet set];
+    for (Class cls = self.class; cls; cls = class_getSuperclass(cls)) {
+        @synchronized (cls) {
+            NSArray *bindings = objc_getAssociatedObject(cls, &bindingNamesKey);
+            if (bindings) [names addObjectsFromArray:bindings];
+        }
+    }
+    return names.allObjects;
 }
 
 - (void)bind:(NSString *)name toObject:(id)object withKeyPath:(NSString *)path options:(NSDictionary *)options {
