@@ -1,0 +1,13 @@
+#pragma once
+
+#include "shared/program.h"
+
+#include <sys/ucontext.h>
+
+int darwin_fork_init(void);
+int darwin_signal_init(void);
+bool darwin_instructions_missing(void);
+bool darwin_instruction_emulate(ucontext_t *context);
+int darwin_process_prepare(darwin_program *program);
+
+int shim_kill(pid_t pid, int signal);

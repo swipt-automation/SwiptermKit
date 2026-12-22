@@ -26,7 +26,7 @@ const (
 	manifestPath = "Package.swift"
 )
 
-var frameworkNames = []string{"LibSwipterm", "LibSwiptermKernel"}
+var frameworkNames = []string{"LibSwipterm", "LibSwiptermKernel", "LibSwiptermDarwin"}
 
 var (
 	versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)\.(\d+)$`)

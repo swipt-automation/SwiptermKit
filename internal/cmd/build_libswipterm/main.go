@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 const (
 	gomobileModule = "github.com/sagernet/gomobile"
 	frameworkName  = "LibSwipterm"
+	darwinName     = "LibSwiptermDarwin"
 	buildPath      = "build"
 	gomobilePath   = buildPath + "/gomobile/" + frameworkName + ".xcframework"
 	slicesPath     = buildPath + "/frameworks"
@@ -48,6 +50,7 @@ type platform struct {
 	minimumVersionKey string
 	minimumVersion    string
 	versioned         bool
+	darwinArchive     string
 }
 
 var platforms = []platform{
@@ -60,6 +63,7 @@ var platforms = []platform{
 		minimumVersionKey: "LSMinimumSystemVersion",
 		minimumVersion:    macOSVersion,
 		versioned:         true,
+		darwinArchive:     "SwiptermDarwin-macos.zip",
 	},
 	{
 		sdk:               "iphoneos",
@@ -69,6 +73,7 @@ var platforms = []platform{
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
 		minimumVersion:    iosVersion,
+		darwinArchive:     "SwiptermDarwin-ios.zip",
 	},
 	{
 		sdk:               "iphonesimulator",
@@ -164,6 +169,7 @@ func main() {
 		return assemble()
 	})
 	buildGroup.Go(buildKernel)
+	buildGroup.Go(assembleDarwin)
 	err = buildGroup.Wait()
 	if err != nil {
 		log.Fatal(err)
@@ -198,6 +204,7 @@ func prepareInputs() error {
 			return nil
 		})
 	}
+	group.Go(darwinSystem.fetch)
 	group.Go(nativeKernel.fetch)
 	err := group.Wait()
 	if err != nil {
@@ -508,6 +515,51 @@ func assemble() error {
 		return err
 	}
 	return createXCFramework(frameworkName, frameworks)
+}
+
+const darwinModuleMap = `framework module LibSwiptermDarwin {
+    umbrella header "LibSwiptermDarwin.h"
+    export *
+}
+`
+
+func assembleDarwin() error {
+	frameworks := make([]string, len(platforms))
+	for index, platform := range platforms {
+		err := tool.Run(exec.Command("make", "-C", "Darwin", "SDK="+platform.sdk, "-j"+strconv.Itoa(runtime.NumCPU()), "all"))
+		if err != nil {
+			return err
+		}
+		directory := filepath.Join(buildPath, platform.sdk)
+		frameworks[index], err = createFramework(darwinName, platform, []string{filepath.Join(directory, "libdarwin.a")}, func(contents string) error {
+			err := tool.CopyFile("Darwin/include/"+darwinName+".h", filepath.Join(contents, "Headers", darwinName+".h"), 0o644)
+			if err != nil {
+				return err
+			}
+			err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(darwinModuleMap), 0o644)
+		})
+		if err != nil {
+			return err
+		}
+		if platform.darwinArchive == "" {
+			continue
+		}
+		files := []string{filepath.Join(directory, "swipterm-darwin-runner"), filepath.Join(buildPath, "darwin-system.tar.zst")}
+		archive := filepath.Join(buildPath, platform.darwinArchive)
+		err = os.RemoveAll(archive)
+		if err != nil {
+			return err
+		}
+		err = tool.Run(exec.Command("zip", append([]string{"-qjX", "-MM", "-n", ".zst", archive}, files...)...))
+		if err != nil {
+			return err
+		}
+	}
+	return createXCFramework(darwinName, frameworks)
 }
 
 // createFramework links objects into a static framework for platform under slicesPath, and lets

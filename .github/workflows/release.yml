@@ -142,9 +142,10 @@ jobs:
       - name: Download Binary
         if: needs.resolve.outputs.binary-exists == 'true'
         run: |
-          gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
+          gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --pattern 'SwiptermDarwin-*.zip' --dir build
           ditto -x -k build/LibSwipterm.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
+          ditto -x -k build/LibSwiptermDarwin.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
@@ -162,6 +163,7 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+            build/LibSwiptermDarwin.xcframework.zip build/SwiptermDarwin-ios.zip build/SwiptermDarwin-macos.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
@@ -178,7 +180,8 @@ jobs:
           git add Package.swift
           git commit -m "release: $VERSION"
           git push origin "HEAD:refs/tags/$VERSION"
-          gh release create "$VERSION" --verify-tag --title "$VERSION" \
+          gh release create "$VERSION" build/SwiptermDarwin-ios.zip build/SwiptermDarwin-macos.zip \
+            --verify-tag --title "$VERSION" \
             --notes "SwiptermKit $VERSION ($BINARY_TAG)"
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
