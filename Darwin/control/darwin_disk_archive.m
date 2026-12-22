@@ -1,71 +1,55 @@
 #import "darwin_storage.h"
 #include <crt_externs.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <spawn.h>
 #include <sys/mount.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
-static int archive_tool(darwin_container *container, NSString *source, NSString *volume, uint64_t *size) {
+@interface SwiptermDiskEntry : NSObject
+@property(copy) NSString *path;
+@property(copy) NSString *attribute;
+@property(copy) NSString *link;
+@property(strong) NSData *value;
+@property uint64_t size;
+@property mode_t mode;
+@property bool alias;
+@end
+
+@implementation SwiptermDiskEntry
+@end
+
+static int archive_tool(darwin_container *container, NSString *source, bool list, int (^consume)(FILE *)) {
     NSString *tool = [@(container->runner_path).stringByDeletingLastPathComponent stringByAppendingPathComponent:@"7zz"];
-    NSString *output = volume ? [@"-o" stringByAppendingString:volume] : @"-slt";
-    char *argv[] = {(char *)tool.fileSystemRepresentation, volume ? "x" : "l", "-bsp0", volume ? "-bso0" : "-sns",
-                    "-p-", "-y", (char *)output.fileSystemRepresentation, (char *)source.fileSystemRepresentation, NULL};
+    char *argv[] = {(char *)tool.fileSystemRepresentation, list ? "l" : "x", "-bsp0", "-sns", "-sccUTF-8",
+                    "-p-", "-y", list ? "-slt" : "-so", (char *)source.fileSystemRepresentation, NULL};
+    int pipefd[2];
+    if (pipe(pipefd)) return errno;
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
-    int pipefd[2] = {-1, -1};
-    int result = 0;
-    if (size) {
-        if (pipe(pipefd)) result = errno;
-        if (!result) result = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-    }
+    int result = posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
     pid_t child;
     if (!result) result = posix_spawn(&child, argv[0], &actions, &attributes, argv, *_NSGetEnviron());
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attributes);
-    if (size && !result) {
-        close(pipefd[1]);
-        FILE *reader = fdopen(pipefd[0], "r");
-        if (reader) {
-            bool listing = false;
-            char *line = NULL;
-            size_t capacity = 0;
-            while (getline(&line, &capacity, reader) >= 0) {
-                if (result) continue;
-                if (!listing) {
-                    // The HFS handler exposes raw private directories and hard-link placeholders.
-                    if (!strcmp(line, "Type = HFS\n")) result = ENOTSUP;
-                    if (!strcmp(line, "----------\n")) listing = true;
-                    continue;
-                }
-                if (!strcmp(line, "Alternate Stream = +\n") ||
-                    (!strncmp(line, "Links = ", 8) && strtoull(line + 8, NULL, 10) > 1)) {
-                    result = ENOTSUP;
-                } else if (!strncmp(line, "Size = ", 7) && line[7] != '\n') {
-                    errno = 0;
-                    char *end;
-                    uint64_t length = strtoull(line + 7, &end, 10);
-                    if (errno || end == line + 7 || *end != '\n') result = EINVAL;
-                    else if (__builtin_add_overflow(*size, length, size)) result = EFBIG;
-                }
-            }
-            free(line);
-            if (!result && !listing) result = EINVAL;
-            if (ferror(reader)) result = EIO;
-            fclose(reader);
-        } else {
-            result = errno;
-            close(pipefd[0]);
-        }
-    } else if (result) {
-        if (size && pipefd[0] >= 0) {
-            close(pipefd[0]);
-            close(pipefd[1]);
-        }
+    close(pipefd[1]);
+    if (result) {
+        close(pipefd[0]);
         return result;
+    }
+    FILE *reader = fdopen(pipefd[0], "r");
+    if (reader) {
+        result = consume(reader);
+        if (!result && ferror(reader)) result = EIO;
+        fclose(reader);
+    } else {
+        result = errno;
+        close(pipefd[0]);
     }
     int status;
     while (waitpid(child, &status, 0) < 0) {
@@ -74,31 +58,274 @@ static int archive_tool(darwin_container *container, NSString *source, NSString 
     return result ?: (status ? EIO : 0);
 }
 
+static int read_listing(FILE *reader, NSMutableArray *records, bool *hfs) {
+    bool listing = false, supported = false;
+    NSMutableDictionary *fields = nil;
+    size_t length;
+    char *line;
+    while ((line = fgetln(reader, &length))) {
+        if (!length || line[length - 1] != '\n' || memchr(line, '\0', length)) return EINVAL;
+        NSString *text = [[NSString alloc] initWithBytes:line length:length - 1 encoding:NSUTF8StringEncoding];
+        if (!text) return EILSEQ;
+        if (!listing) {
+            if ([text hasPrefix:@"Type = "]) {
+                *hfs = [text isEqual:@"Type = HFS"];
+                supported = *hfs || [text isEqual:@"Type = APFS"];
+            }
+            if ([text isEqual:@"----------"]) listing = true;
+        } else if (!text.length) {
+            if (fields) [records addObject:fields];
+            fields = nil;
+        } else {
+            NSRange split = [text rangeOfString:@" = "];
+            if (split.location == NSNotFound || !split.location) return EINVAL;
+            NSString *key = [text substringToIndex:split.location];
+            if (fields[key]) return EINVAL;
+            if (!fields) fields = [NSMutableDictionary dictionary];
+            fields[key] = [text substringFromIndex:NSMaxRange(split)];
+        }
+    }
+    if (fields) [records addObject:fields];
+    if (!listing || !records.count) return EINVAL;
+    return supported ? 0 : ENOTSUP;
+}
+
+static bool number(NSString *text, uint64_t *value) {
+    const char *start = text.UTF8String;
+    if (!start || *start < '0' || *start > '9') return false;
+    errno = 0;
+    char *end;
+    *value = strtoull(start, &end, 10);
+    return !errno && !*end;
+}
+
+static mode_t file_mode(NSString *text) {
+    const char *bits = text.UTF8String;
+    if (!bits || strlen(bits) != 10) return 0;
+    mode_t mode = *bits == 'd' ? S_IFDIR : *bits == '-' ? S_IFREG : *bits == 'l' ? S_IFLNK : 0;
+    if (!mode) return 0;
+    for (int i = 0; i < 9; ++i) {
+        char c = bits[i + 1];
+        if (c == '-') continue;
+        if (c == "rwxrwxrwx"[i]) mode |= 0400 >> i;
+        else if (i % 3 == 2 && (c == "sst"[i / 3] || c == "SST"[i / 3])) {
+            mode |= 04000 >> (i / 3);
+            if (c == "sst"[i / 3]) mode |= 0400 >> i;
+        } else return 0;
+    }
+    return mode;
+}
+
+static bool valid_path(NSString *path) {
+    for (NSString *component in [path componentsSeparatedByString:@"/"]) {
+        if (!component.length || [component isEqual:@"."] || [component isEqual:@".."]) return false;
+    }
+    return path.length > 0;
+}
+
+static int disk_entries(NSArray<NSDictionary *> *records, bool hfs, NSString *volume,
+                        NSMutableArray<SwiptermDiskEntry *> *entries, uint64_t *size) {
+    NSString *root = hfs ? records.firstObject[@"Path"] : @"";
+    NSString *prefix = [root stringByAppendingString:@"/"];
+    if (hfs && (!valid_path(root) || [root containsString:@"/"] || ![records.firstObject[@"Folder"] isEqual:@"+"])) return EINVAL;
+    NSMutableDictionary<NSString *, SwiptermDiskEntry *> *files = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, SwiptermDiskEntry *> *inodes = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *links = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *aliases = [NSMutableDictionary dictionary];
+    for (NSDictionary *fields in records) {
+        NSString *path = fields[@"Path"];
+        if (!valid_path(path)) return EINVAL;
+        SwiptermDiskEntry *item = [SwiptermDiskEntry new];
+        if ([fields[@"Alternate Stream"] isEqual:@"+"]) {
+            NSArray *parts = [path componentsSeparatedByString:@":"];
+            if (parts.count != 2 || ![parts[1] length]) return ENOTSUP;
+            path = parts[0];
+            item.attribute = hfs && [parts[1] isEqual:@"rsrc"] ? @"com.apple.ResourceFork" : parts[1];
+        } else if (![fields[@"Alternate Stream"] isEqual:@"-"]) return ENOTSUP;
+        if (hfs) {
+            if (!fields[@"Hard Link"]) return ENOTSUP;
+            if ([path isEqual:root]) path = @"";
+            else if ([path hasPrefix:prefix]) path = [path substringFromIndex:prefix.length];
+            else return EINVAL;
+        }
+        if (path.length && !valid_path(path)) return EINVAL;
+        item.path = path;
+        if (!item.attribute) {
+            item.mode = file_mode(fields[@"Mode"]);
+            if (!item.mode) return ENOTSUP;
+            if (files[path] || (!path.length && !S_ISDIR(item.mode))) return EINVAL;
+            files[path] = item;
+        }
+        uint64_t bytes = 0;
+        if (!S_ISDIR(item.mode) && !number(fields[@"Size"], &bytes)) return EINVAL;
+        item.size = bytes;
+        [entries addObject:item];
+        if (item.attribute) continue;
+        if (hfs) {
+            NSString *target = fields[@"Hard Link"];
+            if ([path hasPrefix:@".HFS+ Private Directory Data\r/"]) return ENOTSUP;
+            if (target.length) {
+                if (![target hasPrefix:@"[HFS+ Private Data]/iNode"] || bytes || !S_ISREG(item.mode)) return ENOTSUP;
+                if (!aliases[target]) aliases[target] = [NSMutableArray array];
+                [aliases[target] addObject:path];
+                item.alias = true;
+            }
+        } else if (!S_ISDIR(item.mode)) {
+            NSString *inode = fields[@"iNode"];
+            uint64_t count;
+            if (!inode.length || !number(fields[@"Links"], &count) || !count) return EINVAL;
+            SwiptermDiskEntry *first = inodes[inode];
+            if (first) {
+                if (!S_ISREG(item.mode) || item.mode != first.mode || item.size != first.size ||
+                    !links[inode].unsignedLongLongValue) return ENOTSUP;
+                item.link = first.path;
+                links[inode] = @(links[inode].unsignedLongLongValue - 1);
+            } else {
+                inodes[inode] = item;
+                links[inode] = @(count - 1);
+            }
+        }
+    }
+    for (NSNumber *remaining in links.allValues) if (remaining.unsignedLongLongValue) return ENOTSUP;
+    for (NSString *key in aliases) {
+        SwiptermDiskEntry *inode = files[key];
+        if (!inode || !S_ISREG(inode.mode) || inode.alias) return ENOTSUP;
+        NSString *first = aliases[key].firstObject;
+        inode.path = first;
+        for (NSString *name in aliases[key]) files[name].link = first;
+    }
+    for (NSString *name in files) {
+        SwiptermDiskEntry *item = files[name];
+        if (hfs && ([name isEqual:@"[HFS+ Private Data]"] || [name isEqual:@".HFS+ Private Directory Data\r"])) {
+            if (!S_ISDIR(item.mode)) return ENOTSUP;
+            item.path = nil;
+        } else if (hfs && [name hasPrefix:@"[HFS+ Private Data]/"] && !aliases[name]) return ENOTSUP;
+        NSString *parent = name.stringByDeletingLastPathComponent;
+        if (parent.length && !S_ISDIR(files[parent].mode)) return EINVAL;
+    }
+    NSMutableSet *attributes = [NSMutableSet set];
+    for (SwiptermDiskEntry *item in entries) {
+        if (!item.path) continue;
+        if (item.attribute) {
+            SwiptermDiskEntry *owner = files[item.path];
+            if (item.path.length && !owner.path) return EINVAL;
+            if (owner) item.path = owner.link ?: owner.path;
+            NSArray *key = @[item.path, item.attribute];
+            item.alias = [attributes containsObject:key];
+            [attributes addObject:key];
+        }
+        if (!item.alias && !item.link && __builtin_add_overflow(*size, item.size, size)) return EFBIG;
+    }
+    for (SwiptermDiskEntry *item in entries) {
+        if (!item.path) continue;
+        item.path = item.path.length ? [volume stringByAppendingPathComponent:item.path] : volume;
+        if (item.link) item.link = [volume stringByAppendingPathComponent:item.link];
+    }
+    return 0;
+}
+
+static int write_file(FILE *reader, SwiptermDiskEntry *item, char *buffer, size_t capacity) {
+    int fd = item.link ? open(item.link.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                       : open(item.path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return errno;
+    int code = 0;
+    for (uint64_t left = item.size; !code && left;) {
+        size_t count = MIN(left, capacity);
+        if (fread(buffer, 1, count, reader) != count) {
+            code = EIO;
+            break;
+        }
+        for (size_t offset = 0; offset < count;) {
+            ssize_t n = item.link ? read(fd, buffer + capacity, count - offset) : write(fd, buffer + offset, count - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 || !n || (item.link && memcmp(buffer + offset, buffer + capacity, n))) {
+                code = n < 0 ? errno : EIO;
+                break;
+            }
+            offset += n;
+        }
+        left -= count;
+    }
+    if (close(fd) && !code) code = errno;
+    return code;
+}
+
+static int unpack(FILE *reader, NSArray<SwiptermDiskEntry *> *entries, NSString *volume) {
+    NSMutableArray<SwiptermDiskEntry *> *directories = [NSMutableArray array];
+    for (SwiptermDiskEntry *item in entries) {
+        if (item.path && S_ISDIR(item.mode)) [directories addObject:item];
+    }
+    [directories sortUsingComparator:^NSComparisonResult(SwiptermDiskEntry *a, SwiptermDiskEntry *b) {
+        return [a.path compare:b.path options:NSLiteralSearch];
+    }];
+    for (SwiptermDiskEntry *item in directories) {
+        if (![item.path isEqual:volume] && mkdir(item.path.fileSystemRepresentation, 0700)) return errno;
+    }
+    const size_t capacity = 128 * 1024;
+    NSMutableData *buffer = [NSMutableData dataWithLength:capacity * 2];
+    for (SwiptermDiskEntry *item in entries) {
+        if (!item.path || S_ISDIR(item.mode) || (item.alias && !item.attribute)) continue;
+        if (S_ISREG(item.mode)) {
+            int code = write_file(reader, item, buffer.mutableBytes, capacity);
+            if (code) return code;
+        } else {
+            if (S_ISLNK(item.mode) && (!item.size || item.size > PATH_MAX)) return EINVAL;
+            if (item.size > UINT32_MAX) return EFBIG;
+            NSMutableData *data = [NSMutableData dataWithLength:item.size + S_ISLNK(item.mode)];
+            if (fread(data.mutableBytes, 1, item.size, reader) != item.size) return EIO;
+            if (S_ISLNK(item.mode)) {
+                size_t length = strlen(data.bytes);
+                if (!length || length + 1 < item.size) return EINVAL;
+            }
+            item.value = data;
+        }
+    }
+    if (getc(reader) != EOF || ferror(reader)) return EIO;
+    for (SwiptermDiskEntry *item in entries) {
+        if (item.link && ![item.path isEqual:item.link] &&
+            link(item.link.fileSystemRepresentation, item.path.fileSystemRepresentation)) return errno;
+    }
+    for (SwiptermDiskEntry *item in entries) {
+        if (S_ISLNK(item.mode) && symlink(item.value.bytes, item.path.fileSystemRepresentation)) return errno;
+    }
+    for (SwiptermDiskEntry *item in entries) {
+        if (!item.path) continue;
+        const char *path = item.path.fileSystemRepresentation;
+        if (item.attribute) {
+            const char *name = item.attribute.UTF8String;
+            if (item.alias) {
+                NSMutableData *check = [NSMutableData dataWithLength:item.size];
+                ssize_t size = getxattr(path, name, check.mutableBytes, check.length, 0, XATTR_NOFOLLOW);
+                if (size < 0) return errno;
+                if ((uint64_t)size != item.size || ![check isEqual:item.value]) return EIO;
+            } else if (setxattr(path, name, item.value.bytes, item.size, 0, XATTR_NOFOLLOW)) return errno;
+        } else if (!item.link && !S_ISDIR(item.mode) &&
+                   fchmodat(AT_FDCWD, path, item.mode & ALLPERMS, AT_SYMLINK_NOFOLLOW)) return errno;
+    }
+    if (chmod(volume.fileSystemRepresentation, 0755)) return errno;
+    for (SwiptermDiskEntry *item in directories.reverseObjectEnumerator) {
+        if (chmod(item.path.fileSystemRepresentation, item.mode & ALLPERMS)) return errno;
+    }
+    return 0;
+}
+
 int darwin_image_extract(darwin_container *container, NSString *source, NSString *volume) {
-    uint64_t size = 0;
-    int code = archive_tool(container, source, nil, &size);
+    NSMutableArray *entries = [NSMutableArray array];
+    __block uint64_t size = 0;
+    int code = archive_tool(container, source, true, ^int(FILE *reader) {
+        NSMutableArray *records = [NSMutableArray array];
+        bool hfs = false;
+        int result = read_listing(reader, records, &hfs);
+        return result ?: disk_entries(records, hfs, volume, entries, &size);
+    });
     if (code) return code;
     struct statfs fs;
     if (statfs(volume.stringByDeletingLastPathComponent.fileSystemRepresentation, &fs)) return errno;
     if (size > fs.f_bavail * fs.f_bsize) return ENOSPC;
-    code = archive_tool(container, source, volume, NULL);
-    if (code) return code;
-    NSFileManager *manager = NSFileManager.defaultManager;
-    NSArray *paths = [manager subpathsOfDirectoryAtPath:volume error:NULL];
-    if (!paths.count) return EINVAL;
-    NSString *prefix = [volume stringByAppendingString:@"/"];
-    for (NSString *relative in paths) {
-        NSString *path = [volume stringByAppendingPathComponent:relative];
-        struct stat info;
-        if (lstat(path.fileSystemRepresentation, &info)) return errno;
-        if (S_ISLNK(info.st_mode)) {
-            NSString *link = [manager destinationOfSymbolicLinkAtPath:path error:NULL];
-            char target[PATH_MAX];
-            if (!link || link.isAbsolutePath || !realpath(path.fileSystemRepresentation, target) ||
-                ![@(target) hasPrefix:prefix]) return EINVAL;
-        } else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) {
-            return EINVAL;
-        }
-    }
-    return 0;
+    if (mkdir(volume.fileSystemRepresentation, 0700)) return errno;
+    code = archive_tool(container, source, false, ^int(FILE *reader) {
+        return unpack(reader, entries, volume);
+    });
+    if (code) [NSFileManager.defaultManager removeItemAtPath:volume error:NULL];
+    return code;
 }
