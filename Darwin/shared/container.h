@@ -1,0 +1,20 @@
+#pragma once
+
+#include "LibSwiptermDarwin.h"
+#include "shared/mounts.h"
+#include "shared/registry.h"
+
+struct swipterm_darwin_container {
+    const char *run_path;
+    const char *system_path;
+    const char *data_path;
+    const char *runner_path;
+    darwin_registry *registry;
+    darwin_vfs vfs;
+    struct darwin_directory *directory;
+    pthread_mutex_t directory_lock;
+    struct darwin_services *services;
+    swipterm_darwin_callbacks callbacks;
+    int data_lock;
+    int run_lock;
+};

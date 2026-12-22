@@ -1,0 +1,132 @@
+#include "runner/loader/host.h"
+
+#include "runner/runtime.h"
+#include "runner/shim.h"
+
+#include <TargetConditionals.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct darwin_host_libraries darwin_mapped_hosts = TAILQ_HEAD_INITIALIZER(darwin_mapped_hosts);
+
+static darwin_host_library **libraries;
+static size_t library_count;
+
+#if TARGET_OS_IOS
+// iOS frameworks have no Versions directory.
+static void flat_path(const char *name, char *out, size_t size) {
+    size_t length = 0;
+    while (*name != '\0' && length + 1 < size) {
+        const char *binary = strncmp(name, ".framework/Versions/", 20) == 0 ? strchr(name + 20, '/') : nullptr;
+        if (binary != nullptr) {
+            length += strlcpy(out + length, ".framework", size - length);
+            length = length < size ? length : size - 1;
+            name = binary;
+            continue;
+        }
+        out[length++] = *name++;
+    }
+    out[length] = '\0';
+}
+#endif
+
+void darwin_host_library_path(const char *name, char *out, size_t size) {
+#if TARGET_OS_IOS
+    flat_path(name, out, size);
+    // iOS 15 ships ColorSync under PrivateFrameworks.
+    if (strcmp(out, "/System/Library/Frameworks/ColorSync.framework/ColorSync") == 0 &&
+        !_dyld_shared_cache_contains_path(out)) {
+        strlcpy(out, "/System/Library/PrivateFrameworks/ColorSync.framework/ColorSync", size);
+    }
+#else
+    strlcpy(out, name, size);
+#endif
+}
+
+bool darwin_host_library_exists(const char *name) {
+    char path[DARWIN_PATH_MAX];
+    darwin_host_library_path(name, path, sizeof(path));
+    return _dyld_shared_cache_contains_path(path);
+}
+DARWIN_SHIM_AS(_dyld_shared_cache_contains_path, darwin_host_library_exists)
+
+bool darwin_is_host_name(const char *name) {
+    return strncmp(name, "@host/", 6) == 0;
+}
+
+static darwin_host_library *named_locked(const char *path) {
+    for (size_t i = 0; i < library_count; ++i) {
+        if (strcmp(libraries[i]->path, path) == 0) {
+            return libraries[i];
+        }
+    }
+    return nullptr;
+}
+
+darwin_host_library *darwin_host_library_named(const char *name) {
+    char path[DARWIN_PATH_MAX];
+    darwin_host_library_path(name, path, sizeof(path));
+    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_host_library *library = named_locked(path);
+    pthread_mutex_unlock(&darwin_locks.host_library);
+    return library;
+}
+
+darwin_host_library *darwin_host_library_open(const char *name) {
+    darwin_host_library *library = darwin_host_library_named(name);
+    if (library != nullptr) {
+        return library;
+    }
+    char path[DARWIN_PATH_MAX];
+    darwin_host_library_path(name, path, sizeof(path));
+    bool cached = _dyld_shared_cache_contains_path(path);
+    void *handle = cached ? dlopen(path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST) : nullptr;
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    pthread_mutex_lock(&darwin_locks.host_library);
+    library = named_locked(path);
+    if (library == nullptr) {
+        library = calloc(1, sizeof(*library));
+        library->path = strdup(path);
+        library->handle = handle;
+        handle = nullptr;
+        libraries = realloc(libraries, (library_count + 1) * sizeof(*libraries));
+        libraries[library_count++] = library;
+    }
+    pthread_mutex_unlock(&darwin_locks.host_library);
+    if (handle != nullptr) {
+        dlclose(handle);
+    }
+    return library;
+}
+
+darwin_host_library *darwin_host_library_for_handle(const void *handle) {
+    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_host_library *found = nullptr;
+    for (size_t i = 0; i < library_count && found == nullptr; ++i) {
+        if (handle == libraries[i] || handle == &libraries[i]->private_handle) {
+            found = libraries[i];
+        }
+    }
+    pthread_mutex_unlock(&darwin_locks.host_library);
+    return found;
+}
+
+void darwin_host_library_map(darwin_host_library *library, bool local) {
+    if (!library->mappings++) {
+        library->load_order = darwin_next_load_order();
+        library->local = local;
+        TAILQ_INSERT_TAIL(&darwin_mapped_hosts, library, mapping);
+    } else if (!local) {
+        library->local = false;
+    }
+}
+
+void darwin_host_library_unmap(darwin_host_library *library) {
+    if (!--library->mappings) {
+        TAILQ_REMOVE(&darwin_mapped_hosts, library, mapping);
+    }
+}

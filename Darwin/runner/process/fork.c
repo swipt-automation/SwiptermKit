@@ -1,0 +1,134 @@
+#include "runner/process/process.h"
+
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/mounts.h"
+#include "runner/loader/image.h"
+#include "runner/process/spawn.h"
+#include "runner/runtime.h"
+#include "runner/shim.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unistd.h>
+
+struct darwin_locks darwin_locks = {
+    .host_library = PTHREAD_MUTEX_INITIALIZER,
+    .route = PTHREAD_MUTEX_INITIALIZER,
+    .images = PTHREAD_MUTEX_INITIALIZER,
+    .missing = PTHREAD_MUTEX_INITIALIZER,
+    .xpc = PTHREAD_MUTEX_INITIALIZER,
+    .bundles = PTHREAD_MUTEX_INITIALIZER,
+    .command = PTHREAD_MUTEX_INITIALIZER,
+    .exec = PTHREAD_MUTEX_INITIALIZER,
+    .popen = PTHREAD_MUTEX_INITIALIZER,
+    .fd = PTHREAD_MUTEX_INITIALIZER,
+};
+
+static pthread_mutex_t *const fork_locks[] = {
+    &darwin_locks.host_library, &darwin_locks.route,   &darwin_locks.missing,
+    &darwin_locks.exec,         &darwin_locks.popen,   &darwin_locks.command,
+    &darwin_locks.xpc,          &darwin_locks.bundles, &darwin_runtime.directory_lock,
+    &darwin_locks.images,
+};
+
+static int fork_barrier[2];
+
+static void fork_prepare(void) {
+    darwin_loader_lock();
+    for (size_t i = 0; i < sizeof(fork_locks) / sizeof(*fork_locks); ++i) {
+        pthread_mutex_lock(fork_locks[i]);
+    }
+    darwin_mounts_lock();
+    pthread_mutex_lock(&darwin_locks.fd);
+    if (pipe(fork_barrier) < 0) {
+        fork_barrier[0] = -1;
+    }
+}
+
+static void fork_unlock(bool child) {
+    if (fork_barrier[0] >= 0) {
+        int saved = errno;
+        close(fork_barrier[1]);
+        if (!child) {
+            char byte;
+            while (read(fork_barrier[0], &byte, 1) < 0 && errno == EINTR) {}
+        }
+        close(fork_barrier[0]);
+        errno = saved;
+    }
+    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mounts_unlock(child);
+    for (size_t i = sizeof(fork_locks) / sizeof(*fork_locks); i > 0; --i) {
+        pthread_mutex_unlock(fork_locks[i - 1]);
+    }
+    darwin_loader_unlock();
+}
+
+static void fork_parent(void) {
+    fork_unlock(false);
+}
+
+static void fork_child(void) {
+    darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
+    if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot)) {
+        _exit(127);
+    }
+    slot->max_files = darwin_self->max_files;
+    slot->responsible = darwin_responsible_pid(darwin_self);
+    slot->quarantine = darwin_self->quarantine;
+    slot->dyld_info = darwin_self->dyld_info;
+    darwin_self = slot;
+    if (darwin_slot_publish(slot, getpid())) {
+        _exit(127);
+    }
+    fork_unlock(true);
+}
+
+int darwin_fork_init(void) {
+    return pthread_atfork(fork_prepare, fork_parent, fork_child);
+}
+
+DARWIN_SHIM_AS(__fork, fork)
+DARWIN_SHIM_AS(vfork, fork)
+
+static int shim_daemon(int keep_directory, int keep_descriptors) {
+    struct sigaction ignore = {.sa_handler = SIG_IGN}, previous;
+    if (sigaction(SIGHUP, &ignore, &previous)) {
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid > 0) {
+        _exit(0);
+    }
+    int error = pid < 0 || setsid() < 0 ? errno : 0;
+    sigaction(SIGHUP, &previous, nullptr);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    if (!keep_directory && shim_chdir("/")) {
+        return -1;
+    }
+    if (!keep_descriptors) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd < 0) {
+            return -1;
+        }
+        for (int i = 0; i <= STDERR_FILENO; i++) {
+            if (dup2(fd, i) < 0) {
+                error = errno;
+                break;
+            }
+        }
+        if (fd > STDERR_FILENO) {
+            close(fd);
+        }
+        if (error) {
+            errno = error;
+            return -1;
+        }
+    }
+    return 0;
+}
+DARWIN_SHIM(daemon)
