@@ -7,7 +7,7 @@ int main(int argc, char **argv) {
         if (argc != 4) return 2;
         darwin_container container = {.runner_path = argv[1]};
         NSString *volume = @(argv[3]);
-        int code = darwin_image_extract(&container, @(argv[2]), volume);
+        int code = darwin_image_extract(&container, @(argv[2]), volume, nil, NULL);
         printf("%s: %d (%s)\n", argv[2], code, strerror(code));
         return code;
     }

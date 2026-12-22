@@ -95,10 +95,11 @@ static SwiptermImage *attach_file(darwin_container *container, NSString *source,
         if (!code && fclonefileat(fd, AT_FDCWD, copy.fileSystemRepresentation, 0)) code = errno;
         close(fd);
     }
-    if (!code) code = darwin_image_extract(container, copy, volume);
+    if (!code) code = darwin_image_extract(container, copy, volume, nil, error);
     if (code) {
         [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
-        return storage_failure(error, code);
+        if (!*error) storage_failure(error, code);
+        return nil;
     }
     SwiptermImage *image = attach(container, source, volume, cred->uid);
     image.temporary = true;

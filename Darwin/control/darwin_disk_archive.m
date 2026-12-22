@@ -16,6 +16,7 @@
 @property uint64_t size;
 @property mode_t mode;
 @property bool alias;
+@property bool terminated;
 @end
 
 @implementation SwiptermDiskEntry
@@ -158,6 +159,10 @@ static int disk_entries(NSArray<NSDictionary *> *records, bool hfs, NSString *vo
         }
         uint64_t bytes = 0;
         if (!S_ISDIR(item.mode) && !number(fields[@"Size"], &bytes)) return EINVAL;
+        if (!hfs && S_ISLNK(item.mode)) {
+            if (!bytes) return EINVAL;
+            item.terminated = true;
+        }
         item.size = bytes;
         [entries addObject:item];
         if (item.attribute) continue;
@@ -214,7 +219,7 @@ static int disk_entries(NSArray<NSDictionary *> *records, bool hfs, NSString *vo
             item.alias = [attributes containsObject:key];
             [attributes addObject:key];
         }
-        if (!item.alias && !item.link && __builtin_add_overflow(*size, item.size, size)) return EFBIG;
+        if (!item.alias && !item.link && __builtin_add_overflow(*size, item.size - item.terminated, size)) return EFBIG;
     }
     for (SwiptermDiskEntry *item in entries) {
         if (!item.path) continue;
@@ -275,7 +280,7 @@ static int unpack(FILE *reader, NSArray<SwiptermDiskEntry *> *entries, NSString 
             if (fread(data.mutableBytes, 1, item.size, reader) != item.size) return EIO;
             if (S_ISLNK(item.mode)) {
                 size_t length = strlen(data.bytes);
-                if (!length || length + 1 < item.size) return EINVAL;
+                if (!length || length + item.terminated != item.size) return EINVAL;
             }
             item.value = data;
         }
@@ -309,7 +314,22 @@ static int unpack(FILE *reader, NSArray<SwiptermDiskEntry *> *entries, NSString 
     return 0;
 }
 
-int darwin_image_extract(darwin_container *container, NSString *source, NSString *volume) {
+int darwin_storage_space(NSString *path, uint64_t required, uint64_t *shortfall, NSError **error) {
+    struct statfs fs;
+    if (statfs(path.fileSystemRepresentation, &fs)) return errno;
+    uint64_t available = fs.f_bavail * fs.f_bsize;
+    if (shortfall) *shortfall = required > available ? required - available : 0;
+    if (required <= available) return 0;
+    if (error) {
+        NSString *message = [NSString stringWithFormat:@"Insufficient space. Required %llu bytes, available %llu bytes.",
+                             required, available];
+        *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOSPC userInfo:@{NSLocalizedDescriptionKey:message}];
+    }
+    return ENOSPC;
+}
+
+int darwin_image_extract(darwin_container *container, NSString *source, NSString *volume,
+                         int (^measured)(uint64_t, NSError **), NSError **error) {
     NSMutableArray *entries = [NSMutableArray array];
     __block uint64_t size = 0;
     int code = archive_tool(container, source, true, ^int(FILE *reader) {
@@ -319,9 +339,9 @@ int darwin_image_extract(darwin_container *container, NSString *source, NSString
         return result ?: disk_entries(records, hfs, volume, entries, &size);
     });
     if (code) return code;
-    struct statfs fs;
-    if (statfs(volume.stringByDeletingLastPathComponent.fileSystemRepresentation, &fs)) return errno;
-    if (size > fs.f_bavail * fs.f_bsize) return ENOSPC;
+    if (measured) code = measured(size, error);
+    if (!code) code = darwin_storage_space(volume.stringByDeletingLastPathComponent, size, NULL, error);
+    if (code) return code;
     if (mkdir(volume.fileSystemRepresentation, 0700)) return errno;
     code = archive_tool(container, source, false, ^int(FILE *reader) {
         return unpack(reader, entries, volume);

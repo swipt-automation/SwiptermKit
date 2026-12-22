@@ -8,7 +8,9 @@
 id darwin_asset_request(darwin_container *container, NSDictionary *request, bool (^progress)(uint64_t), NSError **error);
 id darwin_component_request(darwin_container *container, NSDictionary *request, const darwin_cred *cred, NSError **error);
 id darwin_image_request(darwin_container *container, NSDictionary *request, const darwin_cred *cred, NSError **error);
-int darwin_image_extract(darwin_container *container, NSString *source, NSString *volume);
+int darwin_storage_space(NSString *path, uint64_t required, uint64_t *shortfall, NSError **error);
+int darwin_image_extract(darwin_container *container, NSString *source, NSString *volume,
+                         int (^measured)(uint64_t, NSError **), NSError **error);
 id darwin_image_mount(darwin_container *container, NSString *source, NSString *volume, NSString *path,
                       const darwin_cred *cred, NSError **error);
 NSDictionary *darwin_component_verify(NSString *data, NSError **error);

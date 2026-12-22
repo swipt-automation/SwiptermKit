@@ -159,6 +159,34 @@ static NSInteger transfer(NSDictionary *record, NSString *path, NSDictionary *ne
     return transfer.status ?: (transfer.received == transfer.size ? 0 : 32);
 }
 
+static NSString *expansion_path(NSString *state, NSDictionary *record) {
+    NSString *key = [record[@"_Measurement-SHA256"] base64EncodedStringWithOptions:0];
+    key = [key stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    return [state stringByAppendingPathComponent:[key stringByAppendingPathExtension:@"size"]];
+}
+
+static int asset_space(NSDictionary *record, NSString *state, NSString *identifier, uint64_t *shortfall, NSError **error) {
+    uint64_t download = [record[@"_DownloadSize"] unsignedLongLongValue];
+    uint64_t unpacked = [record[@"_UnarchivedSize"] unsignedLongLongValue];
+    if (!download || !unpacked || [record[@"_Measurement-SHA256"] length] != 32) return EINVAL;
+    NSString *partial = [state stringByAppendingPathComponent:[identifier stringByAppendingPathExtension:@"partial"]];
+    struct stat file;
+    if (!lstat(partial.fileSystemRepresentation, &file)) {
+        if (!S_ISREG(file.st_mode) || file.st_size < 0) return EINVAL;
+        if ((uint64_t)file.st_size <= download) download -= file.st_size;
+    } else if (errno != ENOENT) return errno;
+    NSString *path = expansion_path(state, record);
+    uint64_t expanded = 0;
+    if ([NSFileManager.defaultManager fileExistsAtPath:path]) {
+        NSDictionary *measured = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:error];
+        if (![measured[@"bytes"] isKindOfClass:NSNumber.class]) return EINVAL;
+        expanded = [measured[@"bytes"] unsignedLongLongValue];
+    }
+    uint64_t total;
+    if (__builtin_add_overflow(download, unpacked, &total) || __builtin_add_overflow(total, expanded, &total)) return EFBIG;
+    return darwin_storage_space(state, total, shortfall, error);
+}
+
 static NSNumber *install_asset(darwin_container *container, NSDictionary *record, NSString *directory,
                                NSString *state, NSString *identifier, NSDictionary *network,
                                bool (^progress)(uint64_t), NSError **error) {
@@ -176,10 +204,11 @@ static NSNumber *install_asset(darwin_container *container, NSDictionary *record
     for (NSString *path in @[staging, receipt]) {
         if ([manager fileExistsAtPath:path] && ![manager removeItemAtPath:path error:error]) return @4;
     }
-    uint64_t pending = [record[@"_DownloadSize"] unsignedLongLongValue] + [record[@"_UnarchivedSize"] unsignedLongLongValue];
-    struct statfs volume;
-    if (statfs(directory.fileSystemRepresentation, &volume)) return @4;
-    if (volume.f_bavail * volume.f_bsize + [manager attributesOfItemAtPath:partial error:NULL].fileSize < pending) return @37;
+    int space = asset_space(record, state, identifier, NULL, error);
+    if (space) {
+        if (!*error) storage_failure(error, space);
+        return space == ENOSPC ? @37 : @4;
+    }
     NSInteger status = transfer(record, partial, network, progress, error);
     if (status) {
         if (status == 46) [manager removeItemAtPath:partial error:NULL];
@@ -187,7 +216,6 @@ static NSNumber *install_asset(darwin_container *container, NSDictionary *record
     }
     if (![manager createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:error]) return @4;
     status = darwin_asset_extract(record, partial, staging);
-    [manager removeItemAtPath:partial error:NULL];
     NSString *data = [staging stringByAppendingPathComponent:@"AssetData"];
     if (!status) {
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[staging stringByAppendingPathComponent:@"Info.plist"]];
@@ -201,9 +229,13 @@ static NSNumber *install_asset(darwin_container *container, NSDictionary *record
         NSString *image = [data stringByAppendingPathComponent:component[@"image"]];
         NSString *directory = [receipt stringByAppendingPathComponent:@"Volume"];
         struct stat st;
-        int code = lstat(image.fileSystemRepresentation, &st) ? errno : darwin_image_extract(container, image, directory);
+        int code = lstat(image.fileSystemRepresentation, &st) ? errno : darwin_image_extract(container, image, directory,
+            ^int(uint64_t bytes, NSError **issue) {
+                NSURL *url = [NSURL fileURLWithPath:expansion_path(state, record)];
+                return [@{@"bytes":@(bytes)} writeToURL:url error:issue] ? 0 : EIO;
+            }, error);
         if (code) {
-            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
+            if (!*error) storage_failure(error, code);
             status = code == ENOSPC ? 37 : 87;
         } else {
             saved[@"component"] = component;
@@ -213,6 +245,7 @@ static NSNumber *install_asset(darwin_container *container, NSDictionary *record
             saved[@"nsec"] = @(st.st_mtimespec.tv_nsec);
         }
     }
+    if (status != 37 && ![manager removeItemAtPath:partial error:status ? NULL : error] && !status) status = 4;
     if (!status && ![saved writeToURL:[NSURL fileURLWithPath:metadata] error:error]) status = 4;
     if (!status && ![manager moveItemAtPath:staging toPath:target error:error]) status = 7;
     if (status) {
@@ -252,6 +285,15 @@ id darwin_asset_request(darwin_container *container, NSDictionary *request, bool
         NSString *identifier = darwin_asset_identifier(item);
         if (!identifier) return nil;
         entries[identifier] = item;
+    }
+    if ([op isEqual:@"asset.space"]) {
+        NSString *identifier = request[@"id"];
+        NSDictionary *entry = entries[identifier];
+        if (!entry) return storage_failure(error, ENOENT);
+        uint64_t shortfall = 0;
+        int code = asset_space(entry, state, identifier, &shortfall, error);
+        if (code && code != ENOSPC) return storage_failure(error, code);
+        return @(shortfall);
     }
     if ([op isEqual:@"asset.download"]) {
         NSString *identifier = request[@"id"];

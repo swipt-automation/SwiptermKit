@@ -135,12 +135,11 @@ static NSDictionary *query(NSString *type, BOOL installed, NSError **error) {
 }
 
 - (BOOL)spaceCheck:(int64_t *)required {
-    struct statfs volume;
-    if (statfs("/System/Library/AssetsV2", &volume)) return NO;
-    uint64_t size = [_attributes[@"_DownloadSize"] unsignedLongLongValue] + [_attributes[@"_UnarchivedSize"] unsignedLongLongValue];
-    uint64_t available = volume.f_bavail * volume.f_bsize;
-    if (required) *required = size > available ? size - available : 0;
-    return size <= available;
+    NSNumber *shortfall = storage_request(@{@"operation":@"asset.space", @"type":self.assetType, @"id":self.assetId},
+                                          nil, NULL);
+    if (!shortfall) return NO;
+    if (required) *required = shortfall.longLongValue;
+    return !shortfall.unsignedLongLongValue;
 }
 
 - (void)attachProgressCallBack:(void (^)(id))progress {
