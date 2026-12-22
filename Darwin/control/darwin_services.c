@@ -31,7 +31,7 @@ static bool client_receive(client *peer, ipc_packet *packet) {
         int error = EPERM;
         if (slot && darwin_slot_read(slot, peer->pid, &cred)) {
             error = darwin_unmount_device(container, (dev_t)packet->header.id, cred.uid,
-                                          (packet->header.id >> 32) & MNT_FORCE);
+                                          (packet->header.id >> 32) & MNT_FORCE, nullptr);
         }
         ipc_send(peer->fd, &(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = error}});
         return false;
@@ -109,8 +109,8 @@ int darwin_services_start(darwin_container *container) {
         dispatch_group_leave(server->group);
     });
     container->services = server;
+    darwin_storage_start(server);
     dispatch_activate(server->listener);
-    darwin_images_start(server);
     error = broker_start(server);
     if (error) {
         darwin_services_stop(container);
@@ -130,11 +130,12 @@ void darwin_services_stop(darwin_container *container) {
         }
         broker_stop(server);
     });
+    darwin_transfers_stop(server);
     dispatch_group_wait(server->group, DISPATCH_TIME_FOREVER);
     dispatch_release(server->listener);
     dispatch_release(server->group);
     dispatch_release(server->queue);
-    darwin_images_stop(server);
+    darwin_storage_stop(server);
     commands_free(server);
     pthread_mutex_destroy(&server->command_lock);
     free(server);

@@ -146,6 +146,24 @@ static NSDictionary *query(NSString *type, BOOL installed, NSError **error) {
     self.progress = progress;
 }
 
+- (void)cancelDownload:(void (^)(NSInteger))callback {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSNumber *result = storage_request(@{@"operation":@"asset.cancel", @"type":self.assetType, @"id":self.assetId},
+                                           nil, NULL);
+        callback(result ? result.integerValue : 1);
+    });
+}
+
+- (void)purgeWithError:(Completion)callback {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSError *error = nil;
+        NSNumber *result = storage_request(@{@"operation":@"asset.purge", @"type":self.assetType, @"id":self.assetId},
+                                           nil, &error);
+        if (result && !result.integerValue) self.state = 1;
+        complete(callback, @"Purge", result ? result.integerValue : 1, error);
+    });
+}
+
 - (void)startDownload:(id)options completionWithError:(Completion)callback {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableDictionary *request = [@{@"operation":@"asset.download", @"type":self.assetType,

@@ -355,7 +355,7 @@ void darwin_meta_stat(const darwin_mount *mount, int fd, const char *rel, struct
     info->st_uid = attr.uid;
     info->st_gid = attr.gid;
     info->st_mode = attr.mode;
-    info->st_flags &= ~METADATA_MARKER;
+    info->st_flags = (info->st_flags & ~METADATA_MARKER) | mount->options.file_flags;
     info->st_dev = mount->device;
 }
 

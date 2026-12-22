@@ -16,8 +16,19 @@
 @implementation SwiptermImage
 @end
 
-void darwin_images_start(darwin_services *server) {
+void darwin_storage_start(darwin_services *server) {
+    server->transfers = (__bridge_retained void *)[NSMutableDictionary dictionary];
     server->images = (__bridge_retained void *)[NSMutableDictionary dictionary];
+}
+
+bool darwin_image_attached(darwin_container *container, NSString *volume) {
+    NSDictionary *images = (__bridge id)container->services->images;
+    @synchronized (images) {
+        for (SwiptermImage *image in images.allValues) {
+            if ([volume isEqual:image.volume]) return true;
+        }
+        return false;
+    }
 }
 
 static NSString *mount_point(darwin_container *container, dev_t device) {
@@ -34,8 +45,9 @@ static NSString *mount_point(darwin_container *container, dev_t device) {
     return path;
 }
 
-void darwin_images_stop(darwin_services *server) {
+void darwin_storage_stop(darwin_services *server) {
     @autoreleasepool {
+        CFRelease(server->transfers);
         NSDictionary *images = CFBridgingRelease(server->images);
         for (SwiptermImage *image in images.allValues) {
             NSString *path = mount_point(server->container, image.device);
@@ -130,10 +142,15 @@ id darwin_image_request(darwin_container *container, NSDictionary *request, cons
             }
             return @(image.device);
         }
-        if (!image) return storage_failure(error, ENODEV);
+        if (!image || (request[@"device"] && ![request[@"device"] isEqual:@(image.device)])) {
+            return storage_failure(error, ENODEV);
+        }
         if (cred->uid && cred->uid != image.owner) return storage_failure(error, EPERM);
         NSString *current = mount_point(container, image.device);
         if ([op isEqual:@"mount"]) {
+            if (request[@"deadline"] && [request[@"deadline"] doubleValue] <= NSDate.timeIntervalSinceReferenceDate) {
+                return storage_failure(error, ETIMEDOUT);
+            }
             if (current) return storage_failure(error, EBUSY);
             NSString *path = request[@"mount"];
             if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) return storage_failure(error, EINVAL);
@@ -146,6 +163,18 @@ id darwin_image_request(darwin_container *container, NSDictionary *request, cons
             if (cred->uid && cred->uid != attributes.uid) return storage_failure(error, EPERM);
             int code = mount_image(container, image, path);
             return code ? storage_failure(error, code) : mount_point(container, image.device);
+        }
+        if ([op isEqual:@"unmount"] || ([op isEqual:@"eject"] && current && [request[@"unmount"] boolValue])) {
+            if (!current || (request[@"mount"] && ![current isEqual:request[@"mount"]])) return storage_failure(error, EINVAL);
+            pid_t busy = 0;
+            int code = darwin_unmount_device(container, image.device, cred->uid, [request[@"force"] boolValue], &busy);
+            if (code == EBUSY && busy) {
+                *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
+                return @{@"busy":@(busy)};
+            }
+            if (code) return storage_failure(error, code);
+            if ([op isEqual:@"unmount"]) return @YES;
+            current = nil;
         }
         if ([op isEqual:@"eject"]) {
             if (current) return storage_failure(error, EBUSY);

@@ -43,6 +43,7 @@ typedef enum {
 
 typedef struct {
     uint32_t flags;
+    uint32_t file_flags;
     darwin_metadata metadata;
     darwin_fd_directory fd_directory;
     uid_t owner;

@@ -32,6 +32,7 @@ var users = []user{
 	{"nobody", -2, -2, "Unprivileged User", "/var/empty", "/usr/bin/false"},
 	{"root", 0, 0, "System Administrator", "/var/root", "/bin/sh"},
 	{"daemon", 1, 1, "System Services", "/var/root", "/usr/bin/false"},
+	{"_nsurlsessiond", 242, 242, "NSURLSession Daemon", "/var/db/nsurlsessiond", "/usr/bin/false"},
 }
 
 var groups = []group{
@@ -49,6 +50,7 @@ var groups = []group{
 	{"localaccounts", 61, "Local Accounts", nil, nil},
 	{"admin", 80, "Administrators", []string{"root"}, nil},
 	{"_developer", 204, "Developer Tools", nil, []string{"admin"}},
+	{"_nsurlsessiond", 242, "NSURLSession Daemon", nil, nil},
 }
 
 func userUUID(uid int) string {

@@ -6,7 +6,11 @@ int darwin_storage_mount(darwin_container *container) {
         NSString *root = [@(container->data_path) stringByAppendingString:ASSET_ROOT];
         int error = mkpath_np(root.fileSystemRepresentation, 0755);
         if (error && error != EEXIST) return error;
-        darwin_mount_options options = {.flags = MNT_RDONLY | MNT_NOSUID, .metadata = DARWIN_METADATA_NONE};
+        // No clients or attached devices exist until the storage service starts.
+        error = darwin_assets_recover(container);
+        if (error) return error;
+        darwin_mount_options options = {.flags = MNT_RDONLY | MNT_NOSUID, .file_flags = SF_RESTRICTED,
+                                        .metadata = DARWIN_METADATA_XATTR};
         error = darwin_mount_add(container, root.fileSystemRepresentation, ASSET_ROOT.UTF8String, &options);
         return error;
     }
@@ -26,18 +30,20 @@ void darwin_storage_receive(client *peer, ipc_packet *packet) {
             id result = nil;
             if ([request isKindOfClass:NSDictionary.class] && [request[@"operation"] isKindOfClass:NSString.class]) {
                 if ([request[@"operation"] hasPrefix:@"asset."]) {
-                    result = darwin_asset_request(container, request, ^bool(uint64_t bytes) {
+                    result = darwin_asset_request(container, request, &cred, ^bool(uint64_t bytes) {
                         return ipc_send(peer->fd, &(ipc_packet){.header = {.kind = IPC_PROGRESS, .id = bytes}});
                     }, &error);
                 } else {
                     if ([request[@"operation"] hasPrefix:@"component."]) {
-                        result = darwin_component_request(container, request, &cred, &error);
+                        @synchronized ((__bridge id)container->services->images) {
+                            result = darwin_component_request(container, request, &cred, &error);
+                        }
                     } else {
                         result = darwin_image_request(container, request, &cred, &error);
                     }
                 }
             }
-            if (result && error && [request[@"operation"] hasPrefix:@"asset."]) {
+            if (result && error) {
                 result = @{@"result":result, @"errorDomain":error.domain, @"errorCode":@(error.code),
                            @"errorDescription":error.localizedDescription};
             }

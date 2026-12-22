@@ -5,7 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static NSData *file_digest(NSString *path, NSError **error) {
+NSData *darwin_component_digest(NSString *path, NSError **error) {
     NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:path];
     CC_SHA512_CTX context;
     CC_SHA384_Init(&context);
@@ -62,7 +62,7 @@ NSDictionary *darwin_component_verify(NSString *data, NSError **error) {
             char resolved[PATH_MAX];
             if (!realpath(file.fileSystemRepresentation, resolved) ||
                 ![@(resolved) isEqual:file]) return storage_failure(error, EINVAL);
-            NSData *digest = file_digest(file, error);
+            NSData *digest = darwin_component_digest(file, error);
             if (!digest) return nil;
             if (![digest isEqual:entry[@"Digest"]]) return storage_failure(error, EAUTH);
         }
@@ -94,18 +94,13 @@ id darwin_component_request(darwin_container *container, NSDictionary *request, 
     }
     NSString *state = [[@(container->data_path) stringByAppendingPathComponent:ASSET_STATE] stringByAppendingPathComponent:type];
     NSString *receipt = [state stringByAppendingPathComponent:asset.lastPathComponent.stringByDeletingPathExtension];
-    NSDictionary *record = [NSDictionary dictionaryWithContentsOfFile:[receipt stringByAppendingPathComponent:@"Record.plist"]];
+    NSString *directory = [@(container->data_path) stringByAppendingString:asset];
+    NSDictionary *record = darwin_asset_record(container, receipt, directory, error);
+    if (!record) return nil;
     NSDictionary *component = record[@"component"];
-    if (!component.count) return storage_failure(error, ENOENT);
     if (![component[@"variant"] isEqual:request[@"variant"]]) return storage_failure(error, ESRCH);
     NSString *source = [data stringByAppendingPathComponent:component[@"image"]];
-    NSString *image = [@(container->data_path) stringByAppendingString:source];
     NSString *volume = [receipt stringByAppendingPathComponent:@"Volume"];
-    struct stat st;
-    if (lstat(image.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode) ||
-        st.st_ino != [record[@"inode"] unsignedLongLongValue] || st.st_size != [record[@"size"] longLongValue] ||
-        st.st_mtimespec.tv_sec != [record[@"mtime"] longLongValue] ||
-        st.st_mtimespec.tv_nsec != [record[@"nsec"] longValue]) return storage_failure(error, EAUTH);
     NSString *op = request[@"operation"];
     if ([op isEqual:@"component.resolve"] || [op isEqual:@"component.authenticate"]) return component[@"installation"];
     if (![component[@"installation"] isEqual:request[@"installation"]]) return storage_failure(error, EAUTH);
@@ -113,7 +108,7 @@ id darwin_component_request(darwin_container *container, NSDictionary *request, 
         for (NSDictionary *entry in darwin_image_request(container, @{@"operation":@"images"}, cred, error)) {
             if (![source isEqual:entry[@"source"]]) continue;
             if (entry[@"mount"]) {
-                int code = darwin_unmount_device(container, [entry[@"device"] intValue], cred->uid, [request[@"force"] boolValue]);
+                int code = darwin_unmount_device(container, [entry[@"device"] intValue], cred->uid, [request[@"force"] boolValue], NULL);
                 if (code) return storage_failure(error, code);
             }
             return darwin_image_request(container, @{@"operation":@"eject", @"source":source}, cred, error);

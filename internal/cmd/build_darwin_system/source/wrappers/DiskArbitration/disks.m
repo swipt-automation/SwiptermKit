@@ -1,7 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <DiskArbitration/DiskArbitration.h>
 #include <sys/mount.h>
-#include "swipterm.h"
+#import "storage.h"
 
 #define KEY(name) SWIPTERM_EXPORT const CFStringRef kDADiskDescription##name##Key = CFSTR(#name)
 KEY(MediaLeaf);
@@ -64,9 +64,10 @@ typedef NS_ENUM(int, Event) { Appeared, Disappeared, Changed, Approval, Idle };
 @property(strong) NSMutableArray<SwiptermDiskObserver *> *observers;
 @property(copy) NSDictionary<NSString *, SwiptermDisk *> *previous;
 @property(strong) dispatch_source_t timer;
-@property(strong) NSRunLoop *runLoop;
+@property(strong) id runLoop;
+@property(nonatomic) CFRunLoopTimerRef runLoopTimer;
 @property(copy) NSString *mode;
-- (void)schedule:(dispatch_queue_t)queue;
+- (void)unschedule;
 @end
 
 @implementation SwiptermDiskSession
@@ -113,28 +114,18 @@ typedef NS_ENUM(int, Event) { Appeared, Disappeared, Changed, Approval, Idle };
         }
     }
 }
-- (void)schedule:(dispatch_queue_t)queue {
-    @synchronized (self) {
-        if (_timer) dispatch_source_cancel(_timer);
-        _timer = nil;
-        if (!queue) return;
-        _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-        __weak SwiptermDiskSession *weak = self;
-        dispatch_source_set_event_handler(_timer, ^{
-            SwiptermDiskSession *session = weak;
-            NSRunLoop *loop = session.runLoop;
-            if (loop) {
-                CFRunLoopPerformBlock(loop.getCFRunLoop, (__bridge CFStringRef)session.mode, ^{ [weak scan]; });
-                CFRunLoopWakeUp(loop.getCFRunLoop);
-            } else {
-                [session scan];
-            }
-        });
-        dispatch_source_set_timer(_timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 8);
-        dispatch_resume(_timer);
+- (void)unschedule {
+    if (_timer) dispatch_source_cancel(_timer);
+    _timer = nil;
+    if (_runLoopTimer) {
+        CFRunLoopTimerInvalidate(_runLoopTimer);
+        CFRelease(_runLoopTimer);
+        _runLoopTimer = NULL;
     }
+    _runLoop = nil;
+    _mode = nil;
 }
-- (void)dealloc { if (_timer) dispatch_source_cancel(_timer); }
+- (void)dealloc { [self unschedule]; }
 @end
 
 SWIPTERM_EXPORT DASessionRef DASessionCreate(CFAllocatorRef allocator) {
@@ -143,23 +134,51 @@ SWIPTERM_EXPORT DASessionRef DASessionCreate(CFAllocatorRef allocator) {
 }
 SWIPTERM_EXPORT void DASessionSetDispatchQueue(DASessionRef session, dispatch_queue_t queue) {
     SwiptermDiskSession *s = (__bridge SwiptermDiskSession *)session;
-    s.runLoop = nil;
-    [s schedule:queue];
+    @synchronized (s) {
+        [s unschedule];
+        if (!queue) return;
+        s.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        __weak SwiptermDiskSession *weak = s;
+        dispatch_source_set_event_handler(s.timer, ^{ [weak scan]; });
+        dispatch_source_set_timer(s.timer, DISPATCH_TIME_NOW, NSEC_PER_SEC, NSEC_PER_SEC / 8);
+        dispatch_resume(s.timer);
+    }
 }
 SWIPTERM_EXPORT void DASessionScheduleWithRunLoop(DASessionRef session, CFRunLoopRef loop, CFStringRef mode) {
     SwiptermDiskSession *s = (__bridge SwiptermDiskSession *)session;
-    s.mode = (__bridge NSString *)mode;
-    s.runLoop = [NSRunLoop currentRunLoop].getCFRunLoop == loop ? NSRunLoop.currentRunLoop : NSRunLoop.mainRunLoop;
-    [s schedule:dispatch_get_global_queue(QOS_CLASS_UTILITY, 0)];
+    @synchronized (s) {
+        [s unschedule];
+        s.mode = (__bridge NSString *)mode;
+        s.runLoop = (__bridge id)loop;
+        // A scheduled session keeps an otherwise empty worker run loop alive between events.
+        __weak SwiptermDiskSession *weak = s;
+        s.runLoopTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent(), 1, 0, 0,
+                                                         ^(CFRunLoopTimerRef timer) { (void)timer; [weak scan]; });
+        CFRunLoopAddTimer(loop, s.runLoopTimer, mode);
+    }
 }
 SWIPTERM_EXPORT void DASessionUnscheduleFromRunLoop(DASessionRef session, CFRunLoopRef loop, CFStringRef mode) {
     SwiptermDiskSession *s = (__bridge SwiptermDiskSession *)session;
-    if (s.runLoop.getCFRunLoop == loop && [s.mode isEqual:(__bridge NSString *)mode]) DASessionSetDispatchQueue(session, nil);
+    @synchronized (s) {
+        if (s.runLoop == (__bridge id)loop && [s.mode isEqual:(__bridge NSString *)mode]) [s unschedule];
+    }
 }
 SWIPTERM_EXPORT DADiskRef DADiskCreateFromBSDName(CFAllocatorRef allocator, DASessionRef session, const char *name) {
     (void)allocator;
     (void)session;
-    return (__bridge_retained DADiskRef)volumes()[@(name).lastPathComponent];
+    NSString *bsd = @(name).lastPathComponent;
+    SwiptermDisk *disk = volumes()[bsd];
+    if (!disk) {
+        for (NSDictionary *image in storage_request(@{@"operation":@"images"}, nil, NULL)) {
+            if (![[NSString stringWithFormat:@"disk%@", image[@"device"]] isEqual:bsd]) continue;
+            disk = [SwiptermDisk new];
+            disk.bsdName = bsd;
+            disk.info = @{@"MediaLeaf":@YES, @"MediaBSDName":bsd, @"VolumeMountable":@YES,
+                          @"VolumeNetwork":@NO, @"MediaWritable":@NO};
+            break;
+        }
+    }
+    return (__bridge_retained DADiskRef)disk;
 }
 SWIPTERM_EXPORT DADiskRef DADiskCreateFromVolumePath(CFAllocatorRef allocator, DASessionRef session, CFURLRef path) {
     (void)allocator;

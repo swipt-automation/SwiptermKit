@@ -13,6 +13,7 @@ typedef struct {
     char manifest_prefix[PATH_MAX];
     dev_t device;
     uint32_t flags;
+    uint32_t file_flags;
     darwin_metadata metadata;
     darwin_fd_directory fd_directory;
     uid_t owner;
@@ -167,6 +168,7 @@ static int reload(darwin_container *container, uint64_t generation) {
         mount->device = entry->device;
         mount->options = (darwin_mount_options){
             .flags = entry->flags,
+            .file_flags = entry->file_flags,
             .metadata = entry->metadata,
             .fd_directory = entry->fd_directory,
             .owner = entry->owner,
@@ -233,6 +235,7 @@ static int publish(darwin_container *container, const darwin_mounts *mounts) {
         }
         entry->device = mount->device;
         entry->flags = mount->options.flags;
+        entry->file_flags = mount->options.file_flags;
         entry->metadata = mount->options.metadata;
         entry->fd_directory = mount->options.fd_directory;
         entry->owner = mount->options.owner;

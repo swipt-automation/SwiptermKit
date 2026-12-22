@@ -224,10 +224,11 @@ static int unmount_locked(darwin_container *container, darwin_mount *mount) {
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int proc_pidfdinfo(int, int, int, void *, int);
 
-static int check_volume_use(darwin_container *container, const darwin_mount *mount) {
+static int check_volume_use(darwin_container *container, const darwin_mount *mount, pid_t *busy) {
     const darwin_slot *slot = nullptr;
     pid_t pid;
     while (darwin_member_next(container->registry, &slot, &pid)) {
+        if (busy) *busy = pid;
         union {
             char bytes[4 * MAXPATHLEN];
             struct {
@@ -288,7 +289,7 @@ static int check_volume_use(darwin_container *container, const darwin_mount *mou
     return 0;
 }
 
-static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid, bool force) {
+static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid, bool force, pid_t *busy) {
     for (size_t i = 0; i < mounts->count; ++i) {
         darwin_mount *mount = mounts->entries[i];
         if (mount->device != device) {
@@ -307,7 +308,8 @@ static int unmount_device_locked(darwin_container *container, const darwin_mount
             }
         }
         if (!force) {
-            int error = check_volume_use(container, mount);
+            int error = check_volume_use(container, mount, busy);
+            if (!error && busy) *busy = 0;
             if (error) return error;
         }
         return unmount_locked(container, mount);
@@ -315,10 +317,10 @@ static int unmount_device_locked(darwin_container *container, const darwin_mount
     return EINVAL;
 }
 
-int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid, bool force) {
+int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid, bool force, pid_t *busy) {
     pthread_mutex_lock(&container->vfs.lock);
     darwin_mounts *mounts = darwin_mounts_acquire(container);
-    int error = unmount_device_locked(container, mounts, device, uid, force);
+    int error = unmount_device_locked(container, mounts, device, uid, force, busy);
     darwin_mounts_release(mounts);
     pthread_mutex_unlock(&container->vfs.lock);
     return error;
