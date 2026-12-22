@@ -1,4 +1,4 @@
-#include "darwin_internal.h"
+#include "darwin_namespace.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -84,13 +84,33 @@ static bool macos_release_at_least(uint32_t release, dyld_build_version_t versio
     return false;
 }
 
+static bool system_image(const darwin_image *image) {
+    if (!image->host_path) return false;
+    char guest[DARWIN_PATH_MAX];
+    darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
+    const darwin_mount *mount = darwin_mount_of_host(mounts, image->host_path, guest);
+    bool system = mount && mount->options.metadata == DARWIN_METADATA_MANIFEST;
+    darwin_mounts_release(mounts);
+    return system;
+}
+
+static uint32_t shim_dyld_get_program_min_os_version(void) {
+    return system_image(darwin_main_image) ? darwin_identity_current()->version : darwin_main_image->minimum_version;
+}
+DARWIN_SHIM(dyld_get_program_min_os_version)
+
+uint32_t shim_dyld_get_program_sdk_version(void) {
+    return system_image(darwin_main_image) ? darwin_identity_current()->version : darwin_main_image->sdk_version;
+}
+DARWIN_SHIM(dyld_get_program_sdk_version)
+
 bool shim_dyld_program_minos_at_least(dyld_build_version_t version) {
-    return macos_release_at_least(darwin_main_image->minimum_version, version);
+    return macos_release_at_least(shim_dyld_get_program_min_os_version(), version);
 }
 DARWIN_SHIM(dyld_program_minos_at_least)
 
 bool shim_dyld_program_sdk_at_least(dyld_build_version_t version) {
-    return macos_release_at_least(darwin_main_image->sdk_version, version);
+    return macos_release_at_least(shim_dyld_get_program_sdk_version(), version);
 }
 DARWIN_SHIM(dyld_program_sdk_at_least)
 
@@ -100,12 +120,15 @@ static bool image_versions(const struct mach_header *header, uint32_t *sdk, uint
     const darwin_image *image = darwin_image_containing((uintptr_t)header);
     if (image) {
         if (!image->macos) return false;
-        *sdk = image->sdk_version;
-        *minimum = image->minimum_version;
-        return true;
+        if (!system_image(image)) {
+            *sdk = image->sdk_version;
+            *minimum = image->minimum_version;
+            return true;
+        }
+    } else {
+        Dl_info info;
+        if (!dladdr(header, &info) || info.dli_fbase != header) return false;
     }
-    Dl_info info;
-    if (!dladdr(header, &info) || info.dli_fbase != header) return false;
     *sdk = *minimum = darwin_identity_current()->version;
     return true;
 }
@@ -140,16 +163,6 @@ static uint32_t shim_dyld_get_min_os_version(const struct mach_header *header) {
     return image_versions(header, &sdk, &minimum) ? minimum : dyld_get_min_os_version(header);
 }
 DARWIN_SHIM(dyld_get_min_os_version)
-
-static uint32_t shim_dyld_get_program_min_os_version(void) {
-    return darwin_main_image->minimum_version;
-}
-DARWIN_SHIM(dyld_get_program_min_os_version)
-
-uint32_t shim_dyld_get_program_sdk_version(void) {
-    return darwin_main_image->sdk_version;
-}
-DARWIN_SHIM(dyld_get_program_sdk_version)
 
 intptr_t shim__dyld_get_image_vmaddr_slide(uint32_t index) {
     darwin_image *image = darwin_image_at(index);
