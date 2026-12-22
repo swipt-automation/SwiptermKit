@@ -20,6 +20,18 @@ void process_init(void) {
     }
     NSArray *arguments = [values copy];
     NSArray<Class> *classes = @[ NSProcessInfo.class, object_getClass(process) ];
+    for (NSString *name in @[ @"disableAutomaticTermination:", @"enableAutomaticTermination:" ]) {
+        NSInteger delta = [name isEqual:@"disableAutomaticTermination:"] ? 1 : -1;
+        hook_cluster(classes, NSSelectorFromString(name), false, ^id(IMP original) {
+            return ^(NSProcessInfo *self, NSString *reason) {
+                @synchronized (self) {
+                    NSString *key = @"automaticTerminationOptOutCounter";
+                    NSInteger count = [[self valueForKey:key] integerValue] + delta;
+                    [self setValue:@(count) forKey:key];
+                }
+            };
+        });
+    }
     hook_cluster(classes, @selector(arguments), false, ^id(IMP original) {
         return ^NSArray *(id self) {
             return arguments;
