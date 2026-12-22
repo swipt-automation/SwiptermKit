@@ -5,7 +5,6 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/swipt-automation/SwiptermKit/internal/kernelbuild"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -14,6 +13,7 @@ import (
 const (
 	kernelFrameworkName = "LibSwiptermKernel"
 	kernelRuntimePath   = "Kernel/runtime"
+	kernelPath          = buildPath + "/kernel"
 )
 
 var kernelRuntimeSources = []string{
@@ -24,7 +24,11 @@ var kernelRuntimeSources = []string{
 }
 
 func buildKernel() error {
-	err := kernelbuild.PrepareApple()
+	err := os.MkdirAll(kernelPath, 0o755)
+	if err != nil {
+		return err
+	}
+	err = tool.Run(exec.Command("tar", "-xf", filepath.Join(buildPath, nativeKernel.files[0]), "-C", kernelPath))
 	if err != nil {
 		return err
 	}
@@ -68,7 +72,7 @@ func buildKernelObjects(platform platform) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	input := kernelbuild.AppleDirectory(platform.target)
+	input := filepath.Join(kernelPath, platform.target)
 	directory := filepath.Join(buildPath, platform.sdk, "kernel")
 	err = os.MkdirAll(directory, 0o755)
 	if err != nil {

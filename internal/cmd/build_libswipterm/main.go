@@ -22,7 +22,6 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/artifact"
-	"github.com/swipt-automation/SwiptermKit/internal/kernelbuild"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -34,6 +33,9 @@ const (
 	buildPath      = "build"
 	gomobilePath   = buildPath + "/gomobile/" + frameworkName + ".xcframework"
 	slicesPath     = buildPath + "/frameworks"
+
+	iosVersion   = "15.0"
+	macOSVersion = "14.0"
 )
 
 type platform struct {
@@ -50,31 +52,31 @@ type platform struct {
 var platforms = []platform{
 	{
 		sdk:               "macosx",
-		target:            kernelbuild.MacOSTarget,
+		target:            "arm64-apple-macos" + macOSVersion,
 		cpu:               "apple-m1",
 		slice:             "macos-arm64",
 		bundlePlatform:    "MacOSX",
 		minimumVersionKey: "LSMinimumSystemVersion",
-		minimumVersion:    kernelbuild.MacOSVersion,
+		minimumVersion:    macOSVersion,
 		versioned:         true,
 	},
 	{
 		sdk:               "iphoneos",
-		target:            kernelbuild.IOSTarget,
+		target:            "arm64-apple-ios" + iosVersion,
 		cpu:               "apple-a7",
 		slice:             "ios-arm64",
 		bundlePlatform:    "iPhoneOS",
 		minimumVersionKey: "MinimumOSVersion",
-		minimumVersion:    kernelbuild.IOSVersion,
+		minimumVersion:    iosVersion,
 	},
 	{
 		sdk:               "iphonesimulator",
-		target:            kernelbuild.SimulatorTarget,
+		target:            "arm64-apple-ios" + iosVersion + "-simulator",
 		cpu:               "apple-m1",
 		slice:             "ios-arm64-simulator",
 		bundlePlatform:    "iPhoneSimulator",
 		minimumVersionKey: "MinimumOSVersion",
-		minimumVersion:    kernelbuild.IOSVersion,
+		minimumVersion:    iosVersion,
 	},
 }
 
@@ -195,6 +197,7 @@ func prepareInputs() error {
 			return nil
 		})
 	}
+	group.Go(nativeKernel.fetch)
 	err := group.Wait()
 	if err != nil {
 		return err
@@ -445,8 +448,8 @@ func bind() error {
 		"-v",
 		"-target", "ios/arm64,iossimulator/arm64,macos/arm64",
 		"-tags", "with_ios_usbhost",
-		"-iosversion", kernelbuild.IOSVersion,
-		"-macosversion", kernelbuild.MacOSVersion,
+		"-iosversion", iosVersion,
+		"-macosversion", macOSVersion,
 		"-trimpath",
 		"-buildvcs=false",
 		"-ldflags", "-s -w -buildid= -checklinkname=0",

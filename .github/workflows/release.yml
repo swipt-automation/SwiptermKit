@@ -25,8 +25,6 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       guest-tag: ${{ steps.resolve.outputs.guest-tag }}
       guest-exists: ${{ steps.resolve.outputs.guest-exists }}
-      kernel-tag: ${{ steps.resolve.outputs.kernel-tag }}
-      kernel-exists: ${{ steps.resolve.outputs.kernel-exists }}
       binary-tag: ${{ steps.resolve.outputs.binary-tag }}
       binary-exists: ${{ steps.resolve.outputs.binary-exists }}
     steps:
@@ -85,52 +83,6 @@ jobs:
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
 
-  kernel:
-    needs: resolve
-    if: needs.resolve.outputs.kernel-exists != 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Cache Kernel Build
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/swipterm-kernel
-            ~/.cache/ccache
-          key: kernel-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/cmd/build_kernel/main.go', 'internal/kernelbuild/kernelbuild.go') }}
-          restore-keys: |
-            kernel-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Install Dependencies
-        run: |
-          missing=()
-          for cmd in bc bison clang flex ld.lld llvm-ar make perl python3 ccache; do
-            command -v "$cmd" >/dev/null || missing+=("$cmd")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bc bison ccache clang flex libc6-dev lld llvm make perl python3
-          fi
-          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
-
-      - name: Build Kernel
-        run: go run ./internal/cmd/build_kernel
-
-      - name: Publish Kernel
-        run: |
-          gh release create "$KERNEL_TAG" build/vmlinux build/asm/host.h build/modules.cpio --target "$GITHUB_SHA" \
-            --title "$KERNEL_TAG" --notes "vmlinux $(git rev-parse --short HEAD)" --prerelease
-        env:
-          KERNEL_TAG: ${{ needs.resolve.outputs.kernel-tag }}
-
   release:
     needs:
       - resolve
@@ -178,18 +130,6 @@ jobs:
           key: libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.resolve.outputs.binary-tag }}
           restore-keys: |
             libswipterm-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-
-
-      - name: Cache Apple Kernels
-        id: apple-kernels
-        if: needs.resolve.outputs.binary-exists != 'true'
-        uses: actions/cache@v4
-        with:
-          path: build/apple
-          key: apple-kernel-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.build }}-${{ needs.resolve.outputs.kernel-tag }}
-
-      - name: Install Kernel Build Tools
-        if: needs.resolve.outputs.binary-exists != 'true' && steps.apple-kernels.outputs.cache-hit != 'true'
-        run: brew install make lld
 
       - name: Build Binary
         if: needs.resolve.outputs.binary-exists != 'true'

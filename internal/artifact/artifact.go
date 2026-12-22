@@ -18,9 +18,6 @@ var (
 	Guest = Artifact{"guest", []string{
 		"Guest", "internal/cmd/build_guest", "internal/cpio", "internal/tool",
 	}}
-	Kernel = Artifact{"kernel", []string{
-		"internal/cmd/build_kernel", "internal/kernelbuild", "internal/cpio", "internal/tool",
-	}}
 	Binary = Artifact{"binary", []string{
 		"VMM", "Kernel", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
 		":(exclude)internal/cmd/release",
