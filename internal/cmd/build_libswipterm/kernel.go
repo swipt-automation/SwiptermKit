@@ -40,7 +40,7 @@ func buildKernel() error {
 			if err != nil {
 				return err
 			}
-			framework, err := createFramework(kernelFrameworkName, platform, objects, func(contents string) error {
+			framework, err := createFramework(kernelFrameworkName, platform, objects, func(contents, _ string) error {
 				header := kernelFrameworkName + ".h"
 				err := tool.CopyFile(filepath.Join(kernelRuntimePath, "include", header), filepath.Join(contents, "Headers", header), 0o644)
 				if err != nil {

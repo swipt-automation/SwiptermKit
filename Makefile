@@ -8,6 +8,7 @@ clean:
 
 fmt:
 	golangci-lint fmt
+	git ls-files 'Darwin/*.[chm]' | xargs xcrun clang-format -i
 
 lint:
 	GOOS=darwin golangci-lint run ./...
