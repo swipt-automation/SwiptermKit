@@ -70,6 +70,10 @@ static void identity_init(void) {
     strcpy(identity.target_type, "J413");
     snprintf(identity.target, sizeof(identity.target), "%sAP", identity.target_type);
     strcpy(identity.cpu_brand, "Apple M2");
+    // Generic IMG4 coprocessor on Apple Silicon macOS, independent of the physical SoC.
+    identity.cryptex_chip = 0xff10;
+    identity.cryptex_type = 3;
+    identity.cryptex_product_class = 0xf1;
 }
 
 const darwin_identity *darwin_identity_current(void) {

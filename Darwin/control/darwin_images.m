@@ -138,7 +138,8 @@ id darwin_image_request(darwin_container *container, NSDictionary *request, cons
             if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) return storage_failure(error, EINVAL);
             DARWIN_NODE(node);
             if (!darwin_namespace_resolve(container, path.fileSystemRepresentation, false, &node)) return storage_failure(error, errno);
-            if (!node.exists || !S_ISDIR(node.host.st_mode)) return storage_failure(error, ENOTDIR);
+            if (!node.exists) return storage_failure(error, ENOENT);
+            if (!S_ISDIR(node.host.st_mode)) return storage_failure(error, ENOTDIR);
             darwin_attr attributes;
             darwin_meta_get(node.mount, -1, node.rel, &node.host, &attributes);
             if (cred->uid && cred->uid != attributes.uid) return storage_failure(error, EPERM);

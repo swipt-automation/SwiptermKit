@@ -26,18 +26,31 @@ static bool component_name(NSString *value) {
            ![value isEqual:@"."] && ![value isEqual:@".."] && strlen(value.UTF8String) == [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
+static bool matches_chip(NSDictionary *identity) {
+    const darwin_identity *mac = darwin_identity_current();
+    NSString *chip = identity[@"Cryptex1,ChipID"];
+    NSString *product = identity[@"Cryptex1,ProductClass"];
+    if (![chip isKindOfClass:NSString.class] || ![product isKindOfClass:NSString.class]) return false;
+    NSScanner *scanner = [NSScanner scannerWithString:chip];
+    unsigned int value;
+    if (![scanner scanHexInt:&value] || !scanner.isAtEnd || value != mac->cryptex_chip) return false;
+    scanner = [NSScanner scannerWithString:product];
+    return [scanner scanHexInt:&value] && scanner.isAtEnd && value == mac->cryptex_product_class &&
+           [identity[@"Cryptex1,Type"] isEqual:@(mac->cryptex_type)];
+}
+
 // The manifest is part of the archive authenticated by the signed catalog. Only the controller writes the resulting
 // installation record. A guest-provided reference is not evidence of authenticity.
 NSDictionary *darwin_component_verify(NSString *data, NSError **error) {
     NSString *restore = [data stringByAppendingPathComponent:@"Restore"];
     NSString *path = [restore stringByAppendingPathComponent:@"BuildManifest.plist"];
-    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return @{};
+    if (access(path.fileSystemRepresentation, R_OK)) return storage_failure(error, errno);
     NSDictionary *manifest = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:error];
     if (!manifest) return nil;
     for (NSDictionary *identity in manifest[@"BuildIdentities"]) {
         NSDictionary *files = identity[@"Manifest"];
         NSString *dmg = files[@"Cryptex1,GenericDmg"][@"Info"][@"Path"];
-        if (!dmg || ![identity[@"Ap,TargetType"] isEqual:@"macoscryptex"]) continue;
+        if (!dmg || !matches_chip(identity)) continue;
         NSString *variant = identity[@"Info"][@"Variant"];
         if (!variant.length || !component_name(dmg)) return storage_failure(error, EINVAL);
         for (NSDictionary *entry in files.allValues) {
@@ -63,7 +76,7 @@ NSDictionary *darwin_component_verify(NSString *data, NSError **error) {
                  @"bundle":bundle, @"version":version, @"digest":files[@"Cryptex1,GenericDmg"][@"Digest"],
                  @"installation":NSUUID.UUID.UUIDString};
     }
-    return @{};
+    return storage_failure(error, ESRCH);
 }
 
 id darwin_component_request(darwin_container *container, NSDictionary *request, const darwin_cred *cred, NSError **error) {

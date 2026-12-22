@@ -37,6 +37,10 @@ void darwin_storage_receive(client *peer, ipc_packet *packet) {
                     }
                 }
             }
+            if (result && error && [request[@"operation"] hasPrefix:@"asset."]) {
+                result = @{@"result":result, @"errorDomain":error.domain, @"errorCode":@(error.code),
+                           @"errorDescription":error.localizedDescription};
+            }
             if (result) {
                 response = [NSPropertyListSerialization dataWithPropertyList:result format:NSPropertyListBinaryFormat_v1_0
                                                                     options:0 error:&error];

@@ -3,12 +3,18 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static NSURLSessionConfiguration *configuration(void) {
+static NSURLSessionConfiguration *configuration(NSDictionary *network) {
     NSURLSessionConfiguration *config = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     config.HTTPCookieStorage = nil;
     config.URLCredentialStorage = nil;
     config.URLCache = nil;
     config.HTTPAdditionalHeaders = @{@"User-Agent":@"MobileAsset"};
+    config.allowsCellularAccess = [network[@"allowsCellularAccess"] boolValue];
+    config.allowsExpensiveNetworkAccess = [network[@"allowsExpensive"] boolValue];
+    if (network[@"allowsConstrained"]) config.allowsConstrainedNetworkAccess = [network[@"allowsConstrained"] boolValue];
+    config.discretionary = [network[@"discretionary"] boolValue];
+    int64_t timeout = [network[@"timeoutIntervalForResource"] longLongValue];
+    if (timeout > 0) config.timeoutIntervalForResource = timeout;
     return config;
 }
 
@@ -40,7 +46,7 @@ static NSNumber *fetch_catalog(NSString *type, NSDictionary *request, NSString *
     __block NSData *body;
     __block NSError *failure;
     __block NSInteger status;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration()];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration(request[@"network"])];
     [[session dataTaskWithRequest:post completionHandler:^(NSData *data, NSURLResponse *response, NSError *issue) {
         status = [(NSHTTPURLResponse *)response statusCode];
         body = data;
@@ -122,7 +128,7 @@ didReceiveResponse:(NSHTTPURLResponse *)response completionHandler:(void (^)(NSU
 }
 @end
 
-static NSInteger transfer(NSDictionary *record, NSString *path, bool (^progress)(uint64_t), NSError **error) {
+static NSInteger transfer(NSDictionary *record, NSString *path, NSDictionary *network, bool (^progress)(uint64_t), NSError **error) {
     NSURL *url = [NSURL URLWithString:[record[@"__BaseURL"] stringByAppendingString:record[@"__RelativePath"]]];
     if (![url.scheme isEqual:@"https"]) return 49;
     SwiptermAssetTransfer *transfer = [SwiptermAssetTransfer new];
@@ -141,7 +147,7 @@ static NSInteger transfer(NSDictionary *record, NSString *path, bool (^progress)
         transfer.done = dispatch_semaphore_create(0);
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         if (offset) [request setValue:[NSString stringWithFormat:@"bytes=%lld-", offset] forHTTPHeaderField:@"Range"];
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration() delegate:transfer delegateQueue:nil];
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration(network) delegate:transfer delegateQueue:nil];
         [[session dataTaskWithRequest:request] resume];
         dispatch_semaphore_wait(transfer.done, DISPATCH_TIME_FOREVER);
         [session finishTasksAndInvalidate];
@@ -152,7 +158,7 @@ static NSInteger transfer(NSDictionary *record, NSString *path, bool (^progress)
 }
 
 static NSNumber *install_asset(darwin_container *container, NSDictionary *record, NSString *directory,
-                               NSString *state, NSString *identifier,
+                               NSString *state, NSString *identifier, NSDictionary *network,
                                bool (^progress)(uint64_t), NSError **error) {
     NSFileManager *manager = NSFileManager.defaultManager;
     NSString *target = [directory stringByAppendingPathComponent:[identifier stringByAppendingString:@".asset"]];
@@ -172,7 +178,7 @@ static NSNumber *install_asset(darwin_container *container, NSDictionary *record
     struct statfs volume;
     if (statfs(directory.fileSystemRepresentation, &volume)) return @4;
     if (volume.f_bavail * volume.f_bsize + [manager attributesOfItemAtPath:partial error:NULL].fileSize < pending) return @37;
-    NSInteger status = transfer(record, partial, progress, error);
+    NSInteger status = transfer(record, partial, network, progress, error);
     if (status) {
         if (status == 46) [manager removeItemAtPath:partial error:NULL];
         return @(status);
@@ -242,7 +248,7 @@ id darwin_asset_request(darwin_container *container, NSDictionary *request, bool
         int lock = open(directory.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_EXLOCK | O_CLOEXEC);
         if (lock < 0) return @4;
         NSNumber *status = [manager createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:error] ?
-            install_asset(container, entry, directory, state, identifier, progress, error) : @4;
+            install_asset(container, entry, directory, state, identifier, request[@"network"], progress, error) : @4;
         close(lock);
         return status;
     }

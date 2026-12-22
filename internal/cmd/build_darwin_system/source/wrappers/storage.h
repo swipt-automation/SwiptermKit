@@ -14,5 +14,10 @@ static inline id storage_request(NSDictionary *request, void (^progress)(uint64_
                                                          options:0 format:NULL error:NULL];
     });
     if (status && error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:status userInfo:nil];
+    if ([value isKindOfClass:NSDictionary.class] && [value[@"errorDomain"] isKindOfClass:NSString.class]) {
+        if (error) *error = [NSError errorWithDomain:value[@"errorDomain"] code:[value[@"errorCode"] integerValue]
+                                            userInfo:@{NSLocalizedDescriptionKey:value[@"errorDescription"]}];
+        return value[@"result"];
+    }
     return value;
 }

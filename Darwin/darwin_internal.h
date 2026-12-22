@@ -107,6 +107,9 @@ typedef struct {
     char target_type[16];
     char target[32];
     char cpu_brand[64];
+    uint32_t cryptex_chip;
+    uint32_t cryptex_type;
+    uint32_t cryptex_product_class;
 } darwin_identity;
 
 typedef struct {

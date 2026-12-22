@@ -220,11 +220,11 @@ static int unmount_locked(darwin_container *container, darwin_mount *mount) {
     return error;
 }
 
-// XNU returns the vnode paths at the end of PROC_PIDVNODEPATHINFO and PROC_PIDFDVNODEPATHINFO.
+// PROC_PIDVNODEPATHINFO contains two vnode paths. The other path queries end with one.
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int proc_pidfdinfo(int, int, int, void *, int);
 
-static bool volume_in_use(darwin_container *container, const darwin_mount *mount) {
+static int check_volume_use(darwin_container *container, const darwin_mount *mount) {
     const darwin_slot *slot = nullptr;
     pid_t pid;
     while (darwin_member_next(container->registry, &slot, &pid)) {
@@ -236,30 +236,56 @@ static bool volume_in_use(darwin_container *container, const darwin_mount *mount
             } region;
         } info;
         int size = proc_pidinfo(pid, 9, 0, &info, sizeof(info));
-        if (size >= 2 * MAXPATHLEN &&
-            path_within(info.bytes + size / 2 - MAXPATHLEN, mount->host, mount->host_length)) return true;
-        int capacity = (int)sizeof(darwin_fd_info) * (slot->max_files + DARWIN_RESERVED_FDS);
+        if (size < 2 * MAXPATHLEN) return !size && errno ? errno : EIO;
+        if (path_within(info.bytes + size / 2 - MAXPATHLEN, mount->host, mount->host_length)) return EBUSY;
+        int capacity = 32 * sizeof(uint64_t);
+        uint64_t *threads;
+        for (;;) {
+            threads = malloc(capacity);
+            if (!threads) return ENOMEM;
+            size = proc_pidinfo(pid, 6, 0, threads, capacity);
+            if (size < capacity) break;
+            free(threads);
+            if (capacity > INT_MAX / 2) return EOVERFLOW;
+            capacity *= 2;
+        }
+        int error = 0;
+        if (size <= 0 || size % sizeof(uint64_t)) error = !size && errno ? errno : EIO;
+        for (int i = 0; !error && i < size / (int)sizeof(uint64_t); ++i) {
+            int length = proc_pidinfo(pid, 10, threads[i], &info, sizeof(info));
+            if (length < MAXPATHLEN) error = !length && errno ? errno : EIO;
+            else if (path_within(info.bytes + length - MAXPATHLEN, mount->host, mount->host_length)) error = EBUSY;
+        }
+        free(threads);
+        if (error) return error;
+        capacity = (int)sizeof(darwin_fd_info) * (slot->max_files + DARWIN_RESERVED_FDS + 1);
         darwin_fd_info *fds = malloc(capacity);
-        if (!fds) return true;
-        int count = proc_pidinfo(pid, 1, 0, fds, capacity) / (int)sizeof(*fds);
-        for (int i = 0; i < count; ++i) {
+        if (!fds) return ENOMEM;
+        size = proc_pidinfo(pid, 1, 0, fds, capacity);
+        if (size <= 0 || size % sizeof(*fds)) error = !size && errno ? errno : EIO;
+        else if (size == capacity) error = EOVERFLOW;
+        int count = size / (int)sizeof(*fds);
+        for (int i = 0; !error && i < count; ++i) {
             if (fds[i].fd >= container->registry->max_files || fds[i].type != 1) continue;
             size = proc_pidfdinfo(pid, fds[i].fd, 2, &info, sizeof(info));
-            if (size >= MAXPATHLEN && path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) {
-                free(fds);
-                return true;
-            }
+            if (size < MAXPATHLEN) error = !size && errno ? errno : EIO;
+            else if (path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) error = EBUSY;
         }
         free(fds);
+        if (error) return error;
         uint64_t next = 0;
-        while ((size = proc_pidinfo(pid, 8, next, &info, sizeof(info))) >= MAXPATHLEN) {
-            if (path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) return true;
-            uint64_t end = info.region.address + info.region.size;
-            if (end <= next) break;
+        for (;;) {
+            size = proc_pidinfo(pid, 8, next, &info, sizeof(info));
+            // XNU's proc_pidregionpathinfo returns EINVAL at the end of the region list.
+            if (!size && next && errno == EINVAL) break;
+            if (size < MAXPATHLEN) return !size && errno ? errno : EIO;
+            if (path_within(info.bytes + size - MAXPATHLEN, mount->host, mount->host_length)) return EBUSY;
+            uint64_t end;
+            if (__builtin_add_overflow(info.region.address, info.region.size, &end) || end <= next) return EIO;
             next = end;
         }
     }
-    return false;
+    return 0;
 }
 
 static int unmount_device_locked(darwin_container *container, const darwin_mounts *mounts, dev_t device, uid_t uid, bool force) {
@@ -280,7 +306,10 @@ static int unmount_device_locked(darwin_container *container, const darwin_mount
                 return EBUSY;
             }
         }
-        if (!force && mount->options.device && volume_in_use(container, mount)) return EBUSY;
+        if (!force) {
+            int error = check_volume_use(container, mount);
+            if (error) return error;
+        }
         return unmount_locked(container, mount);
     }
     return EINVAL;

@@ -7,6 +7,8 @@
 - (NSString *)assetId;
 - (NSDictionary *)additionalServerParams;
 - (NSString *)sourceDirectory;
+- (NSDictionary *)encodeAsPlist;
+- (BOOL)disableUI;
 - (void)setTotalWritten:(int64_t)written;
 - (void)setTotalExpected:(int64_t)expected;
 - (void)setExpectedTimeRemaining:(double)remaining;
@@ -25,6 +27,36 @@ static void complete(Completion callback, NSString *operation, NSInteger result,
     callback(result, error);
 }
 
+static NSError *download_options(NSObject *options, NSMutableDictionary *request, BOOL catalog) {
+    Class type = objc_lookUpClass("MADownloadOptions");
+    NSObject *defaults = [type new];
+    if (!options) options = defaults;
+    if (![options isKindOfClass:type]) return [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
+    NSDictionary *server = [options additionalServerParams];
+    NSMutableDictionary *values = [[options encodeAsPlist] mutableCopy];
+    NSMutableDictionary *standard = [[defaults encodeAsPlist] mutableCopy];
+    if (!values || !standard) return [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
+    if (catalog && [server[@"RequestedBuild"] isKindOfClass:NSString.class]) request[@"build"] = server[@"RequestedBuild"];
+    if (server.count != (request[@"build"] ? 1u : 0u) || [options sourceDirectory] ||
+        [options disableUI] != [defaults disableUI]) {
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil];
+    }
+    [values removeObjectForKey:@"AdditionalServerParams"];
+    NSMutableDictionary *network = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"allowsCellularAccess", @"allowsExpensive", @"allowsConstrained",
+                            @"timeoutIntervalForResource", @"discretionary"]) {
+        network[key] = values[key];
+        [values removeObjectForKey:key];
+        [standard removeObjectForKey:key];
+    }
+    if (![values isEqual:standard]) return [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil];
+    if ([network[@"timeoutIntervalForResource"] longLongValue] < -1) {
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
+    }
+    request[@"network"] = network;
+    return nil;
+}
+
 static NSDictionary *query(NSString *type, BOOL installed, NSError **error) {
     return storage_request(@{@"operation":@"asset.query", @"type":type, @"installed":@(installed)}, nil, error);
 }
@@ -39,9 +71,12 @@ static NSDictionary *query(NSString *type, BOOL installed, NSError **error) {
 @implementation SwiptermAsset
 + (void)startCatalogDownload:(NSString *)type options:(id)options completionWithError:(Completion)callback {
     NSMutableDictionary *request = [@{@"operation":@"asset.catalog", @"type":type} mutableCopy];
-    request[@"build"] = [options additionalServerParams][@"RequestedBuild"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSError *error = nil;
+        NSError *error = download_options(options, request, YES);
+        if (error) {
+            complete(callback, @"Download", 22, error);
+            return;
+        }
         NSNumber *result = storage_request(request, nil, &error);
         complete(callback, @"Download", result ? result.integerValue : 1, error);
     });
@@ -114,13 +149,14 @@ static NSDictionary *query(NSString *type, BOOL installed, NSError **error) {
 
 - (void)startDownload:(id)options completionWithError:(Completion)callback {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if ([options sourceDirectory].length) {
-            complete(callback, @"Download", 22, nil);
+        NSMutableDictionary *request = [@{@"operation":@"asset.download", @"type":self.assetType,
+                                           @"id":self.assetId} mutableCopy];
+        NSError *error = download_options(options, request, NO);
+        if (error) {
+            complete(callback, @"Download", 22, error);
             return;
         }
-        NSError *error = nil;
         NSTimeInterval start = NSDate.timeIntervalSinceReferenceDate;
-        NSDictionary *request = @{@"operation":@"asset.download", @"type":self.assetType, @"id":self.assetId};
         NSNumber *result = storage_request(request, ^(uint64_t written) {
             if (!self.progress) return;
             id notification = [objc_lookUpClass("MAProgressNotification") new];

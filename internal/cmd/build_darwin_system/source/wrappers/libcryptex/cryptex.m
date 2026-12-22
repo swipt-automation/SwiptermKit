@@ -1,4 +1,5 @@
 #import "storage.h"
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -60,6 +61,16 @@ static id component_request(SwiptermComponent *component, NSString *operation, B
 SWIPTERM_EXPORT int cryptex_bundle_copy_cryptex_for_chip(NSString *bundle, const void *chip, const char *variant,
                                                        SwiptermComponent *__strong *result) {
     if (!chip || !result) return EINVAL;
+    // IMG4's chip instance starts with the structure version and the family object.
+    const struct { uint16_t version; const void *family; } *instance = chip;
+    if (instance->version != 6) return ENOTSUP;
+    static const void *generic;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *image = dlopen("/usr/lib/libimg4.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (image) generic = dlsym(image, "_img4_chip_cryptex1_generic");
+    });
+    if (!generic || instance->family != generic) return ENOTSUP;
     SwiptermComponent *component = [SwiptermComponent new];
     component.directory = bundle;
     component.variant = variant ? @(variant) : nil;
@@ -79,7 +90,8 @@ static bool failure(NSError **error, NSError *cause) {
 SWIPTERM_EXPORT bool cryptex_personalize2(SwiptermComponent *component, SwiptermComponentAttributes *attributes,
                                          const void *options, const void *context, NSError **error,
                                          dispatch_queue_t queue, void (^completion)(NSError *, id)) {
-    if (!component || !completion || context || options || attributes.authentication || attributes.personalizationFlags) {
+    if (!component || !completion || context || options || attributes.mountFlags ||
+        attributes.authentication || attributes.personalizationFlags) {
         return failure(error, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
     }
     NSError *cause = nil;
@@ -114,8 +126,10 @@ SWIPTERM_EXPORT int cryptex_attach_personalized_manifest(SwiptermComponent *comp
     return 0;
 }
 
-SWIPTERM_EXPORT bool cryptex_mount(SwiptermComponent *component, SwiptermComponentAttributes *, const char **path,
+SWIPTERM_EXPORT bool cryptex_mount(SwiptermComponent *component, SwiptermComponentAttributes *attributes, const char **path,
                                   NSError **error) {
+    if (attributes.authentication || attributes.personalizationFlags || attributes.mountFlags)
+        return failure(error, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
     if (!component.authenticated) return failure(error, [NSError errorWithDomain:NSPOSIXErrorDomain code:EAUTH userInfo:nil]);
     component.mount = component_request(component, @"component.mount", NO, error);
     if (!component.mount) return false;
@@ -124,5 +138,7 @@ SWIPTERM_EXPORT bool cryptex_mount(SwiptermComponent *component, SwiptermCompone
 }
 
 SWIPTERM_EXPORT bool cryptex_unmount(SwiptermComponent *component, SwiptermComponentAttributes *attributes, NSError **error) {
-    return component_request(component, @"component.unmount", attributes.mountFlags != 0, error) != nil;
+    if (attributes.authentication || attributes.personalizationFlags || (attributes.mountFlags & ~UINT64_C(1)))
+        return failure(error, [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOTSUP userInfo:nil]);
+    return component_request(component, @"component.unmount", attributes.mountFlags == 1, error) != nil;
 }
