@@ -177,7 +177,7 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
                                        : (access_mode == O_RDONLY || access_mode == O_RDWR ? R_OK : 0) |
                                              (writing ? W_OK : 0);
     const darwin_cred *cred = darwin_cred_current();
-    if (!S_ISLNK(info->st_mode) && (cred->uid != 0 || (wanted & X_OK) != 0)) {
+    if (cred->uid != 0 || (wanted & X_OK) != 0) {
         darwin_attr attr;
         darwin_node_attr(node, &attr);
         if (!darwin_cred_permits(cred, &attr, wanted, true)) {

@@ -433,9 +433,7 @@ static void node_created(const darwin_node *node, mode_t mode) {
     darwin_attr attr = {.uid = darwin_cred_current()->uid, .gid = node->parent.gid, .mode = mode};
     struct stat info;
     if (fstatat(node->mount->fd, node->rel, &info, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!S_ISLNK(mode)) {
-            attr.mode &= info.st_mode | S_ISUID | S_ISGID | S_ISVTX;
-        }
+        attr.mode &= info.st_mode | S_ISUID | S_ISGID | S_ISVTX;
         darwin_meta_set(node->mount, -1, node->rel, &info, &attr);
     }
 }
@@ -707,7 +705,8 @@ DARWIN_SHIM(symlink)
 
 ssize_t shim_readlinkat(int dirfd, const char *path, char *buffer, size_t size) {
     DARWIN_NODE(node);
-    if (!darwin_node_resolve_at(dirfd, path, false, &node)) {
+    if (!darwin_node_resolve_at(dirfd, path, false, &node) ||
+        (S_ISLNK(node.host.st_mode) && darwin_node_access(&node, R_OK, true) != 0)) {
         return -1;
     }
     return readlinkat(node.mount->fd, node.rel, buffer, size);
@@ -720,19 +719,21 @@ ssize_t shim_readlink(const char *path, char *buffer, size_t size) {
 DARWIN_SHIM(readlink)
 
 ssize_t shim_freadlink(int fd, char *buffer, size_t size) {
-    if (!darwin_fd_visible(fd)) {
+    struct stat info;
+    if (shim_fstat(fd, &info) != 0) {
         return -1;
     }
-    DARWIN_NODE(node);
-    if (darwin_fd_resolve(fd, &node)) {
-        return readlinkat(node.mount->fd, node.rel, buffer, size);
+    darwin_attr attr = {.uid = info.st_uid, .gid = info.st_gid, .mode = info.st_mode};
+    if (S_ISLNK(attr.mode) && !darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+        errno = EACCES;
+        return -1;
     }
     if (__builtin_available(iOS 16, *)) {
         return freadlink(fd, buffer, size);
     }
-    struct stat info;
-    if (fstat(fd, &info) != 0) {
-        return -1;
+    DARWIN_NODE(node);
+    if (darwin_fd_resolve(fd, &node)) {
+        return readlinkat(node.mount->fd, node.rel, buffer, size);
     }
     errno = EINVAL;
     return -1;
@@ -1463,7 +1464,7 @@ int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uin
         return -1;
     }
     darwin_node_attr(&source, &attr);
-    if (!S_ISLNK(attr.mode) && !darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+    if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
         errno = EACCES;
         return -1;
     }
@@ -1509,7 +1510,10 @@ int shim_copyfile(const char *from, const char *to, copyfile_state_t state, copy
         }
         if (source.exists) {
             darwin_node_attr(&source, &attr);
-            if (!S_ISLNK(attr.mode) && !darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+            if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+                if ((flags & COPYFILE_CHECK) != 0) {
+                    return 0;
+                }
                 errno = EACCES;
                 return -1;
             }

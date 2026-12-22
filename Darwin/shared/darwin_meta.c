@@ -317,14 +317,13 @@ int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const st
         break;
     }
     mode_t mode = darwin_meta_host_mode(attr->mode);
-    if (!S_ISLNK(info->st_mode) && (info->st_mode & ALLPERMS) != mode && host_chmod(mount, fd, rel, mode) != 0) {
+    if ((info->st_mode & ALLPERMS) != mode && host_chmod(mount, fd, rel, mode) != 0) {
         return -1;
     }
     darwin_attr implied;
     default_attr(mount, info, &implied);
     bool marked = (info->st_flags & METADATA_MARKER) != 0;
-    if (implied.uid == attr->uid && implied.gid == attr->gid &&
-        (S_ISLNK(info->st_mode) || (attr->mode & ALLPERMS) == mode)) {
+    if (implied.uid == attr->uid && implied.gid == attr->gid && (attr->mode & ALLPERMS) == mode) {
         if (!marked) {
             return 0;
         }
