@@ -92,14 +92,12 @@ typedef struct {
 
 typedef struct {
     char product_name[64];
-    // The reported release, which is at least the oldest release with the prebuilt packages Homebrew installs.
+    // The macOS release corresponding to the host.
     char product_version[32];
     char build_version[32];
     char ios_support_version[32];
     // product_version packed as major << 16 | minor << 8 | patch.
     uint32_t version;
-    // The release whose interfaces the host libraries provide, which availability checks compare against.
-    uint32_t abi_version;
     char kernel_release[32];
     char kernel_version[256];
     char machine[32];

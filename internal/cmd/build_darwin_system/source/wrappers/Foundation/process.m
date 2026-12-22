@@ -3,37 +3,11 @@
 #include "bundle_path.h"
 #include <crt_externs.h>
 #import <objc/runtime.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
-// libSystem's check of the release the process runs as.
-typedef struct {
-    uint32_t platform;
-    uint32_t version;
-} build_version;
-bool _availability_version_check(uint32_t count, const build_version *versions);
-
-static bool os_version_at_least(NSInteger major, NSInteger minor, NSInteger patch) {
-    build_version version = {PLATFORM_MACOS, (uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch};
-    return _availability_version_check(1, &version);
-}
-
-static NSString *sysctl_string(const char *name) {
-    char value[256];
-    size_t size = sizeof(value);
-    return sysctlbyname(name, value, &size, nullptr, 0) == 0 ? @(value) : @"";
-}
-
-static NSOperatingSystemVersion os_version(void) {
-    static dispatch_once_t once;
-    static NSOperatingSystemVersion version;
-    dispatch_once(&once, ^{
-        long major = 0, minor = 0, patch = 0;
-        sscanf(sysctl_string("kern.osproductversion").UTF8String, "%ld.%ld.%ld", &major, &minor, &patch);
-        version = (NSOperatingSystemVersion){major, minor, patch};
-    });
-    return version;
-}
+extern NSOperatingSystemVersion _CFOperatingSystemVersionGetCurrent(void);
+extern Boolean _CFOperatingSystemVersionIsAtLeastVersion(NSOperatingSystemVersion version);
+extern CFStringRef CFCopySystemVersionString(void);
 
 void process_init(void) {
     NSProcessInfo *process = NSProcessInfo.processInfo;
@@ -59,20 +33,17 @@ void process_init(void) {
     });
     hook_cluster(classes, @selector(operatingSystemVersion), false, ^id(IMP original) {
         return ^NSOperatingSystemVersion(id self) {
-            return os_version();
+            return _CFOperatingSystemVersionGetCurrent();
         };
     });
     hook_cluster(classes, @selector(operatingSystemVersionString), false, ^id(IMP original) {
         return ^NSString *(id self) {
-            NSOperatingSystemVersion version = os_version();
-            return [NSString stringWithFormat:@"Version %ld.%ld.%ld (Build %@)", (long)version.majorVersion,
-                                              (long)version.minorVersion, (long)version.patchVersion,
-                                              sysctl_string("kern.osversion")];
+            return CFBridgingRelease(CFCopySystemVersionString());
         };
     });
     hook_cluster(classes, @selector(isOperatingSystemAtLeastVersion:), false, ^id(IMP original) {
         return ^BOOL(id self, NSOperatingSystemVersion version) {
-            return os_version_at_least(version.majorVersion, version.minorVersion, version.patchVersion);
+            return _CFOperatingSystemVersionIsAtLeastVersion(version);
         };
     });
     for (NSString *name in @[ @"isMacCatalystApp", @"isiOSAppOnMac" ]) {

@@ -58,12 +58,11 @@ static uint32_t ios_version(void) {
     return (uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch;
 }
 
-// Availability follows the macOS release whose interfaces the host libraries provide, not the reported one.
 bool shim__availability_version_check(uint32_t count, const build_version *versions) {
     for (uint32_t index = 0; index < count; ++index) {
         switch (versions[index].platform) {
         case PLATFORM_MACOS_ID:
-            return darwin_identity_current()->abi_version >= versions[index].version;
+            return darwin_identity_current()->version >= versions[index].version;
         case PLATFORM_IOS_ID:
         case PLATFORM_MACCATALYST_ID:
             return ios_version() >= versions[index].version;

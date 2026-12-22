@@ -182,7 +182,7 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         missing_symbol *slot = &missing[index];
         slot->library = strdup(library);
         slot->name = strdup(name);
-        uint32_t provided = darwin_identity_current()->abi_version;
+        uint32_t provided = darwin_identity_current()->version;
         int length;
         if (minimum_version > provided) {
             length = asprintf(&slot->message,

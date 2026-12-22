@@ -5,6 +5,15 @@
 
 extern OSStatus swipterm_register_application(NSURL *url, BOOL add, NSString *trustedExecutable);
 
+typedef struct {
+    NSInteger major, minor, patch, revision;
+} LSVersionNumber;
+
+SWIPTERM_EXPORT LSVersionNumber _LSVersionNumberGetCurrentSystemVersion(void) {
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    return (LSVersionNumber){v.majorVersion, v.minorVersion, v.patchVersion, 0};
+}
+
 // macOS lsregister passes -f as bit 0 and -trusted as bit 1.
 SWIPTERM_EXPORT OSStatus _LSRegisterURLWithOptions(CFURLRef url, NSUInteger options) {
     BOOL update = (options & 1) != 0;

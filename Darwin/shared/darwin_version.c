@@ -42,13 +42,6 @@ static void identity_init(void) {
 #else
     sysctl_string("kern.iossupportversion", identity.ios_support_version, sizeof(identity.ios_support_version));
 #endif
-    identity.abi_version = (uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch;
-    // The oldest release with the prebuilt packages that Homebrew installs.
-    if (major < 15) {
-        major = 15;
-        minor = 0;
-        patch = 0;
-    }
     identity.version = (uint32_t)major << 16 | (uint32_t)minor << 8 | (uint32_t)patch;
     strcpy(identity.product_name, "macOS");
     if (patch != 0) {
