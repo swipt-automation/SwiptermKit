@@ -1,0 +1,28 @@
+#pragma once
+
+#include "runner/loader/image.h"
+
+#include <sys/queue.h>
+
+struct darwin_host_library {
+    char *path;
+    void *handle;
+    size_t load_order;
+    unsigned mappings;
+    unsigned opens;
+    bool local;
+    char private_handle;
+    TAILQ_ENTRY(darwin_host_library) mapping;
+};
+
+extern TAILQ_HEAD(darwin_host_libraries, darwin_host_library) darwin_mapped_hosts;
+
+void darwin_host_library_path(const char *name, char *out, size_t size);
+bool darwin_host_library_exists(const char *name);
+bool darwin_is_host_name(const char *name);
+
+darwin_host_library *darwin_host_library_open(const char *name);
+darwin_host_library *darwin_host_library_named(const char *name);
+darwin_host_library *darwin_host_library_for_handle(const void *handle);
+void darwin_host_library_map(darwin_host_library *library, bool local);
+void darwin_host_library_unmap(darwin_host_library *library);

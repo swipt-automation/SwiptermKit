@@ -1,0 +1,279 @@
+#include "runner/process/process.h"
+
+#include "runner/loader/image.h"
+#include "runner/process/credentials.h"
+#include "runner/process/entitlements.h"
+#include "runner/process/procinfo.h"
+#include "runner/runtime.h"
+#include "runner/shim.h"
+
+#include <limits.h>
+#include <string.h>
+#include <mach/mach.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+extern int csops(pid_t pid, unsigned int operation, void *buffer, size_t size);
+extern int csops_audittoken(pid_t, unsigned int, void *, size_t, audit_token_t *);
+extern int proc_get_cpumon_params(pid_t, int *, int *);
+extern int proc_set_wakemon_params(pid_t, int, int);
+extern int proc_get_dirty(pid_t, uint32_t *);
+extern int proc_list_uptrs(pid_t, uint64_t *, uint32_t);
+extern int kpersona_pidinfo(pid_t pid, void *info);
+extern int ptrace(int request, pid_t pid, caddr_t address, int data);
+extern int task_read_for_pid(mach_port_t task, int pid, mach_port_t *target);
+extern int task_inspect_for_pid(mach_port_t task, int pid, mach_port_t *target);
+
+static bool member(pid_t pid) {
+    return darwin_member(darwin_runtime.registry, pid) != nullptr;
+}
+
+static bool self_or_member(pid_t pid) {
+    return pid == 0 || member(pid);
+}
+
+pid_t shim_getppid(void) {
+    return darwin_visible_parent(getppid());
+}
+DARWIN_SHIM(getppid)
+
+pid_t shim_getpgid(pid_t pid) {
+    return self_or_member(pid) ? getpgid(pid) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(getpgid)
+
+pid_t shim_getsid(pid_t pid) {
+    return self_or_member(pid) ? getsid(pid) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(getsid)
+
+int shim_setpgid(pid_t pid, pid_t group) {
+    return self_or_member(pid) ? setpgid(pid, group) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(setpgid)
+
+static int send_signal(pid_t pid, int signal, const darwin_cred *sender, const darwin_cred *target) {
+    if (!darwin_cred_can_signal(sender, target) && !(signal == SIGCONT && getsid(pid) == getsid(0))) {
+        return shim_fail(EPERM);
+    }
+    return kill(pid, signal);
+}
+
+int shim_kill(pid_t pid, int signal) {
+    if (signal < 0 || signal >= NSIG) {
+        return shim_fail(EINVAL);
+    }
+    const darwin_cred *sender = darwin_cred_current();
+    darwin_cred target;
+    if (pid > 0) {
+        return darwin_pid_cred(pid, &target) ? send_signal(pid, signal, sender, &target) : shim_fail(ESRCH);
+    }
+    if (pid == INT_MIN) {
+        return shim_fail(ESRCH);
+    }
+    pid_t group = pid == 0 ? getpgrp() : -pid;
+    pid_t self = getpid();
+    int error = ESRCH;
+    const darwin_slot *slot = nullptr;
+    pid_t candidate;
+    while (darwin_member_next(darwin_runtime.registry, &slot, &candidate)) {
+        if (candidate == self || (pid != -1 && getpgid(candidate) != group) ||
+            !darwin_slot_cred(slot, candidate, &target)) {
+            continue;
+        }
+        if (send_signal(candidate, signal, sender, &target) == 0) {
+            error = 0;
+        } else if (error) {
+            error = errno;
+        }
+    }
+    if (pid != -1 && group == getpgrp() && kill(self, signal) == 0) {
+        error = 0;
+    }
+    return error ? shim_fail(error) : 0;
+}
+DARWIN_SHIM(kill)
+
+int shim_killpg(pid_t group, int signal) {
+    if (group < 0 || group == 1) {
+        return shim_fail(ESRCH);
+    }
+    return shim_kill(-group, signal);
+}
+DARWIN_SHIM(killpg)
+
+static int priority(int which, id_t who, const int *value) {
+    if (which != PRIO_USER && which != PRIO_PGRP) {
+        if (who != 0 && !member((pid_t)who)) {
+            return shim_fail(ESRCH);
+        }
+        return value ? setpriority(which, who, *value) : getpriority(which, who);
+    }
+    if (who == 0) {
+        who = which == PRIO_USER ? darwin_cred_current()->uid : (id_t)getpgrp();
+    }
+    int error = ESRCH;
+    int best = INT_MAX;
+    const darwin_slot *slot = nullptr;
+    pid_t pid;
+    while (darwin_member_next(darwin_runtime.registry, &slot, &pid)) {
+        darwin_cred target;
+        if (which == PRIO_USER ? !darwin_slot_cred(slot, pid, &target) || target.uid != who
+                               : getpgid(pid) != (pid_t)who) {
+            continue;
+        }
+        errno = 0;
+        int result = value ? setpriority(PRIO_PROCESS, (id_t)pid, *value) : getpriority(PRIO_PROCESS, (id_t)pid);
+        if (result == -1 && errno != 0) {
+            error = errno;
+        } else if (result < best) {
+            best = result;
+        }
+    }
+    if (best == INT_MAX) {
+        return shim_fail(error);
+    }
+    errno = 0;
+    return best;
+}
+
+int shim_getpriority(int which, id_t who) {
+    return priority(which, who, nullptr);
+}
+DARWIN_SHIM(getpriority)
+
+int shim_setpriority(int which, id_t who, int value) {
+    return priority(which, who, &value);
+}
+DARWIN_SHIM(setpriority)
+
+int shim_kpersona_pidinfo(pid_t pid, void *info) {
+    return self_or_member(pid) ? kpersona_pidinfo(pid, info) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(kpersona_pidinfo)
+
+enum { CS_OPS_STATUS = 0, CS_OPS_ENTITLEMENTS_BLOB = 7, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+
+enum { CS_INSTALLER = 0x00000008 };
+
+static int guest_csops_result(pid_t pid, unsigned int operation, void *buffer, int result) {
+    if (result != 0 || operation != CS_OPS_STATUS || !buffer || (pid != 0 && pid != getpid())) {
+        return result;
+    }
+    uint32_t status;
+    memcpy(&status, buffer, sizeof(status));
+    if ((status & CS_INSTALLER) != 0) {
+        xpc_object_t values = darwin_image_entitlements(darwin_main_image);
+        if (!values || (!xpc_dictionary_get_bool(values, "com.apple.rootless.install") &&
+                        !xpc_dictionary_get_bool(values, "com.apple.rootless.install.heritable"))) {
+            status &= ~CS_INSTALLER;
+            memcpy(buffer, &status, sizeof(status));
+        }
+        if (values) {
+            xpc_release(values);
+        }
+    }
+    return result;
+}
+
+static bool self_entitlement_query(pid_t pid, unsigned int operation) {
+    return (pid == 0 || pid == getpid()) &&
+           (operation == CS_OPS_ENTITLEMENTS_BLOB || operation == CS_OPS_DER_ENTITLEMENTS_BLOB);
+}
+
+int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
+    if (self_entitlement_query(pid, operation)) {
+        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
+    }
+    if (!self_or_member(pid)) {
+        return shim_fail(ESRCH);
+    }
+    int result = csops(pid, operation, buffer, size);
+    return guest_csops_result(pid, operation, buffer, result);
+}
+DARWIN_SHIM(csops)
+
+enum {
+    XNU_PT_TRACE_ME = 0,
+    XNU_PT_SIGEXC = 12,
+    XNU_PT_DENY_ATTACH = 31,
+};
+
+int shim_ptrace(int request, pid_t pid, caddr_t address, int data) {
+    bool self_only = request == XNU_PT_TRACE_ME || request == XNU_PT_SIGEXC || request == XNU_PT_DENY_ATTACH;
+    return self_only || self_or_member(pid) ? ptrace(request, pid, address, data) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(ptrace)
+
+int shim_task_read_for_pid(mach_port_t task, int pid, mach_port_t *target) {
+    return member(pid) ? task_read_for_pid(task, pid, target) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(task_read_for_pid)
+
+int shim_task_inspect_for_pid(mach_port_t task, int pid, mach_port_t *target) {
+    return member(pid) ? task_inspect_for_pid(task, pid, target) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(task_inspect_for_pid)
+
+kern_return_t shim_task_name_for_pid(mach_port_t task, int pid, mach_port_t *target) {
+    return member(pid) ? task_name_for_pid(task, pid, target) : KERN_FAILURE;
+}
+DARWIN_SHIM(task_name_for_pid)
+
+kern_return_t shim_task_for_pid(mach_port_t task, int pid, mach_port_t *target) {
+    return member(pid) ? task_for_pid(task, pid, target) : KERN_FAILURE;
+}
+DARWIN_SHIM(task_for_pid)
+
+kern_return_t shim_pid_for_task(mach_port_name_t task, pid_t *pid) {
+    int target;
+    kern_return_t result = pid_for_task(task, &target);
+    if (result != KERN_SUCCESS) {
+        return result;
+    }
+    if (!member(target)) {
+        return KERN_FAILURE;
+    }
+    *pid = target;
+    return KERN_SUCCESS;
+}
+DARWIN_SHIM(pid_for_task)
+
+static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer, size_t size, audit_token_t *token) {
+    if (self_entitlement_query(pid, operation)) {
+        audit_token_t current;
+        mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+        if (!token || task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&current, &count) != KERN_SUCCESS ||
+            memcmp(&current, token, sizeof(current))) {
+            return shim_fail(ESRCH);
+        }
+        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
+    }
+    if (!self_or_member(pid)) {
+        return shim_fail(ESRCH);
+    }
+    int result = csops_audittoken(pid, operation, buffer, size, token);
+    return guest_csops_result(pid, operation, buffer, result);
+}
+DARWIN_SHIM(csops_audittoken)
+
+static int shim_proc_get_cpumon_params(pid_t pid, int *percentage, int *interval) {
+    return self_or_member(pid) ? proc_get_cpumon_params(pid, percentage, interval) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(proc_get_cpumon_params)
+
+static int shim_proc_set_wakemon_params(pid_t pid, int rate, int flags) {
+    return self_or_member(pid) ? proc_set_wakemon_params(pid, rate, flags) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(proc_set_wakemon_params)
+
+static int shim_proc_get_dirty(pid_t pid, uint32_t *flags) {
+    return self_or_member(pid) ? proc_get_dirty(pid, flags) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(proc_get_dirty)
+
+static int shim_proc_list_uptrs(pid_t pid, uint64_t *buffer, uint32_t size) {
+    return self_or_member(pid) ? proc_list_uptrs(pid, buffer, size) : shim_fail(ESRCH);
+}
+DARWIN_SHIM(proc_list_uptrs)

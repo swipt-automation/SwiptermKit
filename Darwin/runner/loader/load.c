@@ -1,0 +1,127 @@
+#include "runner/loader/load.h"
+
+#include "runner/loader/host.h"
+#include "runner/loader/macho.h"
+#include "runner/runtime.h"
+#include "shared/log.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int image_map(darwin_library_file *file, darwin_image **out, char **error_message) {
+    int error = file->candidate != nullptr ? 0 : darwin_library_read(file);
+    darwin_image *image = file->candidate;
+    char host[PATH_MAX];
+    if (error == 0 && darwin_node_host_path(&file->node, host) != 0) {
+        error = errno;
+    }
+    if (error == 0) {
+        image->path = strdup(file->path);
+        image->host_path = strdup(host);
+        if (!darwin_image_parse(image, error_message)) {
+            return ENOEXEC;
+        }
+        error = darwin_image_map(image, file->fd);
+    }
+    if (error == 0 && image->tlv_size != 0) {
+        error = pthread_key_create(&image->tlv_key, free);
+    }
+    if (error != 0) {
+        darwin_set_error(error_message, "%s: %s", file->path, strerror(error));
+        return error;
+    }
+    close(file->fd);
+    file->candidate = nullptr;
+    image->load_order = darwin_next_load_order();
+    pthread_mutex_lock(&darwin_locks.images);
+    darwin_image_list_add(&darwin_images, image);
+    pthread_mutex_unlock(&darwin_locks.images);
+    *out = image;
+    return 0;
+}
+
+int darwin_library_open_file(darwin_library_file *file, darwin_image **out, char **error_message) {
+    darwin_image *loaded = darwin_image_named(file->path, darwin_images.count);
+    if (!loaded) {
+        loaded = darwin_library_loaded(file);
+    }
+    if (loaded) {
+        *out = loaded;
+        return 0;
+    }
+    return image_map(file, out, error_message);
+}
+
+static int resolve_dependency(darwin_dep *dep, darwin_load_chain *chain, char **error_message) {
+    darwin_image *loaded = darwin_image_named(dep->name, darwin_images.count);
+    if (loaded != nullptr) {
+        dep->image = loaded;
+        dep->kind = DARWIN_DEP_IMAGE;
+        return 0;
+    }
+    DARWIN_LIBRARY_FILE_SCOPED(file);
+    switch (darwin_library_find(chain, dep->name, &file)) {
+    case DARWIN_LIBRARY_FILE: {
+        int error = darwin_library_open_file(&file, &dep->image, error_message);
+        if (error != 0) {
+            return error;
+        }
+        dep->kind = DARWIN_DEP_IMAGE;
+        return darwin_load_dependencies(dep->image, chain, error_message);
+    }
+    case DARWIN_LIBRARY_HOST:
+        dep->host = darwin_host_library_open(file.path);
+        if (!dep->host) {
+            dep->kind = DARWIN_DEP_MISSING;
+        } else if (darwin_is_host_name(dep->name) && !dep->reexport) {
+            dep->kind = DARWIN_DEP_PRIVATE_HOST;
+        } else {
+            dep->kind = DARWIN_DEP_HOST;
+            darwin_host_library_map(dep->host, false);
+        }
+        return 0;
+    case DARWIN_LIBRARY_NONE:
+        dep->kind = DARWIN_DEP_MISSING;
+        return 0;
+    }
+}
+
+int darwin_load_dependencies(darwin_image *image, darwin_load_chain *previous, char **error_message) {
+    if (image->visiting) {
+        return 0;
+    }
+    image->visiting = true;
+    DARWIN_LOAD_CHAIN_SCOPED(chain) = {.image = image, .previous = previous};
+    for (uint32_t index = 0; index < image->dep_count; ++index) {
+        int error = resolve_dependency(&image->deps[index], &chain, error_message);
+        if (error != 0) {
+            return error;
+        }
+    }
+    image->visiting = false;
+    return 0;
+}
+
+bool darwin_load_program(void) {
+    const char *path = darwin_guest.path;
+    DARWIN_LIBRARY_FILE_SCOPED(file);
+    strlcpy(file.path, path, sizeof(file.path));
+    if (!darwin_namespace_resolve(&darwin_runtime, path, true, &file.node)) {
+        darwin_log("dyld: %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    char *message = nullptr;
+    int error = image_map(&file, &darwin_main_image, &message);
+    if (error == 0) {
+        darwin_main_image->pinned = true;
+        darwin_search_init();
+        error = darwin_load_dependencies(darwin_main_image, nullptr, &message);
+    }
+    if (error != 0) {
+        darwin_log("dyld: %s\n", message != nullptr ? message : strerror(error));
+        free(message);
+    }
+    return error == 0;
+}
