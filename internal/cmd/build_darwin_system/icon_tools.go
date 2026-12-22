@@ -19,6 +19,13 @@ var iconTools = []pkg{{
 		if err != nil {
 			return err
 		}
+		header, err := wrapperSources.ReadFile("source/wrappers/icns.h")
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(directory, "icns.h"), header, 0o644); err != nil {
+			return err
+		}
 		if err = os.WriteFile(filepath.Join(directory, "iconutil.m"), iconutilSource, 0o644); err != nil {
 			return err
 		}

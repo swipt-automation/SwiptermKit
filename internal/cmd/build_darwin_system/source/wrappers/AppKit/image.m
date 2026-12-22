@@ -1,4 +1,5 @@
 #import "appkit.h"
+#import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
 
 @interface CUINamedImage : NSObject
@@ -43,7 +44,68 @@ SWIPTERM_EXPORT
 @property(nonatomic) NSInteger pixelsWide;
 @property(nonatomic) NSInteger pixelsHigh;
 @end
+SWIPTERM_EXPORT
+@interface NSBitmapImageRep : NSImageRep
+@property(nonatomic, readonly) CGImageRef CGImage;
+@end
+
 @implementation NSImageRep
++ (Class)imageRepClassForData:(NSData *)data {
+    if (!data.length) return Nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return Nil;
+    Class result = CGImageSourceGetCount(source) ? NSBitmapImageRep.class : Nil;
+    CFRelease(source);
+    return result;
+}
+@end
+
+@implementation NSBitmapImageRep
+- (instancetype)initWithSource:(CGImageSourceRef)source index:(size_t)index {
+    if (!(self = [super init])) return nil;
+    _CGImage = CGImageSourceCreateImageAtIndex(source, index, NULL);
+    if (!_CGImage) return nil;
+    NSDictionary *properties = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, index, NULL));
+    self.pixelsWide = CGImageGetWidth(_CGImage);
+    self.pixelsHigh = CGImageGetHeight(_CGImage);
+    CGFloat x = [properties[(__bridge NSString *)kCGImagePropertyDPIWidth] doubleValue];
+    CGFloat y = [properties[(__bridge NSString *)kCGImagePropertyDPIHeight] doubleValue];
+    self.size = CGSizeMake(x > 0 ? self.pixelsWide * 72.0 / x : self.pixelsWide,
+                           y > 0 ? self.pixelsHigh * 72.0 / y : self.pixelsHigh);
+    return self;
+}
+
+- (instancetype)initWithData:(NSData *)data {
+    if (!data.length) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    self = [self initWithSource:source index:0];
+    CFRelease(source);
+    return self;
+}
+
++ (instancetype)imageRepWithData:(NSData *)data {
+    return [[self alloc] initWithData:data];
+}
+
++ (NSArray *)imageRepsWithData:(NSData *)data {
+    if (!data.length) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSMutableArray *images = [NSMutableArray new];
+    for (size_t i = 0; i < CGImageSourceGetCount(source); i++) {
+        NSBitmapImageRep *rep = [[self alloc] initWithSource:source index:i];
+        if (!rep) {
+            images = nil;
+            break;
+        }
+        [images addObject:rep];
+    }
+    CFRelease(source);
+    return images.count ? images : nil;
+}
+
+- (void)dealloc { CGImageRelease(_CGImage); }
 @end
 
 SWIPTERM_EXPORT
@@ -89,6 +151,13 @@ SWIPTERM_EXPORT
 
 - (instancetype)init { return [self initWithSize:CGSizeZero]; }
 
+- (instancetype)initWithData:(NSData *)data {
+    NSArray<NSBitmapImageRep *> *reps = [NSBitmapImageRep imageRepsWithData:data];
+    if (!reps.count) return nil;
+    if ((self = [self initWithSize:reps.firstObject.size])) [_representations addObjectsFromArray:reps];
+    return self;
+}
+
 - (id)copyWithZone:(NSZone *)zone {
     NSImage *image = [[self.class allocWithZone:zone] initWithSize:_size];
     image->_representations = _representations.mutableCopy;
@@ -129,9 +198,18 @@ static NSMapTable *images;
     }
     NSString *appearance = NSAppearance.currentDrawingAppearance.name;
     BOOL dark = [appearance containsString:@"Dark"];
+    NSBitmapImageRep *bitmap = nil;
+    CGFloat width = (rect ? rect->size.width : _size.width) * scale;
     NSCGImageRep *best = nil;
     int score = -1;
     for (NSCGImageRep *rep in _representations) {
+        if ([rep isKindOfClass:NSBitmapImageRep.class]) {
+            if (!bitmap || (width > 0 && (bitmap.pixelsWide < width ? rep.pixelsWide > bitmap.pixelsWide :
+                                          rep.pixelsWide >= width && rep.pixelsWide < bitmap.pixelsWide))) {
+                bitmap = (NSBitmapImageRep *)rep;
+            }
+            continue;
+        }
         if (![rep isKindOfClass:NSCGImageRep.class]) continue;
         int rank = ([rep.appearanceName containsString:@"Dark"] == dark ? 2 : 0) +
                    (rep.scale == (scale > 1 ? 2 : 1));
@@ -140,7 +218,7 @@ static NSMapTable *images;
             score = rank;
         }
     }
-    return best.CGImage;
+    return bitmap ? bitmap.CGImage : best.CGImage;
 }
 
 - (instancetype)initWithCoder:(NSCoder *)coder {

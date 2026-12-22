@@ -664,7 +664,7 @@ var packages = slices.Concat([]pkg{
 			cflags: []string{"-Wno-unused-parameter"},
 			ldflags: []string{
 				"-Wl,-reexport_framework,Foundation", "-Wl,-reexport_framework,ApplicationServices",
-				"-framework", "CoreFoundation", "-framework", "CoreGraphics",
+				"-framework", "CoreFoundation", "-framework", "CoreGraphics", "-framework", "ImageIO",
 				"-framework", "CoreServices", "-lobjc", "UIKit.tbd", "-Wl,-reexported_symbols_list,UIKit.exp",
 			},
 		},
@@ -729,6 +729,11 @@ var packages = slices.Concat([]pkg{
 		source:      "libcryptex",
 		standalone:  true,
 		ldflags:     []string{"-framework", "Foundation", "-lobjc"},
+	}),
+	wrapperPackage("IconServices", wrapper{
+		installName: "/System/Library/PrivateFrameworks/IconServices.framework/Versions/A/IconServices",
+		source:      "IconServices",
+		ldflags:     []string{"-framework", "Foundation", "-framework", "CoreGraphics", "-framework", "ImageIO", "-lobjc"},
 	}),
 	wrapperPackage("MobileAsset", wrapper{
 		installName: "/System/Library/PrivateFrameworks/MobileAsset.framework/Versions/A/MobileAsset",
