@@ -14,15 +14,18 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "CLibSwipterm",
-            path: "Frameworks/CLibSwipterm.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.4ee684837953/CLibSwipterm.xcframework.zip",
+            checksum: "ad899d027483075e25a3226d3dad9f5764ba37d94f4852916e98680fc2c5bb9b"
         ),
         .binaryTarget(
             name: "LibSwiptermKernel",
-            path: "Frameworks/LibSwiptermKernel.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.4ee684837953/LibSwiptermKernel.xcframework.zip",
+            checksum: "5753f113dcb6cec7da1f2d21b07c94f87c0676a0cda451fdea6a4eb1e6020278"
         ),
         .binaryTarget(
             name: "LibSwiptermDarwin",
-            path: "Frameworks/LibSwiptermDarwin.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.4ee684837953/LibSwiptermDarwin.xcframework.zip",
+            checksum: "606270e3ca412fd8372821772b8956c108b39844e7da9a17aff37d54eab8bd26"
         ),
         .target(
             name: "LibSwipterm",
