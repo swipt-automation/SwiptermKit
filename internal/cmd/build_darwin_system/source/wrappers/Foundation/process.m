@@ -71,15 +71,14 @@ static IMP bundle_executable_path;
 
 static CFBundleRef cf_bundle(NSBundle *bundle);
 
-// The executable of a bundle, as a host path.
-static NSString *host_executable_of(NSBundle *bundle) {
-    NSString *path = ((NSString * (*)(id, SEL)) bundle_executable_path)(bundle, @selector(executablePath));
-    if (path != nil) {
-        return path;
-    }
+static NSURL *bundle_executable(NSBundle *bundle) {
     CFBundleRef ref = cf_bundle(bundle);
-    NSURL *url = ref == nullptr ? nil : CFBridgingRelease(CFBundleCopyExecutableURL(ref));
-    return host_path(url.path, true);
+    return ref == nullptr ? nil : CFBridgingRelease(CFBundleCopyExecutableURL(ref));
+}
+
+static NSString *host_executable_of(NSBundle *bundle) {
+    NSString *path = ((NSString *(*)(id, SEL))bundle_executable_path)(bundle, @selector(executablePath));
+    return path ?: host_path(bundle_executable(bundle).path, true);
 }
 
 static bool in_container(NSString *host) {
@@ -210,8 +209,8 @@ void bundles_init(void) {
                 uint32_t size = sizeof(path);
                 return _NSGetExecutablePath(path, &size) == 0 ? @(path) : nil;
             }
-            NSString *result = host_executable_of(self);
-            return guest_path(result);
+            NSString *path = bundle_executable(self).path;
+            return path ?: guest_path(((NSString *(*)(id, SEL))original)(self, @selector(executablePath)));
         };
     });
     hook(bundle, @selector(executableURL), false, ^id(IMP original) {
@@ -219,12 +218,7 @@ void bundles_init(void) {
             if (is_main_bundle(self)) {
                 return CFBridgingRelease(CFBundleCopyExecutableURL(CFBundleGetMainBundle()));
             }
-            NSURL *url = ((NSURL * (*)(id, SEL)) original)(self, @selector(executableURL));
-            if (url == nil) {
-                NSString *path = host_executable_of(self);
-                return url_for_host_path(path, NO);
-            }
-            return url;
+            return bundle_executable(self) ?: ((NSURL *(*)(id, SEL))original)(self, @selector(executableURL));
         };
     });
     hook(bundle, @selector(pathForAuxiliaryExecutable:), false, ^id(IMP original) {

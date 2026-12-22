@@ -5,7 +5,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <unistd.h>
 
 // MARK: - Main bundle
 
@@ -117,32 +117,92 @@ EXPORT CFStringRef CFBundleGetIdentifier(CFBundleRef bundle) {
     return identifier != nullptr && CFGetTypeID(identifier) == CFStringGetTypeID() ? identifier : nullptr;
 }
 
-// iOS looks for its own executable layout. macOS plug-ins put CFBundleExecutable in Contents/MacOS.
+// On macOS the executable name defaults to the bundle name without its last extension.
+// The old key is used only when the current key is absent.
+static CFStringRef executable_name(CFBundleRef bundle, CFURLRef url) {
+    CFDictionaryRef info = HOST(CFBundleGetInfoDictionary)(bundle);
+    CFStringRef name = CFDictionaryGetValue(info, kCFBundleExecutableKey);
+    if (name == nullptr) {
+        name = CFDictionaryGetValue(info, CFSTR("NSExecutable"));
+    }
+    if (name != nullptr && CFGetTypeID(name) == CFStringGetTypeID() && CFStringGetLength(name) > 0) {
+        return CFRetain(name);
+    }
+    CFURLRef stem = CFURLCreateCopyDeletingPathExtension(nullptr, url);
+    if (stem == nullptr) {
+        return nullptr;
+    }
+    name = CFURLCopyLastPathComponent(stem);
+    CFRelease(stem);
+    return name;
+}
+
+// The host's auxiliary lookup follows absolute symlinks in the host filesystem. Check existence
+// in the guest, keeping the URL of the link just as CFBundle does on macOS.
+static CFURLRef executable_in(CFURLRef directory, CFStringRef name) {
+    CFURLRef url = CFURLCreateCopyAppendingPathComponent(nullptr, directory, name, false);
+    char path[PATH_MAX];
+    if (url != nullptr && (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, sizeof(path)) ||
+                           access(path, F_OK) != 0)) {
+        CFRelease(url);
+        return nullptr;
+    }
+    return url;
+}
+
+// CFBundle_Executable.c only looks in the root for bundles with top-level Resources.
+// The earlier Support Files layout keeps executables one level below the support directory.
+static CFURLRef executable_directory(CFBundleRef bundle, CFURLRef root) {
+    CFURLRef support = CFBundleCopySupportFilesDirectoryURL(bundle);
+    if (CFEqual(support, root)) {
+        CFURLRef resources = CFBundleCopyResourcesDirectoryURL(bundle);
+        bool flat = CFEqual(resources, root);
+        CFRelease(resources);
+        if (!flat) {
+            CFRelease(support);
+            return nullptr;
+        }
+    } else {
+        CFStringRef component = CFURLCopyLastPathComponent(support);
+        if (CFEqual(component, CFSTR("Support Files"))) {
+            CFURLRef directory = CFURLCreateCopyAppendingPathComponent(nullptr, support, CFSTR("Executables"), true);
+            CFRelease(support);
+            support = directory;
+        }
+        CFRelease(component);
+    }
+    return support;
+}
+
 static CFURLRef bundle_executable(CFBundleRef bundle) {
-    CFURLRef executable = HOST(CFBundleCopyExecutableURL)(bundle);
-    if (executable != nullptr) {
-        return executable;
+    CFURLRef root = HOST(CFBundleCopyBundleURL)(bundle);
+    if (root == nullptr) {
+        return HOST(CFBundleCopyExecutableURL)(bundle);
     }
-    CFStringRef name = HOST(CFBundleGetValueForInfoDictionaryKey)(bundle, kCFBundleExecutableKey);
-    char leaf[NAME_MAX + 1];
-    if (name == nullptr || CFGetTypeID(name) != CFStringGetTypeID() ||
-        !CFStringGetFileSystemRepresentation(name, leaf, sizeof(leaf)) || leaf[0] == '\0' || strchr(leaf, '/') != nullptr) {
-        return nullptr;
+    char host[PATH_MAX];
+    bool guest = HOST(CFURLGetFileSystemRepresentation)(root, true, (UInt8 *)host, sizeof(host)) && in_container(host);
+    CFStringRef name = guest ? executable_name(bundle, root) : nullptr;
+    CFURLRef executable = nullptr;
+    if (name != nullptr && CFStringFind(name, CFSTR("/"), 0).location == kCFNotFound) {
+        CFURLRef directory = executable_directory(bundle, root);
+        if (directory != nullptr) {
+            CFURLRef platform = CFURLCreateCopyAppendingPathComponent(nullptr, directory, CFSTR("MacOS"), true);
+            executable = executable_in(platform, name);
+            CFRelease(platform);
+            if (executable == nullptr && !CFEqual(directory, root)) {
+                executable = executable_in(directory, name);
+            }
+            CFRelease(directory);
+        }
+        if (executable == nullptr) {
+            executable = executable_in(root, name);
+        }
     }
-    CFURLRef url = HOST(CFBundleCopyBundleURL)(bundle);
-    if (url == nullptr) {
-        return nullptr;
+    if (name != nullptr) {
+        CFRelease(name);
     }
-    char host[PATH_MAX], path[PATH_MAX];
-    bool found = HOST(CFURLGetFileSystemRepresentation)(url, true, (UInt8 *)host, sizeof(host));
-    CFRelease(url);
-    if (!found || !swipterm_path_to_guest(host, path) ||
-        strlcat(path, "/Contents/MacOS/", sizeof(path)) >= sizeof(path) ||
-        strlcat(path, leaf, sizeof(path)) >= sizeof(path)) {
-        return nullptr;
-    }
-    struct stat info;
-    return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? host_url(path, false) : nullptr;
+    CFRelease(root);
+    return executable ?: HOST(CFBundleCopyExecutableURL)(bundle);
 }
 
 EXPORT CFURLRef CFBundleCopyExecutableURL(CFBundleRef bundle) {
