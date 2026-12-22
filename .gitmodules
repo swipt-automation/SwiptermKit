@@ -1,0 +1,8 @@
+[submodule "VMM/deps/xz"]
+	path = VMM/deps/xz
+	url = https://github.com/tukaani-project/xz.git
+	shallow = true
+[submodule "VMM/deps/zstd"]
+	path = VMM/deps/zstd
+	url = https://github.com/facebook/zstd.git
+	shallow = true

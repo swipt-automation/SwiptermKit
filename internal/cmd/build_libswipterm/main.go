@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/artifact"
+	"github.com/swipt-automation/SwiptermKit/internal/submodule"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -248,16 +249,33 @@ func gomobileBinDirectory() string {
 	return filepath.Join(filepath.SplitList(build.Default.GOPATH)[0], "bin")
 }
 
+// The decoders of the vendored libraries.
+var (
+	zstdSources = slices.Concat(
+		sourceFiles("VMM/deps/zstd/lib/common", "debug entropy_common error_private fse_decompress xxhash zstd_common"),
+		sourceFiles("VMM/deps/zstd/lib/decompress", "huf_decompress zstd_ddict zstd_decompress zstd_decompress_block"),
+	)
+	xzSources = slices.Concat(
+		sourceFiles("VMM/deps/xz/src/common", "tuklib_cpucores"),
+		sourceFiles("VMM/deps/xz/src/liblzma/check", "check crc32_fast crc64_fast sha256"),
+		sourceFiles("VMM/deps/xz/src/liblzma/common", "alone_decoder auto_decoder block_decoder block_header_decoder block_util common filter_common filter_decoder filter_flags_decoder hardware_cputhreads index index_decoder index_hash outqueue stream_decoder stream_decoder_mt stream_flags_common stream_flags_decoder vli_decoder vli_size"),
+		sourceFiles("VMM/deps/xz/src/liblzma/delta", "delta_common delta_decoder"),
+		sourceFiles("VMM/deps/xz/src/liblzma/lz", "lz_decoder"),
+		sourceFiles("VMM/deps/xz/src/liblzma/lzma", "lzma2_decoder lzma_decoder"),
+		sourceFiles("VMM/deps/xz/src/liblzma/simple", "arm arm64 armthumb ia64 powerpc riscv simple_coder simple_decoder sparc x86"),
+	)
+)
+
+func sourceFiles(directory string, names string) []string {
+	return common.Map(strings.Fields(names), func(name string) string { return directory + "/" + name + ".c" })
+}
+
 func buildLibraries() error {
 	sources, err := glob("VMM/board/*.c", "VMM/cpu/*.c", "VMM/host/*.c", "VMM/mmu/*.c", "VMM/virtio/*.c", "VMM/cpu/cpu_fast_arm64.S")
 	if err != nil {
 		return err
 	}
-	zstdSources, err := glob("VMM/deps/zstd/lib/common/*.c", "VMM/deps/zstd/lib/decompress/*.c")
-	if err != nil {
-		return err
-	}
-	xzSources, err := glob("VMM/deps/xz/src/common/*.c", "VMM/deps/xz/src/liblzma/*/*.c")
+	err = submodule.Checkout("VMM/deps/zstd", "VMM/deps/xz")
 	if err != nil {
 		return err
 	}
@@ -294,12 +312,13 @@ func buildLibraries() error {
 		portableBase := []string{
 			"-target", platform.target, "-mcpu=" + platform.cpu, "-O3", "-g", "-fno-common",
 			"-Ibuild", "-IVMM/include/CSwiptermKit", "-IVMM/deps/zstd/lib", "-IVMM/deps/zstd/lib/common", "-IVMM/deps/xz/src/liblzma/api",
+			"-include", "VMM/deps/config/zstd/namespace.h",
 			"-DZSTD_LEGACY_SUPPORT=0", "-DXXH_NAMESPACE=swipterm_zstd_", statistics,
 		}
 		vmmPortable := append(slices.Clone(portableBase), "-std=gnu2x", "-Wall", "-Wextra", "-Werror")
 		zstdPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w")
 		xzPortable := append(slices.Clone(portableBase), "-std=gnu11", "-w", "-fvisibility=hidden", "-DHAVE_CONFIG_H", "-DNDEBUG",
-			"-IVMM/deps/xz", "-IVMM/deps/xz/src/common", "-IVMM/deps/xz/src/liblzma/common", "-IVMM/deps/xz/src/liblzma/check",
+			"-IVMM/deps/config/xz", "-IVMM/deps/xz/src/common", "-IVMM/deps/xz/src/liblzma/common", "-IVMM/deps/xz/src/liblzma/check",
 			"-IVMM/deps/xz/src/liblzma/lz", "-IVMM/deps/xz/src/liblzma/rangecoder", "-IVMM/deps/xz/src/liblzma/lzma",
 			"-IVMM/deps/xz/src/liblzma/delta", "-IVMM/deps/xz/src/liblzma/simple",
 		)

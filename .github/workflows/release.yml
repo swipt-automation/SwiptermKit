@@ -173,6 +173,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout --detach
+          # SwiftPM clones the submodules of a package along with it.
+          git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2 | xargs git rm --quiet --cached .gitmodules
           git add Package.swift
           git commit -m "release: $VERSION"
           git push origin "HEAD:refs/tags/$VERSION"
