@@ -33,7 +33,7 @@ static NSInteger transfer_error(NSError *error) {
     return 3;
 }
 
-static NSNumber *fetch_catalog(NSString *type, NSDictionary *request, NSString *path, NSError **error) {
+static NSNumber *fetch_catalog(NSString *type, NSDictionary *request, NSString *path, NSString *original, NSError **error) {
     NSMutableDictionary *parameters = [@{@"AssetType":type, @"ProductName":@"macOS", @"ClientVersion":@2,
         @"AssetAudience":@"02d8e57e-dd1c-4090-aa50-b4ed2aef0062"} mutableCopy];
     if (request[@"build"]) parameters[@"RequestedBuild"] = request[@"build"];
@@ -64,9 +64,11 @@ static NSNumber *fetch_catalog(NSString *type, NSDictionary *request, NSString *
     if (!catalog) return @5;
     NSData *xml = [NSPropertyListSerialization dataWithPropertyList:catalog format:NSPropertyListXMLFormat_v1_0
                                                           options:0 error:error];
+    if (!xml) return @4;
     NSData *previous = [NSData dataWithContentsOfFile:path];
     if (previous && ![previous writeToFile:[path stringByAppendingString:@".purged"] options:NSDataWritingAtomic error:error]) return @4;
-    return [xml writeToFile:path options:NSDataWritingAtomic error:error] ? @0 : @4;
+    if (![xml writeToFile:path options:NSDataWritingAtomic error:error]) return @4;
+    return [body writeToFile:original options:NSDataWritingAtomic error:error] ? @0 : @4;
 }
 
 @interface SwiptermAssetTransfer : NSObject <NSURLSessionDataDelegate>
@@ -230,11 +232,21 @@ id darwin_asset_request(darwin_container *container, NSDictionary *request, bool
     NSString *catalog = [directory stringByAppendingPathComponent:[name stringByAppendingString:@".xml"]];
     NSFileManager *manager = NSFileManager.defaultManager;
     NSString *op = request[@"operation"];
+    NSString *original = [state stringByAppendingPathComponent:@"Catalog.jwt"];
     if ([op isEqual:@"asset.catalog"]) {
-        if (![manager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:error]) return @4;
-        return fetch_catalog(type, request, catalog, error);
+        if (![manager createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:error] ||
+            ![manager createDirectoryAtPath:state withIntermediateDirectories:YES attributes:nil error:error]) return @4;
+        return fetch_catalog(type, request, catalog, original, error);
     }
-    NSDictionary *index = [NSDictionary dictionaryWithContentsOfFile:catalog];
+    NSDictionary *index = nil;
+    if ([manager fileExistsAtPath:original]) {
+        NSData *body = [NSData dataWithContentsOfFile:original options:0 error:error];
+        if (!body) return nil;
+        index = darwin_asset_catalog(body, type);
+        if (!index) return storage_failure(error, EAUTH);
+    } else if ([op isEqual:@"asset.download"]) {
+        return storage_failure(error, ENOENT);
+    }
     NSMutableDictionary *entries = [NSMutableDictionary dictionary];
     for (NSDictionary *item in index[@"Assets"]) {
         NSString *identifier = darwin_asset_identifier(item);
