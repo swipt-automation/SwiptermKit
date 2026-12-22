@@ -22,6 +22,14 @@ typedef struct {
     uint32_t mode;
 } metadata_record;
 
+typedef union {
+    metadata_record current;
+    struct {
+        uint32_t version;
+        metadata_record record;
+    } v1;
+} metadata_storage;
+
 // MARK: - Manifest
 
 const darwin_manifest *darwin_manifest_load(const void *data, size_t size) {
@@ -181,6 +189,33 @@ static void record_invalidate(const darwin_mount *mount, const struct stat *info
     }
 }
 
+static bool record_decode(const metadata_storage *value, ssize_t length, const char *rel, ino_t inode,
+                          metadata_record *record) {
+    if (length == (ssize_t)sizeof(value->current)) {
+        *record = value->current;
+        return true;
+    }
+    if (length == (ssize_t)sizeof(value->v1) && value->v1.version == 1) {
+        *record = value->v1.record;
+        return true;
+    }
+    if (length >= 0 || errno == ERANGE) {
+        static _Atomic(ino_t) reported[METADATA_BUCKETS];
+        size_t slot = (inode + (size_t)length) % METADATA_BUCKETS;
+        if (atomic_exchange_explicit(&reported[slot], inode, memory_order_relaxed) != inode) {
+            if (length == (ssize_t)sizeof(value->v1)) {
+                darwin_log("%s: unsupported %s version %u, using default permissions\n", rel, metadata_name,
+                           value->v1.version);
+            } else {
+                darwin_log("%s: unsupported %s length %s%zu, using default permissions\n", rel, metadata_name,
+                           length < 0 ? ">" : "", length < 0 ? sizeof(*value) : (size_t)length);
+            }
+        }
+    }
+    *record = (metadata_record){};
+    return false;
+}
+
 static bool read_record(const darwin_mount *mount, int fd, const char *rel, const struct stat *info,
                         metadata_record *record) {
     metadata_entry *entry = cache_entry(mount, info);
@@ -201,23 +236,14 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
         fd = mount->fd;
     }
     char path[PATH_MAX];
-    ssize_t length;
+    metadata_storage value;
+    ssize_t length = -1;
     if (fd >= 0) {
-        length = fgetxattr(fd, metadata_name, record, sizeof(*record), 0, 0);
-    } else {
-        if (!host_path(mount, rel, path)) {
-            return false;
-        }
-        length = getxattr(path, metadata_name, record, sizeof(*record), 0, XATTR_NOFOLLOW);
+        length = fgetxattr(fd, metadata_name, &value, sizeof(value), 0, 0);
+    } else if (host_path(mount, rel, path)) {
+        length = getxattr(path, metadata_name, &value, sizeof(value), 0, XATTR_NOFOLLOW);
     }
-    bool present = false;
-    if (length == (ssize_t)sizeof(*record)) {
-        present = true;
-    } else if (length < 0 && errno == ENOATTR) {
-        *record = (metadata_record){};
-    } else {
-        return false;
-    }
+    bool present = record_decode(&value, length, rel, info->st_ino, record);
     if (entry != nullptr) {
         pthread_mutex_lock(&mount->metadata_cache->lock);
         if (entry->revision == revision) {
