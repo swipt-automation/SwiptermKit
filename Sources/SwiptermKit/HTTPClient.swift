@@ -1,24 +1,15 @@
 import Foundation
 import LibSwipterm
 
-extension LibswiptermHTTPRequest: @retroactive @unchecked Sendable {}
-extension LibswiptermHTTPResponse: @retroactive @unchecked Sendable {}
-
 public enum HTTPClient {
     public static func data(from url: URL) async throws -> (Data, HTTPURLResponse) {
         try await data(for: URLRequest(url: url))
     }
 
     public static func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let (call, response, httpResponse) = try await execute(request)
-        let data = try await perform(call) {
-            var error: NSError?
-            let body = LibswiptermReadHTTPResponseBody(response, &error)
-            if let error {
-                throw error
-            }
-            return body ?? Data()
-        }
+        let (response, httpResponse) = try await execute(request)
+        defer { response.close() }
+        let data = try await mappingTimeout { try await response.readAll() }
         return (data, httpResponse)
     }
 
@@ -37,76 +28,54 @@ public enum HTTPClient {
         size: Int64? = nil,
         progress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
     ) async throws -> HTTPURLResponse {
-        let (call, response, httpResponse) = try await execute(request)
+        let (response, httpResponse) = try await execute(request)
+        defer { response.close() }
         guard (200 ..< 300).contains(httpResponse.statusCode) else {
-            response.close()
             return httpResponse
         }
-        let handler = DownloadHandler(onProgress: progress)
-        try await perform(call) {
-            try response.download(destination.path, digest: digest ?? "", size: size ?? -1, handler: handler)
+        do {
+            try await mappingTimeout {
+                try await response.download(destination.path, digest ?? "", size ?? -1, DownloadHandler(onProgress: progress))
+            }
+        } catch let error as LibSwiptermError {
+            guard let code = POSIXErrorCode(rawValue: response.errorNumber()) else {
+                throw error
+            }
+            throw POSIXError(code, userInfo: [NSLocalizedDescriptionKey: error.message])
         }
         return httpResponse
     }
 
-    private static func execute(_ request: URLRequest) async throws -> (LibswiptermHTTPRequest, LibswiptermHTTPResponse, HTTPURLResponse) {
-        var error: NSError?
-        guard let call = LibswiptermNewHTTPRequest(request.url!.absoluteString, &error) else {
-            throw error!
-        }
-        if let method = request.httpMethod {
-            call.setMethod(method)
-        }
-        for (name, value) in request.allHTTPHeaderFields ?? [:] {
-            call.setHeader(name, value: value)
-        }
-        let response = try await perform(call) { try call.execute() }
-        var headers: [String: String] = [:]
-        for index in 0 ..< response.headerCount() {
-            headers[response.headerName(index)] = response.headerValue(index)
+    private static func execute(_ request: URLRequest) async throws -> (HTTPResponse, HTTPURLResponse) {
+        let response = try await mappingTimeout {
+            try await executeHTTP(HTTPRequest(
+                url: request.url!.absoluteString,
+                method: request.httpMethod ?? "",
+                headers: (request.allHTTPHeaderFields ?? [:]).map { HTTPHeader(name: $0.key, value: $0.value) }
+            ))!
         }
         let httpResponse = HTTPURLResponse(
             url: URL(string: response.url())!,
-            statusCode: Int(response.statusCode()),
+            statusCode: response.statusCode(),
             httpVersion: nil,
-            headerFields: headers
+            headerFields: Dictionary(uniqueKeysWithValues: response.headers().map { ($0.name, $0.value) })
         )!
-        return (call, response, httpResponse)
+        return (response, httpResponse)
     }
 
-    private static func perform<Result: Sendable>(
-        _ call: LibswiptermHTTPRequest,
-        _ body: @escaping @Sendable () throws -> Result
-    ) async throws -> Result {
+    private static func mappingTimeout<Result>(_ body: () async throws -> Result) async throws -> Result {
         do {
-            return try await withTaskCancellationHandler {
-                try await blocking(body)
-            } onCancel: {
-                call.cancel()
-            }
-        } catch {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            if call.timedOut() {
-                throw URLError(.timedOut)
-            }
-            if let code = POSIXErrorCode(rawValue: call.errorNumber()) {
-                throw POSIXError(code, userInfo: [NSLocalizedDescriptionKey: error.localizedDescription])
-            }
-            throw error
+            return try await body()
+        } catch let error as LibSwiptermError where error.isDeadlineExceeded {
+            throw URLError(.timedOut)
         }
     }
 }
 
-private final class DownloadHandler: NSObject, LibswiptermHTTPDownloadHandlerProtocol, Sendable {
-    private let onProgress: @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
+private struct DownloadHandler: HTTPDownloadHandler {
+    let onProgress: @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
 
-    init(onProgress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void) {
-        self.onProgress = onProgress
-    }
-
-    func progress(_ written: Int64, total: Int64) {
+    func progress(_ written: Int64, _ total: Int64) {
         onProgress(written, total < 0 ? nil : total)
     }
 }

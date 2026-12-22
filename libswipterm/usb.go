@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	USBDefaultPort  = usbip.DefaultPort
-	usbProbeTimeout = 5 * time.Second
+	USBDefaultPort  uint16 = usbip.DefaultPort
+	usbProbeTimeout        = 5 * time.Second
 )
 
 type USB struct {
@@ -45,8 +45,8 @@ type USBHandler interface {
 }
 
 type USBStatus struct {
-	servers []*USBServer
-	devices []*USBDevice
+	Servers []USBServer
+	Devices []USBDevice
 }
 
 type USBServer struct {
@@ -58,8 +58,8 @@ type USBServer struct {
 type USBDevice struct {
 	Source    string
 	BusID     string
-	VendorID  int32
-	ProductID int32
+	VendorID  uint16
+	ProductID uint16
 	Serial    string
 	Product   string
 	Busy      bool
@@ -74,8 +74,8 @@ type USBFailure struct {
 type USBConnection struct {
 	Failure  *USBFailure
 	FD       int32
-	DeviceID int32
-	Speed    int32
+	DeviceID uint32
+	Speed    uint32
 }
 
 type usbUnixDialer struct {
@@ -96,11 +96,7 @@ func NewUSB() *USB {
 	return &USB{ctx: ctx, cancel: cancel}
 }
 
-func NormalizeUSBAddress(address string) (string, error) {
-	return NormalizeUSBHostPort(address, 0)
-}
-
-func NormalizeUSBHostPort(host string, port int32) (string, error) {
+func NormalizeUSBHostPort(host string, port uint16) (string, error) {
 	if name, service, err := net.SplitHostPort(host); err == nil {
 		value, err := strconv.ParseUint(service, 10, 16)
 		if err != nil || value == 0 {
@@ -108,27 +104,27 @@ func NormalizeUSBHostPort(host string, port int32) (string, error) {
 		}
 		host = name
 		if port == 0 {
-			port = int32(value)
+			port = uint16(value)
 		}
 	}
 	if port == 0 {
 		port = usbip.DefaultPort
 	}
-	destination := M.ParseSocksaddrHostPort(host, uint16(port))
+	destination := M.ParseSocksaddrHostPort(host, port)
 	if !destination.IsValid() || destination.IsDomain() && strings.ContainsAny(host, "[]:") {
 		return "", E.New("invalid host: ", host)
 	}
 	return destination.String(), nil
 }
 
-func ProbeUSBServer(address string) *USBFailure {
-	ctx, cancel := context.WithTimeout(context.Background(), usbProbeTimeout)
+func ProbeUSBServer(ctx context.Context, address string) (*USBFailure, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, usbProbeTimeout)
 	defer cancel()
-	err := usbip.ProbeServer(ctx, M.ParseSocksaddr(address))
-	if err != nil {
-		return newUSBFailure(err)
+	err := usbip.ProbeServer(probeCtx, M.ParseSocksaddr(address))
+	if err == nil || ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
-	return nil
+	return newUSBFailure(err), nil
 }
 
 func (u *USB) SetHandler(handler USBHandler) {
@@ -179,19 +175,19 @@ func (u *USB) ReconnectServer(address string) error {
 	return nil
 }
 
-func (u *USB) Status() *USBStatus {
+func (u *USB) Status() USBStatus {
 	u.access.Lock()
 	sources := slices.Clone(u.sources)
 	u.access.Unlock()
-	status := &USBStatus{}
+	var status USBStatus
 	for _, source := range sources {
 		snapshot := source.client.Snapshot()
 		if source.address != "" {
-			server := &USBServer{Address: source.address, Connected: snapshot.Connected}
+			server := USBServer{Address: source.address, Connected: snapshot.Connected}
 			if snapshot.Err != nil {
 				server.Error = snapshot.Err.Error()
 			}
-			status.servers = append(status.servers, server)
+			status.Servers = append(status.Servers, server)
 		}
 		if !snapshot.Connected {
 			continue
@@ -200,11 +196,11 @@ func (u *USB) Status() *USBStatus {
 			if device.State == usbip.DeviceStateUnavailable {
 				continue
 			}
-			status.devices = append(status.devices, &USBDevice{
+			status.Devices = append(status.Devices, USBDevice{
 				Source:    source.address,
 				BusID:     device.BusID,
-				VendorID:  int32(device.VendorID),
-				ProductID: int32(device.ProductID),
+				VendorID:  device.VendorID,
+				ProductID: device.ProductID,
 				Serial:    device.Serial,
 				Product:   device.Product,
 				Busy:      device.State == usbip.DeviceStateAttached,
@@ -214,7 +210,7 @@ func (u *USB) Status() *USBStatus {
 	return status
 }
 
-func (u *USB) Open(source string, busID string) *USBConnection {
+func (u *USB) Open(ctx context.Context, source string, busID string) (*USBConnection, error) {
 	u.access.Lock()
 	index := slices.IndexFunc(u.sources, func(it *usbSource) bool { return it.address == source })
 	var client *usbip.RemoteClient
@@ -223,24 +219,27 @@ func (u *USB) Open(source string, busID string) *USBConnection {
 	}
 	u.access.Unlock()
 	if client == nil {
-		return &USBConnection{Failure: &USBFailure{Message: "server removed"}}
+		return nil, E.New("server removed")
 	}
-	conn, info, err := client.Import(u.ctx, busID)
+	conn, info, err := client.Import(ctx, busID)
 	if err != nil {
-		return &USBConnection{Failure: newUSBFailure(err)}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return &USBConnection{Failure: newUSBFailure(err)}, nil
 	}
 	defer conn.Close()
 	file, err := conn.(interface{ File() (*os.File, error) }).File()
 	if err != nil {
-		return &USBConnection{Failure: newUSBFailure(err)}
+		return nil, err
 	}
 	defer file.Close()
 	fd, err := unix.Dup(int(file.Fd()))
 	if err != nil {
-		return &USBConnection{Failure: newUSBFailure(err)}
+		return nil, err
 	}
 	unix.CloseOnExec(fd)
-	return &USBConnection{FD: int32(fd), DeviceID: int32(info.DevID()), Speed: int32(info.Speed)}
+	return &USBConnection{FD: int32(fd), DeviceID: info.DevID(), Speed: info.Speed}, nil
 }
 
 func (u *USB) Close() {
@@ -303,26 +302,9 @@ func (u *USB) notify() {
 
 func newUSBFailure(err error) *USBFailure {
 	failure := &USBFailure{Message: err.Error()}
-	var rejected *usbip.ImportRejectedError
-	if errors.As(err, &rejected) {
+	if rejected, ok := errors.AsType[*usbip.ImportRejectedError](err); ok {
 		failure.DeviceInUse = rejected.Status == usbip.OpStatusDeviceBusy
 	}
 	failure.LocalNetworkDenied = errors.Is(err, unix.EHOSTUNREACH)
 	return failure
-}
-
-func (s *USBStatus) ServerCount() int32 {
-	return int32(len(s.servers))
-}
-
-func (s *USBStatus) Server(index int32) *USBServer {
-	return s.servers[index]
-}
-
-func (s *USBStatus) DeviceCount() int32 {
-	return int32(len(s.devices))
-}
-
-func (s *USBStatus) Device(index int32) *USBDevice {
-	return s.devices[index]
 }

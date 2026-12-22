@@ -48,24 +48,20 @@ public struct LinuxNetworkStatus: Sendable, Equatable {
 
 extension LinuxRuntime {
     public var networkStatus: LinuxNetworkStatus {
-        let status = network.status()!
-        return LinuxNetworkStatus(
-            ports: (0 ..< status.portCount()).map { index in
-                let port = status.port(index)!
-                return LinuxNetworkStatus.Port(
-                    id: LinuxPort(port.udp ? .udp : .tcp, UInt16(port.port)),
+        LinuxNetworkStatus(
+            ports: network.status().map { port in
+                LinuxNetworkStatus.Port(
+                    id: LinuxPort(port.udp ? .udp : .tcp, port.port),
                     isForwarded: port.forwarded,
-                    processes: (0 ..< port.processCount()).map { index in
-                        let process = port.process(index)!
-                        return LinuxNetworkStatus.Process(
+                    processes: port.processes.map { process in
+                        LinuxNetworkStatus.Process(
                             address: process.address,
                             pid: process.pid == 0 ? nil : process.pid,
                             name: process.name.isEmpty ? nil : process.name,
                             isSession: process.session
                         )
                     },
-                    bindings: (0 ..< port.bindingCount()).map { index in
-                        let binding = port.binding(index)!
+                    bindings: port.bindings.map { binding in
                         let state: LinuxNetworkStatus.Binding.State = if binding.bound {
                             .bound
                         } else if binding.addressInUse {
@@ -83,20 +79,16 @@ extension LinuxRuntime {
     }
 
     public func setForwarding(_ port: LinuxPort, enabled: Bool) {
-        network.setForwarding(port.transportProtocol == .udp, port: Int32(port.number), enabled: enabled)
+        network.setForwarding(port.transportProtocol == .udp, port.number, enabled)
     }
 
     public func observeNetworkStatus(_ handler: @escaping @Sendable () -> Void) {
-        network.setStatusHandler(NetworkStatusHandler(handler: handler))
+        network.setStatusHandler(StatusHandler(handler: handler))
     }
 }
 
-private final class NetworkStatusHandler: NSObject, LibswiptermNetworkStatusHandlerProtocol, Sendable {
-    private let handler: @Sendable () -> Void
-
-    init(handler: @escaping @Sendable () -> Void) {
-        self.handler = handler
-    }
+private struct StatusHandler: NetworkStatusHandler {
+    let handler: @Sendable () -> Void
 
     func statusChanged() {
         handler()

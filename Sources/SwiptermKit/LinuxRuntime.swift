@@ -111,7 +111,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     let handle: OpaquePointer
-    let network: LibswiptermNetwork
+    let network: Network
     private let callbacks: RuntimeCallbacks
     private let stateCondition = NSCondition()
     private var registeredCommands: [Unmanaged<CommandBox>] = []
@@ -122,7 +122,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
 
     private static let systemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-    private init(handle: OpaquePointer, network: LibswiptermNetwork, callbacks: RuntimeCallbacks) {
+    private init(handle: OpaquePointer, network: Network, callbacks: RuntimeCallbacks) {
         self.handle = handle
         self.network = network
         self.callbacks = callbacks
@@ -205,18 +205,14 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             haltHandler: configuration.haltHandler,
             clipboard: configuration.clipboard
         )
-        var networkError: NSError?
-        guard let network = LibswiptermCreateNetwork(configuration.blocksDevicePairing, &networkError) else {
-            throw networkError!
-        }
+        let network = try createNetwork(configuration.blocksDevicePairing)!
         for (port, enabled) in configuration.forwarding {
-            network.setForwarding(port.transportProtocol == .udp, port: Int32(port.number), enabled: enabled)
+            network.setForwarding(port.transportProtocol == .udp, port.number, enabled)
         }
-        let networkHandle = UnsafeSendable(value: network)
         let handle: UnsafeSendable<OpaquePointer>
         do {
             handle = try await blocking {
-                try bootKernel(configuration, callbacks: callbacks, network: networkHandle.value)
+                try bootKernel(configuration, callbacks: callbacks, network: network)
             }
         } catch {
             try? network.close()
@@ -265,7 +261,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     private static func bootKernel(
         _ configuration: Configuration,
         callbacks: RuntimeCallbacks,
-        network: LibswiptermNetwork
+        network: Network
     ) throws -> UnsafeSendable<OpaquePointer> {
         let selection: swipterm_kernel_selection
         let release: String?
@@ -296,7 +292,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
                         kernel: selection,
                         kernel_release: release,
                         native_kernel: nativeKernel,
-                        network: OpaquePointer(bitPattern: Int(network.handle()))
+                        network: OpaquePointer(bitPattern: network.handle())
                     )
                     return swipterm_boot(&options, &handle, &message)
                 }

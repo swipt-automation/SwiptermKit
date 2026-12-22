@@ -3,22 +3,18 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
-	"debug/buildinfo"
 	"encoding/hex"
-	"go/build"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"text/template"
 
-	_ "github.com/sagernet/gomobile"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/artifact"
@@ -29,11 +25,9 @@ import (
 )
 
 const (
-	gomobileModule = "github.com/sagernet/gomobile"
-	frameworkName  = "LibSwipterm"
-	buildPath      = "build"
-	gomobilePath   = buildPath + "/gomobile/" + frameworkName + ".xcframework"
-	slicesPath     = buildPath + "/frameworks"
+	frameworkName = "CLibSwipterm"
+	buildPath     = "build"
+	slicesPath    = buildPath + "/frameworks"
 
 	iosVersion   = "15.0"
 	macOSVersion = "14.0"
@@ -144,10 +138,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	var setupGroup errgroup.Group
-	setupGroup.Go(prepareInputs)
-	setupGroup.Go(installGomobile)
-	err = setupGroup.Wait()
+	err = prepareInputs()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -157,11 +148,7 @@ func main() {
 		if err != nil {
 			return err
 		}
-		err = bind()
-		if err != nil {
-			return err
-		}
-		return assemble()
+		return bind()
 	})
 	buildGroup.Go(buildKernel)
 	err = buildGroup.Wait()
@@ -214,39 +201,6 @@ func prepareInputs() error {
 		return err
 	}
 	return os.WriteFile(asmPath, []byte(initramfsAsm), 0o644)
-}
-
-func installGomobile() error {
-	info, loaded := debug.ReadBuildInfo()
-	if !loaded {
-		return E.New("missing build info")
-	}
-	module := common.Find(info.Deps, func(module *debug.Module) bool {
-		return module.Path == gomobileModule
-	})
-	if module == nil {
-		return E.New("missing ", gomobileModule, " in build info")
-	}
-	binDirectory := gomobileBinDirectory()
-	var missingTools []string
-	for _, tool := range []string{"gomobile", "gobind"} {
-		info, err := buildinfo.ReadFile(filepath.Join(binDirectory, tool))
-		if err != nil || info.Path != gomobileModule+"/cmd/"+tool || info.Main.Path != gomobileModule || info.Main.Version != module.Version {
-			missingTools = append(missingTools, tool)
-		}
-	}
-	if len(missingTools) == 0 {
-		return nil
-	}
-	install := exec.Command("go", append([]string{"install", "-v"}, common.Map(missingTools, func(tool string) string {
-		return gomobileModule + "/cmd/" + tool + "@" + module.Version
-	})...)...)
-	install.Env = append(os.Environ(), "GOBIN="+binDirectory)
-	return tool.Run(install)
-}
-
-func gomobileBinDirectory() string {
-	return filepath.Join(filepath.SplitList(build.Default.GOPATH)[0], "bin")
 }
 
 // The decoders of the vendored libraries.
@@ -454,60 +408,11 @@ func writeObjectStamp(object string, signature string, hasher *fileHasher) error
 }
 
 func bind() error {
-	err := os.RemoveAll(gomobilePath)
-	if err == nil {
-		err = os.MkdirAll(filepath.Dir(gomobilePath), 0o755)
-	}
+	err := tool.Run(exec.Command("go", "tool", "sing-ffi", "build", "libswipterm/ffi.json"))
 	if err != nil {
 		return err
 	}
-	binDirectory := gomobileBinDirectory()
-	command := exec.Command(filepath.Join(binDirectory, "gomobile"),
-		"bind",
-		"-v",
-		"-target", "ios/arm64,iossimulator/arm64,macos/arm64",
-		"-tags", "with_ios_usbhost",
-		"-iosversion", iosVersion,
-		"-macosversion", macOSVersion,
-		"-trimpath",
-		"-buildvcs=false",
-		"-ldflags", "-s -w -buildid= -checklinkname=0",
-		"-o", gomobilePath,
-		"./libswipterm",
-	)
-	command.Env = append(os.Environ(), "PATH="+binDirectory+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return tool.Run(command)
-}
-
-func assemble() error {
-	frameworks := make([]string, len(platforms))
-	var group errgroup.Group
-	for index, platform := range platforms {
-		group.Go(func() error {
-			source := filepath.Join(gomobilePath, platform.slice, frameworkName+".framework", "Versions", "A")
-			framework, err := createFramework(frameworkName, platform, []string{
-				filepath.Join(source, frameworkName), filepath.Join(buildPath, platform.sdk, "libvmm.a"),
-			}, func(contents string) error {
-				for _, directory := range []string{"Headers", "Modules"} {
-					err := os.CopyFS(filepath.Join(contents, directory), os.DirFS(filepath.Join(source, directory)))
-					if err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			frameworks[index] = framework
-			return nil
-		})
-	}
-	err := group.Wait()
-	if err != nil {
-		return err
-	}
-	return createXCFramework(frameworkName, frameworks)
+	return archiveXCFramework(frameworkName)
 }
 
 // createFramework links objects into a static framework for platform under slicesPath, and lets
@@ -571,7 +476,6 @@ func createFramework(name string, platform platform, objects []string, populate 
 // createXCFramework writes Frameworks/<name>.xcframework and its release archive in buildPath.
 func createXCFramework(name string, frameworks []string) error {
 	output := "Frameworks/" + name + ".xcframework"
-	archive := filepath.Join(buildPath, name+".xcframework.zip")
 	err := os.RemoveAll(output)
 	if err != nil {
 		return err
@@ -584,9 +488,14 @@ func createXCFramework(name string, frameworks []string) error {
 	if err != nil {
 		return err
 	}
-	err = os.RemoveAll(archive)
+	return archiveXCFramework(name)
+}
+
+func archiveXCFramework(name string) error {
+	archive := filepath.Join(buildPath, name+".xcframework.zip")
+	err := os.RemoveAll(archive)
 	if err != nil {
 		return err
 	}
-	return tool.Run(exec.Command("ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", output, archive))
+	return tool.Run(exec.Command("ditto", "-c", "-k", "--norsrc", "--noextattr", "--keepParent", "Frameworks/"+name+".xcframework", archive))
 }

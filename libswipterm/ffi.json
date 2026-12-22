@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "name": "LibSwipterm",
+  "package": ".",
+  "build": {
+    "tags": ["with_ios_usbhost"],
+    "ldflags": "-s -w -buildid= -checklinkname=0",
+    "trimpath": true,
+    "buildvcs": false
+  },
+  "platforms": [
+    {
+      "type": "apple",
+      "ios_version": "15.0",
+      "macos_version": "14.0",
+      "targets": ["macos/arm64", "ios/arm64", "ios/simulator/arm64"],
+      "output": "../Frameworks"
+    }
+  ]
+}

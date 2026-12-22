@@ -34,73 +34,14 @@ var httpClient = func() *http.Client {
 }()
 
 type HTTPRequest struct {
-	request     *http.Request
-	cancel      context.CancelCauseFunc
-	idle        *time.Timer
-	errorNumber int32
+	URL     string
+	Method  string
+	Headers []HTTPHeader
 }
 
-func NewHTTPRequest(link string) (*HTTPRequest, error) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
-	if err != nil {
-		cancel(err)
-		return nil, err
-	}
-	request.Header.Set("User-Agent", userAgent)
-	r := &HTTPRequest{request: request, cancel: cancel}
-	r.idle = time.AfterFunc(idleTimeout, func() {
-		cancel(context.DeadlineExceeded)
-	})
-	r.idle.Stop()
-	return r, nil
-}
-
-func (r *HTTPRequest) SetMethod(method string) {
-	r.request.Method = method
-}
-
-func (r *HTTPRequest) SetHeader(name string, value string) {
-	r.request.Header.Set(name, value)
-}
-
-func (r *HTTPRequest) Execute() (*HTTPResponse, error) {
-	request := r.request.WithContext(httptrace.WithClientTrace(r.request.Context(), &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) {
-			r.idle.Reset(idleTimeout)
-		},
-	}))
-	r.idle.Reset(idleTimeout)
-	response, err := httpClient.Do(request)
-	r.idle.Stop()
-	if err != nil {
-		return nil, err
-	}
-	headerNames := make([]string, 0, len(response.Header))
-	for name := range response.Header {
-		headerNames = append(headerNames, name)
-	}
-	slices.Sort(headerNames)
-	return &HTTPResponse{request: r, response: response, headerNames: headerNames}, nil
-}
-
-func (r *HTTPRequest) Cancel() {
-	r.cancel(context.Canceled)
-}
-
-func (r *HTTPRequest) TimedOut() bool {
-	return errors.Is(context.Cause(r.request.Context()), context.DeadlineExceeded)
-}
-
-func (r *HTTPRequest) ErrorNumber() int32 {
-	return r.errorNumber
-}
-
-func (r *HTTPRequest) fileError(err error) error {
-	if errno, ok := errors.AsType[syscall.Errno](err); ok {
-		r.errorNumber = int32(errno)
-	}
-	return err
+type HTTPHeader struct {
+	Name  string
+	Value string
 }
 
 type HTTPDownloadHandler interface {
@@ -108,43 +49,105 @@ type HTTPDownloadHandler interface {
 }
 
 type HTTPResponse struct {
-	request     *HTTPRequest
+	ctx         context.Context
+	cancel      context.CancelCauseFunc
+	idle        *time.Timer
 	response    *http.Response
-	headerNames []string
+	errorNumber int32
 }
 
-func (r *HTTPResponse) StatusCode() int32 {
-	return int32(r.response.StatusCode)
+func ExecuteHTTP(ctx context.Context, request HTTPRequest) (*HTTPResponse, error) {
+	r := &HTTPResponse{}
+	r.ctx, r.cancel = context.WithCancelCause(context.Background())
+	r.idle = time.AfterFunc(idleTimeout, func() {
+		r.cancel(context.DeadlineExceeded)
+	})
+	err := r.run(ctx, func() error {
+		return r.execute(request)
+	})
+	r.idle.Stop()
+	if err != nil {
+		r.cancel(err)
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *HTTPResponse) execute(request HTTPRequest) error {
+	httpRequest, err := http.NewRequestWithContext(httptrace.WithClientTrace(r.ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) {
+			r.idle.Reset(idleTimeout)
+		},
+	}), request.Method, request.URL, nil)
+	if err != nil {
+		return err
+	}
+	httpRequest.Header.Set("User-Agent", userAgent)
+	for _, header := range request.Headers {
+		httpRequest.Header.Set(header.Name, header.Value)
+	}
+	r.response, err = httpClient.Do(httpRequest)
+	return err
+}
+
+// run aborts the request when ctx is done before step returns.
+func (r *HTTPResponse) run(ctx context.Context, step func() error) error {
+	stop := context.AfterFunc(ctx, func() {
+		r.cancel(context.Canceled)
+	})
+	defer stop()
+	err := step()
+	if err != nil && r.ctx.Err() != nil {
+		return context.Cause(r.ctx)
+	}
+	return err
+}
+
+func (r *HTTPResponse) StatusCode() int {
+	return r.response.StatusCode
 }
 
 func (r *HTTPResponse) URL() string {
 	return r.response.Request.URL.String()
 }
 
-func (r *HTTPResponse) HeaderCount() int32 {
-	return int32(len(r.headerNames))
+func (r *HTTPResponse) Headers() []HTTPHeader {
+	headers := make([]HTTPHeader, 0, len(r.response.Header))
+	for name, values := range r.response.Header {
+		headers = append(headers, HTTPHeader{Name: name, Value: strings.Join(values, ", ")})
+	}
+	return headers
 }
 
-func (r *HTTPResponse) HeaderName(index int32) string {
-	return r.headerNames[index]
+// ErrorNumber is the errno of the file operation that failed the download, or zero.
+func (r *HTTPResponse) ErrorNumber() int32 {
+	return r.errorNumber
 }
 
-func (r *HTTPResponse) HeaderValue(index int32) string {
-	return strings.Join(r.response.Header[r.headerNames[index]], ", ")
+func (r *HTTPResponse) fileError(err error) error {
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		r.errorNumber = int32(errno)
+	}
+	return err
 }
 
-func (r *HTTPResponse) ReadAll() ([]byte, error) {
-	defer r.Close()
-	return io.ReadAll(idleReader{r})
+func (r *HTTPResponse) ReadAll(ctx context.Context) ([]byte, error) {
+	var content []byte
+	err := r.run(ctx, func() error {
+		var err error
+		content, err = io.ReadAll(idleReader{r})
+		return err
+	})
+	return content, err
 }
 
-// A free function exposes the NSError out parameter to Swift even when an empty slice bridges to nil.
-func ReadHTTPResponseBody(response *HTTPResponse) ([]byte, error) {
-	return response.ReadAll()
+func (r *HTTPResponse) Download(ctx context.Context, destination string, digest string, size int64, handler HTTPDownloadHandler) error {
+	return r.run(ctx, func() error {
+		return r.download(destination, digest, size, handler)
+	})
 }
 
-func (r *HTTPResponse) Download(destination string, digest string, size int64, handler HTTPDownloadHandler) error {
-	defer r.Close()
+func (r *HTTPResponse) download(destination string, digest string, size int64, handler HTTPDownloadHandler) error {
 	var (
 		hasher   hash.Hash
 		expected []byte
@@ -167,7 +170,7 @@ func (r *HTTPResponse) Download(destination string, digest string, size int64, h
 	}
 	file, err := os.CreateTemp(filepath.Dir(destination), "."+filepath.Base(destination)+".*")
 	if err != nil {
-		return r.request.fileError(err)
+		return r.fileError(err)
 	}
 	err = r.transfer(file, hasher, size, handler)
 	if err == nil && size >= 0 {
@@ -181,12 +184,12 @@ func (r *HTTPResponse) Download(destination string, digest string, size int64, h
 		err = E.New("downloaded content does not match digest ", digest)
 	}
 	err = E.Append(err, file.Close(), func(err error) error {
-		return r.request.fileError(E.Cause(err, "close ", file.Name()))
+		return r.fileError(E.Cause(err, "close ", file.Name()))
 	})
 	if err == nil {
 		err = os.Rename(file.Name(), destination)
 		if err != nil {
-			err = r.request.fileError(err)
+			err = r.fileError(err)
 		}
 	}
 	if err != nil {
@@ -210,7 +213,7 @@ func (r *HTTPResponse) transfer(file *os.File, hasher hash.Hash, size int64, han
 		if n > 0 {
 			_, writeErr := file.Write(buffer[:n])
 			if writeErr != nil {
-				return r.request.fileError(writeErr)
+				return r.fileError(writeErr)
 			}
 			if hasher != nil {
 				hasher.Write(buffer[:n])
@@ -235,7 +238,7 @@ func (r *HTTPResponse) transfer(file *os.File, hasher hash.Hash, size int64, han
 }
 
 func (r *HTTPResponse) Close() {
-	r.request.Cancel()
+	r.cancel(context.Canceled)
 	r.response.Body.Close()
 }
 
@@ -244,8 +247,8 @@ type idleReader struct {
 }
 
 func (r idleReader) Read(buffer []byte) (int, error) {
-	r.response.request.idle.Reset(idleTimeout)
+	r.response.idle.Reset(idleTimeout)
 	n, err := r.response.response.Body.Read(buffer)
-	r.response.request.idle.Stop()
+	r.response.idle.Stop()
 	return n, err
 }

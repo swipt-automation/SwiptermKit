@@ -12,30 +12,28 @@ let package = Package(
     ],
     targets: [
         .binaryTarget(
-            name: "LibSwipterm",
-            path: "Frameworks/LibSwipterm.xcframework"
+            name: "CLibSwipterm",
+            path: "Frameworks/CLibSwipterm.xcframework"
         ),
         .binaryTarget(
             name: "LibSwiptermKernel",
             path: "Frameworks/LibSwiptermKernel.xcframework"
         ),
         .target(
+            name: "LibSwipterm",
+            dependencies: ["CLibSwipterm"],
+            path: "Frameworks/Sources/LibSwipterm"
+        ),
+        .target(
             name: "CSwiptermKit",
-            dependencies: ["LibSwipterm"],
+            dependencies: ["CLibSwipterm"],
             path: "VMM/include/CSwiptermKit",
-            publicHeadersPath: ".",
-            linkerSettings: [
-                .linkedLibrary("archive"),
-                .linkedLibrary("z"),
-            ]
+            publicHeadersPath: "."
         ),
         .target(name: "SwiptermSupport"),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm", "SwiptermSupport"],
-            linkerSettings: [
-                .linkedFramework("IOKit"),
-            ]
+            dependencies: ["CSwiptermKit", "LibSwipterm", "SwiptermSupport"]
         ),
         .target(
             name: "SwiptermKernel",

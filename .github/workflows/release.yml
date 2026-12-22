@@ -123,7 +123,6 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/go/bin
             build/macosx
             build/iphoneos
             build/iphonesimulator
@@ -143,7 +142,8 @@ jobs:
         if: needs.resolve.outputs.binary-exists == 'true'
         run: |
           gh release download "$BINARY_TAG" --pattern '*.xcframework.zip' --dir build
-          ditto -x -k build/LibSwipterm.xcframework.zip Frameworks
+          gh release download "$BINARY_TAG" --pattern Bindings.swift --dir Frameworks/Sources/LibSwipterm
+          ditto -x -k build/CLibSwipterm.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
@@ -161,7 +161,7 @@ jobs:
       - name: Publish Binary
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
-          gh release create "$BINARY_TAG" build/LibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
+          gh release create "$BINARY_TAG" Frameworks/Sources/LibSwipterm/Bindings.swift build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
@@ -176,6 +176,7 @@ jobs:
           # SwiftPM clones the submodules of a package along with it.
           git config --file .gitmodules --get-regexp '\.path$' | cut -d ' ' -f 2 | xargs git rm --quiet --cached .gitmodules
           git add Package.swift
+          git add --force Frameworks/Sources/LibSwipterm/Bindings.swift
           git commit -m "release: $VERSION"
           git push origin "HEAD:refs/tags/$VERSION"
           gh release create "$VERSION" --verify-tag --title "$VERSION" \

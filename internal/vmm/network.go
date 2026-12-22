@@ -2,11 +2,11 @@ package vmm
 
 /*
 #cgo CFLAGS: -std=gnu2x -I${SRCDIR}/../../VMM/host
-#cgo ios,!iossimulator LDFLAGS: -L${SRCDIR}/../../build/iphoneos
-#cgo iossimulator LDFLAGS: -L${SRCDIR}/../../build/iphonesimulator
-#cgo macos LDFLAGS: -L${SRCDIR}/../../build/macosx
-#cgo darwin,!ios,!macos LDFLAGS: -L${SRCDIR}/../../build/macosx
-#cgo LDFLAGS: -lvmm -larchive -lz
+#cgo ios,!iossimulator LDFLAGS: ${SRCDIR}/../../build/iphoneos/libvmm.a
+#cgo iossimulator LDFLAGS: ${SRCDIR}/../../build/iphonesimulator/libvmm.a
+#cgo macos LDFLAGS: ${SRCDIR}/../../build/macosx/libvmm.a
+#cgo darwin,!ios,!macos LDFLAGS: ${SRCDIR}/../../build/macosx/libvmm.a
+#cgo LDFLAGS: -larchive -lz
 #include "network.h"
 */
 import "C"

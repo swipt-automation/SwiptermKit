@@ -53,7 +53,7 @@ public enum USBError: LocalizedError, Sendable {
         }
     }
 
-    fileprivate init(_ failure: LibswiptermUSBFailure) {
+    fileprivate init(_ failure: USBFailure) {
         self = if failure.deviceInUse {
             .deviceInUse
         } else if failure.localNetworkDenied {
@@ -71,9 +71,9 @@ public struct USBConnection: Sendable {
 }
 
 public final class USBHost: @unchecked Sendable {
-    public static let defaultPort = UInt16(LibswiptermUSBDefaultPort)
+    public static let defaultPort = USBDefaultPort
 
-    private let usb = LibswiptermNewUSB()!
+    private let usb = newUSB()!
 
     public init() {}
 
@@ -82,28 +82,26 @@ public final class USBHost: @unchecked Sendable {
     }
 
     public var status: (devices: [USBDevice], servers: [USBServer]) {
-        let status = usb.status()!
-        let devices = (0 ..< status.deviceCount()).map { index in
-            let device = status.device(index)!
-            return USBDevice(
+        let status = usb.status()
+        let devices = status.devices.map { device in
+            USBDevice(
                 source: device.source.isEmpty ? .local : .server(device.source),
                 busID: device.busID,
-                vendorID: UInt16(device.vendorID),
-                productID: UInt16(device.productID),
+                vendorID: device.vendorID,
+                productID: device.productID,
                 serial: device.serial.isEmpty ? nil : device.serial,
                 name: device.product.isEmpty ? nil : device.product,
                 isBusy: device.busy
             )
         }
-        let servers = (0 ..< status.serverCount()).map { index in
-            let server = status.server(index)!
-            return USBServer(address: server.address, isConnected: server.connected, failure: server.error.isEmpty ? nil : server.error)
+        let servers = status.servers.map { server in
+            USBServer(address: server.address, isConnected: server.connected, failure: server.error.isEmpty ? nil : server.error)
         }
         return (devices, servers)
     }
 
     public func observe(_ handler: @escaping @Sendable () -> Void) {
-        usb.setHandler(USBStatusHandler(handler: handler))
+        usb.setHandler(StatusHandler(handler: handler))
     }
 
     public func setLocalSocket(_ path: String) {
@@ -112,28 +110,17 @@ public final class USBHost: @unchecked Sendable {
 
     #if os(iOS)
         public static func runHelper(listenerFD: Int32, commandFD: Int32) throws {
-            var error: NSError?
-            LibswiptermRunUSBHelper(listenerFD, commandFD, &error)
-            if let error {
-                throw USBError.failed(error.localizedDescription)
-            }
+            try runUSBHelper(listenerFD, commandFD)
         }
     #endif
 
     public static func normalizedAddress(_ address: String, port: UInt16? = nil) throws -> String {
-        var error: NSError?
-        let normalized = LibswiptermNormalizeUSBHostPort(address.trimmingCharacters(in: .whitespacesAndNewlines), Int32(port ?? 0), &error)
-        if let error {
-            throw USBError.failed(error.localizedDescription)
-        }
-        return normalized
+        try normalizeUSBHostPort(address.trimmingCharacters(in: .whitespacesAndNewlines), port ?? 0)
     }
 
     public func probe(_ address: String) async throws {
-        try await blocking {
-            if let failure = LibswiptermProbeUSBServer(address) {
-                throw USBError(failure)
-            }
+        if let failure = try await probeUSBServer(address) {
+            throw USBError(failure)
         }
     }
 
@@ -150,27 +137,16 @@ public final class USBHost: @unchecked Sendable {
     }
 
     public func open(_ device: USBDevice) async throws -> USBConnection {
-        let usb = UnsafeSendable(value: usb)
-        return try await blocking {
-            let connection = usb.value.open(device.source.address ?? "", busID: device.busID)!
-            if let failure = connection.failure {
-                throw USBError(failure)
-            }
-            return USBConnection(
-                fileDescriptor: connection.fd,
-                devid: UInt32(bitPattern: connection.deviceID),
-                speed: UInt32(connection.speed)
-            )
+        let connection = try await usb.open(device.source.address ?? "", device.busID)!
+        if let failure = connection.failure {
+            throw USBError(failure)
         }
+        return USBConnection(fileDescriptor: connection.fd, devid: connection.deviceID, speed: connection.speed)
     }
 }
 
-private final class USBStatusHandler: NSObject, LibswiptermUSBHandlerProtocol, Sendable {
-    private let handler: @Sendable () -> Void
-
-    init(handler: @escaping @Sendable () -> Void) {
-        self.handler = handler
-    }
+private struct StatusHandler: USBHandler {
+    let handler: @Sendable () -> Void
 
     func statusChanged() {
         handler()
