@@ -413,30 +413,58 @@ static int image_map(library_file *file, darwin_image **out, char **error_messag
     return 0;
 }
 
-static bool expand_path(darwin_image *image, const char *name, char *out, size_t size) {
-    const char *prefixes[] = {"@executable_path", "@loader_path"};
-    // @loader_path starts at the file of the image rather than at a symbolic link it was opened through, as in dyld.
-    char real_host[PATH_MAX];
+// The images whose loading led to the current load, innermost first. An @rpath search tries the LC_RPATHs of each in
+// turn and then those of the main executable, as dyld does.
+typedef struct load_chain {
+    darwin_image *image;
+    struct load_chain *previous;
+    // The canonical base for @loader_path belongs to this image in this traversal only.
+    char *loader_directory;
+} load_chain;
+
+static void release_load_chain(load_chain *link) {
+    free(link->loader_directory);
+}
+
+static load_chain caller_chain(darwin_image *caller, load_chain *main) {
+    return (load_chain){
+        .image = caller ?: darwin_main_image,
+        .previous = caller && caller != darwin_main_image ? main : nullptr,
+    };
+}
+
+static bool expand_path(load_chain *link, const char *name, char *out, size_t size) {
+    const char *image_path = nullptr;
+    const char *directory = "";
     char real_guest[DARWIN_PATH_MAX];
-    const char *loader_path = image->path;
-    if (strncmp(name, "@loader_path", 12) == 0 && realpath(image->host_path, real_host) != nullptr) {
-        darwin_path_to_guest(real_host, real_guest);
-        loader_path = real_guest;
-    }
-    const char *bases[] = {darwin_main_image->path, loader_path};
-    for (size_t index = 0; index < 2; ++index) {
-        size_t length = strlen(prefixes[index]);
-        if (strncmp(name, prefixes[index], length) == 0) {
-            const char *slash = strrchr(bases[index], '/');
-            int base_length = slash == nullptr ? 0 : (int)(slash - bases[index]);
-            if (snprintf(out, size, "%.*s%s", base_length, bases[index], name + length) >= (int)size) {
-                return false;
+    bool remember = false;
+    if (strncmp(name, "@executable_path", 16) == 0) {
+        name += 16;
+        image_path = darwin_main_image->path;
+    } else if (strncmp(name, "@loader_path", 12) == 0) {
+        name += 12;
+        if (link->loader_directory) {
+            directory = link->loader_directory;
+        } else {
+            // Resolve the image itself, even when it was opened through a symbolic link. Retry failures.
+            char real_host[PATH_MAX];
+            image_path = link->image->path;
+            if (realpath(link->image->host_path, real_host) != nullptr) {
+                remember = darwin_path_to_guest(real_host, real_guest);
+                image_path = real_guest;
             }
-            normalize_path(out);
-            return true;
         }
     }
-    if (snprintf(out, size, "%s", name) >= (int)size) {
+    size_t length = strlen(directory);
+    if (image_path) {
+        const char *slash = strrchr(image_path, '/');
+        length = slash ? (size_t)(slash - image_path) : 0;
+        directory = image_path;
+        if (remember) {
+            link->loader_directory = strndup(directory, length);
+        }
+    }
+    if (snprintf(out, size, "%.*s%s", (int)length, directory, name) >= (int)size) {
         return false;
     }
     normalize_path(out);
@@ -591,19 +619,13 @@ static library_location locate_library(library_file *file) {
     return shim__dyld_shared_cache_contains_path(file->path) ? LIBRARY_HOST : LIBRARY_NONE;
 }
 
-// The images whose loading led to the current load, innermost first. An @rpath search tries the LC_RPATHs of each in
-// turn and then those of the main executable, as dyld does.
-typedef struct load_chain {
-    darwin_image *image;
-    const struct load_chain *previous;
-} load_chain;
+static int load_dependencies(darwin_image *image, load_chain *previous, char **error_message);
 
-static int load_dependencies(darwin_image *image, const load_chain *previous, char **error_message);
-
-static library_location rpath_search(darwin_image *owner, const char *rest, library_file *file) {
+static library_location rpath_search(load_chain *link, const char *rest, library_file *file) {
+    darwin_image *owner = link->image;
     for (uint32_t index = 0; index < owner->rpath_count; ++index) {
         char base[DARWIN_PATH_MAX];
-        if (expand_path(owner, owner->rpaths[index], base, sizeof(base)) &&
+        if (expand_path(link, owner->rpaths[index], base, sizeof(base)) &&
             snprintf(file->path, sizeof(file->path), "%s/%s", base, rest) < (int)sizeof(file->path)) {
             normalize_path(file->path);
             library_location location = locate_library(file);
@@ -713,9 +735,8 @@ static bool library_candidate(library_file *file) {
     return usable;
 }
 
-// Finds what `name`, loaded on behalf of `image` (whose @loader_path it is), refers to.
-static library_location find_library(darwin_image *image, const load_chain *chain, const char *name,
-                                     library_file *file) {
+// Resolve paths relative to the importing image at the head of the chain.
+static library_location find_library(load_chain *chain, const char *name, library_file *file) {
     char *path = file->path;
     size_t size = sizeof(file->path);
     if (is_libsystem(name)) {
@@ -747,18 +768,13 @@ static library_location find_library(darwin_image *image, const load_chain *chai
         }
     }
     if (strncmp(name, "@rpath/", 7) == 0) {
-        bool main_searched = false;
-        for (const load_chain *link = chain; link != nullptr && location == LIBRARY_NONE; link = link->previous) {
-            location = rpath_search(link->image, name + 7, file);
-            main_searched |= link->image == darwin_main_image;
+        for (load_chain *link = chain; link != nullptr && location == LIBRARY_NONE; link = link->previous) {
+            location = rpath_search(link, name + 7, file);
         }
-        if (location == LIBRARY_NONE && !main_searched) {
-            location = rpath_search(darwin_main_image, name + 7, file);
-        }
-    } else if (expand_path(image, name, path, size)) {
+    } else if (expand_path(chain, name, path, size)) {
         location = locate_library(file);
     }
-    if (location == LIBRARY_NONE && image->sdk_version < 0x000E0000) {
+    if (location == LIBRARY_NONE && chain->image->sdk_version < 0x000E0000) {
         location = fallback_search(name, file);
     }
     return location;
@@ -776,7 +792,7 @@ static int open_library_file(library_file *file, darwin_image **out, char **erro
     return image_map(file, out, error_message);
 }
 
-static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_chain *chain, char **error_message) {
+static int resolve_dependency(darwin_dep *dep, load_chain *chain, char **error_message) {
     // Loaded images are matched by name before any search, so an install name stands for its image wherever it is.
     darwin_image *loaded = image_loaded(dep->name, images.count);
     if (loaded != nullptr) {
@@ -785,7 +801,7 @@ static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_c
         return 0;
     }
     library_file file __attribute__((cleanup(release_library_file))) = {};
-    switch (find_library(image, chain, dep->name, &file)) {
+    switch (find_library(chain, dep->name, &file)) {
     case LIBRARY_FILE: {
         int error = open_library_file(&file, &dep->image, error_message);
         if (error != 0) {
@@ -811,14 +827,14 @@ static int resolve_dependency(darwin_image *image, darwin_dep *dep, const load_c
     }
 }
 
-static int load_dependencies(darwin_image *image, const load_chain *previous, char **error_message) {
+static int load_dependencies(darwin_image *image, load_chain *previous, char **error_message) {
     if (image->visiting) {
         return 0;
     }
     image->visiting = true;
-    load_chain chain = {.image = image, .previous = previous};
+    load_chain chain __attribute__((cleanup(release_load_chain))) = {.image = image, .previous = previous};
     for (uint32_t index = 0; index < image->dep_count; ++index) {
-        int error = resolve_dependency(image, &image->deps[index], &chain, error_message);
+        int error = resolve_dependency(&image->deps[index], &chain, error_message);
         if (error != 0) {
             return error;
         }
@@ -1663,7 +1679,7 @@ static void initialize(darwin_image *image) {
     free(upward.items);
 }
 
-static darwin_image *darwin_load_library(library_file *file, const load_chain *chain, int mode, char **error_message) {
+static darwin_image *darwin_load_library(library_file *file, load_chain *chain, int mode, char **error_message) {
     if (mode & RTLD_NOLOAD) {
         return loaded_file(file);
     }
@@ -1690,9 +1706,10 @@ static darwin_image *darwin_load_library(library_file *file, const load_chain *c
 static bool shim_dlopen_preflight(const char *path) {
     darwin_image *caller = darwin_image_containing((uintptr_t)__builtin_return_address(0));
     darwin_loader_lock();
-    load_chain chain = {.image = caller ?: darwin_main_image};
+    load_chain main __attribute__((cleanup(release_load_chain))) = {.image = darwin_main_image};
+    load_chain chain __attribute__((cleanup(release_load_chain))) = caller_chain(caller, &main);
     library_file file __attribute__((cleanup(release_library_file))) = {};
-    library_location location = find_library(chain.image, &chain, path, &file);
+    library_location location = find_library(&chain, path, &file);
     bool present = location == LIBRARY_HOST || (location == LIBRARY_FILE &&
                    (loaded_file(&file) || file.candidate || image_open(&file) == 0));
     darwin_loader_unlock();
@@ -1704,9 +1721,10 @@ void *darwin_open_library(const char *path, darwin_image *caller, int mode, char
     darwin_loader_lock();
     darwin_image *image = image_loaded(path, published);
     if (!image) {
-        load_chain chain = {.image = caller ?: darwin_main_image};
+        load_chain main __attribute__((cleanup(release_load_chain))) = {.image = darwin_main_image};
+        load_chain chain __attribute__((cleanup(release_load_chain))) = caller_chain(caller, &main);
         library_file file __attribute__((cleanup(release_library_file))) = {};
-        library_location location = find_library(chain.image, &chain, path, &file);
+        library_location location = find_library(&chain, path, &file);
         // Host frameworks hand guests the host paths of mounted images in bundle URLs.
         if (location == LIBRARY_NONE && path[0] == '/' &&
             darwin_guest_path_from_host(&darwin_runtime, path, file.path)) {
@@ -1868,11 +1886,11 @@ static int audit_compare(const void *left, const void *right) {
 
 // Loads `path` and its dependencies as dlopen from the main executable would, without binding or initializing them.
 static bool audit_load(const char *path) {
-    load_chain chain = {.image = darwin_main_image};
+    load_chain chain __attribute__((cleanup(release_load_chain))) = {.image = darwin_main_image};
     library_file file __attribute__((cleanup(release_library_file))) = {};
     char *message = nullptr;
     int error = ENOENT;
-    switch (find_library(darwin_main_image, &chain, path, &file)) {
+    switch (find_library(&chain, path, &file)) {
     case LIBRARY_FILE: {
         darwin_image *image;
         error = open_library_file(&file, &image, &message);
