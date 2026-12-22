@@ -35,51 +35,9 @@ public final class LinuxProcess: @unchecked Sendable {
         case terminal(LinuxTerminal)
     }
 
-    public enum Termination: Hashable, Sendable {
-        case exited(Int32)
-        case signaled(LinuxSignal)
-
-        init(status: Int32) {
-            let signal = status & 0x7F
-            self = signal != 0 ? .signaled(LinuxSignal(rawValue: signal)) : .exited((status >> 8) & 0xFF)
-        }
-    }
-
-    final class State: @unchecked Sendable {
-        private let lock = NSLock()
-        private var termination: Termination?
-        private var waiters: [CheckedContinuation<Termination, Never>] = []
-
-        func exit(status: Int32) {
-            let termination = Termination(status: status)
-            let waiters = lock.withLock {
-                self.termination = termination
-                defer { self.waiters.removeAll() }
-                return self.waiters
-            }
-            for waiter in waiters {
-                waiter.resume(returning: termination)
-            }
-        }
-
-        func wait() async -> Termination {
-            await withCheckedContinuation { continuation in
-                let termination = lock.withLock {
-                    if self.termination == nil {
-                        waiters.append(continuation)
-                    }
-                    return self.termination
-                }
-                if let termination {
-                    continuation.resume(returning: termination)
-                }
-            }
-        }
-    }
-
     private let runtime: LinuxRuntime
     private let handle: OpaquePointer
-    private let state: State
+    private let state: TerminationState
     private let terminals: [LinuxTerminal]
 
     private struct Launch: Sendable {
@@ -104,7 +62,7 @@ public final class LinuxProcess: @unchecked Sendable {
                 nil
             }
         }
-        let invocationHandle = invocation?.handle
+        let invocationHandle = invocation.map { UnsafeSendable(value: $0.linuxInvocation) }
         try await self.init(runtime: runtime, terminals: terminals, forwarding: invocation?.standardInput) { runtimeHandle, context in
             func stdio(_ io: StandardIO) -> swipterm_stdio {
                 switch io {
@@ -188,10 +146,10 @@ public final class LinuxProcess: @unchecked Sendable {
     private init(
         runtime: LinuxRuntime,
         terminals: [LinuxTerminal],
-        forwarding source: LinuxPipeReader?,
+        forwarding source: PipeReader?,
         launch: @escaping @Sendable (OpaquePointer, UnsafeSendable<UnsafeMutableRawPointer>) throws -> Launch
     ) async throws {
-        let state = State()
+        let state = TerminationState()
         let context = Unmanaged.passRetained(state)
         let spawned: Launch
         do {
@@ -208,7 +166,7 @@ public final class LinuxProcess: @unchecked Sendable {
         self.terminals = terminals
         handle = spawned.handle.value
         if let source, spawned.input >= 0 {
-            let input = LinuxPipeWriter(fileDescriptor: spawned.input)
+            let input = PipeWriter(fileDescriptor: spawned.input)
             Task {
                 while let chunk = try? await source.read() {
                     guard (try? await input.write(chunk)) != nil else { break }
@@ -222,13 +180,13 @@ public final class LinuxProcess: @unchecked Sendable {
         swipterm_process_release(handle)
     }
 
-    public var termination: Termination {
+    public var termination: ProcessTermination {
         get async {
             await state.wait()
         }
     }
 
-    public func send(_ signal: LinuxSignal) throws(LinuxError) {
+    public func send(_ signal: ProcessSignal) throws(LinuxError) {
         try check(swipterm_process_signal(handle, signal.rawValue))
     }
 }

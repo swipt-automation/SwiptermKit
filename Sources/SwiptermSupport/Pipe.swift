@@ -1,16 +1,21 @@
 import Foundation
 
-private func posixError() -> POSIXError {
+func posixError() -> POSIXError {
     POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
 }
 
-private func setNonBlocking(_ fileDescriptor: Int32) {
-    _ = fcntl(fileDescriptor, F_SETFL, fcntl(fileDescriptor, F_GETFL) | O_NONBLOCK)
+private func isReady(_ descriptor: Int32, for event: Int32) -> Bool {
+    var entry = pollfd(fd: descriptor, events: Int16(event), revents: 0)
+    var result: Int32
+    repeat {
+        result = poll(&entry, 1, 0)
+    } while result < 0 && errno == EINTR
+    return result != 0
 }
 
-public final class LinuxPipeReader: @unchecked Sendable {
+public final class PipeReader: @unchecked Sendable {
     private let fileDescriptor: Int32
-    private let queue = DispatchQueue(label: "SwiptermKit.LinuxPipeReader")
+    private let queue = DispatchQueue(label: "SwiptermSupport.PipeReader")
     private let events: DispatchEventSource
     private var requests: [IORequest<Data?>] = []
     private var ended = false
@@ -18,7 +23,6 @@ public final class LinuxPipeReader: @unchecked Sendable {
 
     public init(fileDescriptor: Int32) {
         self.fileDescriptor = fileDescriptor
-        setNonBlocking(fileDescriptor)
         let source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor, queue: queue)
         events = DispatchEventSource(source)
         source.setEventHandler { [weak self] in
@@ -64,6 +68,10 @@ public final class LinuxPipeReader: @unchecked Sendable {
                 complete(.success(nil))
                 continue
             }
+            guard isReady(fileDescriptor, for: POLLIN) else {
+                events.activate()
+                return
+            }
             var data = Data(count: 65536)
             let count = data.withUnsafeMutableBytes { Darwin.read(fileDescriptor, $0.baseAddress, $0.count) }
             if count > 0 {
@@ -84,23 +92,31 @@ public final class LinuxPipeReader: @unchecked Sendable {
     }
 }
 
-public final class LinuxPipeWriter: @unchecked Sendable {
+public final class PipeWriter: @unchecked Sendable {
     private let fileDescriptor: Int32
-    private let queue = DispatchQueue(label: "SwiptermKit.LinuxPipeWriter")
+    private let queue = DispatchQueue(label: "SwiptermSupport.PipeWriter")
     private let events: DispatchEventSource
     private var requests: [(data: Data, request: IORequest<Void>)] = []
+    private let nonBlocking: Bool
     private var written = 0
     private var closed = false
 
     public init(fileDescriptor: Int32) {
         self.fileDescriptor = fileDescriptor
-        setNonBlocking(fileDescriptor)
+        nonBlocking = fcntl(fileDescriptor, F_GETFL) & O_NONBLOCK != 0
+        let suppressSignal = fcntl(fileDescriptor, F_GETNOSIGPIPE) == 0
+        if suppressSignal {
+            _ = fcntl(fileDescriptor, F_SETNOSIGPIPE, 1)
+        }
         let source = DispatchSource.makeWriteSource(fileDescriptor: fileDescriptor, queue: queue)
         events = DispatchEventSource(source)
         source.setEventHandler { [weak self] in
             self?.serve()
         }
         source.setCancelHandler {
+            if suppressSignal {
+                _ = fcntl(fileDescriptor, F_SETNOSIGPIPE, 0)
+            }
             Darwin.close(fileDescriptor)
         }
     }
@@ -148,8 +164,13 @@ public final class LinuxPipeWriter: @unchecked Sendable {
                 complete(.success(()))
                 continue
             }
+            guard nonBlocking || isReady(fileDescriptor, for: POLLOUT) else {
+                events.activate()
+                return
+            }
+            let length = nonBlocking ? data.count - written : min(data.count - written, Int(PIPE_BUF))
             let count = data.withUnsafeBytes {
-                Darwin.write(fileDescriptor, $0.baseAddress! + written, $0.count - written)
+                Darwin.write(fileDescriptor, $0.baseAddress! + written, length)
             }
             if count >= 0 {
                 written += count

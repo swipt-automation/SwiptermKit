@@ -52,7 +52,7 @@ public struct LinuxRootImage: Sendable {
         adding files: [String: Data] = [:],
         progress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        try await run(progress) { context, report, message in
+        try await withProgress(progress) { context, report, message in
             let entries = files.map { path, contents in
                 let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: max(contents.count, 1), alignment: 1)
                 contents.copyBytes(to: buffer)
@@ -87,62 +87,6 @@ public struct LinuxRootImage: Sendable {
             )
         #endif
     }
-
-    fileprivate final class ProgressReporter: @unchecked Sendable {
-        let report: @Sendable (Double) -> Void
-        let lock = NSLock()
-        var cancelled = false
-        var reported = -1.0
-        var nextReport = DispatchTime.now()
-        var stopped = false
-
-        init(_ report: @escaping @Sendable (Double) -> Void) {
-            self.report = report
-        }
-    }
-
-    fileprivate static func run(
-        _ progress: @escaping @Sendable (Double) -> Void,
-        _ body: @escaping @Sendable (
-            UnsafeMutableRawPointer?,
-            swipterm_progress_handler?,
-            UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
-        ) -> Bool
-    ) async throws {
-        let reporter = ProgressReporter(progress)
-        try await withTaskCancellationHandler {
-            try await blocking {
-                var message: UnsafeMutablePointer<CChar>?
-                let succeeded = withExtendedLifetime(reporter) {
-                    body(Unmanaged.passUnretained(reporter).toOpaque(), { context, fraction in
-                        let reporter = Unmanaged<ProgressReporter>.fromOpaque(context!).takeUnretainedValue()
-                        if fraction < 1, reporter.lock.withLock({ reporter.cancelled }) {
-                            reporter.stopped = true
-                            return false
-                        }
-                        if fraction != reporter.reported {
-                            let now = DispatchTime.now()
-                            if reporter.reported < 0 || fraction >= 1 || now >= reporter.nextReport {
-                                reporter.reported = fraction
-                                reporter.nextReport = now + .milliseconds(100)
-                                reporter.report(fraction)
-                            }
-                        }
-                        return true
-                    }, &message)
-                }
-                guard succeeded else {
-                    let error = MessageError(consuming: message)
-                    if reporter.stopped {
-                        throw CancellationError()
-                    }
-                    throw error
-                }
-            }
-        } onCancel: {
-            reporter.lock.withLock { reporter.cancelled = true }
-        }
-    }
 }
 
 public final class LinuxRootImageBuilder: @unchecked Sendable {
@@ -168,7 +112,7 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
 
     public func add(_ image: LinuxRootImage, progress: @escaping @Sendable (Double) -> Void) async throws {
         let url = image.url
-        try await LinuxRootImage.run(progress) { context, report, message in
+        try await withProgress(progress) { context, report, message in
             withExtendedLifetime(self) {
                 url.withUnsafeFileSystemRepresentation { path in
                     swipterm_root_builder_add_file(self.handle, path, context, report, message)
@@ -183,7 +127,7 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
         for layer in layers where layer.range?.isEmpty != true {
             let base = Double(completed) / total
             let weight = Double(layer.size) / total
-            try await LinuxRootImage.run({ progress(base + $0 * weight) }) { context, report, message in
+            try await withProgress({ progress(base + $0 * weight) }) { context, report, message in
                 withExtendedLifetime(self) {
                     layer.url.withUnsafeFileSystemRepresentation { path in
                         swipterm_root_builder_add_layer(
@@ -198,7 +142,7 @@ public final class LinuxRootImageBuilder: @unchecked Sendable {
 
     public func addPackage(at url: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> LinuxPackageContents {
         let collector = PackageCollector()
-        try await LinuxRootImage.run(progress) { context, report, message in
+        try await withProgress(progress) { context, report, message in
             collector.reportContext = context
             collector.report = report
             var callbacks = swipterm_package_callbacks(

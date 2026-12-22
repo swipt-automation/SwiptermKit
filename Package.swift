@@ -29,9 +29,10 @@ let package = Package(
                 .linkedLibrary("z"),
             ]
         ),
+        .target(name: "SwiptermSupport"),
         .target(
             name: "SwiptermKit",
-            dependencies: ["CSwiptermKit", "LibSwipterm"],
+            dependencies: ["CSwiptermKit", "LibSwipterm", "SwiptermSupport"],
             linkerSettings: [
                 .linkedFramework("IOKit"),
             ]

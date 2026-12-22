@@ -1,6 +1,6 @@
 import Foundation
 
-func blocking<Result: Sendable>(_ body: @escaping @Sendable () throws -> Result) async throws -> Result {
+package func blocking<Result: Sendable>(_ body: @escaping @Sendable () throws -> Result) async throws -> Result {
     try await withCheckedThrowingContinuation { continuation in
         DispatchQueue.global().async {
             continuation.resume(with: Swift.Result { try body() })
@@ -8,7 +8,7 @@ func blocking<Result: Sendable>(_ body: @escaping @Sendable () throws -> Result)
     }
 }
 
-func withCStringArray<Result>(
+package func withCStringArray<Result>(
     _ strings: [String],
     _ body: (UnsafePointer<UnsafePointer<CChar>?>) throws -> Result
 ) rethrows -> Result {
@@ -21,35 +21,41 @@ func withCStringArray<Result>(
     return try pointers.withUnsafeBufferPointer { try body($0.baseAddress!) }
 }
 
-func withOptionalCString<Result>(_ string: String?, _ body: (UnsafePointer<CChar>?) throws -> Result) rethrows -> Result {
+package func withOptionalCString<Result>(_ string: String?, _ body: (UnsafePointer<CChar>?) throws -> Result) rethrows -> Result {
     guard let string else {
         return try body(nil)
     }
     return try string.withCString(body)
 }
 
-struct UnsafeSendable<Value>: @unchecked Sendable {
-    let value: Value
+package struct UnsafeSendable<Value>: @unchecked Sendable {
+    package let value: Value
+
+    package init(value: Value) {
+        self.value = value
+    }
 }
 
-struct MessageError: LocalizedError {
+package struct MessageError: LocalizedError {
     let message: String
 
-    init(consuming message: UnsafeMutablePointer<CChar>?) {
+    package init(consuming message: UnsafeMutablePointer<CChar>?) {
         self.message = message.map { String(cString: $0) } ?? ""
         free(message)
     }
 
-    var errorDescription: String? {
+    package var errorDescription: String? {
         message
     }
 }
 
-final class IORequest<Value: Sendable>: @unchecked Sendable {
+package final class IORequest<Value: Sendable>: @unchecked Sendable {
     private var continuation: CheckedContinuation<Value, any Error>?
     private var cancelled = false
 
-    func submit(
+    package init() {}
+
+    package func submit(
         on queue: DispatchQueue,
         enqueue: @escaping @Sendable () -> Void,
         withdraw: @escaping @Sendable () -> Void
@@ -76,7 +82,7 @@ final class IORequest<Value: Sendable>: @unchecked Sendable {
         }
     }
 
-    func complete(_ result: Result<Value, any Error>) {
+    package func complete(_ result: Result<Value, any Error>) {
         continuation?.resume(with: result)
         continuation = nil
     }
