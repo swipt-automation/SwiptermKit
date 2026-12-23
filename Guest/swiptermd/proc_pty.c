@@ -51,6 +51,8 @@ typedef struct pipe_relay {
     int dst_fd;
     bool dst_is_socket;
     bool src_eof;
+    bool finishing;
+    size_t remaining;
     ev_node_t src_ev;
     ev_node_t dst_ev;
     uint8_t buf[PIPE_RELAY_BUF_CAP];
@@ -80,6 +82,7 @@ typedef struct proc_entry {
     void (*exit_handler)(int status);
     disk_sandbox_t *sandbox;
     tty_bridge_t *bridge;
+    pipe_relay_t *outputs[2];
     struct proc_entry *next;
 } proc_entry_t;
 
@@ -427,9 +430,16 @@ static void on_pipe_relay_event(ev_node_t *node, uint32_t events) {
         }
 
         while (r->len < sizeof(r->buf)) {
-            ssize_t n = read(r->src_fd, r->buf + r->len, sizeof(r->buf) - r->len);
+            size_t space = sizeof(r->buf) - r->len;
+            if (r->finishing && space > r->remaining)
+                space = r->remaining;
+            ssize_t n = read(r->src_fd, r->buf + r->len, space);
             if (n > 0) {
                 r->len += (size_t)n;
+                if (r->finishing && (r->remaining -= (size_t)n) == 0) {
+                    r->src_eof = true;
+                    break;
+                }
                 if (!r->dst_is_socket)
                     break;
                 continue;
@@ -467,6 +477,17 @@ static pipe_relay_t *pipe_relay_start(int src_fd, int dst_fd, bool dst_is_socket
     ev_add(&r->src_ev, src_fd, EPOLLIN, on_pipe_relay_event, r);
     ev_add(&r->dst_ev, dst_fd, 0, on_pipe_relay_event, r);
     return r;
+}
+
+static void pipe_relay_finish(pipe_relay_t *r) {
+    int pending = 0;
+    (void)ioctl(r->src_fd, FIONREAD, &pending);
+    r->owner = NULL;
+    r->finishing = true;
+    r->remaining = (size_t)pending;
+    if (pending == 0)
+        r->src_eof = true;
+    on_pipe_relay_event(&r->src_ev, 0);
 }
 
 static void tty_bridge_sync_size(tty_bridge_t *bridge) {
@@ -563,6 +584,10 @@ static void on_proc_exit_event(ev_node_t *node, uint32_t events) {
     }
     if (proc->bridge)
         tty_bridge_close(proc->bridge);
+    for (int i = 0; i < 2; i++) {
+        if (proc->outputs[i])
+            pipe_relay_finish(proc->outputs[i]);
+    }
     if (!proc->sandbox && g_daemon.init_mode == SWIPTERMD_INIT_MANAGED && g_daemon.container_init_pid > 0)
         kill(g_daemon.container_init_pid, SIGCHLD);
 
@@ -975,13 +1000,14 @@ static int launch(const launch_spec_t *spec, launch_target_t *target) {
         return sync_msg.err;
     }
 
+    pipe_relay_t *outputs[2] = {NULL, NULL};
     for (int i = 0; i < 3; i++) {
         if (spec->stdio_mode[i] != SWIPTERMD_STDIO_PIPE)
             continue;
         if (i == 0)
             (void)pipe_relay_start(vsock_fds[0], daemon_pipe_fds[0], false);
         else
-            (void)pipe_relay_start(daemon_pipe_fds[i], vsock_fds[i], true);
+            outputs[i - 1] = pipe_relay_start(daemon_pipe_fds[i], vsock_fds[i], true);
     }
 
     for (int j = 0; j < bound_count; j++)
@@ -996,6 +1022,11 @@ static int launch(const launch_spec_t *spec, launch_target_t *target) {
         proc->exit_handler = spec->exit_handler;
         proc->sandbox = spec->sandbox;
         proc->bridge = spec->bridge;
+        for (int i = 0; i < 2; i++) {
+            proc->outputs[i] = outputs[i];
+            if (outputs[i])
+                outputs[i]->owner = &proc->outputs[i];
+        }
         proc->bound_pty_count = bound_count;
         for (int j = 0; j < bound_count; j++)
             proc->bound_pty_ids[j] = bound_ptys[j]->pty_id;
@@ -1094,8 +1125,9 @@ void proc_handle_login(uint32_t req_id, const uint8_t *body, uint32_t len) {
     spec.process_id = swiptermd_r_u32(&r);
     uint32_t pty_id = swiptermd_r_u32(&r);
     for (int i = 0; i < 3; i++) {
-        spec.stdio_mode[i] = SWIPTERMD_STDIO_PTY;
+        spec.stdio_mode[i] = pty_id != 0 ? SWIPTERMD_STDIO_PTY : SWIPTERMD_STDIO_PIPE;
         spec.stdio_pty_id[i] = pty_id;
+        spec.stdio_token[i] = swiptermd_r_u64(&r);
     }
     char user[LOGIN_USER_CAP];
     char working_dir[PATH_MAX];
@@ -1152,6 +1184,6 @@ void proc_handle_signal(uint32_t req_id, const uint8_t *body, uint32_t len) {
         ctrl_send_err_reply(SWIPTERMD_OP_PROCESS_SIGNAL, req_id, -ESRCH);
         return;
     }
-    int err = kill(proc->outer_pid, sig) < 0 ? -errno : 0;
+    int err = kill(-proc->outer_pid, sig) < 0 ? -errno : 0;
     ctrl_send_err_reply(SWIPTERMD_OP_PROCESS_SIGNAL, req_id, err);
 }

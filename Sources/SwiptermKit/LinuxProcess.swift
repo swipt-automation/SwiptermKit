@@ -35,14 +35,21 @@ public final class LinuxProcess: @unchecked Sendable {
         case terminal(LinuxTerminal)
     }
 
+    enum LoginIO {
+        case terminal(LinuxTerminal)
+        case pipes(input: PipeReader, outputs: [PipeWriter])
+    }
+
     private let runtime: LinuxRuntime
     private let handle: OpaquePointer
     private let state: TerminationState
     private let terminals: [LinuxTerminal]
+    private let outputs: [Task<Void, Never>]
 
     private struct Launch: Sendable {
         let handle: UnsafeSendable<OpaquePointer>
         let input: Int32
+        var outputs: [Int32] = []
     }
 
     convenience init(
@@ -112,34 +119,54 @@ public final class LinuxProcess: @unchecked Sendable {
     convenience init(
         runtime: LinuxRuntime,
         loginAs user: String,
-        on terminal: LinuxTerminal,
+        on standardIO: LoginIO,
         workingDirectory: String?,
         command: String?,
         environment: [String: String]
     ) async throws {
         let environment = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-        let terminalHandle = UnsafeSendable(value: terminal.handle)
-        try await self.init(runtime: runtime, terminals: [terminal], forwarding: nil) { runtimeHandle, context in
+        let terminal: LinuxTerminal?
+        let input: PipeReader?
+        let outputs: [PipeWriter]
+        switch standardIO {
+        case let .terminal(value):
+            (terminal, input, outputs) = (value, nil, [])
+        case let .pipes(source, destinations):
+            (terminal, input, outputs) = (nil, source, destinations)
+        }
+        try await self.init(
+            runtime: runtime,
+            terminals: terminal.map { [$0] } ?? [],
+            forwarding: input,
+            to: outputs
+        ) { runtimeHandle, context in
             var handle: OpaquePointer?
+            var descriptors: (Int32, Int32, Int32) = (-1, -1, -1)
             let code = withCStringArray(environment) { envp in
                 user.withCString { user in
                     withOptionalCString(workingDirectory) { workingDirectory in
                         withOptionalCString(command) { command in
                             var options = swipterm_login_options(
-                                terminal: terminalHandle.value,
+                                terminal: terminal?.handle,
                                 user: user,
                                 working_directory: workingDirectory,
                                 command: command,
                                 envp: envp,
                                 context: context.value
                             )
-                            return swipterm_login(runtimeHandle, &options, &handle)
+                            return withUnsafeMutableBytes(of: &descriptors) {
+                                swipterm_login(runtimeHandle, &options, &handle, $0.baseAddress!.assumingMemoryBound(to: Int32.self))
+                            }
                         }
                     }
                 }
             }
             try check(code)
-            return Launch(handle: UnsafeSendable(value: handle!), input: -1)
+            return Launch(
+                handle: UnsafeSendable(value: handle!),
+                input: descriptors.0,
+                outputs: terminal == nil ? [descriptors.1, descriptors.2] : []
+            )
         }
     }
 
@@ -147,6 +174,7 @@ public final class LinuxProcess: @unchecked Sendable {
         runtime: LinuxRuntime,
         terminals: [LinuxTerminal],
         forwarding source: PipeReader?,
+        to destinations: [PipeWriter] = [],
         launch: @escaping @Sendable (OpaquePointer, UnsafeSendable<UnsafeMutableRawPointer>) throws -> Launch
     ) async throws {
         let state = TerminationState()
@@ -165,6 +193,15 @@ public final class LinuxProcess: @unchecked Sendable {
         self.state = state
         self.terminals = terminals
         handle = spawned.handle.value
+        outputs = zip(spawned.outputs, destinations).map { descriptor, destination in
+            let output = PipeReader(fileDescriptor: descriptor)
+            return Task {
+                while let chunk = try? await output.read() {
+                    guard (try? await destination.write(chunk)) != nil else { break }
+                }
+                output.close()
+            }
+        }
         if let source, spawned.input >= 0 {
             let input = PipeWriter(fileDescriptor: spawned.input)
             Task {
@@ -182,7 +219,11 @@ public final class LinuxProcess: @unchecked Sendable {
 
     public var termination: ProcessTermination {
         get async {
-            await state.wait()
+            let termination = await state.wait()
+            for output in outputs {
+                await output.value
+            }
+            return termination
         }
     }
 

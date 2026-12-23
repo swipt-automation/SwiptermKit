@@ -433,7 +433,12 @@ int login_exec(const char *user, const char *working_dir, const char *command, c
     rc = identity_environment(user, &account, env, &count);
     if (rc < 0)
         return rc;
-    bool custom = working_dir || command;
+    bool terminal = isatty(STDIN_FILENO);
+    for (int fd = 0; !terminal && fd < 3; fd++) {
+        if (fchown(fd, account.uid, account.gid) < 0)
+            return -errno;
+    }
+    bool custom = working_dir || command || !terminal;
     if ((managed || custom) && ensure_runtime_dir(&account, runtime_dir, sizeof(runtime_dir)) &&
         snprintf(runtime_env, sizeof(runtime_env), "XDG_RUNTIME_DIR=%s", runtime_dir) < (int)sizeof(runtime_env))
         env[count++] = runtime_env;

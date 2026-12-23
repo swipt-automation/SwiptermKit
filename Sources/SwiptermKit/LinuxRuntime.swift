@@ -346,7 +346,26 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         try await LinuxProcess(
             runtime: self,
             loginAs: user,
-            on: terminal,
+            on: .terminal(terminal),
+            workingDirectory: workingDirectory,
+            command: command,
+            environment: environment
+        )
+    }
+
+    public func login(
+        user: String,
+        standardInput: PipeReader,
+        standardOutput: PipeWriter,
+        standardError: PipeWriter,
+        workingDirectory: String? = nil,
+        command: String? = nil,
+        environment: [String: String]
+    ) async throws -> LinuxProcess {
+        try await LinuxProcess(
+            runtime: self,
+            loginAs: user,
+            on: .pipes(input: standardInput, outputs: [standardOutput, standardError]),
             workingDirectory: workingDirectory,
             command: command,
             environment: environment

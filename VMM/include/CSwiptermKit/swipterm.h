@@ -176,7 +176,7 @@ typedef struct {
 } swipterm_login_options;
 
 int swipterm_login(swipterm_runtime *runtime, const swipterm_login_options *options,
-                   swipterm_process **process_out);
+                   swipterm_process **process_out, int stdio_fds_out[3]);
 int swipterm_process_signal(swipterm_process *process, int signal);
 void swipterm_process_release(swipterm_process *process);
 

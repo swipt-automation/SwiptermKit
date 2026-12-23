@@ -3197,6 +3197,43 @@ static int launch_process(swipterm_runtime *rt, uint16_t opcode, uint32_t proc_i
     return 0;
 }
 
+static const uint32_t stdio_roles[3] = {
+    SWIPTERMD_STREAM_STDIO_IN,
+    SWIPTERMD_STREAM_STDIO_OUT,
+    SWIPTERMD_STREAM_STDIO_ERR,
+};
+
+static int stdio_stream_open(swipterm_runtime *rt, int index, uint64_t *token_out, int *fd_out) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+        return -LINUX_ENOMEM;
+    }
+    int capacity = 256 * 1024;
+    for (int i = 0; i < 2; i++) {
+        (void)setsockopt(sp[i], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
+        (void)setsockopt(sp[i], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
+        (void)fcntl(sp[i], F_SETFD, FD_CLOEXEC);
+    }
+    uint64_t token = atomic_fetch_add(&rt->next_token, 1) + 1;
+    if (!register_stream_route(rt, stdio_roles[index], token, sp[1],
+                               index == 0 ? STREAM_DIR_HOST_TO_GUEST : STREAM_DIR_GUEST_TO_HOST, NULL)) {
+        close(sp[0]);
+        close(sp[1]);
+        return -LINUX_ENOMEM;
+    }
+    *token_out = token;
+    *fd_out = sp[0];
+    return 0;
+}
+
+static void stdio_stream_cancel(swipterm_runtime *rt, int index, uint64_t token, int *fd) {
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+        cancel_stream_route(rt, stdio_roles[index], token);
+    }
+}
+
 int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
                    swipterm_process **process_out, int *input_fd_out) {
     if (!rt || !options || !options->path || !process_out || !input_fd_out || options->argc > UINT32_MAX) {
@@ -3241,26 +3278,7 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
     uint8_t *req_buf = malloc(req_size);
     int rc = req_buf ? 0 : -LINUX_ENOMEM;
     if (rc == 0 && options->stdio_invocation) {
-        int sp[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
-            rc = -LINUX_ENOMEM;
-        } else {
-            int capacity = 256 * 1024;
-            (void)setsockopt(sp[0], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity));
-            for (int j = 0; j < 2; j++) {
-                (void)setsockopt(sp[j], SOL_SOCKET, SO_NOSIGPIPE, &(int){1}, sizeof(int));
-                (void)fcntl(sp[j], F_SETFD, FD_CLOEXEC);
-            }
-            uint64_t token = atomic_fetch_add(&rt->next_token, 1) + 1;
-            if (register_stream_route(rt, SWIPTERMD_STREAM_STDIO_IN, token, sp[1], STREAM_DIR_HOST_TO_GUEST, NULL)) {
-                input_token = token;
-                input_fd = sp[0];
-            } else {
-                close(sp[0]);
-                close(sp[1]);
-                rc = -LINUX_ENOMEM;
-            }
-        }
+        rc = stdio_stream_open(rt, 0, &input_token, &input_fd);
     }
 
     if (rc == 0) {
@@ -3292,17 +3310,20 @@ int swipterm_spawn(swipterm_runtime *rt, const swipterm_spawn_options *options,
     free(req_buf);
 
     if (rc < 0) {
-        if (input_fd >= 0) close(input_fd);
-        if (input_token != 0) cancel_stream_route(rt, SWIPTERMD_STREAM_STDIO_IN, input_token);
+        stdio_stream_cancel(rt, 0, input_token, &input_fd);
         return rc;
     }
     *input_fd_out = input_fd;
     return 0;
 }
 
-int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, swipterm_process **process_out) {
-    if (!rt || !options || !options->terminal || !process_out) {
+int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, swipterm_process **process_out,
+                   int stdio_fds_out[3]) {
+    if (!rt || !options || !process_out || !stdio_fds_out) {
         return -LINUX_EINVAL;
+    }
+    for (int i = 0; i < 3; i++) {
+        stdio_fds_out[i] = -1;
     }
     if (atomic_load(&rt->halted)) {
         return -LINUX_ESRCH;
@@ -3312,7 +3333,7 @@ int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, 
     const char *working_directory = options->working_directory ? options->working_directory : "";
     const char *command = options->command ? options->command : "";
     uint32_t envc = rpc_cstr_list_count(options->envp);
-    size_t req_size = 4 + 4 + rpc_str_wire_size(user) + rpc_str_wire_size(working_directory) +
+    size_t req_size = 4 + 4 + 24 + rpc_str_wire_size(user) + rpc_str_wire_size(working_directory) +
                       rpc_str_wire_size(command) + rpc_strv_wire_size(options->envp, envc);
     if (req_size > SWIPTERMD_MAX_BODY_LEN) {
         return -LINUX_EINVAL;
@@ -3321,16 +3342,25 @@ int swipterm_login(swipterm_runtime *rt, const swipterm_login_options *options, 
     if (!req_buf) {
         return -LINUX_ENOMEM;
     }
-    int rc = terminal_claim(options->terminal);
+    uint64_t tokens[3] = {0, 0, 0};
+    int rc = options->terminal ? terminal_claim(options->terminal) : 0;
+    for (int i = 0; i < 3 && rc == 0 && !options->terminal; i++) {
+        rc = stdio_stream_open(rt, i, &tokens[i], &stdio_fds_out[i]);
+    }
     if (rc == 0) {
         uint32_t proc_id = atomic_fetch_add(&rt->next_proc_id, 1) + 1;
         swiptermd_buf_w_t w = {.data = req_buf, .cap = req_size};
-        swiptermd_enc_login_req(&w, proc_id, options->terminal->pty_id, user, working_directory, command,
-                                options->envp, envc);
+        swiptermd_enc_login_req(&w, proc_id, options->terminal ? options->terminal->pty_id : 0, tokens, user,
+                                working_directory, command, options->envp, envc);
         rc = launch_process(rt, SWIPTERMD_OP_LOGIN, proc_id, options->terminal, options->context,
                             req_buf, (uint32_t)w.len, process_out);
     }
     free(req_buf);
+    if (rc < 0) {
+        for (int i = 0; i < 3; i++) {
+            stdio_stream_cancel(rt, i, tokens[i], &stdio_fds_out[i]);
+        }
+    }
     return rc;
 }
 

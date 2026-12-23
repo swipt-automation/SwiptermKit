@@ -315,10 +315,13 @@ static inline bool swiptermd_dec_u32(const uint8_t *in, size_t len, uint32_t *va
 }
 
 static inline bool swiptermd_enc_login_req(swiptermd_buf_w_t *w, uint32_t process_id, uint32_t pty_id,
+                                           const uint64_t stdio_token[3],
                                            const char *user, const char *working_directory,
                                            const char *command, const char *const *envp, uint32_t envc) {
     swiptermd_w_u32(w, process_id);
     swiptermd_w_u32(w, pty_id);
+    for (int i = 0; i < 3; i++)
+        swiptermd_w_u64(w, stdio_token[i]);
     swiptermd_w_str(w, user);
     swiptermd_w_str(w, working_directory);
     swiptermd_w_str(w, command);
