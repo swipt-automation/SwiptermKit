@@ -21,13 +21,28 @@
 
 extern int spawn_addfchdir(posix_spawn_file_actions_t *, int) __asm__("_posix_spawn_file_actions_addfchdir_np");
 
+static int runner_spawn(pid_t *pid, const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes,
+                        char *const argv[]) {
+    char **environment = *_NSGetEnviron();
+    size_t count = 0;
+    while (environment[count]) {
+        ++count;
+    }
+    char *variables[count + 2];
+    memcpy(variables, environment, count * sizeof(*variables));
+    // Dopamine loads the tweak injector into the process and into its children, which inherit this, otherwise.
+    variables[count] = "DISABLE_TWEAKS=1";
+    variables[count + 1] = nullptr;
+    return posix_spawn(pid, argv[0], actions, attributes, argv, variables);
+}
+
 bool swipterm_darwin_supported(const char *runner_path) {
     char *argv[] = {(char *)runner_path, "--self-test", nullptr};
     pid_t child;
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
-    int code = posix_spawn(&child, runner_path, nullptr, &attributes, argv, *_NSGetEnviron());
+    int code = runner_spawn(&child, nullptr, &attributes, argv);
     posix_spawnattr_destroy(&attributes);
     if (code != 0) {
         return false;
@@ -218,7 +233,7 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETSID |
                                                   POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK |
                                                   POSIX_SPAWN_SETSIGDEF);
-        code = posix_spawn(pid_out, argv[0], &actions, &attributes, argv, *_NSGetEnviron());
+        code = runner_spawn(pid_out, &actions, &attributes, argv);
         posix_spawnattr_destroy(&attributes);
         if (!code) {
             code = darwin_slot_publish(slot, *pid_out);
