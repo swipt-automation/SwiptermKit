@@ -12,7 +12,7 @@ let package = Package(
         .library(name: "SwiptermDarwin", targets: ["SwiptermDarwin"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122301"),
+        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122302"),
     ],
     targets: [
         .binaryTarget(
