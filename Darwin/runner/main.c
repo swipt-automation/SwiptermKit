@@ -10,7 +10,6 @@
 #include "shared/directory.h"
 #include "shared/log.h"
 
-#include <TargetConditionals.h>
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -62,18 +61,10 @@ static int start(const char *run_path, unsigned index) {
     if (code) {
         return code;
     }
-#if TARGET_OS_IPHONE
-    extern int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
-
-    struct {
-        int32_t band;
-        uint64_t data;
-    } priority = {.band = darwin_runtime.registry->jetsam_band};
-
-    if (memorystatus_control(2, getpid(), 0, &priority, sizeof(priority)) != 0) {
-        return errno;
+    code = darwin_memory_init();
+    if (code) {
+        return code;
     }
-#endif
     if (darwin_guest.session) {
         for (int fd = 0; fd < 3; ++fd) {
             if (isatty(fd)) {

@@ -4,6 +4,7 @@
 
 #include <sys/ucontext.h>
 
+int darwin_memory_init(void);
 int darwin_fork_init(void);
 int darwin_signal_init(void);
 bool darwin_instructions_missing(void);

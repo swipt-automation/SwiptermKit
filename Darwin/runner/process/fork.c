@@ -71,7 +71,7 @@ static void fork_parent(void) {
 
 static void fork_child(void) {
     darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
-    if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot)) {
+    if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot) || darwin_memory_init()) {
         _exit(127);
     }
     slot->max_files = darwin_self->max_files;
