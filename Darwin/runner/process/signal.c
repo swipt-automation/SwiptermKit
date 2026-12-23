@@ -2,6 +2,7 @@
 
 #include "runner/loader/missing.h"
 #include "runner/shim.h"
+#include "runner/system/jit.h"
 
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -21,6 +22,9 @@ static void fault_handler(int sig, siginfo_t *info, void *context) {
             return;
         }
     } else {
+        if (darwin_jit_fault(uc)) {
+            return;
+        }
         darwin_missing_symbol_check(state->__pc);
         darwin_missing_symbol_check((uintptr_t)info->si_addr);
     }

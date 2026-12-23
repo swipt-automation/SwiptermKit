@@ -9,30 +9,6 @@
 #include <sys/time.h>
 #include <ttyent.h>
 
-// The platform implementation knows whether this process has per-thread
-// protection for MAP_JIT. Never change the protections of unrelated mappings.
-static pthread_once_t jit_once = PTHREAD_ONCE_INIT;
-static void (*jit_protect)(int);
-static int (*jit_supported)(void);
-
-static void find_jit_functions(void) {
-    jit_protect = dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_np");
-    jit_supported = dlsym(RTLD_DEFAULT, "pthread_jit_write_protect_supported_np");
-}
-
-static int shim_pthread_jit_write_protect_supported_np(void) {
-    pthread_once(&jit_once, find_jit_functions);
-    return jit_protect && jit_supported && jit_supported();
-}
-DARWIN_SHIM(pthread_jit_write_protect_supported_np)
-
-static void shim_pthread_jit_write_protect_np(int enable) {
-    if (shim_pthread_jit_write_protect_supported_np()) {
-        jit_protect(enable);
-    }
-}
-DARWIN_SHIM(pthread_jit_write_protect_np)
-
 static void shim___clear_cache(void *begin, void *end) {
     if ((uintptr_t)end > (uintptr_t)begin) {
         sys_icache_invalidate(begin, (uintptr_t)end - (uintptr_t)begin);
