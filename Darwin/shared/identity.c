@@ -60,9 +60,7 @@ static void identity_init(void) {
     snprintf(identity.kernel_version, sizeof(identity.kernel_version), "Darwin Kernel Version %s%s",
              identity.kernel_release, details == nullptr ? "" : details);
     strcpy(identity.machine, "arm64");
-    strcpy(identity.model, "Mac14,2");
-    strcpy(identity.target_type, "J413");
-    snprintf(identity.target, sizeof(identity.target), "%sAP", identity.target_type);
+    sysctl_string("hw.product", identity.model, sizeof(identity.model));
 }
 
 const darwin_identity *darwin_identity_current(void) {

@@ -12,8 +12,6 @@ typedef struct {
     char kernel_version[256];
     char machine[32];
     char model[32];
-    char target_type[16];
-    char target[32];
 } darwin_identity;
 
 const darwin_identity *darwin_identity_current(void);

@@ -21,7 +21,6 @@ enum {
 typedef enum {
     AUTO_OSPRODUCTVERSION,
     AUTO_IOSSUPPORTVERSION,
-    AUTO_TARGETTYPE,
     AUTO_PAGESIZE,
     AUTO_COUNT,
 } auto_key;
@@ -39,7 +38,6 @@ static void lookup_auto_mibs(void) {
     static const char *const names[AUTO_COUNT] = {
         [AUTO_OSPRODUCTVERSION] = "kern.osproductversion",
         [AUTO_IOSSUPPORTVERSION] = "kern.iossupportversion",
-        [AUTO_TARGETTYPE] = "hw.targettype",
         [AUTO_PAGESIZE] = "hw.pagesize",
     };
     for (size_t i = 0; i < AUTO_COUNT; ++i) {
@@ -167,11 +165,7 @@ static bool override_value(const int *name, u_int length, darwin_sysctl_request 
             *error = string_out(request, identity->machine);
             return true;
         case HW_MODEL:
-        case HW_PRODUCT:
             *error = string_out(request, identity->model);
-            return true;
-        case HW_TARGET:
-            *error = string_out(request, identity->target);
             return true;
         case HW_PAGESIZE:
             *error = int_out(request, DARWIN_PAGE_SIZE);
@@ -184,10 +178,6 @@ static bool override_value(const int *name, u_int length, darwin_sysctl_request 
     }
     if (mib_equals(AUTO_IOSSUPPORTVERSION, name, length)) {
         *error = string_out(request, identity->ios_support_version);
-        return true;
-    }
-    if (mib_equals(AUTO_TARGETTYPE, name, length)) {
-        *error = string_out(request, identity->target_type);
         return true;
     }
     if (mib_equals(AUTO_PAGESIZE, name, length)) {
