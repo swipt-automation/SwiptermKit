@@ -1,16 +1,15 @@
 import Foundation
 import LibSwiptermDarwin
+import SwiptermDarwinSystem
 @_exported import SwiptermSupport
 
 public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     public struct Configuration: Sendable {
-        let system: URL
         let data: URL
         let run: URL
         let hostname: String
 
-        public init(system: URL, data: URL, run: URL, hostname: String) {
-            self.system = system
+        public init(data: URL, run: URL, hostname: String) {
             self.data = data
             self.run = run
             self.hostname = hostname
@@ -57,7 +56,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
         let code = runner.withUnsafeFileSystemRepresentation { runner in
-            configuration.system.withUnsafeFileSystemRepresentation { system in
+            DarwinSystem.root.withUnsafeFileSystemRepresentation { system in
                 configuration.data.withUnsafeFileSystemRepresentation { data in
                     configuration.run.withUnsafeFileSystemRepresentation { run in
                         configuration.hostname.withCString { hostname in

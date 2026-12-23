@@ -1,5 +1,6 @@
 import Foundation
 import LibSwiptermDarwin
+import SwiptermDarwinSystem
 import SwiptermSupport
 
 /// The guest owner and permissions of a file of a data volume, which the host file system cannot keep.
@@ -75,7 +76,6 @@ public struct DarwinDataVolume: Sendable {
     /// Adds a local user with a home directory in /Users unless the volume has it already. The first user of a volume
     /// also installs the system's data template. A passwordless administrator can run sudo without authenticating.
     public func createUser(
-        system: URL,
         name: String,
         realName: String,
         userID: uid_t,
@@ -88,7 +88,7 @@ public struct DarwinDataVolume: Sendable {
         let home = "Users/\(name)"
         let code = withOptionalCString(password) { password in
             swipterm_darwin_data_create_user(
-                system.path, url.path, name, realName, userID, groupID, "/" + home, shell, password, administrator, &message
+                DarwinSystem.root.path, url.path, name, realName, userID, groupID, "/" + home, shell, password, administrator, &message
             )
         }
         try checkDarwin(code, message: message)

@@ -11,6 +11,9 @@ let package = Package(
         .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
         .library(name: "SwiptermDarwin", targets: ["SwiptermDarwin"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122301"),
+    ],
     targets: [
         .binaryTarget(
             name: "CLibSwipterm",
@@ -46,7 +49,11 @@ let package = Package(
         ),
         .target(
             name: "SwiptermDarwin",
-            dependencies: ["LibSwiptermDarwin", "SwiptermSupport"],
+            dependencies: [
+                "LibSwiptermDarwin",
+                "SwiptermSupport",
+                .product(name: "SwiptermDarwinSystem", package: "swipterm-darwin-system"),
+            ],
             linkerSettings: [
                 .linkedFramework("CoreFoundation"),
                 .linkedLibrary("archive"),
