@@ -3485,7 +3485,7 @@ void swipterm_terminal_resize(swipterm_terminal *term, unsigned short columns, u
     }
     uint8_t req[SWIPTERMD_PTY_RESIZE_REQ_SIZE];
     swiptermd_enc_pty_resize(req, term->pty_id, columns, rows);
-    (void)control_rpc_status(rt, SWIPTERMD_OP_PTY_RESIZE, req, sizeof(req));
+    (void)control_send(rt, SWIPTERMD_OP_PTY_RESIZE, 0, req, sizeof(req));
     worker_leave(rt);
 }
 
@@ -3511,7 +3511,7 @@ void swipterm_terminal_close(swipterm_terminal *term) {
         if (rt) {
             uint8_t req[SWIPTERMD_U32_MSG_SIZE];
             swiptermd_enc_u32(req, term->pty_id);
-            (void)control_rpc_status(rt, SWIPTERMD_OP_PTY_CLOSE, req, sizeof(req));
+            (void)control_send(rt, SWIPTERMD_OP_PTY_CLOSE, 0, req, sizeof(req));
             worker_leave(rt);
         }
     }

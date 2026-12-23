@@ -353,8 +353,8 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         )
     }
 
-    public func makeTerminal(size: TerminalSize) throws(LinuxError) -> LinuxTerminal {
-        try LinuxTerminal(runtime: self, size: size)
+    public func makeTerminal(size: TerminalSize) async throws -> LinuxTerminal {
+        try await LinuxTerminal(runtime: self, size: size)
     }
 
     func beginOperation() throws(LinuxError) {

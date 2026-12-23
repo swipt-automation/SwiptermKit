@@ -7,17 +7,16 @@ public final class LinuxTerminal: TerminalEndpoint {
     private let inputQueue = DispatchQueue(label: "SwiptermKit.Terminal.Input")
     nonisolated(unsafe) let handle: OpaquePointer
 
-    init(runtime: LinuxRuntime, size: TerminalSize) throws(LinuxError) {
-        let handle = try runtime.withActiveHandle { runtimeHandle throws(LinuxError) -> OpaquePointer in
+    init(runtime: LinuxRuntime, size: TerminalSize) async throws {
+        let pointer = try await runtime.withActiveHandleBlocking { runtimeHandle in
             var error: Int32 = 0
             guard let handle = swipterm_terminal_create(runtimeHandle, size.columns, size.rows, &error) else {
                 throw LinuxError(code: error)
             }
-            return handle
+            return UnsafeSendable(value: handle)
         }
         self.runtime = runtime
-        self.handle = handle
-        let pointer = UnsafeSendable(value: handle)
+        handle = pointer.value
         let descriptor = swipterm_terminal_notify_fd(handle)
         channel = TerminalChannel(descriptor: descriptor) { buffer in
             var byte: UInt8 = 0
