@@ -13,7 +13,8 @@ import (
 
 func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	address := destination.Addr()
-	virtual := inet4Prefix.Contains(address) || inet6Prefix.Contains(address)
+	host := address.IsLoopback() || address == inet4Gateway || address == inet6Gateway
+	virtual := host || inet4Prefix.Contains(address) || inet6Prefix.Contains(address)
 	switch network {
 	case uint8(header.ICMPv4ProtocolNumber), uint8(header.ICMPv6ProtocolNumber):
 		if virtual {
@@ -29,7 +30,7 @@ func (s *Stack) JudgeFlow(network uint8, source netip.AddrPort, destination neti
 	if !virtual {
 		return accept
 	}
-	if address == inet4Gateway || address == inet6Gateway {
+	if host {
 		udp := network == uint8(header.UDPProtocolNumber)
 		if (tcp || udp) && !s.mirror.hasHostListener(udp, address.Is6(), destination.Port()) && (tcp || hostServesUDP(address.Is6(), destination.Port())) {
 			return accept
@@ -65,5 +66,5 @@ func (s *Stack) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Soc
 }
 
 func (s *Stack) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.connection.NewPacketConnection(conn.(*tun.UDPNatConn), source.AddrPort(), onClose)
+	s.connection.NewPacketConnection(conn.(*tun.UDPNatConn), source.AddrPort(), destination, onClose)
 }

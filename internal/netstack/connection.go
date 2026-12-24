@@ -49,7 +49,7 @@ func spliceConnection(conn *tun.GoConn, remote *net.TCPConn, onClose N.CloseHand
 	}
 }
 
-func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source netip.AddrPort, onClose N.CloseHandlerFunc) {
+func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source netip.AddrPort, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	remote, mirrored, err := m.mirror.listenOutbound(source)
 	if err != nil {
 		N.CloseOnHandshakeFailure(conn, onClose, err)
@@ -76,14 +76,18 @@ func (m *ConnectionManager) NewPacketConnection(conn *tun.UDPNatConn, source net
 		timeout = 0
 		conn.SetTimeout(0)
 	}
-	gateway, loopback := M.Socksaddr{Addr: inet4Gateway}, M.Socksaddr{Addr: netip.AddrFrom4([4]byte{127, 0, 0, 1})}
-	if source.Addr().Is6() {
-		gateway, loopback = M.Socksaddr{Addr: inet6Gateway}, M.Socksaddr{Addr: netip.IPv6Loopback()}
+	var nat tun.PacketNAT
+	switch {
+	case destination.Addr.IsLoopback():
+	case source.Addr().Is6():
+		nat = tun.PacketNAT{Origin: M.Socksaddr{Addr: inet6Gateway}, Destination: M.Socksaddr{Addr: netip.IPv6Loopback()}}
+	default:
+		nat = tun.PacketNAT{Origin: M.Socksaddr{Addr: inet4Gateway}, Destination: M.Socksaddr{Addr: netip.AddrFrom4([4]byte{127, 0, 0, 1})}}
 	}
 	if !conn.Splice(remote, tun.SplicePacketOptions{
 		SpliceOptions: tun.SpliceOptions{OnClose: onClose},
 		Timeout:       timeout,
-		NAT:           tun.PacketNAT{Origin: gateway, Destination: loopback},
+		NAT:           nat,
 	}) {
 		remote.Close()
 		onClose(net.ErrClosed)

@@ -1,8 +1,10 @@
 #include "swiptermd.h"
+#include "loopback_bpf.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
@@ -11,6 +13,10 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+enum {
+    LOOPBACK_FLOW_SIZE = 2 * sizeof(struct in6_addr) + 2 * sizeof(in_port_t),
+};
 
 static int g_host_net = -1;
 static int g_guest_net = -1;
@@ -141,6 +147,30 @@ static int netlink_open(void) {
     return nl;
 }
 
+static int extend_loopback(uint32_t lo_idx, uint32_t eth_idx) {
+    const int maps[LOOPBACK_MAP_COUNT] = {
+        [LOOPBACK_MAP_FLOWS] = bpf_map_create(BPF_MAP_TYPE_LRU_HASH, LOOPBACK_FLOW_SIZE, sizeof(uint32_t), 4096),
+        [LOOPBACK_MAP_LINK] = bpf_map_create(BPF_MAP_TYPE_ARRAY, sizeof(uint32_t), sizeof(uint32_t), 1),
+    };
+    const uint32_t key = 0;
+    int rc = bpf_map_update(maps[LOOPBACK_MAP_LINK], &key, &eth_idx);
+    if (rc == 0)
+        rc = write_file(AT_FDCWD, "/proc/sys/net/ipv4/conf/lo/route_localnet", "1", 0, 0);
+    if (rc == 0)
+        rc = write_file(AT_FDCWD, "/proc/sys/net/ipv4/conf/lo/accept_local", "1", 0, 0);
+    if (rc == 0)
+        rc = bpf_attach(link_ingress_prog, sizeof(link_ingress_prog), maps, BPF_PROG_TYPE_SCHED_CLS, BPF_TCX_INGRESS,
+                        eth_idx, 0);
+    if (rc == 0)
+        rc = bpf_attach(loopback_egress_prog, sizeof(loopback_egress_prog), maps, BPF_PROG_TYPE_SCHED_CLS,
+                        BPF_TCX_EGRESS, lo_idx, 0);
+    for (size_t i = 0; i < LOOPBACK_MAP_COUNT; i++) {
+        if (maps[i] >= 0)
+            close(maps[i]);
+    }
+    return rc;
+}
+
 static void configure_guest_links(void) {
     int nl = netlink_open();
     int ioctl_fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -162,11 +192,13 @@ static void configure_guest_links(void) {
     unsigned eth_idx = if_nametoindex("eth0");
     if (eth_idx > 0) {
         net_link_up(ioctl_fd, "eth0");
-        (void)write_file(AT_FDCWD, "/proc/sys/net/ipv4/conf/eth0/route_localnet", "1", 0, 0);
         net_add_addr(nl, eth_idx, AF_INET, GUEST_IPV4_ADDR, GUEST_IPV4_PREFIXLEN);
         net_add_default_route(nl, eth_idx, AF_INET, GUEST_IPV4_GATEWAY);
         net_add_addr(nl, eth_idx, AF_INET6, GUEST_IPV6_ADDR, GUEST_IPV6_PREFIXLEN);
         net_add_default_route(nl, eth_idx, AF_INET6, GUEST_IPV6_GATEWAY);
+        int rc = extend_loopback(lo_idx, eth_idx);
+        if (rc < 0)
+            boot_err_log("extend the loopback network to the host", rc);
     }
 
     close(ioctl_fd);

@@ -114,6 +114,11 @@ int storage_check(const char *device);
 int run_program(char *const argv[]);
 void storage_teardown(void);
 
+int bpf_map_create(uint32_t type, uint32_t key_size, uint32_t value_size, uint32_t max_entries);
+int bpf_map_update(int map, const void *key, const void *value);
+int bpf_attach(const uint64_t *prog, size_t size, const int *maps, uint32_t prog_type, uint32_t attach_type,
+               uint32_t target, uint32_t flags);
+
 int network_setup(void);
 int network_guest_fd(void);
 int network_adopt_link(unsigned ifindex);

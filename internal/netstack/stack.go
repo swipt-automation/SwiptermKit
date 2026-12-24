@@ -80,6 +80,7 @@ func New(blockDevicePairing bool) (*Stack, error) {
 		UDPMapping:       tun.NATMappingEndpointIndependent,
 		UDPFiltering:     tun.NATFilteringEndpointIndependent,
 		ForwardMulticast: true,
+		ForwardLoopback:  true,
 		Handler:          s,
 		Logger:           logger.NOP(),
 		BufferProfile:    tun.BufferProfileFull,

@@ -64,13 +64,7 @@ static const device_key_t default_devices[] = {
 
 static int device_allow(const device_key_t *key) {
     uint32_t allowed = 1;
-    union bpf_attr attr;
-    memset(&attr, 0, sizeof(attr));
-    attr.map_fd = (uint32_t)g_device_map;
-    attr.key = (uint64_t)(uintptr_t)key;
-    attr.value = (uint64_t)(uintptr_t)&allowed;
-    attr.flags = BPF_ANY;
-    return syscall(SYS_bpf, BPF_MAP_UPDATE_ELEM, &attr, sizeof(attr)) < 0 ? -errno : 0;
+    return bpf_map_update(g_device_map, key, &allowed);
 }
 
 static uint32_t device_key_type(mode_t type) {
@@ -104,16 +98,9 @@ void device_revoke(mode_t type, unsigned major_number, unsigned minor_number) {
     BPF_INSN(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem)
 
 static int device_policy_attach(void) {
-    union bpf_attr attr;
-    memset(&attr, 0, sizeof(attr));
-    attr.map_type = BPF_MAP_TYPE_HASH;
-    attr.key_size = sizeof(device_key_t);
-    attr.value_size = sizeof(uint32_t);
-    attr.max_entries = 1024;
-    g_device_map = (int)syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
+    g_device_map = bpf_map_create(BPF_MAP_TYPE_HASH, sizeof(device_key_t), sizeof(uint32_t), 1024);
     if (g_device_map < 0)
-        return -errno;
-    (void)fcntl(g_device_map, F_SETFD, FD_CLOEXEC);
+        return g_device_map;
     for (size_t i = 0; i < sizeof(default_devices) / sizeof(default_devices[0]); i++) {
         int rc = device_allow(&default_devices[i]);
         if (rc < 0)
@@ -143,6 +130,7 @@ static int device_policy_attach(void) {
         BPF_RETURN(0),
     };
     static const char license[] = "GPL";
+    union bpf_attr attr;
     memset(&attr, 0, sizeof(attr));
     attr.prog_type = BPF_PROG_TYPE_CGROUP_DEVICE;
     attr.expected_attach_type = BPF_CGROUP_DEVICE;
@@ -208,80 +196,20 @@ bool cgroup_membership(const char *proc_cgroup, char *group, size_t cap) {
     return snprintf(group, cap, "%s", line) < (int)cap;
 }
 
-static int bpf_map_create(uint32_t type, uint32_t key_size, uint32_t value_size, uint32_t max_entries) {
-    union bpf_attr attr;
-    memset(&attr, 0, sizeof(attr));
-    attr.map_type = type;
-    attr.key_size = key_size;
-    attr.value_size = value_size;
-    attr.max_entries = max_entries;
-    int fd = (int)syscall(SYS_bpf, BPF_MAP_CREATE, &attr, sizeof(attr));
-    if (fd >= 0)
-        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-    return fd;
-}
-
-static bool sock_addr_attach(int cgroup, const int *maps, const uint64_t *prog, size_t size, uint32_t attach_type) {
-    static const char license[] = "GPL";
-    struct bpf_insn insns[size / sizeof(struct bpf_insn)];
-    memcpy(insns, prog, size);
-    size_t count = size / sizeof(insns[0]);
-    for (size_t i = 0; i < count; i++) {
-        if (insns[i].code != (BPF_LD | BPF_IMM | BPF_DW))
-            continue;
-        if (insns[i].src_reg == BPF_PSEUDO_MAP_FD)
-            insns[i].imm = maps[insns[i].imm];
-        i++;
-    }
-    union bpf_attr attr;
-    memset(&attr, 0, sizeof(attr));
-    attr.prog_type = BPF_PROG_TYPE_CGROUP_SOCK_ADDR;
-    attr.expected_attach_type = attach_type;
-    attr.insns = (uint64_t)(uintptr_t)insns;
-    attr.insn_cnt = (uint32_t)count;
-    attr.license = (uint64_t)(uintptr_t)license;
-    int prog_fd = (int)syscall(SYS_bpf, BPF_PROG_LOAD, &attr, sizeof(attr));
-    if (prog_fd < 0)
-        return false;
-    memset(&attr, 0, sizeof(attr));
-    attr.target_fd = (uint32_t)cgroup;
-    attr.attach_bpf_fd = (uint32_t)prog_fd;
-    attr.attach_type = attach_type;
-    attr.attach_flags = BPF_F_ALLOW_MULTI;
-    bool attached = syscall(SYS_bpf, BPF_PROG_ATTACH, &attr, sizeof(attr)) == 0;
-    close(prog_fd);
-    return attached;
-}
-
-#define SOCK_ADDR_ATTACH(name, attach_type) sock_addr_attach(cgroup, maps, name##_prog, sizeof(name##_prog), attach_type)
-
 static void sock_addr_policy_attach(void) {
     int cgroup = open(CGROUP_MACHINE, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cgroup < 0)
         return;
-    int maps[SOCK_ADDR_MAP_COUNT] = {
-        [SOCK_ADDR_MAP_REDIRECTS] =
-            bpf_map_create(BPF_MAP_TYPE_LRU_HASH, sizeof(uint64_t) + 2 * sizeof(uint32_t), sizeof(uint32_t), 4096),
+    const int maps[SOCK_ADDR_MAP_COUNT] = {
         [SOCK_ADDR_MAP_BINDS] = bpf_map_create(BPF_MAP_TYPE_RINGBUF, 0, 0, (uint32_t)sysconf(_SC_PAGESIZE)),
     };
-    (void)SOCK_ADDR_ATTACH(connect4, BPF_CGROUP_INET4_CONNECT);
-    (void)SOCK_ADDR_ATTACH(connect6, BPF_CGROUP_INET6_CONNECT);
-    if (SOCK_ADDR_ATTACH(udp_recvmsg4, BPF_CGROUP_UDP4_RECVMSG)) {
-        (void)SOCK_ADDR_ATTACH(udp_sendmsg4, BPF_CGROUP_UDP4_SENDMSG);
-        (void)SOCK_ADDR_ATTACH(udp_connect4, BPF_CGROUP_INET4_CONNECT);
-    }
-    if (SOCK_ADDR_ATTACH(udp_recvmsg6, BPF_CGROUP_UDP6_RECVMSG)) {
-        (void)SOCK_ADDR_ATTACH(udp_sendmsg6, BPF_CGROUP_UDP6_SENDMSG);
-        (void)SOCK_ADDR_ATTACH(udp_connect6, BPF_CGROUP_INET6_CONNECT);
-    }
-    if (SOCK_ADDR_ATTACH(udp_bind4, BPF_CGROUP_INET4_BIND) && SOCK_ADDR_ATTACH(udp_bind6, BPF_CGROUP_INET6_BIND)) {
+    if (bpf_attach(udp_bind4_prog, sizeof(udp_bind4_prog), maps, BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET4_BIND,
+                   (uint32_t)cgroup, BPF_F_ALLOW_MULTI) == 0 &&
+        bpf_attach(udp_bind6_prog, sizeof(udp_bind6_prog), maps, BPF_PROG_TYPE_CGROUP_SOCK_ADDR, BPF_CGROUP_INET6_BIND,
+                   (uint32_t)cgroup, BPF_F_ALLOW_MULTI) == 0)
         g_bind_events = maps[SOCK_ADDR_MAP_BINDS];
-        maps[SOCK_ADDR_MAP_BINDS] = -1;
-    }
-    for (size_t i = 0; i < SOCK_ADDR_MAP_COUNT; i++) {
-        if (maps[i] >= 0)
-            close(maps[i]);
-    }
+    else if (maps[SOCK_ADDR_MAP_BINDS] >= 0)
+        close(maps[SOCK_ADDR_MAP_BINDS]);
     close(cgroup);
 }
 

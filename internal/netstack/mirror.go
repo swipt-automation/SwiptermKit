@@ -360,11 +360,15 @@ func (m *portMirror) listenOutbound(source netip.AddrPort) (*spliceSocket, bool,
 		host.attached = true
 		return host.socket, true, nil
 	}
-	network := "udp4"
+	network, loopback := "udp4", net.IPv4(127, 0, 0, 1)
 	if source.Addr().Is6() {
-		network = "udp6"
+		network, loopback = "udp6", net.IPv6loopback
 	}
-	conn, err := net.ListenUDP(network, nil)
+	var bind net.UDPAddr
+	if source.Addr().IsLoopback() {
+		bind.IP = loopback
+	}
+	conn, err := net.ListenUDP(network, &bind)
 	if err != nil {
 		return nil, false, err
 	}

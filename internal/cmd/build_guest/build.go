@@ -222,11 +222,26 @@ func (b *builder) buildE2fsprogs() error {
 }
 
 func (b *builder) buildBPF() error {
-	object := filepath.Join(buildPath, "sock_addr.bpf.o")
+	sources, err := filepath.Glob(filepath.Join(guestPath, "swiptermd", "*.bpf.c"))
+	if err != nil {
+		return err
+	}
+	for _, source := range sources {
+		err = compileBPF(source)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func compileBPF(source string) error {
+	name := strings.TrimSuffix(filepath.Base(source), ".bpf.c")
+	object := filepath.Join(buildPath, name+".bpf.o")
 	defer os.Remove(object)
 	err := tool.Run(exec.Command(
 		"clang", "-target", "bpfel", "-mcpu=v2", "-O2", "-Wall", "-Wextra", "-Werror",
-		"-c", filepath.Join(guestPath, "swiptermd", "sock_addr.bpf.c"), "-o", object,
+		"-c", source, "-o", object,
 	))
 	if err != nil {
 		return err
@@ -249,12 +264,13 @@ func (b *builder) buildBPF() error {
 	slices.SortFunc(maps, func(a, b elf.Symbol) int {
 		return cmp.Compare(a.Value, b.Value)
 	})
+	mapPrefix := strings.ToUpper(name) + "_MAP_"
 	var header strings.Builder
 	header.WriteString("#include <stdint.h>\n\nenum {\n")
 	for _, symbol := range maps {
-		header.WriteString("    SOCK_ADDR_MAP_" + strings.ToUpper(symbol.Name) + ",\n")
+		header.WriteString("    " + mapPrefix + strings.ToUpper(symbol.Name) + ",\n")
 	}
-	header.WriteString("    SOCK_ADDR_MAP_COUNT,\n};\n")
+	header.WriteString("    " + mapPrefix + "COUNT,\n};\n")
 	for _, section := range file.Sections {
 		if section.Type != elf.SHT_PROGBITS || section.Flags&elf.SHF_EXECINSTR == 0 || section.Size == 0 {
 			continue
@@ -292,7 +308,7 @@ func (b *builder) buildBPF() error {
 		}
 		header.WriteString("};\n")
 	}
-	return os.WriteFile(filepath.Join(buildPath, "sock_addr_bpf.h"), []byte(header.String()), 0o644)
+	return os.WriteFile(filepath.Join(buildPath, name+"_bpf.h"), []byte(header.String()), 0o644)
 }
 
 func (b *builder) buildDaemons() error {
