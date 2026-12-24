@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <linux/netlink.h>
 #include <linux/usb/ch9.h>
+#include <linux/vm_sockets.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,8 @@ enum {
     UEVENT_GROUP_KERNEL = 1,
     UEVENT_GROUP_UDEV = 2,
     USB_ATTACH_REPLY_MAX = 256,
+    // usbfs limits the transfers of all programs together to this by default (usbfs_memory_mb).
+    USB_TRANSFER_MAX = 16 * 1024 * 1024,
 };
 
 typedef struct usb_port {
@@ -590,6 +593,11 @@ void usb_handle_stream(int vsock_fd, uint32_t usb_id) {
         close(vsock_fd);
         return;
     }
+    // vhci_hcd receives whole transfers with MSG_WAITALL, which AF_VSOCK refuses for more than its buffer.
+    uint64_t size = USB_TRANSFER_MAX;
+    if (setsockopt(vsock_fd, AF_VSOCK, SO_VM_SOCKETS_BUFFER_MAX_SIZE, &size, sizeof(size)) < 0 ||
+        setsockopt(vsock_fd, AF_VSOCK, SO_VM_SOCKETS_BUFFER_SIZE, &size, sizeof(size)) < 0)
+        boot_err_log("enlarge the buffer of a USB device", -errno);
     port->fd = vsock_fd;
     if (port->requested)
         usb_attach_run(port);
