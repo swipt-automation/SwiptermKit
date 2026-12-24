@@ -249,6 +249,7 @@ static bool shim_has_host_state(const char *base) {
            strcmp(unprefixed, "swipterm_crash_reporting") == 0 ||
            strcmp(unprefixed, "swipterm_distributed_listen") == 0 ||
            strcmp(unprefixed, "swipterm_launch_job") == 0 ||
+           strcmp(unprefixed, "swipterm_notify_register_host_check") == 0 ||
            strcmp(unprefixed, "swipterm_xpc_register_listener") == 0 ||
            strcmp(unprefixed, "swipterm_objc_route") == 0;
 }

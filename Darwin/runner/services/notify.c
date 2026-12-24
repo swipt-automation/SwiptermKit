@@ -31,6 +31,11 @@ static uint32_t shim_notify_register_check(const char *name, int *token) {
 }
 DARWIN_SHIM(notify_register_check)
 
+static uint32_t register_host_check(const char *name, int *token) {
+    return notify_register_check(name, token);
+}
+DARWIN_SHIM_AS(swipterm_notify_register_host_check, register_host_check)
+
 static uint32_t shim_notify_register_dispatch(const char *name, int *token, dispatch_queue_t queue,
                                               notify_handler_t handler) {
     char *key = darwin_notify_name(&darwin_runtime, name);
