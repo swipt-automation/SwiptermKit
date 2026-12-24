@@ -1,6 +1,7 @@
 #include "LibSwiptermDarwinExtension.h"
 
 #include "control/backend.h"
+#include "control/serial.h"
 #include "control/server.h"
 #include "darwin_broker.h"
 #include "darwin_pty.h"
@@ -169,7 +170,11 @@ static void process_exited(void *context, pid_t process, int status) {
 }
 
 static void terminal_changed(void *context, uint32_t terminal, darwin_pty_event events) {
-    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    workers *workers = context;
+    if (serial_terminal_changed(workers->container, terminal)) {
+        return;
+    }
+    const swipterm_darwin_workers *options = &workers->options;
     options->terminal_changed(options->context, terminal, (swipterm_darwin_terminal_event)events);
 }
 
@@ -347,6 +352,40 @@ static void destroy(darwin_container *container) {
     container->backend_context = nullptr;
 }
 
+// MARK: - Terminals of serial ports
+
+static int terminal_create(darwin_container *container, darwin_terminal *terminal) {
+    terminal->master = -1;
+    return darwin_pty_create(workers_of(container)->broker, nullptr, nullptr, &terminal->number);
+}
+
+static void terminal_close(darwin_container *container, const darwin_terminal *terminal) {
+    darwin_pty_close(workers_of(container)->broker, terminal->number);
+}
+
+static int terminal_open(darwin_container *container, const darwin_terminal *terminal, int *fd) {
+    return darwin_pty_open_slave(workers_of(container)->broker, terminal->number, fd);
+}
+
+static ssize_t terminal_read(darwin_container *container, const darwin_terminal *terminal, void *buffer, size_t size) {
+    return darwin_pty_read(workers_of(container)->broker, terminal->number, buffer, size);
+}
+
+static ssize_t terminal_write(darwin_container *container, const darwin_terminal *terminal, const void *buffer,
+                              size_t size) {
+    return darwin_pty_write(workers_of(container)->broker, terminal->number, buffer, size);
+}
+
+static int terminal_get_attributes(darwin_container *container, const darwin_terminal *terminal,
+                                   struct termios *attributes) {
+    return darwin_pty_get_termios(workers_of(container)->broker, terminal->number, attributes);
+}
+
+static int terminal_set_attributes(darwin_container *container, const darwin_terminal *terminal,
+                                   const struct termios *attributes) {
+    return darwin_pty_set_termios(workers_of(container)->broker, terminal->number, attributes);
+}
+
 static const darwin_backend backend = {
     .spawn = spawn,
     .spawn_service = spawn_service,
@@ -355,6 +394,16 @@ static const darwin_backend backend = {
     .kill_all = kill_all,
     .count_usage = count_usage,
     .destroy = destroy,
+    .terminals =
+        {
+            .create = terminal_create,
+            .close = terminal_close,
+            .open = terminal_open,
+            .read = terminal_read,
+            .write = terminal_write,
+            .get_attributes = terminal_get_attributes,
+            .set_attributes = terminal_set_attributes,
+        },
 };
 
 int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,

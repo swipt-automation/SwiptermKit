@@ -5,6 +5,7 @@
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "runner/system/usb.h"
 #include "shared/files.h"
 #include "shared/metadata.h"
 
@@ -116,9 +117,14 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
         *created = true;
         return darwin_fd_created_from(fcntl(fd, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0), fd, true);
     }
+    int serial;
+    if (!darwin_serial_open(info, &serial)) {
+        return -1;
+    }
 #ifdef DARWIN_WORKER
     int terminal;
     if (terminal_open(node->guest, flags, &terminal)) {
+        darwin_serial_opened(serial);
         *created = true;
         return terminal;
     }
@@ -128,7 +134,9 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
         host_flags |= O_NOFOLLOW_ANY;
     }
     darwin_at at = darwin_node_location(node);
-    return open_location(at, host_flags, 0, protection);
+    int fd = open_location(at, host_flags, 0, protection);
+    darwin_serial_opened(serial);
+    return fd;
 }
 
 static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const protection_options *protection) {

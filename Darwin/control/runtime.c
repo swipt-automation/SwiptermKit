@@ -4,6 +4,7 @@
 #include "control/launchd.h"
 #include "control/server.h"
 #include "control/system.h"
+#include "control/usb.h"
 #include "shared/directory.h"
 #include "shared/log.h"
 #include "shared/namespace.h"
@@ -90,12 +91,16 @@ static void release_registry(darwin_container *container) {
 static void stop_members(darwin_container *container) {
     if (container->backend) {
         container->backend->kill_all(container);
+        darwin_usb_stop(container);
         darwin_services_shutdown(container);
         container->backend->destroy(container);
+        darwin_usb_free(container);
         darwin_services_free(container);
         return;
     }
     kill_members(container->registry);
+    darwin_usb_stop(container);
+    darwin_usb_free(container);
     darwin_services_stop(container);
     while (kill_members(container->registry)) {
         usleep(1000);
@@ -160,7 +165,8 @@ static int start(darwin_container *container, const swipterm_darwin_options *opt
     }
     darwin_users_init(container);
     return darwin_system_mount(container, error_message) ?: darwin_utmpx_boot(container, error_message)
-                                                               ?: darwin_services_start(container, error_message);
+                                                               ?: darwin_services_start(container, error_message)
+                                                               ?: darwin_usb_start(container, error_message);
 }
 
 static void container_free(darwin_container *container) {
@@ -289,6 +295,9 @@ static int spawn_container(darwin_container *container, const swipterm_darwin_sp
     };
     if (attributes) {
         program.attributes = *attributes;
+    }
+    if (slot) {
+        slot->service = attributes != nullptr;
     }
     int code = slot ? darwin_program_write(container, slot, &program) : EAGAIN;
     if (!code) {

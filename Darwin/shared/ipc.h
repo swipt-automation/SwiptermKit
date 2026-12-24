@@ -12,6 +12,7 @@ typedef enum : uint32_t {
     IPC_FINISH,
     IPC_MOUNT,
     IPC_UNMOUNT,
+    IPC_LISTENERS,
 } ipc_kind;
 
 typedef struct {
@@ -34,6 +35,13 @@ typedef struct {
     int error;
     unsigned short columns, rows;
 } ipc_terminal;
+
+typedef struct {
+    bool udp;
+    bool inet6;
+    uint16_t port;
+    uint8_t address[16];
+} ipc_listener;
 
 int ipc_socket(darwin_container *container, const char *name, bool listen);
 int ipc_accept(int listener);

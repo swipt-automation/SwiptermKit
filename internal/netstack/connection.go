@@ -22,7 +22,7 @@ const (
 )
 
 type ConnectionManager struct {
-	mirror *portMirror
+	mirror *PortMirror
 }
 
 func (m *ConnectionManager) NewConnection(ctx context.Context, conn *tun.GoConn, destination M.Socksaddr, onClose N.CloseHandlerFunc) {

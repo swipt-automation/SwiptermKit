@@ -61,6 +61,7 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             if (!replace) {
                 slot->quarantine = darwin_self->quarantine;
                 slot->priority = darwin_self->priority;
+                slot->service = (bool)darwin_self->service;
             }
 #ifdef DARWIN_WORKER
             pthread_mutex_unlock(&darwin_locks.fd);

@@ -11,6 +11,19 @@ typedef struct swipterm_darwin_container swipterm_darwin_container;
 typedef struct swipterm_darwin_invocation swipterm_darwin_invocation;
 
 typedef struct {
+    bool udp;
+    char address[46];
+    uint16_t port;
+    // The port of the loopback interface, or of `address` when that is specific, that reaches the listener.
+    uint16_t device_port;
+    pid_t process;
+    // NULL when the process ended in the meantime.
+    const char *name;
+    // Whether the process belongs to a session instead of a service of launchd.
+    bool session;
+} swipterm_darwin_listener;
+
+typedef struct {
     // Starts the host command and returns the context for subsequent callbacks. The command name is omitted from
     // argv. The callee owns the three descriptors, closes them when done and calls swipterm_darwin_invocation_finish
     // once the output has been delivered.
@@ -24,6 +37,12 @@ typedef struct {
     // Called once after the process ended and swipterm_darwin_invocation_release, possibly from within the latter.
     // No command callback runs with runtime locks held, and abort and resize never run from within finish or release.
     void (*command_release)(void *invocation_context);
+    // Reports all sockets of the container that receive connections or datagrams, on one thread at a time. `listeners`
+    // is only valid until it returns.
+    void (*listeners_changed)(void *context, const swipterm_darwin_listener *listeners, size_t count);
+    // Called once when a device of swipterm_darwin_usb_attach is detached, for whatever reason.
+    void (*usb_released)(void *device_context);
+    void *context;
 } swipterm_darwin_callbacks;
 
 typedef struct {
@@ -104,6 +123,14 @@ int swipterm_darwin_invocation_raw_tty(swipterm_darwin_invocation *invocation, u
                                        unsigned short *rows_out);
 void swipterm_darwin_invocation_finish(swipterm_darwin_invocation *invocation, int status);
 void swipterm_darwin_invocation_release(swipterm_darwin_invocation *invocation);
+
+// Attaches the device that a USB/IP server exports over the connected socket `fd`, which belongs to the container from
+// then on. `device` and `speed` are the values that the server gave for it. The configurations of the device are read
+// first. Returns 0 or an error number, in which case `context` is not released.
+int swipterm_darwin_usb_attach(swipterm_darwin_container *container, int fd, uint32_t device, uint32_t speed,
+                               void *context, uint32_t *attachment_out);
+// Returns ENOENT when the device is gone already.
+int swipterm_darwin_usb_detach(swipterm_darwin_container *container, uint32_t attachment);
 
 // Returns false to stop the operation, which then fails with ECANCELED.
 typedef bool (*swipterm_darwin_progress_handler)(void *context, double fraction);

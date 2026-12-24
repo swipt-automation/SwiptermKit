@@ -2,6 +2,7 @@ package libswipterm
 
 import (
 	"errors"
+	"net/netip"
 
 	"github.com/sagernet/sing/common"
 	"github.com/swipt-automation/SwiptermKit/internal/netstack"
@@ -13,8 +14,22 @@ type Network struct {
 	stack *netstack.Stack
 }
 
+type PortMirror struct {
+	mirror *netstack.PortMirror
+}
+
 type NetworkStatusHandler interface {
 	StatusChanged()
+}
+
+type DeviceListener struct {
+	UDP        bool
+	Address    string
+	Port       uint16
+	DevicePort uint16
+	PID        int32
+	Name       string
+	Session    bool
 }
 
 type NetworkPort struct {
@@ -51,25 +66,50 @@ func (n *Network) Handle() uint {
 	return uint(n.stack.Handle())
 }
 
-func (n *Network) SetStatusHandler(handler NetworkStatusHandler) {
+func (n *Network) Mirror() *PortMirror {
+	return &PortMirror{mirror: n.stack.Mirror()}
+}
+
+func (n *Network) Close() error {
+	return n.stack.Close()
+}
+
+func NewDevicePortMirror() *PortMirror {
+	return &PortMirror{mirror: netstack.NewDevicePortMirror()}
+}
+
+func (m *PortMirror) SetStatusHandler(handler NetworkStatusHandler) {
 	go func() {
 		for {
 			select {
-			case <-n.stack.Done():
+			case <-m.mirror.Done():
 				return
-			case <-n.stack.MirrorChanged():
+			case <-m.mirror.Changed():
 				handler.StatusChanged()
 			}
 		}
 	}()
 }
 
-func (n *Network) SetForwarding(udp bool, port uint16, enabled bool) {
-	n.stack.SetForwarding(udp, port, enabled)
+func (m *PortMirror) SetForwarding(udp bool, port uint16, enabled bool) {
+	m.mirror.SetForwarding(udp, port, enabled)
 }
 
-func (n *Network) Status() []NetworkPort {
-	return common.Map(n.stack.MirrorStatus(), func(port netstack.MirrorStatus) NetworkPort {
+func (m *PortMirror) SetListeners(listeners []DeviceListener) {
+	m.mirror.SetListeners(common.Map(listeners, func(listener DeviceListener) netstack.DeviceListener {
+		return netstack.DeviceListener{
+			UDP:        listener.UDP,
+			Address:    netip.AddrPortFrom(netip.MustParseAddr(listener.Address).Unmap(), listener.Port),
+			DevicePort: listener.DevicePort,
+			PID:        uint32(listener.PID),
+			Name:       listener.Name,
+			Session:    listener.Session,
+		}
+	}))
+}
+
+func (m *PortMirror) Status() []NetworkPort {
+	return common.Map(m.mirror.Status(), func(port netstack.MirrorStatus) NetworkPort {
 		return NetworkPort{
 			UDP:       port.UDP,
 			Port:      port.Port,
@@ -82,8 +122,8 @@ func (n *Network) Status() []NetworkPort {
 	})
 }
 
-func (n *Network) Close() error {
-	return n.stack.Close()
+func (m *PortMirror) Close() {
+	m.mirror.Close()
 }
 
 func newNetworkBinding(binding netstack.MirrorBinding) NetworkBinding {

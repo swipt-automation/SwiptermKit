@@ -1,7 +1,7 @@
 import Foundation
 import LibSwipterm
 
-public struct LinuxPort: Hashable, Codable, Sendable {
+public struct ContainerPort: Hashable, Codable, Sendable {
     public enum TransportProtocol: String, Codable, Sendable {
         case tcp
         case udp
@@ -16,9 +16,9 @@ public struct LinuxPort: Hashable, Codable, Sendable {
     }
 }
 
-public struct LinuxNetworkStatus: Sendable, Equatable {
+public struct ContainerNetworkStatus: Sendable, Equatable {
     public struct Port: Sendable, Equatable, Identifiable {
-        public let id: LinuxPort
+        public let id: ContainerPort
         public let isForwarded: Bool
         public let processes: [Process]
         public let bindings: [Binding]
@@ -46,15 +46,54 @@ public struct LinuxNetworkStatus: Sendable, Equatable {
     public let ports: [Port]
 }
 
-extension LinuxRuntime {
-    public var networkStatus: LinuxNetworkStatus {
-        LinuxNetworkStatus(
-            ports: network.status().map { port in
-                LinuxNetworkStatus.Port(
-                    id: LinuxPort(port.udp ? .udp : .tcp, port.port),
+/// A port that a program of a macOS container listens on. The device's kernel knows it as `devicePort`.
+public struct DevicePortListener: Sendable {
+    let listener: DeviceListener
+
+    public init(
+        port: ContainerPort, address: String, devicePort: UInt16, pid: Int32, name: String, isSession: Bool
+    ) {
+        listener = DeviceListener(
+            udp: port.transportProtocol == .udp,
+            address: address,
+            port: port.number,
+            devicePort: devicePort,
+            pid: pid,
+            name: name,
+            session: isSession
+        )
+    }
+}
+
+/// Makes the ports of a container available on the device.
+public final class ContainerNetwork: @unchecked Sendable {
+    private let mirror: PortMirror
+
+    init(mirror: PortMirror) {
+        self.mirror = mirror
+    }
+
+    /// For a macOS container, whose ports ``setListeners(_:)`` reports.
+    public init() {
+        mirror = newDevicePortMirror()!
+    }
+
+    public func setListeners(_ listeners: [DevicePortListener]) {
+        mirror.setListeners(listeners.map(\.listener))
+    }
+
+    public func close() {
+        mirror.close()
+    }
+
+    public var status: ContainerNetworkStatus {
+        ContainerNetworkStatus(
+            ports: mirror.status().map { port in
+                ContainerNetworkStatus.Port(
+                    id: ContainerPort(port.udp ? .udp : .tcp, port.port),
                     isForwarded: port.forwarded,
                     processes: port.processes.map { process in
-                        LinuxNetworkStatus.Process(
+                        ContainerNetworkStatus.Process(
                             address: process.address,
                             pid: process.pid == 0 ? nil : process.pid,
                             name: process.name.isEmpty ? nil : process.name,
@@ -62,7 +101,7 @@ extension LinuxRuntime {
                         )
                     },
                     bindings: port.bindings.map { binding in
-                        let state: LinuxNetworkStatus.Binding.State = if binding.bound {
+                        let state: ContainerNetworkStatus.Binding.State = if binding.bound {
                             .bound
                         } else if binding.addressInUse {
                             .addressInUse
@@ -71,19 +110,19 @@ extension LinuxRuntime {
                         } else {
                             .pending
                         }
-                        return LinuxNetworkStatus.Binding(address: binding.address, state: state)
+                        return ContainerNetworkStatus.Binding(address: binding.address, state: state)
                     }
                 )
             }
         )
     }
 
-    public func setForwarding(_ port: LinuxPort, enabled: Bool) {
-        network.setForwarding(port.transportProtocol == .udp, port.number, enabled)
+    public func setForwarding(_ port: ContainerPort, enabled: Bool) {
+        mirror.setForwarding(port.transportProtocol == .udp, port.number, enabled)
     }
 
-    public func observeNetworkStatus(_ handler: @escaping @Sendable () -> Void) {
-        network.setStatusHandler(StatusHandler(handler: handler))
+    public func observe(_ handler: @escaping @Sendable () -> Void) {
+        mirror.setStatusHandler(StatusHandler(handler: handler))
     }
 }
 

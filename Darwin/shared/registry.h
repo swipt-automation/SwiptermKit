@@ -5,11 +5,13 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 12
+#define DARWIN_REGISTRY_VERSION 13
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
     DARWIN_RESERVED_FDS = 256,
+    DARWIN_MAX_FILES = 10240,
+    DARWIN_MAX_TERMINALS = 1024,
     DARWIN_PROGRAM_INLINE_MAX = 16376,
     DARWIN_USAGE_COUNT = 2048,
     // XNU allows no more terminals.
@@ -35,12 +37,25 @@ typedef struct {
     _Atomic uint32_t quarantine;
     // The nice value of a virtual process. The sandbox of an extension denies setpriority(2).
     _Atomic int32_t priority;
+    // Whether launchd started it, or a process that it descends from.
+    _Atomic bool service;
     _Atomic uint32_t credentials[sizeof(darwin_cred) / sizeof(uint32_t)];
     // The part of what a process of the runner used that is in `usage` of the registry.
     _Atomic uint64_t counted_ticks;
     _Atomic uint64_t counted_energy;
     char name[DARWIN_PROCESS_NAME_SIZE];
 } darwin_slot;
+
+// The TCP and UDP ports of the container. Its sockets are bound to private ports of the device instead, from which the
+// host forwards to the port of the same number.
+typedef struct {
+    // The private port of each port, or 0.
+    _Atomic uint16_t device[1 << 16];
+    // The port of each private port, or 0.
+    _Atomic uint16_t guest[1 << 16];
+    _Atomic bool listening[1 << 16];
+    _Atomic bool used;
+} darwin_ports;
 
 typedef struct {
     _Atomic uint32_t state;
@@ -69,6 +84,10 @@ typedef struct {
     // What com.apple.sandbox.pty was issued for, by the number of the terminal: its identity in the upper half and the
     // sandbox in the lower one.
     _Atomic uint64_t pty_extensions[DARWIN_PTY_COUNT][DARWIN_PTY_EXTENSIONS];
+    darwin_ports ports;
+    // Whether the terminal of a number is a serial port of a USB device.
+    _Atomic bool serial_ports[DARWIN_MAX_TERMINALS];
+    _Atomic uint32_t serial_port_count;
     darwin_slot slots[DARWIN_SLOT_COUNT];
     darwin_program_slot programs[DARWIN_SLOT_COUNT];
     darwin_usage_entry usage[DARWIN_USAGE_COUNT];

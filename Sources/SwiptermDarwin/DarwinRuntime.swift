@@ -10,22 +10,26 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let hostname: String
         let workers: DarwinWorkers?
         let systemRoot: URL?
+        let listenersHandler: @Sendable ([DarwinListener]) -> Void
 
         /// Runs processes in `workers`, or else with the runner in the app's bundle, which needs
         /// ``DarwinRuntime/isSupported``. Without a `systemRoot`, the app's bundle must contain the system.
         public init(
-            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemRoot: URL? = nil
+            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemRoot: URL? = nil,
+            listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in }
         ) {
             self.data = data
             self.run = run
             self.hostname = hostname
             self.workers = workers
             self.systemRoot = systemRoot
+            self.listenersHandler = listenersHandler
         }
     }
 
-    private let container = ContainerHandle()
+    let container = ContainerHandle()
     private let workers: WorkerPool?
+    private let callbacks: ContainerCallbacks
     private let state = NSLock()
     private var registeredCommands: [CommandBox] = []
     private var isInstallingXcode = false
@@ -49,13 +53,22 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     public init(_ configuration: Configuration) throws {
+        callbacks = ContainerCallbacks(listenersHandler: configuration.listenersHandler)
         let callbacks = swipterm_darwin_callbacks(
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 CommandBox.start(context, DarwinInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))
             },
             command_abort: InvocationBox.abort,
             command_resize: InvocationBox.resize,
-            command_release: InvocationBox.release
+            command_release: InvocationBox.release,
+            listeners_changed: { context, listeners, count in
+                Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue()
+                    .listenersHandler(UnsafeBufferPointer(start: listeners, count: count).map(DarwinListener.init))
+            },
+            usb_released: { context in
+                Unmanaged<USBAttachment>.fromOpaque(context!).takeRetainedValue().released()
+            },
+            context: Unmanaged.passUnretained(callbacks).toOpaque()
         )
         guard let runner = configuration.workers == nil ? Self.runner?.path : "" else {
             throw POSIXError(.ENOENT)
@@ -189,6 +202,37 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
                 self.registeredCommands.append(command)
             }
         }
+    }
+}
+
+/// A socket of a container that receives connections or datagrams.
+public struct DarwinListener: Sendable {
+    public let isUDP: Bool
+    public let address: String
+    public let port: UInt16
+    /// The port that reaches the listener on the device: over the loopback interface, or at `address` when that is specific.
+    public let devicePort: UInt16
+    public let processID: pid_t
+    public let processName: String?
+    /// Whether the process belongs to a session instead of a service of launchd.
+    public let isSession: Bool
+
+    init(_ listener: swipterm_darwin_listener) {
+        isUDP = listener.udp
+        address = withUnsafeBytes(of: listener.address) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        port = listener.port
+        devicePort = listener.device_port
+        processID = listener.process
+        processName = listener.name.map { String(cString: $0) }
+        isSession = listener.session
+    }
+}
+
+private final class ContainerCallbacks: Sendable {
+    let listenersHandler: @Sendable ([DarwinListener]) -> Void
+
+    init(listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void) {
+        self.listenersHandler = listenersHandler
     }
 }
 

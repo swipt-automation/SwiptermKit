@@ -3,6 +3,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 #include "shared/files.h"
 #include "shared/metadata.h"
 
@@ -233,11 +234,16 @@ bool darwin_fd_visible(int fd) {
 }
 
 int shim_close(int fd) {
+    bool listener = darwin_ports_tracked(fd);
 #ifdef DARWIN_WORKER
-    return darwin_fd_public(fd) ? guest_close(fd) : shim_fail(EBADF);
+    int result = darwin_fd_public(fd) ? guest_close(fd) : shim_fail(EBADF);
 #else
-    return darwin_fd_visible(fd) ? close(fd) : -1;
+    int result = darwin_fd_visible(fd) ? close(fd) : -1;
 #endif
+    if (listener) {
+        darwin_ports_update();
+    }
+    return result;
 }
 DARWIN_SHIM(close)
 
@@ -250,23 +256,23 @@ int shim_dup(int fd) {
 DARWIN_SHIM(dup)
 
 int shim_dup2(int fd, int target) {
+    bool listener = fd != target && darwin_ports_tracked(target);
 #ifdef DARWIN_WORKER
     if (!darwin_fd_public(fd) || !darwin_fd_public(target)) {
         return shim_fail(EBADF);
     }
-    pthread_mutex_lock(&darwin_locks.fd);
-    int result = guest_dup2(fd, target);
-    pthread_mutex_unlock(&darwin_locks.fd);
-    return result;
 #else
     if (!darwin_fd_visible(fd) || !darwin_fd_visible(target)) {
         return -1;
     }
+#endif
     pthread_mutex_lock(&darwin_locks.fd);
     int result = dup2(fd, target);
     pthread_mutex_unlock(&darwin_locks.fd);
+    if (listener) {
+        darwin_ports_update();
+    }
     return result;
-#endif
 }
 DARWIN_SHIM(dup2)
 
@@ -275,22 +281,16 @@ static int shim_dup3(int source, int target, int flags) {
         errno = EINVAL;
         return -1;
     }
+    bool listener = darwin_ports_tracked(target);
 #ifdef DARWIN_WORKER
     if (!darwin_fd_public(source) || !darwin_fd_public(target)) {
         return shim_fail(EBADF);
     }
-    pthread_mutex_lock(&darwin_locks.fd);
-    int result = guest_dup2(source, target);
-    if (result >= 0 && flags && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
-        darwin_close(target);
-        result = -1;
-    }
-    pthread_mutex_unlock(&darwin_locks.fd);
-    return result;
 #else
     if (!darwin_fd_visible(source) || !darwin_fd_visible(target)) {
         return -1;
     }
+#endif
     pthread_mutex_lock(&darwin_locks.fd);
     int result = dup2(source, target);
     if (result >= 0 && flags && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
@@ -298,8 +298,10 @@ static int shim_dup3(int source, int target, int flags) {
         result = -1;
     }
     pthread_mutex_unlock(&darwin_locks.fd);
+    if (listener) {
+        darwin_ports_update();
+    }
     return result;
-#endif
 }
 DARWIN_SHIM(dup3)
 
@@ -446,6 +448,7 @@ void shim_closefrom(int first) {
         }
     }
     free(files);
+    darwin_ports_start();
 }
 DARWIN_SHIM(closefrom)
 

@@ -27,20 +27,15 @@ type MirrorBinding struct {
 	Err     error
 }
 
-func (s *Stack) Done() <-chan struct{} {
-	return s.ctx.Done()
+func (m *PortMirror) Done() <-chan struct{} {
+	return m.ctx.Done()
 }
 
-func (s *Stack) SetForwarding(udp bool, port uint16, enabled bool) {
-	s.mirror.setForwarding(udp, port, enabled)
+func (m *PortMirror) Changed() <-chan struct{} {
+	return m.changed
 }
 
-func (s *Stack) MirrorChanged() <-chan struct{} {
-	return s.mirror.changed
-}
-
-func (s *Stack) MirrorStatus() []MirrorStatus {
-	m := s.mirror
+func (m *PortMirror) Status() []MirrorStatus {
 	m.access.Lock()
 	defer m.access.Unlock()
 	type portKey struct {

@@ -31,7 +31,6 @@ static uint64_t unique_id(pid_t pid, bool zombie) {
 }
 
 static int registry_create(int fd, int *maximum) {
-    enum { DARWIN_MAX_FILES = 10240 };
     struct rlimit limit;
     size_t length = sizeof(*maximum);
     if (getrlimit(RLIMIT_NOFILE, &limit) || sysctlbyname("kern.maxfilesperproc", maximum, &length, nullptr, 0)) {
@@ -212,6 +211,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->priority = 0;
         slot->counted_ticks = 0;
         slot->counted_energy = 0;
+        slot->service = false;
         darwin_program_slot *program = &container->registry->programs[i];
         uint32_t seq = (atomic_load_explicit(&program->sequence, memory_order_relaxed) + 1) | 1;
         atomic_store_explicit(&program->sequence, seq, memory_order_relaxed);

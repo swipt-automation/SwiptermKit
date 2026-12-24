@@ -47,7 +47,7 @@ final class RuntimeCallbacks: Sendable {
                     .exit(ProcessTermination(status: status))
             },
             usb_released: { context in
-                Unmanaged<LinuxUSBDevice.Connection>.fromOpaque(context!).takeRetainedValue().released()
+                Unmanaged<USBAttachment>.fromOpaque(context!).takeRetainedValue().released()
             },
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in
                 CommandBox.start(context, LinuxInvocationEndpoint(pointer: invocation!), argc, argv, envp, workingDirectory, (input, output, error))

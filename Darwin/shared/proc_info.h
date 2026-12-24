@@ -84,5 +84,21 @@ typedef struct {
 
 static_assert(sizeof(darwin_vnode_fd_info) == 176);
 
+// The start of struct socket_fdinfo as far as sockets of the Internet protocols need it.
+struct xnu_socket_fdinfo {
+    struct xnu_proc_fileinfo pfi;
+    uint8_t reserved[160];
+    int32_t soi_family;
+    uint8_t options[68];
+    int32_t soi_kind;
+    uint32_t rfu;
+    int32_t insi_fport;
+    int32_t insi_lport;
+};
+
+static_assert(offsetof(struct xnu_socket_fdinfo, soi_family) == 184);
+static_assert(offsetof(struct xnu_socket_fdinfo, soi_kind) == 256);
+static_assert(offsetof(struct xnu_socket_fdinfo, insi_lport) == 268);
+
 int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int size);
 int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int size);

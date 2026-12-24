@@ -5,6 +5,7 @@
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 #include "shared/proc_info.h"
 #ifdef DARWIN_WORKER
 #include "worker/program.h"
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <mach/mach_types.h>
+#include <netinet/in.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
@@ -384,6 +386,13 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
         if ((call == XNU_PROC_INFO_CALL_PIDFDINFO || call == XNU_PROC_INFO_CALL_PIDFILEPORTINFO) &&
             flavor == XNU_PROC_PIDFDVNODEPATHINFO && bytes >= MAXPATHLEN) {
             guest_path((char *)buffer + bytes - MAXPATHLEN);
+        }
+        if (call == XNU_PROC_INFO_CALL_PIDFDINFO && flavor == XNU_PROC_PIDFDSOCKETINFO &&
+            bytes >= (int)sizeof(struct xnu_socket_fdinfo)) {
+            struct xnu_socket_fdinfo *info = buffer;
+            if (info->soi_family == AF_INET || info->soi_family == AF_INET6) {
+                info->insi_lport = htons(darwin_port_guest(ntohs((uint16_t)info->insi_lport)));
+            }
         }
         return bytes;
     }

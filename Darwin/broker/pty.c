@@ -1031,6 +1031,12 @@ ssize_t darwin_pty_read(darwin_broker *broker, uint32_t id, void *buffer, size_t
     if (!pty) {
         return 0;
     }
+    if (!pty->stopped && output_size(pty) == 0) {
+        endpoint *item, *next;
+        TAILQ_FOREACH_SAFE(item, &pty->slaves, entry, next) {
+            pty_event(broker, item->id, false);
+        }
+    }
     ssize_t result = pty->master_eof ? 0 : -EAGAIN;
     size_t available = pty->stopped ? 0 : output_size(pty);
     if (available > 0) {

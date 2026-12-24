@@ -19,6 +19,7 @@ static void client_close(client *peer) {
     if (peer->invocation) {
         darwin_command_disconnect(peer);
     }
+    darwin_listeners_disconnect(peer);
     shutdown(peer->fd, SHUT_RDWR);
     dispatch_source_cancel(peer->reader);
 }
@@ -45,6 +46,9 @@ static bool client_receive(client *peer, ipc_packet *packet) {
     ipc_kind kind = packet->header.kind;
     if (peer->invocation || kind == IPC_COMMAND) {
         return darwin_command_receive(peer, packet);
+    }
+    if (kind == IPC_LISTENERS) {
+        return darwin_listeners_receive(peer, packet);
     }
     if (kind != IPC_MOUNT && kind != IPC_UNMOUNT) {
         return false;

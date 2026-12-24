@@ -9,6 +9,7 @@
 #include "runner/process/credentials.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
+#include "runner/system/ports.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -252,6 +253,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         slot->responsible = darwin_responsible_pid(darwin_self);
         slot->quarantine = darwin_self->quarantine;
         slot->priority = darwin_self->priority;
+        slot->service = (bool)darwin_self->service;
         slot->dyld_info = darwin_self->dyld_info;
         payload_state(&launch.state, slot, *mask);
         error = payload_directory(&ports, AT_FDCWD);
@@ -494,6 +496,7 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
         _exit(0);
     }
     signals_attach(events);
+    darwin_ports_start();
     uintptr_t context = launch->context;
     thread->mask = launch->state.mask;
     darwin_client_assignment_dispose(assignment);

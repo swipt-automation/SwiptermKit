@@ -20,7 +20,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         let initMode: InitMode
         let kernel: Kernel
         let hostname: String
-        let forwarding: [LinuxPort: Bool]
+        let forwarding: [ContainerPort: Bool]
         let blocksDevicePairing: Bool
         let consoleOutput: (@Sendable (Data) -> Void)?
         let haltHandler: (@Sendable (HaltReason) -> Void)?
@@ -32,7 +32,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             initMode: InitMode = .system,
             kernel: Kernel = .installed,
             hostname: String,
-            forwarding: [LinuxPort: Bool] = [:],
+            forwarding: [ContainerPort: Bool] = [:],
             blocksDevicePairing: Bool = false,
             consoleOutput: (@Sendable (Data) -> Void)? = nil,
             haltHandler: (@Sendable (HaltReason) -> Void)? = nil,
@@ -102,7 +102,8 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     let handle: OpaquePointer
-    let network: Network
+    public let network: ContainerNetwork
+    private let stack: Network
     private let callbacks: RuntimeCallbacks
     private let stateCondition = NSCondition()
     private var registeredCommands: [Unmanaged<CommandBox>] = []
@@ -115,7 +116,8 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
 
     private init(handle: OpaquePointer, network: Network, callbacks: RuntimeCallbacks) {
         self.handle = handle
-        self.network = network
+        stack = network
+        self.network = ContainerNetwork(mirror: network.mirror()!)
         self.callbacks = callbacks
     }
 
@@ -125,7 +127,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         }
         let teardown = UnsafeSendable(value: (
             handle: handle,
-            network: network,
+            stack: stack,
             callbacks: callbacks,
             commands: registeredCommands,
             devices: registeredDevices
@@ -135,7 +137,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             withExtendedLifetime(state.callbacks) {
                 swipterm_shutdown(state.handle)
             }
-            try? state.network.close()
+            try? state.stack.close()
             Self.release(commands: state.commands, devices: state.devices)
         }
     }
@@ -166,7 +168,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             return (commands, devices)
         }
         swipterm_shutdown(handle)
-        try? network.close()
+        try? stack.close()
         Self.release(commands: commands, devices: devices)
         stateCondition.withLock {
             isShutdownComplete = true
@@ -198,8 +200,9 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             audio: configuration.audio
         )
         let network = try createNetwork(configuration.blocksDevicePairing)!
+        let mirror = network.mirror()!
         for (port, enabled) in configuration.forwarding {
-            network.setForwarding(port.transportProtocol == .udp, port.number, enabled)
+            mirror.setForwarding(port.transportProtocol == .udp, port.number, enabled)
         }
         let handle: UnsafeSendable<OpaquePointer>
         do {

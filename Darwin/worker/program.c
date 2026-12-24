@@ -19,6 +19,7 @@
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
 #include "runner/services/jobs.h"
+#include "runner/system/ports.h"
 #include "shared/directory.h"
 #include "shared/log.h"
 #include "worker/control.h"
@@ -607,6 +608,7 @@ static void run_program(void *context) {
         }
         worker_exit(126);
     }
+    darwin_ports_start();
     guest_sigmask(SIG_SETMASK, &mask, nullptr);
     glue_calls();
 }
@@ -719,6 +721,7 @@ void program_discard(void) {
     *_NSGetProgname() = empty;
     worker_reset_locks();
     darwin_xpc_reset();
+    darwin_ports_reset();
     calls_reset();
     threads_reset();
     memcpy((void *)ARENA_VARIABLES, initial_variables, variables_size);

@@ -5,9 +5,7 @@
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 
-#include <stdarg.h>
 #include <stdlib.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <util.h>
@@ -70,18 +68,9 @@ static int shim_grantpt(int fd) {
 }
 DARWIN_SHIM(grantpt)
 
-static int shim_ioctl(int fd, unsigned long request, ...) {
-    va_list arguments;
-    va_start(arguments, request);
-    void *argument = va_arg(arguments, void *);
-    va_end(arguments);
-    int result = ioctl(fd, request, argument);
-    if (result == 0 && request == TIOCPTYGRANT) {
-        issue_extension(fd, true);
-    }
-    return result;
+void darwin_terminal_granted(int master) {
+    issue_extension(master, true);
 }
-DARWIN_SHIM(ioctl)
 
 static int shim_openpty(int *master, int *slave, char *name, struct termios *termios, struct winsize *size) {
     int result = openpty(master, slave, name, termios, size);

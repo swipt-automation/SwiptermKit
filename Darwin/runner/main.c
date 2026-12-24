@@ -8,6 +8,7 @@
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
+#include "runner/system/ports.h"
 #include "shared/directory.h"
 #include "shared/log.h"
 
@@ -93,6 +94,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
         darwin_command_proxy();
     }
     code = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
+    darwin_ports_start();
     return code ?: darwin_fork_init();
 }
 

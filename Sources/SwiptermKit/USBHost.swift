@@ -64,10 +64,11 @@ public enum USBError: LocalizedError, Sendable {
     }
 }
 
+/// An imported USB/IP device. Whoever attaches it to a container owns `fileDescriptor`.
 public struct USBConnection: Sendable {
-    let fileDescriptor: Int32
-    let devid: UInt32
-    let speed: UInt32
+    public let fileDescriptor: Int32
+    public let deviceID: UInt32
+    public let speed: UInt32
 }
 
 public final class USBHost: @unchecked Sendable {
@@ -137,11 +138,11 @@ public final class USBHost: @unchecked Sendable {
     }
 
     public func open(_ device: USBDevice) async throws -> USBConnection {
-        let connection = try await usb.open(device.source.address ?? "", device.busID)!
+        let connection = try await usb.open(device.source.address ?? "", device.busID, device.vendorID, device.productID)!
         if let failure = connection.failure {
             throw USBError(failure)
         }
-        return USBConnection(fileDescriptor: connection.fd, devid: connection.deviceID, speed: connection.speed)
+        return USBConnection(fileDescriptor: connection.fd, deviceID: connection.deviceID, speed: connection.speed)
     }
 }
 
@@ -161,7 +162,7 @@ public extension LinuxRuntime {
         do {
             return try await attachUSBDevice(
                 fileDescriptor: connection.fileDescriptor,
-                devid: connection.devid,
+                devid: connection.deviceID,
                 speed: connection.speed,
                 disconnectHandler: disconnectHandler
             )

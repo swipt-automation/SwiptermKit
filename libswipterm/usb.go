@@ -210,7 +210,7 @@ func (u *USB) Status() USBStatus {
 	return status
 }
 
-func (u *USB) Open(ctx context.Context, source string, busID string) (*USBConnection, error) {
+func (u *USB) Open(ctx context.Context, source string, busID string, vendorID uint16, productID uint16) (*USBConnection, error) {
 	u.access.Lock()
 	index := slices.IndexFunc(u.sources, func(it *usbSource) bool { return it.address == source })
 	var client *usbip.RemoteClient
@@ -229,6 +229,9 @@ func (u *USB) Open(ctx context.Context, source string, busID string) (*USBConnec
 		return &USBConnection{Failure: newUSBFailure(err)}, nil
 	}
 	defer conn.Close()
+	if info.IDVendor != vendorID || info.IDProduct != productID {
+		return &USBConnection{Failure: newUSBFailure(&usbip.ImportRejectedError{BusID: busID, Status: usbip.OpStatusNoDevice})}, nil
+	}
 	file, err := conn.(interface{ File() (*os.File, error) }).File()
 	if err != nil {
 		return nil, err

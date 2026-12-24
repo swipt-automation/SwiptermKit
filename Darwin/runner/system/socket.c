@@ -3,6 +3,7 @@
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 #include "shared/socket_address.h"
 
 #include <errno.h>
@@ -43,8 +44,8 @@ static int address_in(const struct sockaddr *address, socklen_t length, bool bin
     return darwin_socket_address_set(darwin_runtime.registry->socket_dir, host, out);
 }
 
-static void address_out(const struct sockaddr_storage *host, socklen_t host_length, struct sockaddr *address,
-                        socklen_t *length) {
+static void address_out(const struct sockaddr_storage *host, socklen_t host_length, bool local,
+                        struct sockaddr *address, socklen_t *length) {
     if (address == nullptr || length == nullptr) {
         return;
     }
@@ -76,6 +77,7 @@ static void address_out(const struct sockaddr_storage *host, socklen_t host_leng
             un->sun_len = (uint8_t)copy_length;
         }
     }
+    darwin_port_to_guest((struct sockaddr *)&copy, copy_length, local);
     memcpy(address, &copy, copy_length < *length ? copy_length : *length);
     *length = copy_length;
 }
@@ -91,8 +93,17 @@ static int connect_or_bind(int fd, const struct sockaddr *address, socklen_t len
     if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
-    const struct sockaddr *host = (const struct sockaddr *)&target.storage;
-    int result = binding ? bind(fd, host, target.length) : connect(fd, host, target.length);
+    struct sockaddr *host = (struct sockaddr *)&target.storage;
+    int result;
+    if (binding) {
+        result = darwin_port_bind(fd, host, target.length);
+    } else {
+        darwin_port_connect(fd, host, target.length);
+        result = connect(fd, host, target.length);
+        if (darwin_ports_tracked(fd)) {
+            darwin_ports_update();
+        }
+    }
     darwin_socket_address_leave(&target);
     return result;
 }
@@ -107,13 +118,28 @@ static int shim_connect(int fd, const struct sockaddr *address, socklen_t length
 }
 DARWIN_SHIM(connect)
 
+static int shim_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t association, unsigned flags,
+                         const struct iovec *vectors, unsigned count, size_t *size, sae_connid_t *connection) {
+    sa_endpoints_t copy = *endpoints;
+    struct sockaddr_storage target;
+    if (copy.sae_dstaddr != nullptr && copy.sae_dstaddrlen <= sizeof(target)) {
+        memcpy(&target, copy.sae_dstaddr, copy.sae_dstaddrlen);
+        darwin_port_connect(fd, (struct sockaddr *)&target, copy.sae_dstaddrlen);
+        copy.sae_dstaddr = (struct sockaddr *)&target;
+    }
+    return connectx(fd, &copy, association, flags, vectors, count, size, connection);
+}
+DARWIN_SHIM(connectx)
+
+DARWIN_SHIM_AS(listen, darwin_port_listen)
+
 static int name_query(int fd, struct sockaddr *address, socklen_t *length, bool peer) {
     struct sockaddr_storage host = {};
     socklen_t size = sizeof(host);
     int result =
         peer ? getpeername(fd, (struct sockaddr *)&host, &size) : getsockname(fd, (struct sockaddr *)&host, &size);
     if (result == 0) {
-        address_out(&host, size, address, length);
+        address_out(&host, size, !peer, address, length);
     }
     return result;
 }
@@ -136,7 +162,7 @@ static int shim_accept(int fd, struct sockaddr *address, socklen_t *length) {
     socklen_t size = sizeof(host);
     int result = darwin_fd_created(accept(fd, (struct sockaddr *)&host, &size));
     if (result >= 0) {
-        address_out(&host, size, address, length);
+        address_out(&host, size, false, address, length);
     }
     return result;
 }
@@ -218,9 +244,13 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
     if (count < 0) {
         return count;
     }
-    address_out(&host, copy.msg_namelen, message->msg_name, &message->msg_namelen);
+    address_out(&host, copy.msg_namelen, false, message->msg_name, &message->msg_namelen);
     message->msg_controllen = copy.msg_controllen;
     message->msg_flags = copy.msg_flags;
+    const struct cmsghdr *control = copy.msg_controllen != 0 ? CMSG_FIRSTHDR(&copy) : nullptr;
+    if (control != nullptr && control->cmsg_level == SOL_SOCKET && control->cmsg_type == SCM_RIGHTS) {
+        darwin_ports_start();
+    }
     return count;
 }
 DARWIN_SHIM(recvmsg)
@@ -234,6 +264,7 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     if (error != 0) {
         return shim_fail(error);
     }
+    darwin_port_to_device((struct sockaddr *)&target.storage, target.length);
     struct msghdr copy = *message;
     copy.msg_name = &target.storage;
     copy.msg_namelen = target.length;
@@ -256,6 +287,7 @@ static ssize_t shim_sendto(int fd, const void *buffer, size_t size, int flags, c
     if (error != 0) {
         return shim_fail(error);
     }
+    darwin_port_to_device((struct sockaddr *)&target.storage, target.length);
     if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
@@ -274,7 +306,7 @@ static ssize_t shim_recvfrom(int fd, void *buffer, size_t size, int flags, struc
     socklen_t host_length = sizeof(host);
     ssize_t count = recvfrom(fd, buffer, size, flags, (struct sockaddr *)&host, &host_length);
     if (count >= 0) {
-        address_out(&host, host_length, address, length);
+        address_out(&host, host_length, false, address, length);
     }
     return count;
 }

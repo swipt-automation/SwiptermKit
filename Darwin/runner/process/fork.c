@@ -6,6 +6,7 @@
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -23,13 +24,14 @@ struct darwin_locks darwin_locks = {
     .exec = PTHREAD_MUTEX_INITIALIZER,
     .popen = PTHREAD_MUTEX_INITIALIZER,
     .fd = PTHREAD_MUTEX_INITIALIZER,
+    .ports = PTHREAD_MUTEX_INITIALIZER,
 };
 
 static pthread_mutex_t *const fork_locks[] = {
     &darwin_locks.host_library, &darwin_locks.route,   &darwin_locks.missing,
     &darwin_locks.exec,         &darwin_locks.popen,   &darwin_locks.command,
     &darwin_locks.xpc,          &darwin_locks.bundles, &darwin_runtime.directory_lock,
-    &darwin_locks.images,
+    &darwin_locks.images,       &darwin_locks.ports,
 };
 
 static int fork_barrier[2];
@@ -77,12 +79,14 @@ static void fork_child(void) {
     slot->max_files = darwin_self->max_files;
     slot->responsible = darwin_responsible_pid(darwin_self);
     slot->quarantine = darwin_self->quarantine;
+    slot->service = (bool)darwin_self->service;
     slot->dyld_info = darwin_self->dyld_info;
     darwin_self = slot;
     if (darwin_slot_publish(slot, getpid())) {
         _exit(127);
     }
     fork_unlock(true);
+    darwin_ports_forked();
 }
 
 int darwin_fork_init(void) {

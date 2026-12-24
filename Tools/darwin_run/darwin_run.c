@@ -10,6 +10,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static void show_listeners(void *context, const swipterm_darwin_listener *listeners, size_t count) {
+    if (!*(const bool *)context) {
+        return;
+    }
+    fprintf(stderr, "darwin_run: %zu listeners\n", count);
+    for (size_t index = 0; index < count; ++index) {
+        const swipterm_darwin_listener *item = &listeners[index];
+        fprintf(stderr, "  %s [%s]:%u at %u, %s (%d)%s\n", item->udp ? "udp" : "tcp", item->address, item->port,
+                item->device_port, item->name ?: "?", item->process, item->session ? "" : ", service");
+    }
+}
+
 int main(int argc, char **argv) {
     const char *user = "root";
     const char *working_directory = "/";
@@ -21,11 +33,12 @@ int main(int argc, char **argv) {
     int user_count = 0;
     // Whose agents run next to the daemons.
     const char *login = nullptr;
+    bool verbose = false;
     static const char usage[] =
-        "usage: darwin_run [-u user] [-d directory] [-m host:guest[:ro]] [-U name:uid[:password]] [-s user] "
+        "usage: darwin_run [-l] [-u user] [-d directory] [-m host:guest[:ro]] [-U name:uid[:password]] [-s user] "
         "system data path [argument ...]\n";
     int option;
-    while ((option = getopt(argc, argv, "d:m:s:u:U:")) != -1) {
+    while ((option = getopt(argc, argv, "d:lm:s:u:U:")) != -1) {
         switch (option) {
         case 'U':
             if (user_count < 4) {
@@ -39,6 +52,9 @@ int main(int argc, char **argv) {
             break;
         case 's':
             login = optarg;
+            break;
+        case 'l':
+            verbose = true;
             break;
         case 'd':
             working_directory = optarg;
@@ -95,6 +111,7 @@ int main(int argc, char **argv) {
         .hostname = "darwin-run",
         .runner_path = runner,
         .run_path = run,
+        .callbacks = {.listeners_changed = show_listeners, .context = &verbose},
     };
     swipterm_darwin_container *container = nullptr;
     if (swipterm_darwin_create(&options, &container, &error) != 0) {

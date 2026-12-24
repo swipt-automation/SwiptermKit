@@ -3,6 +3,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/sandbox/sandbox.h"
+#include "runner/system/usb.h"
 #include "worker/control.h"
 #include "worker/events.h"
 #include "worker/shim.h"
@@ -790,7 +791,15 @@ int guest_ioctl(int fd, unsigned long request, ...) {
     if (request == FIONBIO || request == FIOASYNC || request == FIOCLEX || request == FIONCLEX || !enter(fd, &handle)) {
         return ioctl(fd, request, argument);
     }
-    int result = terminal_control(&handle, request, argument);
+    int result;
+    if (handle.endpoint.master || !darwin_serial_port(handle.endpoint.pty)) {
+        result = terminal_control(&handle, request, argument);
+    } else {
+        const darwin_pty_handle *port = &handle;
+        result = darwin_serial_ioctl(handle.endpoint.pty, request, argument, ^(unsigned long number, void *value) {
+            return terminal_control(port, number, value);
+        });
+    }
     terminal_leave();
     return result;
 }
@@ -884,7 +893,13 @@ static int shim_tcflow(int fd, int action) {
 WORKER_SHIM(tcflow)
 
 static int shim_tcsendbreak(int fd, int) {
-    return guest_isatty(fd) ? 0 : -1;
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return isatty(fd) ? 0 : -1;
+    }
+    terminal_leave();
+    bool serial = !handle.endpoint.master && darwin_serial_port(handle.endpoint.pty);
+    return serial ? darwin_serial_send_break(handle.endpoint.pty) : 0;
 }
 WORKER_SHIM(tcsendbreak)
 

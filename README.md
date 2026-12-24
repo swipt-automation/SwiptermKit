@@ -25,6 +25,8 @@
 - Base System: The read-only macOS command-line tools, libraries and frameworks that iOS lacks, built and packaged in [swipterm-darwin-system](https://github.com/swipt-automation/swipterm-darwin-system).
 - Data Volume: The writable part of a container, which can be exported and imported. Homebrew installs into it.
 - Xcode: Installs Xcode from the archive that Apple distributes, and runs `xcodebuild` and its toolchains.
+- Network: The ports of each container are its own, and the port mirroring of Linux containers makes them available on the device.
+- USB: Passthrough of USB devices from the same USB/IP servers, which programs find in IOKit. Drivers for USB serial adapters provide `/dev/cu.*` and `/dev/tty.*`.
 - Host Integration: Host directories mounted into running containers, the same commands implemented in Swift, and CPU and energy usage of each process.
 
 ## License

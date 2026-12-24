@@ -38,6 +38,10 @@ struct client {
     pid_t pid;
     dispatch_source_t reader;
     swipterm_darwin_invocation *invocation;
+    ipc_listener *listeners;
+    size_t listener_count;
+    char *name;
+    bool service;
     client *next;
 };
 
@@ -56,6 +60,9 @@ bool darwin_command_receive(client *peer, ipc_packet *packet);
 void darwin_command_disconnect(client *peer);
 int darwin_commands_publish(darwin_services *server);
 void darwin_commands_free(darwin_services *server);
+
+bool darwin_listeners_receive(client *peer, const ipc_packet *packet);
+void darwin_listeners_disconnect(client *peer);
 
 int darwin_broker_start(darwin_services *server);
 void darwin_broker_stop(darwin_services *server);
