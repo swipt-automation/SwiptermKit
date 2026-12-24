@@ -18,7 +18,7 @@ static int append_history(darwin_container *container, const struct utmpx *recor
     struct utmpx32 item;
     darwin_utmpx_encode(record, &item);
     int error = darwin_write_all(fd, &item, sizeof(item));
-    close(fd);
+    (close)(fd);
     return error;
 }
 

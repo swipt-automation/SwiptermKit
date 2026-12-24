@@ -45,12 +45,12 @@ static bool self_test(void) {
     return supported;
 }
 
-static int start(const char *run_path, unsigned index) {
+static int start(const char *run_path, unsigned index, char **error_message) {
     if (index >= DARWIN_SLOT_COUNT) {
         return EINVAL;
     }
     darwin_runtime.run_path = run_path;
-    int code = darwin_registry_map(&darwin_runtime, false);
+    int code = darwin_registry_map(&darwin_runtime, false, error_message);
     if (code) {
         return code;
     }
@@ -75,7 +75,7 @@ static int start(const char *run_path, unsigned index) {
             }
         }
     }
-    if ((code = darwin_fd_init()) || (code = darwin_mounts_attach())) {
+    if ((code = darwin_fd_init()) || (code = darwin_mounts_attach(error_message))) {
         return code;
     }
     darwin_users_init(&darwin_runtime);
@@ -115,9 +115,10 @@ int main(int argc, char **argv) {
     if (argc != 3) {
         return 64;
     }
-    int code = start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10));
+    char *message = nullptr;
+    int code = start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10), &message);
     if (code) {
-        darwin_log("%s: %s\n", darwin_guest.path ?: argv[0], strerror(code));
+        darwin_log("%s: %s\n", darwin_guest.path ?: argv[0], message ?: strerror(code));
         return code == ENOENT ? 127 : 126;
     }
     int count = 0;

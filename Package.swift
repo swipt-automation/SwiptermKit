@@ -10,9 +10,12 @@ let package = Package(
         .library(name: "SwiptermRuntime", type: .dynamic, targets: ["SwiptermKit", "SwiptermKernel"]),
         .library(name: "SwiptermKernel", targets: ["SwiptermKernel"]),
         .library(name: "SwiptermDarwin", targets: ["SwiptermDarwin"]),
+        // For the app extension that runs the processes of containers. Frameworks/libdarwin_runner.dylib of the
+        // extension is a copy of the one in the framework.
+        .library(name: "SwiptermDarwinWorker", targets: ["LibSwiptermDarwinWorker"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122401"),
+        .package(url: "https://github.com/swipt-automation/swipterm-darwin-system", exact: "0.1.2026122402"),
     ],
     targets: [
         .binaryTarget(
@@ -26,6 +29,10 @@ let package = Package(
         .binaryTarget(
             name: "LibSwiptermDarwin",
             path: "Frameworks/LibSwiptermDarwin.xcframework"
+        ),
+        .binaryTarget(
+            name: "LibSwiptermDarwinWorker",
+            path: "Frameworks/LibSwiptermDarwinWorker.xcframework"
         ),
         .target(
             name: "LibSwipterm",
@@ -56,6 +63,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("Security"),
                 .linkedLibrary("archive"),
             ]
         ),

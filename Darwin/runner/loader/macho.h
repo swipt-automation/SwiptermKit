@@ -1,6 +1,9 @@
 #pragma once
 
 #include "runner/loader/image.h"
+#ifdef DARWIN_WORKER
+#include "worker/arena.h"
+#endif
 
 typedef struct {
     const struct load_command *command;
@@ -30,4 +33,25 @@ int64_t darwin_read_sleb(const uint8_t **cursor, const uint8_t *end);
 int darwin_check_executable(int fd, void *page, size_t length, size_t file_size);
 int darwin_image_read(darwin_image *image, int fd);
 bool darwin_image_parse(darwin_image *image, char **error_message);
-int darwin_image_map(darwin_image *image, int fd);
+int darwin_image_map(darwin_image *image, int fd, char **error_message);
+
+typedef struct {
+    int fd;
+    off_t slice_offset;
+    bool allow_anonymous;
+#ifdef DARWIN_WORKER
+    int source_fd;
+    off_t source_slice_offset;
+    uint64_t image_id;
+    uintptr_t slot_base;
+    size_t slot_size;
+    bool exec_cached;
+    arena_source_key source_key;
+#endif
+} darwin_mapping;
+
+// Supplies the file whose signature is already registered with the kernel to map in place of `source_fd`. The loader
+// closes a descriptor other than `source_fd`. Returns an errno value.
+typedef int (*darwin_mapping_prepare_fn)(const darwin_image *image, int source_fd, darwin_mapping *out,
+                                         char **error_message);
+extern darwin_mapping_prepare_fn darwin_mapping_prepare;

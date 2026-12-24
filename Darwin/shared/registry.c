@@ -1,6 +1,7 @@
 #include "shared/registry.h"
 
 #include "shared/container.h"
+#include "shared/log.h"
 #include "shared/proc_info.h"
 
 #include <errno.h>
@@ -13,6 +14,8 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+bool darwin_registry_virtual;
 
 static uint64_t unique_id(pid_t pid) {
     struct {
@@ -28,6 +31,7 @@ static uint64_t unique_id(pid_t pid) {
 }
 
 static int registry_create(int fd, int *maximum) {
+    enum { DARWIN_MAX_FILES = 10240 };
     struct rlimit limit;
     size_t length = sizeof(*maximum);
     if (getrlimit(RLIMIT_NOFILE, &limit) || sysctlbyname("kern.maxfilesperproc", maximum, &length, nullptr, 0)) {
@@ -36,6 +40,9 @@ static int registry_create(int fd, int *maximum) {
     if (limit.rlim_max < (rlim_t)*maximum) {
         *maximum = (int)limit.rlim_max;
     }
+    if (*maximum > DARWIN_MAX_FILES + DARWIN_RESERVED_FDS) {
+        *maximum = DARWIN_MAX_FILES + DARWIN_RESERVED_FDS;
+    }
     if (*maximum <= DARWIN_RESERVED_FDS) {
         return EMFILE;
     }
@@ -43,13 +50,13 @@ static int registry_create(int fd, int *maximum) {
     return ftruncate(fd, sizeof(darwin_registry)) ? errno : 0;
 }
 
-int darwin_registry_map(darwin_container *container, bool create) {
-    const uint32_t magic = 0x53575247, version = 6;
+int darwin_registry_map(darwin_container *container, bool create, char **error_message) {
+    const uint32_t magic = 0x53575247, version = DARWIN_REGISTRY_VERSION;
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/registry", container->run_path);
     int fd = open(path, O_RDWR | O_CLOEXEC | (create ? O_CREAT | O_EXCL : 0), 0600);
     if (fd < 0) {
-        return errno;
+        return darwin_error(error_message, create ? "create" : "open", path, errno);
     }
     int code = 0, maximum = 0;
     if (create) {
@@ -63,22 +70,23 @@ int darwin_registry_map(darwin_container *container, bool create) {
         }
     }
     if (code) {
-        close(fd);
-        return code;
+        (close)(fd);
+        return darwin_error(error_message, create ? "initialize" : "read", path, code);
     }
     darwin_registry *registry = mmap(nullptr, sizeof(*registry), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     code = registry == MAP_FAILED ? errno : 0;
-    close(fd);
+    (close)(fd);
     if (code) {
-        return code;
+        return darwin_error(error_message, "map", path, code);
     }
     if (create) {
         registry->version = version;
         registry->magic = magic;
         registry->max_files = maximum;
+        registry->virtual_processes = darwin_registry_virtual;
     } else if (registry->magic != magic || registry->version != version) {
         munmap(registry, sizeof(*registry));
-        return EINVAL;
+        return darwin_error(error_message, "read", path, EINVAL);
     }
     container->registry = registry;
     container->system_path = registry->system_path;
@@ -95,6 +103,9 @@ char *darwin_notify_name(darwin_container *container, const char *name) {
 }
 
 static bool slot_alive(const darwin_slot *slot, pid_t pid) {
+    if (darwin_registry_virtual) {
+        return pid > 0;
+    }
     uint64_t id = unique_id(pid);
     return id != 0 && id == slot->unique_id;
 }
@@ -168,6 +179,9 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
     for (int i = 0; i < DARWIN_SLOT_COUNT; ++i) {
         darwin_slot *slot = &container->registry->slots[i];
         pid_t pid = slot->pid;
+        if (darwin_registry_virtual && pid) {
+            continue;
+        }
         if (pid < 0 && (kill(-pid, 0) == 0 || errno != ESRCH)) {
             continue;
         }
@@ -183,6 +197,12 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->sequence = 0;
         slot->responsible = 0;
         slot->quarantine = 0;
+        darwin_program_slot *program = &container->registry->programs[i];
+        uint32_t seq = (atomic_load_explicit(&program->sequence, memory_order_relaxed) + 1) | 1;
+        atomic_store_explicit(&program->sequence, seq, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        program->size = 0;
+        atomic_store_explicit(&program->sequence, seq + 1, memory_order_release);
         darwin_slot_write(slot, cred);
         return slot;
     }
@@ -191,7 +211,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
 }
 
 int darwin_slot_publish(darwin_slot *slot, pid_t pid) {
-    uint64_t id = unique_id(pid);
+    uint64_t id = darwin_registry_virtual ? (uint64_t)(getpid)() : unique_id(pid);
     if (id == 0) {
         return ESRCH;
     }

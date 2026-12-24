@@ -1,0 +1,78 @@
+#pragma once
+
+#include "shared/common.h"
+
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/types.h>
+
+// The contents of an assignment. The file port of the working directory comes first among its ports, followed by those
+// of the descriptors.
+
+typedef struct {
+    int32_t fd;
+    bool close_on_exec;
+    bool non_terminal;
+} launch_fd;
+
+typedef struct {
+    // The place of the process in the registry of the container.
+    uint32_t slot;
+    uint32_t fd_count;
+    sigset_t mask;
+    mode_t umask;
+    int32_t priority;
+    // Whether the resource limits are not those of a new worker.
+    bool has_limits;
+    struct rlimit limits[RLIM_NLIMITS];
+} launch_state;
+
+// DARWIN_ASSIGNMENT_SPAWN and DARWIN_ASSIGNMENT_EXEC. The program is in the file that belongs to the slot.
+typedef struct {
+    launch_state state;
+    sigset_t ignored;
+    // Blocked signals that execve(2) keeps for the program.
+    sigset_t pending;
+    bool set_group;
+    bool set_session;
+    bool suspended;
+    pid_t group;
+    launch_fd fds[];
+} launch_program;
+
+enum : uint32_t {
+    LAUNCH_FORK_MAGIC = 0x46524B31,
+};
+
+typedef enum : uint32_t {
+    FORK_REGION_COPY,
+    FORK_REGION_SHARED,
+    FORK_REGION_CODE,
+    // Changes the protection of memory that another region brought.
+    FORK_REGION_PROTECT,
+} fork_region_kind;
+
+typedef struct {
+    fork_region_kind kind;
+    int32_t protection;
+    // Whether memory that FORK_REGION_COPY brings without write access may gain it.
+    bool upgradable;
+    uint64_t address;
+    uint64_t size;
+    uint64_t offset;
+    uint64_t image_id;
+    uint64_t slot_base;
+    uint64_t slot_size;
+} fork_region;
+
+// DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region that is not FORK_REGION_PROTECT has
+// a port.
+typedef struct {
+    uint32_t magic;
+    launch_state state;
+    uint32_t region_count;
+    uint32_t loader_depth;
+    bool tainted;
+    uint64_t context;
+    uint64_t thread;
+} launch_fork;

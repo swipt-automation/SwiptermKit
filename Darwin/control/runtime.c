@@ -1,3 +1,4 @@
+#include "control/backend.h"
 #include "control/data.h"
 #include "control/files.h"
 #include "control/server.h"
@@ -86,6 +87,13 @@ static void release_registry(darwin_container *container) {
 }
 
 static void stop_members(darwin_container *container) {
+    if (container->backend) {
+        container->backend->kill_all(container);
+        darwin_services_shutdown(container);
+        container->backend->destroy(container);
+        darwin_services_free(container);
+        return;
+    }
     kill_members(container->registry);
     darwin_services_stop(container);
     while (kill_members(container->registry)) {
@@ -96,59 +104,62 @@ static void stop_members(darwin_container *container) {
 int swipterm_darwin_cleanup(const char *run_path, char **error_message) {
     int lock = open(run_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_EXLOCK | O_NONBLOCK);
     if (lock < 0) {
-        return errno == ENOENT ? 0 : darwin_path_error(error_message, run_path, errno);
+        return errno == ENOENT ? 0 : darwin_error(error_message, "lock", run_path, errno);
     }
     char resolved[PATH_MAX];
     darwin_container stale = {.run_path = realpath(run_path, resolved) ?: run_path};
-    int code = darwin_registry_map(&stale, false);
+    int code = darwin_registry_map(&stale, false, nullptr);
     if (code == 0) {
-        stop_members(&stale);
+        if (!stale.registry->virtual_processes) {
+            stop_members(&stale);
+        }
         release_registry(&stale);
     }
     if (code == 0 || code == ENOENT || code == EINVAL) {
         code = darwin_remove_tree(run_path);
     }
     close(lock);
-    return code == 0 ? 0 : darwin_path_error(error_message, run_path, code);
+    return darwin_error(error_message, "clean up", run_path, code);
 }
 
 static int start(darwin_container *container, const swipterm_darwin_options *options, char **error_message) {
     container->run_path = realpath(options->run_path, nullptr);
     if (container->run_path == nullptr) {
-        return errno;
+        return darwin_error(error_message, "resolve", options->run_path, errno);
     }
     container->run_lock = open(options->run_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_EXLOCK | O_NONBLOCK);
-    if (container->run_lock < 0 || mkdirat(container->run_lock, "proc", 0700) != 0) {
-        return errno;
+    if (container->run_lock < 0) {
+        return darwin_error(error_message, "lock", options->run_path, errno);
     }
-    int code = darwin_registry_map(container, true);
+    if (mkdirat(container->run_lock, "proc", 0700) != 0) {
+        return darwin_error(error_message, "create proc in", options->run_path, errno);
+    }
+    int code = darwin_registry_map(container, true, error_message);
     if (code != 0) {
         return code;
     }
     darwin_registry *registry = container->registry;
     const char *paths[] = {options->runner_path, options->system_path, options->data_path};
     char *resolved[] = {registry->runner_path, registry->system_path, registry->data_path};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+    for (size_t i = container->backend ? 1 : 0; i < sizeof(paths) / sizeof(*paths); ++i) {
         if (realpath(paths[i], resolved[i]) == nullptr) {
-            return darwin_path_error(error_message, paths[i], errno);
+            return darwin_error(error_message, "resolve", paths[i], errno);
         }
     }
     strlcpy(registry->hostname, options->hostname, sizeof(registry->hostname));
     clock_gettime(CLOCK_REALTIME, &registry->boot_time);
     registry->jetsam_band = 100;
-    code = socket_directory(container);
-    if (code == 0) {
-        code = darwin_mounts_init(container);
+    code = container->backend ? 0 : socket_directory(container);
+    if (code != 0) {
+        return darwin_error(error_message, "link to", container->run_path, code);
     }
+    code = darwin_mounts_init(container, error_message);
     if (code != 0) {
         return code;
     }
     darwin_users_init(container);
-    code = darwin_system_mount(container, error_message);
-    if (code == 0) {
-        code = darwin_utmpx_boot(container);
-    }
-    return code ?: darwin_services_start(container);
+    return darwin_system_mount(container, error_message) ?: darwin_utmpx_boot(container, error_message)
+                                                               ?: darwin_services_start(container, error_message);
 }
 
 static void container_free(darwin_container *container) {
@@ -166,34 +177,37 @@ static void container_free(darwin_container *container) {
     free(container);
 }
 
-int swipterm_darwin_create(const swipterm_darwin_options *options, darwin_container **out, char **error_message) {
+int darwin_container_create(const swipterm_darwin_options *options, const darwin_backend *backend,
+                            darwin_container **out, char **error_message) {
     int code = swipterm_darwin_cleanup(options->run_path, error_message);
     if (code != 0) {
         return code;
     }
     int data = darwin_data_lock(options->data_path);
     if (data < 0) {
-        return darwin_path_error(error_message, options->data_path, errno);
+        return darwin_error(error_message, "lock", options->data_path, errno);
     }
     code = mkpath_np(options->run_path, 0700);
     if (code != 0) {
         close(data);
-        return darwin_path_error(error_message, options->run_path, code);
+        return darwin_error(error_message, "create", options->run_path, code);
     }
     darwin_container *container = calloc(1, sizeof(*container));
     container->callbacks = options->callbacks;
+    container->backend = backend;
     container->data_lock = data;
     container->run_lock = -1;
     code = start(container, options, error_message);
     if (code != 0) {
         container_free(container);
-        if (error_message != nullptr && *error_message == nullptr) {
-            darwin_path_error(error_message, options->run_path, code);
-        }
         return code;
     }
     *out = container;
     return 0;
+}
+
+int swipterm_darwin_create(const swipterm_darwin_options *options, darwin_container **out, char **error_message) {
+    return darwin_container_create(options, nullptr, out, error_message);
 }
 
 void swipterm_darwin_destroy(darwin_container *container) {
@@ -202,10 +216,11 @@ void swipterm_darwin_destroy(darwin_container *container) {
 }
 
 static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
-                        pid_t *pid_out) {
-    int cwd = darwin_namespace_open(container, options->working_directory ?: "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+                        pid_t *pid_out, char **error_message) {
+    const char *directory = options->working_directory ?: "/";
+    int cwd = darwin_namespace_open(container, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (cwd < 0) {
-        return errno;
+        return darwin_error(error_message, "open the working directory", directory, errno);
     }
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -233,12 +248,14 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
         posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_SETSID |
                                                   POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK |
                                                   POSIX_SPAWN_SETSIGDEF);
-        code = runner_spawn(pid_out, &actions, &attributes, argv);
+        code = darwin_error(error_message, "launch", container->runner_path,
+                            runner_spawn(pid_out, &actions, &attributes, argv));
         posix_spawnattr_destroy(&attributes);
         if (!code) {
             code = darwin_slot_publish(slot, *pid_out);
             if (!code && options->session) {
-                code = darwin_login_start(container, options, *pid_out);
+                code = darwin_error(error_message, "record the login of", options->user,
+                                    darwin_login_start(container, options, *pid_out));
             }
             if (!code && kill(*pid_out, SIGCONT) != 0) {
                 code = errno;
@@ -259,8 +276,8 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
     return code;
 }
 
-int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
-                          char **error_message) {
+static int spawn_container(darwin_container *container, const swipterm_darwin_spawn_options *options, bool service,
+                           pid_t *pid_out, char **error_message) {
     darwin_cred cred;
     if (!darwin_users_login(container, options->user, &cred)) {
         darwin_set_error(error_message, "%s: no such user", options->user);
@@ -275,13 +292,25 @@ int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spa
     };
     int code = slot ? darwin_program_write(container, slot, &program) : EAGAIN;
     if (!code) {
-        code = spawn_runner(container, options, slot, pid_out);
-    }
-    if (code) {
-        if (slot) {
-            darwin_slot_release(slot);
+        if (container->backend) {
+            code = service ? container->backend->spawn_service(container, options, slot, pid_out, error_message)
+                           : container->backend->spawn(container, options, slot, pid_out, error_message);
+        } else {
+            code = spawn_runner(container, options, slot, pid_out, error_message);
         }
-        darwin_path_error(error_message, options->path, code);
     }
-    return code;
+    if (code && slot) {
+        darwin_slot_release(slot);
+    }
+    return darwin_error(error_message, "run", options->path, code);
+}
+
+int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
+                          char **error_message) {
+    return spawn_container(container, options, false, pid_out, error_message);
+}
+
+int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
+                         char **error_message) {
+    return spawn_container(container, options, true, pid_out, error_message);
 }

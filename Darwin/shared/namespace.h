@@ -9,6 +9,9 @@ typedef struct {
     darwin_mounts *mounts;
     darwin_mount *mount;
     directory_entry *directory;
+    int base_fd;
+    size_t base_offset;
+    bool has_base_fd;
     char rel[DARWIN_PATH_MAX];
     bool exists;
     struct stat host;
@@ -37,6 +40,7 @@ bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, i
 bool darwin_node_sibling(const darwin_node *source, const char *name, darwin_node *target);
 bool darwin_node_locate(int fd, darwin_node *node);
 void darwin_node_release(darwin_node *node);
+void darwin_cwd_invalidate(darwin_mounts *mounts);
 
 bool darwin_namespace_resolve(darwin_container *container, const char *path, bool follow, darwin_node *node);
 int darwin_namespace_open(darwin_container *container, const char *path, int flags);
@@ -46,11 +50,14 @@ int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]);
 void darwin_node_attr(const darwin_node *node, darwin_attr *attr);
 
 static inline darwin_at darwin_node_location(const darwin_node *node) {
-    if (node->directory == nullptr) {
-        return (darwin_at){.fd = node->mount->fd, .name = node->rel};
+    if (node->directory != nullptr) {
+        const char *slash = strrchr(node->rel, '/');
+        return (darwin_at){.fd = node->directory->fd, .name = slash == nullptr ? node->rel : slash + 1};
     }
-    const char *slash = strrchr(node->rel, '/');
-    return (darwin_at){.fd = node->directory->fd, .name = slash == nullptr ? node->rel : slash + 1};
+    if (node->has_base_fd) {
+        return (darwin_at){.fd = node->base_fd, .name = node->rel + node->base_offset};
+    }
+    return (darwin_at){.fd = node->mount->fd, .name = node->rel};
 }
 
 static inline const char *guest_display(const char *guest) {

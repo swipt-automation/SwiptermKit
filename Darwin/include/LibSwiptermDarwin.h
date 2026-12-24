@@ -58,7 +58,7 @@ int swipterm_darwin_spawn(swipterm_darwin_container *container, const swipterm_d
 // container keeps its own files (its root directory, the data layer and writable mounts) and go away on unmount;
 // elsewhere, as inside the system or a read-only mount, the mount point must exist (ENOENT).
 int swipterm_darwin_mount(swipterm_darwin_container *container, const char *host_path, const char *guest_path,
-                          bool read_only, uid_t owner, gid_t group);
+                          bool read_only, uid_t owner, gid_t group, char **error_message);
 int swipterm_darwin_unmount(swipterm_darwin_container *container, const char *guest_path);
 
 // Finds the host file that `path` names in the container, which need not exist as long as its directory does. A final
@@ -100,8 +100,8 @@ typedef struct {
 } swipterm_darwin_export_file;
 
 // Creates an empty data volume whose size swipterm_darwin_data_size reads without visiting its files.
-int swipterm_darwin_data_create(const char *data_path);
-int swipterm_darwin_data_size(const char *data_path, int64_t *size_out);
+int swipterm_darwin_data_create(const char *data_path, char **error_message);
+int swipterm_darwin_data_size(const char *data_path, int64_t *size_out, char **error_message);
 // Writes a data volume that no container uses to a gzip-compressed tar archive, after `files`.
 int swipterm_darwin_data_export(const char *data_path, const char *archive_path,
                                 const swipterm_darwin_export_file *files, size_t count,

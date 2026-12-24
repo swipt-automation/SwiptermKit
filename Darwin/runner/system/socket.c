@@ -17,7 +17,34 @@
 typedef struct {
     struct sockaddr_storage storage;
     socklen_t length;
+    // What a path in `storage` is relative to, unless it is empty.
+    char directory[PATH_MAX];
 } host_address;
+
+extern int pthread_chdir_np(const char *path);
+extern int pthread_fchdir_np(int fd);
+
+static int shorten_path(const char *host, host_address *out) {
+    struct sockaddr_un *un = (struct sockaddr_un *)&out->storage;
+    const char *name = strrchr(host, '/') + 1;
+    if (strlcpy(un->sun_path, name, sizeof(un->sun_path)) >= sizeof(un->sun_path)) {
+        return ENAMETOOLONG;
+    }
+    strlcpy(out->directory, host, (size_t)(name - host) + 1);
+    return 0;
+}
+
+static bool address_enter(const host_address *address) {
+    return !*address->directory || pthread_chdir_np(address->directory) == 0;
+}
+
+static void address_leave(const host_address *address) {
+    if (*address->directory) {
+        int saved = errno;
+        pthread_fchdir_np(-1);
+        errno = saved;
+    }
+}
 
 static int address_in(const struct sockaddr *address, socklen_t length, darwin_access access, host_address *out) {
     *out = (host_address){};
@@ -46,6 +73,11 @@ static int address_in(const struct sockaddr *address, socklen_t length, darwin_a
     memset(un->sun_path, 0, sizeof(un->sun_path));
     if (strlen(host) < sizeof(un->sun_path)) {
         strcpy(un->sun_path, host);
+    } else if (!*darwin_runtime.registry->socket_dir) {
+        int error = shorten_path(host, out);
+        if (error != 0) {
+            return error;
+        }
     } else {
         // XNU follows the last symlink for AF_UNIX bind as well as connect.
         snprintf(un->sun_path, sizeof(un->sun_path), "%s/u%016llx", darwin_runtime.registry->socket_dir,
@@ -80,7 +112,7 @@ static void address_out(const struct sockaddr_storage *host, socklen_t host_leng
         const char *path = un->sun_path;
         const char *directory = darwin_runtime.registry->socket_dir;
         char target[PATH_MAX];
-        if (path_within(path, directory, strlen(directory))) {
+        if (*directory != '\0' && path_within(path, directory, strlen(directory))) {
             ssize_t n = readlink(path, target, sizeof(target) - 1);
             if (n > 0) {
                 target[n] = '\0';
@@ -111,8 +143,13 @@ static int connect_or_bind(int fd, const struct sockaddr *address, socklen_t len
     if (error != 0) {
         return shim_fail(error);
     }
+    if (!address_enter(&target)) {
+        return -1;
+    }
     const struct sockaddr *host = (const struct sockaddr *)&target.storage;
-    return binding ? bind(fd, host, target.length) : connect(fd, host, target.length);
+    int result = binding ? bind(fd, host, target.length) : connect(fd, host, target.length);
+    address_leave(&target);
+    return result;
 }
 
 static int shim_bind(int fd, const struct sockaddr *address, socklen_t length) {
@@ -255,7 +292,12 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     struct msghdr copy = *message;
     copy.msg_name = &target.storage;
     copy.msg_namelen = target.length;
-    return sendmsg(fd, &copy, flags);
+    if (!address_enter(&target)) {
+        return -1;
+    }
+    ssize_t count = sendmsg(fd, &copy, flags);
+    address_leave(&target);
+    return count;
 }
 DARWIN_SHIM(sendmsg)
 
@@ -269,7 +311,12 @@ static ssize_t shim_sendto(int fd, const void *buffer, size_t size, int flags, c
     if (error != 0) {
         return shim_fail(error);
     }
-    return sendto(fd, buffer, size, flags, (const struct sockaddr *)&target.storage, target.length);
+    if (!address_enter(&target)) {
+        return -1;
+    }
+    ssize_t count = sendto(fd, buffer, size, flags, (const struct sockaddr *)&target.storage, target.length);
+    address_leave(&target);
+    return count;
 }
 DARWIN_SHIM(sendto)
 

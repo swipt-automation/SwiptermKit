@@ -9,6 +9,19 @@
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#ifdef DARWIN_WORKER
+#include "worker/process.h"
+#endif
+
+#ifdef DARWIN_WORKER
+pid_t darwin_host_pid(const darwin_slot *slot, pid_t pid) {
+    return pid == getpid() || slot == nullptr ? (getpid)() : (pid_t)slot->unique_id;
+}
+
+bool darwin_describe_process(pid_t pid, darwin_process_info *info) {
+    return darwin_client_process_info(worker_process.broker, pid, info) == 0;
+}
+#endif
 
 pid_t darwin_visible_parent(pid_t pid) {
     return darwin_member(darwin_runtime.registry, pid) ? pid : 1;
@@ -61,11 +74,46 @@ static bool kinfo_matches(const struct kinfo_proc *info, int selector, int argum
     }
 }
 
+static bool kinfo_host(const darwin_slot *slot, pid_t pid, struct kinfo_proc *info) {
+    pid_t host_pid = darwin_host_pid(slot, pid);
+    bool found = false;
+#ifdef DARWIN_WORKER
+    if (host_pid == (getpid)()) {
+#endif
+        int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, host_pid};
+        size_t size = sizeof(*info);
+        found = sysctl(mib, 4, info, &size, nullptr, 0) == 0 && size == sizeof(*info);
+#ifdef DARWIN_WORKER
+    }
+    darwin_process_info process;
+    if (!darwin_describe_process(pid, &process)) {
+        return false;
+    }
+    if (!found) {
+        // The sandbox hides other processes.
+        *info = (struct kinfo_proc){};
+        info->kp_proc.p_starttime.tv_sec = darwin_runtime.registry->boot_time.tv_sec;
+        info->kp_proc.p_priority = info->kp_proc.p_usrpri = PUSER;
+    }
+    struct extern_proc *proc = &info->kp_proc;
+    struct eproc *eproc = &info->kp_eproc;
+    proc->p_pid = pid;
+    proc->p_stat = process.zombie ? SZOMB : process.stopped ? SSTOP : SRUN;
+    proc->p_flag = (proc->p_flag & ~P_CONTROLT) | P_LP64 | (process.pty ? P_CONTROLT : 0);
+    eproc->e_ppid = process.parent;
+    eproc->e_pgid = process.group;
+    eproc->e_flag = pid == process.session ? EPROC_SLEADER : 0;
+    eproc->e_tdev = process.pty ? makedev(16, process.pty) : NODEV;
+    eproc->e_tpgid = process.foreground;
+    return true;
+#else
+    return found;
+#endif
+}
+
 static bool kinfo_read(const darwin_slot *slot, pid_t pid, int selector, int argument, struct kinfo_proc *info) {
-    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    size_t size = sizeof(*info);
     darwin_cred cred;
-    if (!darwin_slot_cred(slot, pid, &cred) || sysctl(mib, 4, info, &size, nullptr, 0) != 0 || size != sizeof(*info) ||
+    if (!darwin_slot_cred(slot, pid, &cred) || !kinfo_host(slot, pid, info) ||
         !kinfo_matches(info, selector, argument, &cred)) {
         return false;
     }

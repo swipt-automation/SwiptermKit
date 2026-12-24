@@ -74,7 +74,8 @@ typedef struct {
 } distributed_listener;
 
 static bool distributed_path(const char *name, char path[PATH_MAX]) {
-    return snprintf(path, PATH_MAX, "%s/notify/%s", darwin_runtime.registry->socket_dir, name) < PATH_MAX;
+    const char *directory = darwin_runtime.registry->socket_dir;
+    return snprintf(path, PATH_MAX, "%s/notify/%s", *directory ? directory : darwin_runtime.run_path, name) < PATH_MAX;
 }
 
 static int distributed_socket(const char *name, bool listening) {

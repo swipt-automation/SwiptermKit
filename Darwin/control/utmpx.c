@@ -2,6 +2,7 @@
 
 #include "control/server.h"
 #include "shared/files.h"
+#include "shared/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -61,12 +62,14 @@ int darwin_utmpx_write(darwin_container *container, struct utmpx *record) {
     return error;
 }
 
-int darwin_utmpx_boot(darwin_container *container) {
-    int error = prepare_file(container, "private" _PATH_UTMPX, true);
-    if (!error) {
-        error = prepare_file(container, "private" DARWIN_WTMPX, false);
+int darwin_utmpx_boot(darwin_container *container, char **error_message) {
+    static const char utmpx[] = "private" _PATH_UTMPX, wtmpx[] = "private" DARWIN_WTMPX;
+    int error = darwin_error(error_message, "prepare", utmpx, prepare_file(container, utmpx, true))
+                    ?: darwin_error(error_message, "prepare", wtmpx, prepare_file(container, wtmpx, false));
+    if (error) {
+        return error;
     }
     struct utmpx boot = {.ut_type = BOOT_TIME};
     TIMESPEC_TO_TIMEVAL(&boot.ut_tv, &container->registry->boot_time);
-    return error ?: darwin_utmpx_write(container, &boot);
+    return darwin_error(error_message, "write", utmpx, darwin_utmpx_write(container, &boot));
 }

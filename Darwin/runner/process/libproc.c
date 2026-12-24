@@ -5,6 +5,9 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/proc_info.h"
+#ifdef DARWIN_WORKER
+#include "worker/program.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -89,6 +92,52 @@ struct xnu_proc_bsdshortinfo {
 _Static_assert(sizeof(struct xnu_proc_bsdinfo) == 136);
 _Static_assert(sizeof(struct xnu_proc_bsdshortinfo) == 64);
 
+// Fetches what the kernel or, for a virtual process, the broker knows.
+static int process_info(const darwin_slot *slot, pid_t pid, int flavor, uint64_t argument, void *buffer, int size) {
+    pid_t host_pid = darwin_host_pid(slot, pid);
+#ifdef DARWIN_WORKER
+    int saved = errno;
+    int bytes = host_pid == (getpid)()
+                    ? __proc_info(XNU_PROC_INFO_CALL_PIDINFO, host_pid, flavor, argument, buffer, size)
+                    : shim_fail(EPERM);
+    bool brief = flavor == XNU_PROC_PIDT_SHORTBSDINFO;
+    int needed = brief ? (int)sizeof(struct xnu_proc_bsdshortinfo) : (int)sizeof(struct xnu_proc_bsdinfo);
+    if ((!brief && flavor != XNU_PROC_PIDTBSDINFO && flavor != XNU_PROC_PIDTASKALLINFO) || !buffer || size < needed) {
+        return bytes;
+    }
+    darwin_process_info process;
+    if (!darwin_describe_process(pid, &process) || (bytes <= 0 && flavor == XNU_PROC_PIDTASKALLINFO)) {
+        return bytes;
+    }
+    if (bytes <= 0) {
+        // The sandbox hides other processes.
+        errno = saved;
+        memset(buffer, 0, (size_t)needed);
+        bytes = needed;
+    }
+    uint32_t status = process.zombie ? SZOMB : process.stopped ? SSTOP : SRUN;
+    if (brief) {
+        struct xnu_proc_bsdshortinfo *info = buffer;
+        info->pbsi_pid = (uint32_t)pid;
+        info->pbsi_ppid = (uint32_t)process.parent;
+        info->pbsi_pgid = (uint32_t)process.group;
+        info->pbsi_status = status;
+        return bytes;
+    }
+    struct xnu_proc_bsdinfo *info = buffer;
+    info->pbi_pid = (uint32_t)pid;
+    info->pbi_ppid = (uint32_t)process.parent;
+    info->pbi_pgid = (uint32_t)process.group;
+    info->pbi_status = status;
+    info->pbi_flags = (info->pbi_flags & ~XNU_PROC_FLAG_CONTROLT) | (process.pty ? XNU_PROC_FLAG_CONTROLT : 0);
+    info->e_tdev = process.pty ? (uint32_t)makedev(16, process.pty) : (uint32_t)NODEV;
+    info->e_tpgid = (uint32_t)process.foreground;
+    return bytes;
+#else
+    return __proc_info(XNU_PROC_INFO_CALL_PIDINFO, host_pid, flavor, argument, buffer, size);
+#endif
+}
+
 static bool pid_selected(const darwin_slot *slot, pid_t pid, int type, int argument) {
     switch (type) {
     case XNU_PROC_ALL_PIDS:
@@ -97,8 +146,7 @@ static bool pid_selected(const darwin_slot *slot, pid_t pid, int type, int argum
         return getpgid(pid) == argument;
     case XNU_PROC_TTY_ONLY: {
         struct xnu_proc_bsdinfo info;
-        return __proc_info(XNU_PROC_INFO_CALL_PIDINFO, pid, XNU_PROC_PIDTBSDINFO, 1, &info, sizeof(info)) ==
-                   sizeof(info) &&
+        return process_info(slot, pid, XNU_PROC_PIDTBSDINFO, 1, &info, sizeof(info)) == sizeof(info) &&
                (info.pbi_flags & XNU_PROC_FLAG_CONTROLT) && info.e_tdev == (uint32_t)argument;
     }
     case XNU_PROC_UID_ONLY:
@@ -109,8 +157,7 @@ static bool pid_selected(const darwin_slot *slot, pid_t pid, int type, int argum
     }
     case XNU_PROC_PPID_ONLY: {
         struct xnu_proc_bsdshortinfo info;
-        return __proc_info(XNU_PROC_INFO_CALL_PIDINFO, pid, XNU_PROC_PIDT_SHORTBSDINFO, 1, &info, sizeof(info)) ==
-                   sizeof(info) &&
+        return process_info(slot, pid, XNU_PROC_PIDT_SHORTBSDINFO, 1, &info, sizeof(info)) == sizeof(info) &&
                darwin_visible_parent((pid_t)info.pbsi_ppid) == argument;
     }
     default:
@@ -133,9 +180,18 @@ static int list_pids(int type, int argument, pid_t *out, int size) {
     return (count + (out ? 0 : 20)) * (int)sizeof(pid_t);
 }
 
+static bool fd_listed(pid_t pid, int fd) {
+    return pid == (getpid)() ? darwin_fd_visible(fd) : darwin_fd_public(fd);
+}
+
 static int member_fds(pid_t pid, darwin_fd_info **out) {
-    int capacity = 64 * (int)sizeof(**out);
     *out = nullptr;
+#ifdef DARWIN_WORKER
+    if (pid != (getpid)()) {
+        return shim_fail(EPERM);
+    }
+#endif
+    int capacity = 64 * (int)sizeof(**out);
     int bytes;
     for (;;) {
         *out = reallocf(*out, (size_t)capacity);
@@ -155,8 +211,18 @@ static int member_fds(pid_t pid, darwin_fd_info **out) {
     }
     darwin_fd_info *files = *out;
     int visible = 0;
+    bool self = pid == (getpid)();
     for (int i = 0; i < bytes / (int)sizeof(*files); ++i) {
-        if (darwin_fd_public(files[i].fd)) {
+#ifdef DARWIN_WORKER
+        bool listed = self ? darwin_fd_public(files[i].fd) &&
+                                 (terminal_known_fd(files[i].fd) ||
+                                  (!program_host_file(files[i].fd) &&
+                                   !program_guarded_fd_type(files[i].fd, files[i].type)))
+                           : darwin_fd_public(files[i].fd);
+#else
+        bool listed = self ? darwin_fd_visible(files[i].fd) : darwin_fd_public(files[i].fd);
+#endif
+        if (listed) {
             files[visible++] = files[i];
         }
     }
@@ -164,12 +230,12 @@ static int member_fds(pid_t pid, darwin_fd_info **out) {
 }
 
 int darwin_fd_list(darwin_fd_info **out) {
-    return member_fds(getpid(), out);
+    return member_fds((getpid)(), out);
 }
 
 static int list_fds(pid_t pid, void *buffer, int size) {
     darwin_fd_info *files;
-    int count = member_fds(pid, &files);
+    int count = member_fds(darwin_host_pid(darwin_member(darwin_runtime.registry, pid), pid), &files);
     if (count < 0) {
         return -1;
     }
@@ -225,12 +291,21 @@ static int bsd_info(pid_t pid, int flavor, void *buffer, const darwin_slot *slot
         strlcpy(info->pbi_comm, name, sizeof(info->pbi_comm));
         strlcpy(info->pbi_name, name, sizeof(info->pbi_name));
         darwin_fd_info *files;
-        int count = member_fds(pid, &files);
+#ifdef DARWIN_WORKER
+        int saved = errno;
+#endif
+        int count = member_fds(darwin_host_pid(slot, pid), &files);
+#ifdef DARWIN_WORKER
+        if (count < 0) {
+            errno = saved;
+        }
+#else
         if (count < 0) {
             darwin_program_free(&program);
             return -1;
         }
-        info->pbi_nfiles = count ? (uint32_t)files[count - 1].fd + 1 : 0;
+#endif
+        info->pbi_nfiles = count > 0 ? (uint32_t)files[count - 1].fd + 1 : 0;
         free(files);
     }
     darwin_program_free(&program);
@@ -270,7 +345,7 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
             return shim_fail(ESRCH);
         }
     }
-    if (call == XNU_PROC_INFO_CALL_PIDFDINFO && !darwin_fd_public((int)argument)) {
+    if (call == XNU_PROC_INFO_CALL_PIDFDINFO && !fd_listed(darwin_host_pid(slot, pid), (int)argument)) {
         return shim_fail(EBADF);
     }
     if (call == XNU_PROC_INFO_CALL_PIDINFO && flavor == XNU_PROC_PIDLISTFDS) {
@@ -279,7 +354,27 @@ int shim___proc_info(int call, int pid, int flavor, uint64_t argument, void *buf
         }
         return list_fds(pid, buffer, size);
     }
-    int bytes = __proc_info(call, pid, flavor, argument, buffer, size);
+#ifdef DARWIN_WORKER
+    int saved = errno;
+#endif
+    int bytes;
+    if (call == XNU_PROC_INFO_CALL_PIDINFO) {
+        bytes = process_info(slot, pid, flavor, argument, buffer, size);
+    } else {
+        pid_t target = slot ? darwin_host_pid(slot, pid) : pid;
+#ifdef DARWIN_WORKER
+        bytes =
+            slot && target != (getpid)() ? shim_fail(EPERM) : __proc_info(call, target, flavor, argument, buffer, size);
+#else
+        bytes = __proc_info(call, target, flavor, argument, buffer, size);
+#endif
+    }
+#ifdef DARWIN_WORKER
+    if (bytes < 0 && buffer && call == XNU_PROC_INFO_CALL_PIDINFO && flavor == XNU_PROC_PIDPATHINFO) {
+        errno = saved;
+        bytes = size;
+    }
+#endif
     if (bytes < 0 || !buffer) {
         return bytes;
     }

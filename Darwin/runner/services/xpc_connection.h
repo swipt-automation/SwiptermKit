@@ -65,6 +65,7 @@ darwin_conn *darwin_conn_of(xpc_connection_t object);
 darwin_conn *darwin_conn_inactive(xpc_connection_t connection, const char *message);
 [[noreturn]] void darwin_conn_bug(const char *message);
 darwin_conn_identity darwin_conn_identify(pid_t pid);
+darwin_conn_identity darwin_conn_identify_host(pid_t host_pid);
 
 xpc_connection_t shim_xpc_connection_create_listener(const char *name, dispatch_queue_t queue);
 void shim_xpc_connection_activate(xpc_connection_t connection);

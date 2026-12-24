@@ -14,6 +14,15 @@
 #include <string.h>
 #include <unistd.h>
 #include <uuid/uuid.h>
+#ifdef DARWIN_WORKER
+#include "worker/control.h"
+#include "worker/shim.h"
+
+#include <mach/mach.h>
+#include <pthread.h>
+
+extern xpc_endpoint_t xpc_endpoint_create_mach_port_4sim(mach_port_t);
+#endif
 
 typedef enum {
     PROCESS,
@@ -347,8 +356,48 @@ static void find_job(job_search *search, darwin_xpc_scope scope) {
 
 // MARK: - Broker
 
+void darwin_xpc_reset(void) {
+    pthread_mutex_lock(&darwin_locks.bundles);
+    if (pending_images) {
+        xpc_release(pending_images);
+        pending_images = nullptr;
+    }
+    if (bundle_services) {
+        xpc_release(bundle_services);
+        bundle_services = nullptr;
+    }
+    pthread_mutex_unlock(&darwin_locks.bundles);
+}
+
+#ifdef DARWIN_WORKER
+static xpc_endpoint_t broker_endpoint;
+static pthread_once_t broker_endpoint_once = PTHREAD_ONCE_INIT;
+
+static void init_broker_endpoint(void) {
+    if (MACH_PORT_VALID(worker_xpc_broker_port)) {
+        // Consumes the send right.
+        broker_endpoint = xpc_endpoint_create_mach_port_4sim(worker_xpc_broker_port);
+    }
+}
+#endif
+
+bool darwin_xpc_has_broker(void) {
+#ifdef DARWIN_WORKER
+    return MACH_PORT_VALID(worker_xpc_broker_port);
+#else
+    return *darwin_runtime.registry->broker_name != '\0';
+#endif
+}
+
 xpc_connection_t darwin_xpc_broker(void) {
+#ifdef DARWIN_WORKER
+    worker_taint();
+    pthread_once(&broker_endpoint_once, init_broker_endpoint);
+    xpc_connection_t broker =
+        broker_endpoint ? xpc_connection_create_from_endpoint(broker_endpoint) : host_mach_service("", nullptr, 0);
+#else
     xpc_connection_t broker = host_mach_service(darwin_runtime.registry->broker_name, nullptr, 0);
+#endif
     xpc_connection_set_event_handler(broker, ^(xpc_object_t event) { (void)event; });
     return broker;
 }

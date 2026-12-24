@@ -1,0 +1,432 @@
+#include "LibSwiptermDarwinExtension.h"
+
+#include "control/backend.h"
+#include "control/server.h"
+#include "darwin_broker.h"
+#include "darwin_pty.h"
+#include "shared/log.h"
+#include "shared/namespace.h"
+#include "worker/launch.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/queue.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static_assert((int)SWIPTERM_DARWIN_TERMINAL_OUTPUT == (int)DARWIN_PTY_EVENT_OUTPUT &&
+              (int)SWIPTERM_DARWIN_TERMINAL_WRITABLE == (int)DARWIN_PTY_EVENT_WRITABLE &&
+              (int)SWIPTERM_DARWIN_TERMINAL_EOF == (int)DARWIN_PTY_EVENT_EOF);
+
+extern int fileport_makeport(int fd, mach_port_t *port);
+
+// A process that swipterm_darwin_spawn started.
+typedef struct session {
+    LIST_ENTRY(session) entry;
+    pid_t process;
+    uint32_t slot;
+    bool service;
+    bool started;
+    // swipterm_darwin_spawn is about to return it.
+    bool reported;
+    bool ended;
+    int error;
+    char *message;
+    darwin_login *login;
+} session;
+
+typedef struct {
+    swipterm_darwin_workers options;
+    darwin_container *container;
+    darwin_broker *broker;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    LIST_HEAD(, session) sessions;
+} workers;
+
+static workers *workers_of(const darwin_container *container) {
+    return container->backend_context;
+}
+
+// Called with the lock held.
+static session *session_of(workers *workers, pid_t process) {
+    session *item;
+    LIST_FOREACH(item, &workers->sessions, entry) {
+        if (item->process == process) {
+            return item;
+        }
+    }
+    item = calloc(1, sizeof(*item));
+    item->process = process;
+    LIST_INSERT_HEAD(&workers->sessions, item, entry);
+    return item;
+}
+
+static void session_free(session *session) {
+    LIST_REMOVE(session, entry);
+    free(session->message);
+    free(session);
+}
+
+// MARK: - Callbacks of the broker
+
+static void worker_launch(void *context, uint64_t worker, mach_port_t bootstrap) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    options->worker_launch(options->context, worker, bootstrap);
+}
+
+static void worker_kill(void *context, uint64_t worker) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    options->worker_kill(options->context, worker);
+}
+
+static void worker_ended(void *context, uint64_t worker) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    options->worker_ended(options->context, worker);
+}
+
+static void release_slot(darwin_registry *registry, pid_t process, int slot_index) {
+    if (slot_index >= 0 && slot_index < DARWIN_SLOT_COUNT) {
+        darwin_slot *slot = &registry->slots[slot_index];
+        pid_t owner = slot->pid;
+        if (owner == process || owner == -process) {
+            darwin_slot_release(slot);
+            return;
+        }
+    }
+    for (size_t index = 0; index < DARWIN_SLOT_COUNT; ++index) {
+        darwin_slot *slot = &registry->slots[index];
+        pid_t owner = slot->pid;
+        if (owner == process || owner == -process) {
+            darwin_slot_release(slot);
+        }
+    }
+}
+
+static void process_started(void *context, pid_t process, int error, const char *message) {
+    workers *workers = context;
+    pthread_mutex_lock(&workers->lock);
+    session *session = session_of(workers, process);
+    if (session->service) {
+        uint32_t slot = session->slot;
+        if (error) {
+            session_free(session);
+        } else {
+            session->started = true;
+        }
+        pthread_mutex_unlock(&workers->lock);
+        if (error) {
+            darwin_registry *registry = workers->container->registry;
+            darwin_slot *entry = slot < DARWIN_SLOT_COUNT ? &registry->slots[slot] : nullptr;
+            if (entry && (entry->pid == INT_MIN || entry->pid == process || entry->pid == -process)) {
+                darwin_slot_release(entry);
+            } else {
+                release_slot(registry, process, -1);
+            }
+            darwin_broker_process_ended(workers->container->services, process);
+        }
+        return;
+    }
+    session->started = true;
+    session->error = error;
+    session->message = message ? strdup(message) : nullptr;
+    pthread_cond_broadcast(&workers->changed);
+    pthread_mutex_unlock(&workers->lock);
+}
+
+static void process_ended(void *context, pid_t process) {
+    workers *workers = context;
+    release_slot(workers->container->registry, process, darwin_broker_ended_slot(workers->broker));
+    darwin_broker_process_ended(workers->container->services, process);
+}
+
+static void process_exited(void *context, pid_t process, int status) {
+    workers *workers = context;
+    pthread_mutex_lock(&workers->lock);
+    session *session = session_of(workers, process);
+    bool service = session->service;
+    darwin_login *login = session->login;
+    if (session->reported) {
+        session_free(session);
+    } else {
+        session->ended = true;
+    }
+    pthread_mutex_unlock(&workers->lock);
+    if (login) {
+        darwin_login_end(login);
+    }
+    if (!service) {
+        workers->options.process_exited(workers->options.context, process, status);
+    }
+}
+
+static void terminal_changed(void *context, uint32_t terminal, darwin_pty_event events) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    options->terminal_changed(options->context, terminal, (swipterm_darwin_terminal_event)events);
+}
+
+static int sign(void *context, int source, off_t offset, size_t size, int *fd, uint8_t digest[32],
+                char **error_message) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    return options->sign(options->context, source, offset, size, fd, digest, error_message);
+}
+
+// MARK: - Processes
+
+static int add_file(int fd, mach_port_t *ports, size_t *count) {
+    if (fileport_makeport(fd, &ports[*count]) != 0) {
+        return errno;
+    }
+    ++*count;
+    return 0;
+}
+
+static int add_standard_file(const swipterm_darwin_spawn_options *options, int index, mach_port_t *ports, size_t *count,
+                             bool *non_terminal) {
+    if (options->stdio[index] >= 0) {
+        struct stat st;
+        *non_terminal = fstat(options->stdio[index], &st) == 0 && !S_ISSOCK(st.st_mode);
+        return add_file(options->stdio[index], ports, count);
+    }
+    *non_terminal = true;
+    int fd = open("/dev/null", (index == 0 ? O_RDONLY : O_WRONLY) | O_CLOEXEC);
+    int error = fd < 0 ? errno : add_file(fd, ports, count);
+    close(fd);
+    return error;
+}
+
+static int start(workers *workers, const swipterm_darwin_spawn_options *options, uint32_t slot,
+                 const darwin_payload *payload, bool service, pid_t *process_out, char **error_message) {
+    if (!workers) {
+        return ESRCH;
+    }
+    uint32_t terminal = 0;
+    if (!service) {
+        for (int index = 0; options->session && !terminal && index < 3; ++index) {
+            terminal = options->stdio[index] < 0 ? 0 : darwin_pty_of_slave(workers->broker, options->stdio[index]);
+        }
+    }
+    pthread_mutex_lock(&workers->lock);
+    pid_t process = 0;
+    int error = darwin_broker_spawn(workers->broker, payload, terminal, &process);
+    if (error) {
+        pthread_mutex_unlock(&workers->lock);
+        return darwin_error(error_message, "find a worker for", options->path, error);
+    }
+    session *session = session_of(workers, process);
+    session->slot = slot;
+    if (service) {
+        session->service = true;
+        session->reported = true;
+        pthread_mutex_unlock(&workers->lock);
+        *process_out = process;
+        return 0;
+    }
+    darwin_login *login = nullptr;
+    char line[16];
+    snprintf(line, sizeof(line), "ttys%03u", terminal);
+    while (!session->started) {
+        pthread_cond_wait(&workers->changed, &workers->lock);
+        session = session_of(workers, process);
+    }
+    error = session->error;
+    if (error && session->message) {
+        darwin_set_error(error_message, "%s", session->message);
+    }
+    if (error || session->ended) {
+        session_free(session);
+    } else {
+        session->reported = true;
+        if (terminal && darwin_login_begin(workers->container, options->user, line, process, &login) == 0) {
+            session->login = login;
+        }
+    }
+    pthread_mutex_unlock(&workers->lock);
+    *process_out = process;
+    return error;
+}
+
+static int spawn_process(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
+                         bool service, pid_t *process, char **error_message) {
+    const char *directory = options->working_directory ?: "/";
+    int cwd = darwin_namespace_open(container, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cwd < 0) {
+        return darwin_error(error_message, "open the working directory", directory, errno);
+    }
+    // The process that claimed the slot is not one of the container.
+    slot->pid = INT_MIN;
+    uint32_t slot_index = (uint32_t)darwin_slot_index(container, slot);
+    alignas(launch_program) uint8_t storage[sizeof(launch_program) + 3 * sizeof(launch_fd)] = {};
+    launch_program *launch = (launch_program *)storage;
+    launch->state = (launch_state){
+        .slot = slot_index,
+        .fd_count = 3,
+        .umask = 022,
+    };
+    mach_port_t ports[4];
+    size_t count = 0;
+    int error = add_file(cwd, ports, &count);
+    for (int index = 0; !error && index < 3; ++index) {
+        bool non_terminal = false;
+        error = add_standard_file(options, index, ports, &count, &non_terminal);
+        launch->fds[index] = (launch_fd){.fd = index, .non_terminal = non_terminal};
+    }
+    if (error) {
+        darwin_error(error_message, "send the files of", options->path, error);
+    } else {
+        darwin_payload payload = {.data = launch, .size = sizeof(storage), .ports = ports, .port_count = count};
+        error = start(workers_of(container), options, slot_index, &payload, service, process, error_message);
+    }
+    for (size_t index = 0; index < count; ++index) {
+        mach_port_deallocate(mach_task_self(), ports[index]);
+    }
+    close(cwd);
+    return error;
+}
+
+static int spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
+                 pid_t *process, char **error_message) {
+    return spawn_process(container, options, slot, false, process, error_message);
+}
+
+static int spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, darwin_slot *slot,
+                         pid_t *process, char **error_message) {
+    return spawn_process(container, options, slot, true, process, error_message);
+}
+
+static pid_t process_of(darwin_container *container, pid_t peer) {
+    workers *workers = workers_of(container);
+    return workers ? darwin_broker_process_of_worker(workers->broker, peer) : 0;
+}
+
+static int kill_process(darwin_container *container, pid_t process, int signal) {
+    workers *workers = workers_of(container);
+    return workers ? darwin_broker_kill(workers->broker, process, signal) : ESRCH;
+}
+
+static void kill_all(darwin_container *container) {
+    workers *workers = workers_of(container);
+    if (workers) {
+        darwin_broker_kill(workers->broker, -1, SIGKILL);
+    }
+}
+
+static void destroy(darwin_container *container) {
+    workers *workers = workers_of(container);
+    if (!workers) {
+        return;
+    }
+    darwin_broker_destroy(workers->broker);
+    session *session;
+    while ((session = LIST_FIRST(&workers->sessions))) {
+        if (!session->service) {
+            workers->options.process_exited(workers->options.context, session->process, SIGKILL);
+        }
+        session_free(session);
+    }
+    pthread_cond_destroy(&workers->changed);
+    pthread_mutex_destroy(&workers->lock);
+    free(workers);
+    container->backend_context = nullptr;
+}
+
+static const darwin_backend backend = {
+    .spawn = spawn,
+    .spawn_service = spawn_service,
+    .process_of = process_of,
+    .kill = kill_process,
+    .kill_all = kill_all,
+    .destroy = destroy,
+};
+
+int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
+                                        const swipterm_darwin_workers *callbacks, darwin_container **out,
+                                        char **error_message) {
+    darwin_registry_virtual = true;
+    darwin_container *container;
+    int error = darwin_container_create(options, &backend, &container, error_message);
+    if (error) {
+        return error;
+    }
+    workers *workers = calloc(1, sizeof(*workers));
+    workers->options = *callbacks;
+    workers->container = container;
+    LIST_INIT(&workers->sessions);
+    pthread_mutex_init(&workers->lock, nullptr);
+    pthread_cond_init(&workers->changed, nullptr);
+    darwin_broker_options broker = {
+        .idle_workers = callbacks->idle_workers,
+        .max_processes = callbacks->max_processes,
+        .callbacks = {.worker_launch = worker_launch,
+                      .worker_kill = worker_kill,
+                      .worker_ended = worker_ended,
+                      .process_started = process_started,
+                      .process_ended = process_ended,
+                      .process_exited = process_exited,
+                      .pty_changed = terminal_changed},
+        .sign = callbacks->sign ? sign : nullptr,
+        .context = workers,
+        .worker_data = container->run_path,
+        .worker_data_size = strlen(container->run_path) + 1,
+        .service_port = container->services ? container->services->broker_port : MACH_PORT_NULL,
+    };
+    error = darwin_broker_create(&broker, &workers->broker);
+    if (error) {
+        free(workers);
+        darwin_error(error_message, "create the broker of", container->run_path, error);
+        swipterm_darwin_destroy(container);
+        return error;
+    }
+    container->backend_context = workers;
+    *out = container;
+    return 0;
+}
+
+void swipterm_darwin_worker_ended(darwin_container *container, uint64_t worker, const char *reason) {
+    darwin_broker_worker_ended(workers_of(container)->broker, worker, reason);
+}
+
+void swipterm_darwin_trim_idle_workers(darwin_container *container, size_t keep) {
+    workers *pool = container ? workers_of(container) : nullptr;
+    if (pool && pool->broker) {
+        darwin_broker_trim_idle(pool->broker, keep);
+    }
+}
+
+int swipterm_darwin_kill(darwin_container *container, pid_t process, int signal) {
+    return darwin_broker_kill(workers_of(container)->broker, process, signal);
+}
+
+// MARK: - Terminals
+
+int swipterm_darwin_terminal_create(darwin_container *container, unsigned short columns, unsigned short rows,
+                                    uint32_t *terminal, int *slave) {
+    darwin_broker *broker = workers_of(container)->broker;
+    int error = darwin_pty_create(broker, nullptr, &(struct winsize){.ws_col = columns, .ws_row = rows}, terminal);
+    if (!error && (error = darwin_pty_open_slave(broker, *terminal, slave))) {
+        darwin_pty_close(broker, *terminal);
+    }
+    return error;
+}
+
+void swipterm_darwin_terminal_close(darwin_container *container, uint32_t terminal) {
+    darwin_pty_close(workers_of(container)->broker, terminal);
+}
+
+int swipterm_darwin_terminal_resize(darwin_container *container, uint32_t terminal, unsigned short columns,
+                                    unsigned short rows) {
+    return darwin_pty_set_size(workers_of(container)->broker, terminal,
+                               &(struct winsize){.ws_col = columns, .ws_row = rows});
+}
+
+ssize_t swipterm_darwin_terminal_read(darwin_container *container, uint32_t terminal, void *buffer, size_t size) {
+    return darwin_pty_read(workers_of(container)->broker, terminal, buffer, size);
+}
+
+ssize_t swipterm_darwin_terminal_write(darwin_container *container, uint32_t terminal, const void *buffer,
+                                       size_t size) {
+    return darwin_pty_write(workers_of(container)->broker, terminal, buffer, size);
+}

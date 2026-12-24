@@ -4,6 +4,18 @@
 
 pid_t darwin_visible_parent(pid_t pid);
 const char *darwin_proc_name(const char *path);
+#ifdef DARWIN_WORKER
+#include "darwin_broker.h"
+
+// The process that the kernel knows a virtual one as.
+pid_t darwin_host_pid(const darwin_slot *slot, pid_t pid);
+bool darwin_describe_process(pid_t pid, darwin_process_info *info);
+#else
+static inline pid_t darwin_host_pid(const darwin_slot *slot, pid_t pid) {
+    (void)slot;
+    return pid;
+}
+#endif
 int darwin_proc_program(const darwin_slot *slot, pid_t pid, darwin_program *program);
 
 typedef struct {

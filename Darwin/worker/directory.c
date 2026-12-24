@@ -1,0 +1,145 @@
+#include "runner/filesystem/filesystem.h"
+#include "shared/descriptors.h"
+#include "worker/control.h"
+#include "worker/shim.h"
+#include "worker/terminal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern ssize_t __getdirentries64(int, char *, size_t, off_t *);
+
+enum : size_t { BUFFER_SIZE = 32 << 10 };
+
+typedef struct position {
+    struct position *next;
+    off_t block;
+    size_t offset;
+} position;
+
+typedef struct _telldir {
+    position *first;
+    // Where the current block starts.
+    off_t block;
+} positions;
+
+DIR *guest_fdopendir(int fd) {
+    struct stat info;
+    if (fstat(fd, &info) != 0) {
+        return nullptr;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        errno = ENOTDIR;
+        return nullptr;
+    }
+    DIR *directory = guest_calloc(1, sizeof(*directory) + sizeof(positions));
+    char *buffer = guest_malloc(BUFFER_SIZE);
+    if (!directory || !buffer) {
+        guest_free(directory);
+        guest_free(buffer);
+        return nullptr;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    directory->__dd_fd = fd;
+    directory->__dd_buf = buffer;
+    directory->__dd_len = (int)BUFFER_SIZE;
+    directory->__dd_td = (struct _telldir *)(directory + 1);
+    return directory;
+}
+
+static DIR *shim_fdopendir(int fd) {
+    return darwin_fd_visible(fd) ? guest_fdopendir(fd) : nullptr;
+}
+WORKER_SHIM(fdopendir)
+
+struct dirent *guest_readdir(DIR *directory) {
+    for (;;) {
+        if ((size_t)directory->__dd_loc >= (size_t)directory->__dd_size) {
+            if (directory->__dd_flags & __DTF_ATEND) {
+                return nullptr;
+            }
+            directory->__dd_td->block = lseek(directory->__dd_fd, 0, SEEK_CUR);
+            off_t base;
+            ssize_t size =
+                __getdirentries64(directory->__dd_fd, directory->__dd_buf, (size_t)directory->__dd_len, &base);
+            directory->__dd_loc = 0;
+            directory->__dd_size = size > 0 ? (typeof(directory->__dd_size))size : 0;
+            if (size <= 0) {
+                return nullptr;
+            }
+        }
+        struct dirent *entry = (struct dirent *)(directory->__dd_buf + directory->__dd_loc);
+        if (!entry->d_reclen) {
+            return nullptr;
+        }
+        directory->__dd_loc += entry->d_reclen;
+        if (entry->d_ino) {
+            return entry;
+        }
+    }
+}
+
+int guest_closedir(DIR *directory) {
+    if (!directory) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = directory->__dd_fd;
+    for (position *item = directory->__dd_td->first; item;) {
+        position *next = item->next;
+        guest_free(item);
+        item = next;
+    }
+    guest_free(directory->__dd_buf);
+    guest_free(directory);
+    return guest_close(fd);
+}
+WORKER_SHIM_AS(closedir, guest_closedir)
+
+static void restart(DIR *directory, off_t block) {
+    lseek(directory->__dd_fd, block, SEEK_SET);
+    directory->__dd_loc = 0;
+    if (!(directory->__dd_flags & __DTF_SKIPREAD)) {
+        directory->__dd_size = 0;
+    }
+}
+
+static long shim_telldir(DIR *directory) {
+    position *item = guest_malloc(sizeof(*item));
+    if (!item) {
+        return -1;
+    }
+    bool started = directory->__dd_size != 0;
+    *item = (position){.next = directory->__dd_td->first,
+                       .block = started ? directory->__dd_td->block : lseek(directory->__dd_fd, 0, SEEK_CUR),
+                       .offset = started ? (size_t)directory->__dd_loc : 0};
+    directory->__dd_td->first = item;
+    return (long)item;
+}
+WORKER_SHIM(telldir)
+
+static void shim_seekdir(DIR *directory, long token) {
+    for (const position *item = directory->__dd_td->first; item; item = item->next) {
+        if ((long)item == token) {
+            restart(directory, item->block);
+            while ((size_t)directory->__dd_loc < item->offset && guest_readdir(directory)) {}
+            return;
+        }
+    }
+}
+WORKER_SHIM(seekdir)
+
+static void shim_rewinddir(DIR *directory) {
+    // A list of descriptors is made again.
+    directory->__dd_flags &= ~(__DTF_SKIPREAD | __DTF_ATEND);
+    restart(directory, 0);
+}
+WORKER_SHIM(rewinddir)
+
+static int shim_dirfd(DIR *directory) {
+    return directory->__dd_fd;
+}
+WORKER_SHIM(dirfd)

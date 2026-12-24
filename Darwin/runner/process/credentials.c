@@ -2,6 +2,7 @@
 
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "runner/system/users.h"
 
 #include <bsm/audit.h>
@@ -229,8 +230,8 @@ int shim_issetugid(void) {
 DARWIN_SHIM(issetugid)
 
 char *shim_getlogin(void) {
-    static _Thread_local char login[sizeof(((darwin_cred *)nullptr)->login)];
-    strlcpy(login, darwin_cred_current()->login, sizeof(login));
+    DARWIN_THREAD_BUFFER(login, sizeof(((darwin_cred *)nullptr)->login), login);
+    strlcpy(login, darwin_cred_current()->login, sizeof(((darwin_cred *)nullptr)->login));
     return login[0] == '\0' ? nullptr : login;
 }
 DARWIN_SHIM(getlogin)

@@ -3,6 +3,7 @@
 #include "shared/container.h"
 #include "shared/descriptors.h"
 #include "shared/files.h"
+#include "shared/log.h"
 #include "shared/metadata.h"
 
 #include <errno.h>
@@ -14,20 +15,34 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-int darwin_mount_open(darwin_mount *mount) {
-    const char *directory = mount->host;
-    char parent[PATH_MAX];
-    mount->leaf = ".";
-    if (!mount->directory) {
-        strlcpy(parent, mount->host, sizeof(parent));
-        *strrchr(parent, '/') = '\0';
-        directory = parent[0] == '\0' ? "/" : parent;
-        mount->leaf = strrchr(mount->host, '/') + 1;
+static int file_mount_open(darwin_mount *mount, char **error_message) {
+    mount->fd = AT_FDCWD;
+    mount->leaf = mount->host;
+    struct statfs info = {};
+    if (statfs(mount->host, &info) != 0) {
+        // The sandbox of an app extension denies this for devices that it can open.
+        struct stat file;
+        if ((errno != EPERM && errno != EACCES) || lstat(mount->host, &file) != 0) {
+            return darwin_error(error_message, "statfs", mount->host, errno);
+        }
+        info.f_fsid = (fsid_t){};
     }
-    mount->fd = darwin_fd_private(open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    mount->host_fsid = info.f_fsid;
+    return 0;
+}
+
+int darwin_mount_open(darwin_mount *mount, char **error_message) {
+    if (!mount->directory) {
+        return file_mount_open(mount, error_message);
+    }
+    mount->leaf = ".";
+    mount->fd = darwin_fd_private(open(mount->host, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (mount->fd < 0) {
+        return darwin_error(error_message, "open", mount->host, errno);
+    }
     struct statfs info;
-    if (mount->fd < 0 || fstatfs(mount->fd, &info) != 0) {
-        return errno;
+    if (fstatfs(mount->fd, &info) != 0) {
+        return darwin_error(error_message, "statfs", mount->host, errno);
     }
     mount->host_fsid = info.f_fsid;
     return 0;
@@ -38,7 +53,7 @@ void darwin_mount_release(darwin_mount *mount) {
         return;
     }
     if (mount->fd >= 0) {
-        close(mount->fd);
+        (close)(mount->fd);
     }
     for (size_t index = 0; index < mount->made_count; ++index) {
         free(mount->made[index]);
@@ -99,7 +114,7 @@ void darwin_mounts_release(darwin_mounts *mounts) {
         for (size_t j = 0; j < DIRECTORY_WAYS; ++j) {
             int fd = mounts->directories[i].entries[j].fd;
             if (fd >= 0) {
-                close(fd);
+                (close)(fd);
             }
         }
     }
@@ -110,7 +125,7 @@ void darwin_mounts_release(darwin_mounts *mounts) {
     errno = saved;
 }
 
-int darwin_mounts_init(darwin_container *container) {
+int darwin_mounts_init(darwin_container *container, char **error_message) {
     darwin_vfs *vfs = &container->vfs;
     pthread_mutex_init(&vfs->lock, nullptr);
     char path[PATH_MAX];
@@ -118,12 +133,12 @@ int darwin_mounts_init(darwin_container *container) {
     void *data;
     int error = darwin_map_file(path, &data, &vfs->manifest_size);
     if (error != 0) {
-        return error;
+        return darwin_error(error_message, "open", path, error);
     }
     vfs->manifest = darwin_manifest_load(data, vfs->manifest_size);
     if (vfs->manifest == nullptr) {
         munmap(data, vfs->manifest_size);
-        return EINVAL;
+        return darwin_error(error_message, "read", path, EINVAL);
     }
     return 0;
 }

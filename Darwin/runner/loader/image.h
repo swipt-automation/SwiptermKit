@@ -4,6 +4,7 @@
 
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <time.h>
 
 typedef struct darwin_image darwin_image;
 typedef struct darwin_host_library darwin_host_library;
@@ -32,12 +33,18 @@ struct darwin_image {
     const char *install_name;
     dev_t dev;
     ino_t ino;
+    struct timespec mtime;
+    struct timespec ctime;
     uint8_t *file;
     size_t file_size;
     const uint8_t *slice;
     size_t slice_size;
     const struct mach_header_64 *header;
     const struct linkedit_data_command *signature;
+    uint8_t *xml_entitlements;
+    size_t xml_entitlements_size;
+    uint8_t *der_entitlements;
+    size_t der_entitlements_size;
     struct section_64 *sections;
     uint32_t section_count;
     uint64_t vm_base;
@@ -65,6 +72,8 @@ struct darwin_image {
     uint32_t sdk_version;
     bool macos;
     darwin_class_fixup *class_fixups;
+    bool header_owned;
+    bool exports_owned;
     bool has_objc;
     bool visiting;
     bool linked;
@@ -85,6 +94,10 @@ void darwin_image_list_add(darwin_image_list *list, darwin_image *image);
 
 void darwin_loader_lock(void);
 void darwin_loader_unlock(void);
+#ifdef DARWIN_WORKER
+// How often the calling thread holds the lock, which a forked child then holds as well.
+unsigned darwin_loader_depth(void);
+#endif
 
 extern darwin_image *darwin_main_image;
 extern darwin_image_list darwin_images;
@@ -107,4 +120,5 @@ static inline uintptr_t darwin_section_address(const darwin_image *image, const 
     return image->base + (section->addr - image->vm_base);
 }
 
+void darwin_image_detach_file(darwin_image *image);
 void darwin_image_discard(darwin_image *image);

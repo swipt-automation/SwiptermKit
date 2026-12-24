@@ -536,7 +536,7 @@ DARWIN_SHIM(dyld_image_release_4HWTrace)
 static dispatch_data_t shim_dyld_image_segment_data_4HWTrace(void *handle, const char *segment) {
     if (!is_guest(handle)) {
         typeof(&shim_dyld_image_segment_data_4HWTrace) read = HOST(dyld_image_segment_data_4HWTrace);
-        return read ? read(handle, segment) : nullptr;
+        return read ? (read)(handle, segment) : nullptr;
     }
     __block dispatch_data_t data = nullptr;
     image_content(guest_object(handle), segment, nullptr, ^(const void *bytes, uint64_t, uint64_t length) {

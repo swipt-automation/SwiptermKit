@@ -5,6 +5,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,73 +35,75 @@ static size_t vector_size(char **values, uint32_t *count) {
     return size;
 }
 
-int darwin_program_write(darwin_container *container, const darwin_slot *slot, const darwin_program *program) {
-    program_header header = {.session = program->session, .proxy = program->proxy, .prepared = program->prepared};
+static void serialize_program(const darwin_program *program, const program_header *header, void *buffer) {
     const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
-    size_t size = sizeof(header) + vector_size(program->argv, &header.argc) + vector_size(program->envp, &header.envc);
-    size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + 3;
-    char *buffer = malloc(size);
-    if (!buffer) {
-        return ENOMEM;
-    }
-    memcpy(buffer, &header, sizeof(header));
-    char *cursor = buffer + sizeof(header);
+    memcpy(buffer, header, sizeof(*header));
+    char *cursor = (char *)buffer + sizeof(*header);
     cursor = stpcpy(cursor, program->path) + 1;
     cursor = stpcpy(cursor, exec_path) + 1;
     cursor = stpcpy(cursor, sandbox) + 1;
-    for (uint32_t i = 0; i < header.argc; ++i) {
+    for (uint32_t i = 0; i < header->argc; ++i) {
         cursor = stpcpy(cursor, program->argv[i]) + 1;
     }
-    for (uint32_t i = 0; i < header.envc; ++i) {
+    for (uint32_t i = 0; i < header->envc; ++i) {
         cursor = stpcpy(cursor, program->envp[i]) + 1;
     }
-    char path[PATH_MAX], temp[PATH_MAX];
-    program_path(container, slot, path);
-    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
-    int fd = mkostemp(temp, O_CLOEXEC);
-    int code = fd < 0 || fchmod(fd, 0600) != 0 ? errno : darwin_write_all(fd, buffer, size);
-    free(buffer);
-    if (fd >= 0) {
-        close(fd);
-        if (code == 0 && rename(temp, path) != 0) {
-            code = errno;
+}
+
+static void write_inline_bytes(darwin_program_slot *entry, const void *data, size_t size) {
+    uint32_t seq = (atomic_load_explicit(&entry->sequence, memory_order_relaxed) + 1) | 1;
+    atomic_store_explicit(&entry->sequence, seq, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    if (size) {
+        memcpy(entry->data, data, size);
+    }
+    entry->size = (uint32_t)size;
+    atomic_store_explicit(&entry->sequence, seq + 1, memory_order_release);
+}
+
+static int read_inline_bytes(darwin_container *container, const darwin_slot *slot,
+                             uint8_t buffer[DARWIN_PROGRAM_INLINE_MAX], size_t *size_out) {
+    const darwin_program_slot *entry = &container->registry->programs[darwin_slot_index(container, slot)];
+    for (unsigned spins = 0;; ++spins) {
+        uint32_t seq = atomic_load_explicit(&entry->sequence, memory_order_acquire);
+        if (seq & 1) {
+            if (atomic_load_explicit(&slot->pid, memory_order_acquire) == 0) {
+                return ESRCH;
+            }
+            if (spins > 10000) {
+                return EAGAIN;
+            }
+            sched_yield();
+            continue;
         }
-        if (code != 0) {
-            unlink(temp);
+        uint32_t size = entry->size;
+        if (size > DARWIN_PROGRAM_INLINE_MAX) {
+            if (spins > 10000) {
+                return EAGAIN;
+            }
+            continue;
+        }
+        if (size > 0) {
+            memcpy(buffer, entry->data, size);
+        }
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&entry->sequence, memory_order_relaxed) == seq) {
+            *size_out = size;
+            return 0;
         }
     }
-    return code;
 }
 
-int darwin_program_link(darwin_container *container, const darwin_slot *from, const darwin_slot *to) {
-    char source[PATH_MAX], target[PATH_MAX];
-    program_path(container, from, source);
-    program_path(container, to, target);
-    unlink(target);
-    return link(source, target) == 0 ? 0 : errno;
-}
-
-void darwin_program_free(darwin_program *program) {
-    free(program->argv);
-    *program = (darwin_program){};
-}
-
-int darwin_program_read(darwin_container *container, const darwin_slot *slot, darwin_program *program) {
-    char path[PATH_MAX];
-    program_path(container, slot, path);
-    void *data;
-    size_t size;
-    int code = darwin_map_file(path, &data, &size);
-    if (code) {
-        return code;
+static int parse_program(const void *data, size_t size, darwin_program *program) {
+    if (size < sizeof(program_header)) {
+        return ENOEXEC;
     }
     const program_header *header = data;
     // Darwin startup code finds envp and apple directly after argv.
     size_t pointers = (size_t)header->argc + header->envc + 4;
     char **argv = calloc(1, pointers * sizeof(char *) + size - sizeof(*header));
     if (!argv) {
-        munmap(data, size);
         return ENOMEM;
     }
     char **envp = argv + header->argc + 1;
@@ -126,6 +130,102 @@ int darwin_program_read(darwin_container *container, const darwin_slot *slot, da
         .proxy = header->proxy,
         .prepared = header->prepared,
     };
-    munmap(data, size);
     return 0;
+}
+
+int darwin_program_write(darwin_container *container, const darwin_slot *slot, const darwin_program *program) {
+    program_header header = {.session = program->session, .proxy = program->proxy, .prepared = program->prepared};
+    const char *exec_path = program->exec_path ?: "";
+    const char *sandbox = program->sandbox ?: "";
+    size_t size = sizeof(header) + vector_size(program->argv, &header.argc) + vector_size(program->envp, &header.envc);
+    size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + 3;
+    darwin_program_slot *entry = &container->registry->programs[darwin_slot_index(container, slot)];
+    if (size <= DARWIN_PROGRAM_INLINE_MAX) {
+        uint32_t seq = (atomic_load_explicit(&entry->sequence, memory_order_relaxed) + 1) | 1;
+        atomic_store_explicit(&entry->sequence, seq, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        serialize_program(program, &header, entry->data);
+        entry->size = (uint32_t)size;
+        atomic_store_explicit(&entry->sequence, seq + 1, memory_order_release);
+        return 0;
+    }
+    char *buffer = malloc(size);
+    if (!buffer) {
+        return ENOMEM;
+    }
+    serialize_program(program, &header, buffer);
+    char path[PATH_MAX], temp[PATH_MAX];
+    program_path(container, slot, path);
+    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
+    int fd = mkostemp(temp, O_CLOEXEC);
+    int code = fd < 0 || fchmod(fd, 0600) != 0 ? errno : darwin_write_all(fd, buffer, size);
+    free(buffer);
+    if (fd >= 0) {
+        (close)(fd);
+        if (code == 0 && rename(temp, path) != 0) {
+            code = errno;
+        }
+        if (code != 0) {
+            unlink(temp);
+        }
+    }
+    if (code == 0) {
+        write_inline_bytes(entry, nullptr, 0);
+    }
+    return code;
+}
+
+int darwin_program_link(darwin_container *container, const darwin_slot *from, const darwin_slot *to) {
+    if (from == to) {
+        return 0;
+    }
+    darwin_program_slot *target_entry = &container->registry->programs[darwin_slot_index(container, to)];
+    uint32_t seq = (atomic_load_explicit(&target_entry->sequence, memory_order_relaxed) + 1) | 1;
+    atomic_store_explicit(&target_entry->sequence, seq, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    size_t size = 0;
+    int code = read_inline_bytes(container, from, target_entry->data, &size);
+    target_entry->size = code == 0 ? (uint32_t)size : 0;
+    atomic_store_explicit(&target_entry->sequence, seq + 1, memory_order_release);
+    if (code || size > 0) {
+        return code;
+    }
+    char source[PATH_MAX], target[PATH_MAX];
+    program_path(container, from, source);
+    program_path(container, to, target);
+    unlink(target);
+    return link(source, target) == 0 ? 0 : errno;
+}
+
+void darwin_program_free(darwin_program *program) {
+    free(program->argv);
+    *program = (darwin_program){};
+}
+
+int darwin_program_read(darwin_container *container, const darwin_slot *slot, darwin_program *program) {
+    uint8_t *copy = malloc(DARWIN_PROGRAM_INLINE_MAX);
+    if (!copy) {
+        return ENOMEM;
+    }
+    size_t size = 0;
+    int code = read_inline_bytes(container, slot, copy, &size);
+    if (code == 0 && size > 0) {
+        code = parse_program(copy, size, program);
+        free(copy);
+        return code;
+    }
+    free(copy);
+    if (code) {
+        return code;
+    }
+    char path[PATH_MAX];
+    program_path(container, slot, path);
+    void *data;
+    code = darwin_map_file(path, &data, &size);
+    if (code) {
+        return code;
+    }
+    code = parse_program(data, size, program);
+    munmap(data, size);
+    return code;
 }

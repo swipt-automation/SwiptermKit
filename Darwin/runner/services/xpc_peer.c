@@ -22,6 +22,20 @@ extern void xpc_connection_get_audit_token(xpc_connection_t, audit_token_t *);
 extern pid_t native_pid(xpc_connection_t) __asm__("_xpc_connection_get_pid");
 extern void native_token(xpc_object_t, audit_token_t *) __asm__("_xpc_dictionary_get_audit_token");
 
+static darwin_conn_identity identity_from_slot(pid_t pid, const darwin_slot *slot, const darwin_cred *cred) {
+    pid_t session = getsid(pid);
+    return (darwin_conn_identity){
+        .pid = pid,
+        .serial = slot->unique_id,
+        .euid = cred->uid,
+        .ruid = cred->ruid,
+        .auid = cred->auid,
+        .egid = cred->groups[0],
+        .rgid = cred->rgid,
+        .asid = session > 0 ? session : 0,
+    };
+}
+
 darwin_conn_identity darwin_conn_identify(pid_t pid) {
     darwin_cred cred;
     const darwin_slot *slot = darwin_peer_slot(pid, &cred);
@@ -30,17 +44,28 @@ darwin_conn_identity darwin_conn_identify(pid_t pid) {
         unknown.pid = pid > 0 ? pid : 0;
         return unknown;
     }
-    pid_t session = getsid(pid);
-    return (darwin_conn_identity){
-        .pid = pid,
-        .serial = slot->unique_id,
-        .euid = cred.uid,
-        .ruid = cred.ruid,
-        .auid = cred.auid,
-        .egid = cred.groups[0],
-        .rgid = cred.rgid,
-        .asid = session > 0 ? session : 0,
-    };
+    return identity_from_slot(pid, slot, &cred);
+}
+
+darwin_conn_identity darwin_conn_identify_host(pid_t host_pid) {
+    if (!darwin_registry_virtual) {
+        return darwin_conn_identify(host_pid);
+    }
+    if (host_pid > 0) {
+        for (size_t i = 0; i < DARWIN_SLOT_COUNT; ++i) {
+            const darwin_slot *slot = &darwin_runtime.registry->slots[i];
+            pid_t pid = slot->pid;
+            if (pid > 0 && slot->unique_id == (uint64_t)host_pid) {
+                darwin_cred cred;
+                if (darwin_slot_cred(slot, pid, &cred) && slot->unique_id == (uint64_t)host_pid) {
+                    return identity_from_slot(pid, slot, &cred);
+                }
+            }
+        }
+    }
+    darwin_conn_identity unknown = DARWIN_CONN_UNKNOWN;
+    unknown.pid = host_pid > 0 ? host_pid : 0;
+    return unknown;
 }
 
 static int remote_program(const darwin_conn_identity *remote, darwin_program *program) {
@@ -55,7 +80,7 @@ static darwin_conn_identity remote_of(xpc_connection_t connection) {
         return c->remote;
     }
     if (!c->send_queue) {
-        return darwin_conn_identify(native_pid(connection));
+        return darwin_conn_identify_host(native_pid(connection));
     }
     pthread_mutex_lock(&darwin_locks.xpc);
     darwin_conn_identity remote = c->remote;
@@ -143,7 +168,7 @@ static void shim_xpc_dictionary_get_audit_token(xpc_object_t dictionary, audit_t
     if (!token->val[5]) {
         return;
     }
-    darwin_conn_identity remote = darwin_conn_identify((pid_t)token->val[5]);
+    darwin_conn_identity remote = darwin_conn_identify_host((pid_t)token->val[5]);
     if (remote.serial) {
         audit_token_fill(&remote, token);
     }

@@ -27,6 +27,10 @@ package final class TerminationState: @unchecked Sendable {
 
     package init() {}
 
+    package var hasExited: Bool {
+        lock.withLock { termination != nil }
+    }
+
     package func exit(_ termination: ProcessTermination) {
         let waiters = lock.withLock {
             self.termination = termination

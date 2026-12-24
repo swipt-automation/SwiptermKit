@@ -15,6 +15,9 @@ struct swipterm_darwin_container {
     pthread_mutex_t directory_lock;
     struct darwin_services *services;
     swipterm_darwin_callbacks callbacks;
+    // NULL when the runner runs the processes.
+    const struct darwin_backend *backend;
+    void *backend_context;
     int data_lock;
     int run_lock;
 };

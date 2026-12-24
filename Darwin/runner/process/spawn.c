@@ -13,9 +13,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef DARWIN_WORKER
+#include "worker/process.h"
+#include "worker/spawn.h"
+#endif
 
 static int run_program(const darwin_launch *request, bool replace, bool spawn, pid_t *pid,
-                       const posix_spawn_file_actions_t *actions, const posix_spawnattr_t *attributes) {
+                       const darwin_spawn_files *files, const posix_spawnattr_t *attributes) {
     darwin_slot *slot = replace ? darwin_self : darwin_slot_claim(&darwin_runtime, &request->cred);
     if (!slot) {
         return errno;
@@ -34,9 +38,11 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
         if (replace) {
             darwin_slot_write(slot, &request->cred);
         }
+#ifndef DARWIN_WORKER
         char index[16];
         snprintf(index, sizeof(index), "%d", darwin_slot_index(&darwin_runtime, slot));
         char *argv[] = {(char *)darwin_runtime.runner_path, (char *)darwin_runtime.run_path, index, nullptr};
+#endif
         pthread_mutex_lock(&darwin_locks.fd);
         if (spawn) {
             pid_t child;
@@ -50,21 +56,35 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             if (!replace) {
                 slot->quarantine = darwin_self->quarantine;
             }
-            error = posix_spawn(&child, argv[0], actions, attributes, argv, darwin_host_env);
+#ifdef DARWIN_WORKER
+            pthread_mutex_unlock(&darwin_locks.fd);
+            error = replace ? worker_spawn_replace(files, attributes) : worker_spawn(slot, files, attributes, &child);
+            pthread_mutex_lock(&darwin_locks.fd);
+#else
+            error = posix_spawn(&child, argv[0], files->actions ? &files->actions : nullptr, attributes, argv,
+                                darwin_host_env);
+#endif
             if (error && replace) {
                 slot->responsible = previous_responsible;
             }
             pthread_mutex_unlock(&darwin_locks.fd);
             if (!error) {
+#ifndef DARWIN_WORKER
                 error = darwin_slot_publish(slot, child);
+#endif
                 if (!error && pid) {
                     *pid = child;
                 }
             }
         } else {
+#ifdef DARWIN_WORKER
+            pthread_mutex_unlock(&darwin_locks.fd);
+            error = worker_exec();
+#else
             execve(argv[0], argv, darwin_host_env);
             error = errno;
             pthread_mutex_unlock(&darwin_locks.fd);
+#endif
         }
         if (replace) {
             darwin_slot_write(slot, darwin_cred_current());
@@ -107,8 +127,7 @@ static int spawn_process(pid_t *pid, const char *file, const posix_spawn_file_ac
         }
         error = darwin_executable_find(&request, files.dirfd, file, path);
         if (!error) {
-            error = run_program(&request, flags & POSIX_SPAWN_SETEXEC, true, pid,
-                                files.actions ? &files.actions : nullptr, attributes);
+            error = run_program(&request, flags & POSIX_SPAWN_SETEXEC, true, pid, &files, attributes);
         }
         free(request.arguments);
     }

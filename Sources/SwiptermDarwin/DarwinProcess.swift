@@ -51,11 +51,36 @@ public final class DarwinProcess: Sendable {
     }
 
     public let id: pid_t
-    private let state = TerminationState()
-    private let queue = DispatchQueue(label: "SwiptermDarwin.Process")
-    private let source: DispatchSourceProcess
+    private let state: TerminationState
+    private let kill: @Sendable (Int32) -> Int32
 
-    init(container: OpaquePointer, _ configuration: Configuration) throws {
+    /// `kill` returns 0 or an error code.
+    init(id: pid_t, state: TerminationState, kill: @escaping @Sendable (Int32) -> Int32) {
+        self.id = id
+        self.state = state
+        self.kill = kill
+    }
+
+    convenience init(child id: pid_t) {
+        let state = TerminationState()
+        let queue = DispatchQueue(label: "SwiptermDarwin.Process")
+        let source = DispatchSource.makeProcessSource(identifier: id, eventMask: .exit, queue: queue)
+        source.setEventHandler {
+            source.cancel()
+            var status: Int32 = 0
+            while waitpid(id, &status, 0) < 0, errno == EINTR {}
+            state.exit(ProcessTermination(status: status))
+        }
+        source.activate()
+        self.init(id: id, state: state) { signal in
+            queue.sync {
+                if source.isCancelled { return ESRCH }
+                return Darwin.kill(id, signal) == 0 ? 0 : errno
+            }
+        }
+    }
+
+    static func spawn(_ configuration: Configuration, in container: OpaquePointer) throws -> pid_t {
         let arguments = [configuration.executablePath] + configuration.arguments
         let environment = configuration.environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         var pid: pid_t = 0
@@ -83,15 +108,7 @@ public final class DarwinProcess: Sendable {
             }
         }
         try checkDarwin(code, message: message)
-        id = pid
-        source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
-        source.setEventHandler { [source, state, pid] in
-            source.cancel()
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) < 0, errno == EINTR {}
-            state.exit(ProcessTermination(status: status))
-        }
-        source.activate()
+        return pid
     }
 
     public var termination: ProcessTermination {
@@ -101,11 +118,7 @@ public final class DarwinProcess: Sendable {
     }
 
     public func send(_ signal: ProcessSignal) throws(POSIXError) {
-        let code = queue.sync {
-            if source.isCancelled { return ESRCH }
-            return kill(id, signal.rawValue) == 0 ? 0 : errno
-        }
-        try checkDarwin(code)
+        try checkDarwin(kill(signal.rawValue))
     }
 }
 

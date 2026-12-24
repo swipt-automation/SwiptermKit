@@ -6,12 +6,21 @@
 #include "runner/loader/sections.h"
 #include "runner/shim.h"
 #include "shared/log.h"
+#ifdef DARWIN_WORKER
+#include "worker/control.h"
+#include "worker/shim.h"
+#define DARWIN_RUNNER_HEADER _mh_dylib_header
+#else
+#define DARWIN_RUNNER_HEADER _mh_execute_header
+#endif
 
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -111,8 +120,11 @@ static int shim_compare(const void *left, const void *right) {
 }
 
 static void shims_load(void) {
+    if (shims != nullptr) {
+        return;
+    }
     unsigned long size = 0;
-    const uint8_t *section = getsectiondata(&_mh_execute_header, "__DATA_CONST", "__darwin_shims", &size);
+    const uint8_t *section = getsectiondata(&DARWIN_RUNNER_HEADER, "__DATA_CONST", "__darwin_shims", &size);
     shim_count = size / sizeof(darwin_shim);
     shims = malloc(size);
     memcpy(shims, section, size);
@@ -120,6 +132,11 @@ static void shims_load(void) {
 }
 
 static bool shim_resolve(const char *name, uintptr_t *address) {
+#ifdef DARWIN_WORKER
+    if (worker_symbol(name, address)) {
+        return true;
+    }
+#endif
     darwin_shim key = {.name = name};
     const darwin_shim *found = bsearch(&key, shims, shim_count, sizeof(darwin_shim), shim_compare);
     if (found != nullptr) {
@@ -128,7 +145,115 @@ static bool shim_resolve(const char *name, uintptr_t *address) {
     return found != nullptr;
 }
 
-static bool override_resolve(const char *library, const char *name, bool flat, uintptr_t *address) {
+typedef enum {
+    LOOKUP_MISS,
+    LOOKUP_HOST,
+    LOOKUP_SHIM,
+    LOOKUP_STATEFUL_SHIM,
+} lookup_result;
+
+enum : size_t {
+    DLSYM_CACHE_SIZE = 4096,
+    DLSYM_CACHE_MASK = DLSYM_CACHE_SIZE - 1,
+    DLSYM_CACHE_LIMIT = DLSYM_CACHE_SIZE * 3 / 4,
+};
+
+typedef struct {
+    const void *handle;
+    char *name;
+    uintptr_t address;
+    uint64_t hash;
+} dlsym_cache_entry;
+
+static os_unfair_lock dlsym_cache_lock = OS_UNFAIR_LOCK_INIT;
+static dlsym_cache_entry dlsym_cache[DLSYM_CACHE_SIZE];
+static size_t dlsym_cache_count;
+
+static uint64_t dlsym_cache_hash(const void *handle, const char *name) {
+    uint64_t hash = 14695981039346656037ull ^ (uintptr_t)handle;
+    hash *= 1099511628211ull;
+    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; ++p) {
+        hash ^= *p;
+        hash *= 1099511628211ull;
+    }
+    hash ^= hash >> 33;
+    return hash;
+}
+
+static bool dlsym_cache_lookup(const void *handle, const char *name, uintptr_t *address) {
+    uint64_t hash = dlsym_cache_hash(handle, name);
+    size_t index = (size_t)hash & DLSYM_CACHE_MASK;
+    os_unfair_lock_lock(&dlsym_cache_lock);
+    for (;;) {
+        const dlsym_cache_entry *entry = &dlsym_cache[index];
+        if (entry->handle == nullptr) {
+            os_unfair_lock_unlock(&dlsym_cache_lock);
+            return false;
+        }
+        if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
+            *address = entry->address;
+            os_unfair_lock_unlock(&dlsym_cache_lock);
+            return true;
+        }
+        index = (index + 1) & DLSYM_CACHE_MASK;
+    }
+}
+
+static void dlsym_cache_store(const void *handle, const char *name, uintptr_t address) {
+    uint64_t hash = dlsym_cache_hash(handle, name);
+    os_unfair_lock_lock(&dlsym_cache_lock);
+    size_t index = (size_t)hash & DLSYM_CACHE_MASK;
+    for (;;) {
+        dlsym_cache_entry *entry = &dlsym_cache[index];
+        if (entry->handle == nullptr) {
+            break;
+        }
+        if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
+            entry->address = address;
+            os_unfair_lock_unlock(&dlsym_cache_lock);
+            return;
+        }
+        index = (index + 1) & DLSYM_CACHE_MASK;
+    }
+    if (dlsym_cache_count >= DLSYM_CACHE_LIMIT) {
+        for (size_t i = 0; i < DLSYM_CACHE_SIZE; ++i) {
+            free(dlsym_cache[i].name);
+        }
+        memset(dlsym_cache, 0, sizeof(dlsym_cache));
+        dlsym_cache_count = 0;
+        index = (size_t)hash & DLSYM_CACHE_MASK;
+    }
+    char *copy = strdup(name);
+    if (copy != nullptr) {
+        dlsym_cache[index] = (dlsym_cache_entry){
+            .handle = handle,
+            .name = copy,
+            .address = address,
+            .hash = hash,
+        };
+        ++dlsym_cache_count;
+    }
+    os_unfair_lock_unlock(&dlsym_cache_lock);
+}
+
+static bool shim_has_host_state(const char *base) {
+    const char *unprefixed = base + strspn(base, "_");
+    return strncmp(unprefixed, "notify_", 7) == 0 || strncmp(unprefixed, "xpc_", 4) == 0 ||
+           strncmp(unprefixed, "dispatch_", 9) == 0 ||
+           strcmp(unprefixed, "bootstrap_look_up") == 0 ||
+           strcmp(unprefixed, "bootstrap_look_up2") == 0 ||
+           strcmp(unprefixed, "bootstrap_look_up3") == 0 ||
+           strcmp(unprefixed, "bootstrap_look_up_per_user") == 0 ||
+           strcmp(unprefixed, "container_xpc_connection_is_shared") == 0 ||
+           strcmp(unprefixed, "launch_version_for_user_service_4coresim") == 0 ||
+           strcmp(unprefixed, "swipterm_crash_reporting") == 0 ||
+           strcmp(unprefixed, "swipterm_distributed_listen") == 0 ||
+           strcmp(unprefixed, "swipterm_launch_job") == 0 ||
+           strcmp(unprefixed, "swipterm_xpc_register_listener") == 0 ||
+           strcmp(unprefixed, "swipterm_objc_route") == 0;
+}
+
+static lookup_result override_resolve(const char *library, const char *name, bool flat, uintptr_t *address) {
     for (size_t i = 0; i < override_count; ++i) {
         const darwin_override *override = &overrides[i];
         if (strcmp(override->name, name) != 0) {
@@ -137,12 +262,12 @@ static bool override_resolve(const char *library, const char *name, bool flat, u
         char path[DARWIN_PATH_MAX];
         darwin_host_library_path(override->library, path, sizeof(path));
         if (flat && strcmp(library, path) != 0) {
-            return false;
+            return LOOKUP_MISS;
         }
         *address = (uintptr_t)(override->resolve != nullptr ? override->resolve() : override->address);
-        return true;
+        return override->resolve != nullptr ? LOOKUP_STATEFUL_SHIM : LOOKUP_SHIM;
     }
-    return false;
+    return LOOKUP_MISS;
 }
 
 [[noreturn]] static void shim_dyld_stub_binder(void) {
@@ -150,37 +275,41 @@ static bool override_resolve(const char *library, const char *name, bool flat, u
 }
 DARWIN_SHIM(dyld_stub_binder)
 
-static bool runtime_symbol_resolve(const char *base, uintptr_t *address) {
+static lookup_result runtime_symbol_resolve(const char *base, uintptr_t *address) {
     if (strcmp(base, "_tlv_bootstrap") == 0) {
         *address = (uintptr_t)darwin_tlv_get_addr;
-        return true;
+        return LOOKUP_SHIM;
     }
     if (strcmp(base, "environ") == 0) {
         *address = (uintptr_t)_NSGetEnviron();
-        return true;
+        return LOOKUP_SHIM;
     }
     if (strcmp(base, "__progname") == 0) {
         *address = (uintptr_t)_NSGetProgname();
-        return true;
+        return LOOKUP_SHIM;
     }
     if (strcmp(base, "NXArgc") == 0) {
         *address = (uintptr_t)_NSGetArgc();
-        return true;
+        return LOOKUP_SHIM;
     }
     if (strcmp(base, "NXArgv") == 0) {
         *address = (uintptr_t)_NSGetArgv();
-        return true;
+        return LOOKUP_SHIM;
     }
-    return shim_resolve(base, address);
+    if (!shim_resolve(base, address)) {
+        return LOOKUP_MISS;
+    }
+    return shim_has_host_state(base) ? LOOKUP_STATEFUL_SHIM : LOOKUP_SHIM;
 }
 
-bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address) {
-    bool runtime = !flat || library->handle == darwin_libsystem_handle;
+static lookup_result library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address) {
+    void *handle = darwin_host_library_handle(library);
+    bool runtime = !flat || handle == darwin_libsystem_handle;
     if (strcmp(name, "dyld_stub_binder") == 0) {
-        return runtime && shim_resolve(name, address);
+        return runtime && shim_resolve(name, address) ? LOOKUP_SHIM : LOOKUP_MISS;
     }
     if (name[0] != '_') {
-        return false;
+        return LOOKUP_MISS;
     }
     char base[1024];
     strlcpy(base, name + 1, sizeof(base));
@@ -188,20 +317,49 @@ bool darwin_host_library_lookup(darwin_host_library *library, const char *name, 
     if (variant != nullptr) {
         *variant = '\0';
     }
-    if ((runtime && runtime_symbol_resolve(base, address)) || override_resolve(library->path, name, flat, address)) {
-        return true;
+    lookup_result resolved = runtime ? runtime_symbol_resolve(base, address) : LOOKUP_MISS;
+    if (resolved != LOOKUP_MISS) {
+        return resolved;
+    }
+    resolved = override_resolve(library->path, name, flat, address);
+    if (resolved != LOOKUP_MISS) {
+        return resolved;
     }
     const char *unprefixed = base + strspn(base, "_");
     if (strncmp(unprefixed, "xpc_connection_", 15) == 0 ||
         strcmp(unprefixed, "container_xpc_connection_is_shared") == 0) {
-        return false;
+        return LOOKUP_MISS;
     }
-    void *symbol = dlsym(library->handle, name + 1);
+    if (handle != nullptr && dlsym_cache_lookup(handle, name + 1, address)) {
+        return LOOKUP_HOST;
+    }
+    void *symbol = dlsym(handle, name + 1);
     if (symbol == nullptr && variant != nullptr) {
-        symbol = dlsym(library->handle, base);
+        symbol = dlsym(handle, base);
+    }
+    if (symbol == nullptr) {
+        return LOOKUP_MISS;
+    }
+    if (handle != nullptr && _dyld_shared_cache_contains_path(library->path)) {
+        dlsym_cache_store(handle, name + 1, (uintptr_t)symbol);
     }
     *address = (uintptr_t)symbol;
-    return symbol != nullptr;
+    return LOOKUP_HOST;
+}
+
+bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address) {
+    lookup_result result = library_lookup(library, name, flat, address);
+    if (result == LOOKUP_MISS) {
+        return false;
+    }
+#ifdef DARWIN_WORKER
+    if (result == LOOKUP_HOST) {
+        worker_symbol_used(library->path, name);
+    } else if (result == LOOKUP_STATEFUL_SHIM) {
+        worker_taint();
+    }
+#endif
+    return true;
 }
 
 bool darwin_flat_lookup(darwin_image *caller, const char *name, uintptr_t *address) {
@@ -235,7 +393,11 @@ int darwin_symbols_init(void) {
     darwin_libsystem_handle = libsystem->handle;
     shims_load();
     unsigned long size = 0;
-    overrides = (const void *)getsectiondata(&_mh_execute_header, "__DATA_CONST", "__darwin_ovrd", &size);
+    overrides = (const void *)getsectiondata(&DARWIN_RUNNER_HEADER, "__DATA_CONST", "__darwin_ovrd", &size);
     override_count = size / sizeof(*overrides);
+#ifdef DARWIN_WORKER
+    return 0;
+#else
     return darwin_missing_init();
+#endif
 }

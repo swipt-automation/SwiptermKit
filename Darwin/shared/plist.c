@@ -18,7 +18,7 @@ xpc_object_t darwin_plist_read(int fd) {
             munmap(bytes, size);
         }
     }
-    close(fd);
+    (close)(fd);
     if (result != nullptr && xpc_get_type(result) != XPC_TYPE_DICTIONARY) {
         xpc_release(result);
         return nullptr;

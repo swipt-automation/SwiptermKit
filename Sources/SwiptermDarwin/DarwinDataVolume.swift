@@ -28,7 +28,9 @@ public struct DarwinDataVolume: Sendable {
 
     /// Creates an empty volume at `url`.
     public static func create(at url: URL) throws(POSIXError) -> DarwinDataVolume {
-        try checkDarwin(swipterm_darwin_data_create(url.path))
+        var message: UnsafeMutablePointer<CChar>?
+        let code = swipterm_darwin_data_create(url.path, &message)
+        try checkDarwin(code, message: message)
         return DarwinDataVolume(url: url)
     }
 
@@ -68,13 +70,16 @@ public struct DarwinDataVolume: Sendable {
     public var size: Int64 {
         get throws(POSIXError) {
             var size: Int64 = 0
-            try checkDarwin(swipterm_darwin_data_size(url.path, &size))
+            var message: UnsafeMutablePointer<CChar>?
+            let code = swipterm_darwin_data_size(url.path, &size, &message)
+            try checkDarwin(code, message: message)
             return size
         }
     }
 
     /// Adds a local user with a home directory in /Users unless the volume has it already. The first user of a volume
-    /// also installs the system's data template. A passwordless administrator can run sudo without authenticating.
+    /// also installs the system's data template. A passwordless administrator can run sudo without authenticating. Without
+    /// a `systemRoot`, the app's bundle must contain the system.
     public func createUser(
         name: String,
         realName: String,
@@ -82,13 +87,15 @@ public struct DarwinDataVolume: Sendable {
         groupID: gid_t,
         shell: String,
         password: String?,
-        administrator: Bool
+        administrator: Bool,
+        systemRoot: URL? = nil
     ) throws {
         var message: UnsafeMutablePointer<CChar>?
         let home = "Users/\(name)"
+        let system = systemRoot ?? DarwinSystem.root
         let code = withOptionalCString(password) { password in
             swipterm_darwin_data_create_user(
-                DarwinSystem.root.path, url.path, name, realName, userID, groupID, "/" + home, shell, password, administrator, &message
+                system.path, url.path, name, realName, userID, groupID, "/" + home, shell, password, administrator, &message
             )
         }
         try checkDarwin(code, message: message)

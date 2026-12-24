@@ -24,5 +24,10 @@ bool darwin_is_host_name(const char *name);
 darwin_host_library *darwin_host_library_open(const char *name);
 darwin_host_library *darwin_host_library_named(const char *name);
 darwin_host_library *darwin_host_library_for_handle(const void *handle);
+void *darwin_host_library_handle(darwin_host_library *library);
+#ifdef DARWIN_WORKER
+// Repairs what a forked child took over from its parent.
+void darwin_host_libraries_restored(void);
+#endif
 void darwin_host_library_map(darwin_host_library *library, bool local);
 void darwin_host_library_unmap(darwin_host_library *library);

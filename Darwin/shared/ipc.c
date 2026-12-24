@@ -20,10 +20,17 @@ static int private_socket(int fd) {
     return darwin_fd_private(fd);
 }
 
+extern int pthread_chdir_np(const char *path);
+extern int pthread_fchdir_np(int fd);
+
 int ipc_socket(darwin_container *container, const char *name, bool listening) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
-    if (snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", container->registry->socket_dir, name) >=
-        (int)sizeof(address.sun_path)) {
+    // No short path to the directory exists that app extensions could use as well.
+    bool relative = !*container->registry->socket_dir;
+    int length =
+        relative ? snprintf(address.sun_path, sizeof(address.sun_path), "%s", name)
+                 : snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", container->registry->socket_dir, name);
+    if (length >= (int)sizeof(address.sun_path)) {
         errno = ENAMETOOLONG;
         return -1;
     }
@@ -32,11 +39,22 @@ int ipc_socket(darwin_container *container, const char *name, bool listening) {
     if (fd < 0) {
         return -1;
     }
+    if (relative && pthread_chdir_np(container->run_path) != 0) {
+        int error = errno;
+        (close)(fd);
+        errno = error;
+        return -1;
+    }
     int result = listening ? bind(fd, (struct sockaddr *)&address, address.sun_len)
                            : connect(fd, (struct sockaddr *)&address, address.sun_len);
+    int error = errno;
+    if (relative) {
+        pthread_fchdir_np(-1);
+        errno = error;
+    }
     if (result != 0 || (listening && listen(fd, SOMAXCONN) != 0)) {
-        int error = errno;
-        close(fd);
+        error = errno;
+        (close)(fd);
         errno = error;
         return -1;
     }
@@ -55,7 +73,7 @@ pid_t ipc_peer(int fd) {
 
 static bool transfer(int fd, uint8_t *data, size_t size, bool sending) {
     while (size != 0) {
-        ssize_t bytes = sending ? write(fd, data, size) : read(fd, data, size);
+        ssize_t bytes = sending ? (write)(fd, data, size) : (read)(fd, data, size);
         if (bytes < 0 && errno == EINTR) {
             continue;
         }
@@ -146,7 +164,7 @@ bool ipc_receive(int fd, ipc_packet *packet) {
 void ipc_dispose(ipc_packet *packet) {
     for (size_t index = 0; index < packet->count; ++index) {
         if (packet->fds[index] >= 0) {
-            close(packet->fds[index]);
+            (close)(packet->fds[index]);
         }
     }
     free(packet->fds);

@@ -3,6 +3,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/directory.h"
 
 #include <errno.h>
@@ -12,7 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static _Thread_local struct {
+struct static_records {
     struct passwd passwd;
     char passwd_buffer[2048];
     struct group group;
@@ -20,7 +21,10 @@ static _Thread_local struct {
     char *group_members[64];
     size_t passwd_cursor;
     size_t group_cursor;
-} records;
+};
+
+DARWIN_THREAD_STATE(struct static_records, records)
+#define records (*records_state())
 
 static int passwd_out(const user_entry *user, struct passwd *out, char *buffer, size_t size) {
     const char *password = user->password != nullptr && darwin_cred_current()->uid == 0 ? user->password : "********";
@@ -337,12 +341,14 @@ DARWIN_SHIM(group_from_gid)
 
 // MARK: - Shells
 
-static _Thread_local struct {
+struct shells_file {
     FILE *file;
     size_t index;
     bool opened;
     char line[PATH_MAX];
-} shells;
+};
+DARWIN_THREAD_STATE(struct shells_file, shells)
+#define shells (*shells_state())
 
 static void shim_endusershell(void) {
     if (shells.file) {

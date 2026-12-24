@@ -1,0 +1,930 @@
+#include "worker/terminal.h"
+
+#include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/filesystem.h"
+#include "worker/control.h"
+#include "worker/events.h"
+#include "worker/shim.h"
+#include "worker/stdio.h"
+#include "worker/process.h"
+#include "worker/program.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <paths.h>
+#include <readpassphrase.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/filio.h>
+#include <sys/param.h>
+#include <sys/ttycom.h>
+#include <sys/ttydefaults.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#ifndef TIOCGSID
+#define TIOCGSID _IOR('t', 99, int)
+#endif
+
+enum : int {
+    TERMINAL_FDS = 1 << 16,
+    TERMINAL_NAME_SIZE = 32,
+    // The device numbers that macOS uses.
+    MASTER_MAJOR = 15,
+    SLAVE_MAJOR = 16,
+    CONTROLLING_MAJOR = 2,
+    // The slaves follow.
+    CONTROLLING_INODE = 0xFFFE,
+    MASTER_INODE = 0xFFFF,
+    SLAVE_INODE = 0x10000,
+};
+
+typedef struct terminal {
+    struct terminal *next;
+    _Atomic uint32_t refs;
+    darwin_pty_handle handle;
+} terminal;
+
+static terminal not_terminal;
+static _Atomic(terminal *) terminals[TERMINAL_FDS];
+static _Atomic int terminal_high_fd = -1;
+static _Atomic(terminal *) retired;
+static _Atomic uint32_t users;
+
+// MARK: - Descriptors
+
+static void record_high_fd(int fd) {
+    int high = atomic_load_explicit(&terminal_high_fd, memory_order_relaxed);
+    while (fd > high &&
+           !atomic_compare_exchange_weak_explicit(&terminal_high_fd, &high, fd, memory_order_relaxed,
+                                                  memory_order_relaxed)) {}
+}
+
+static bool retain_terminal(terminal *item) {
+    uint32_t count = atomic_load_explicit(&item->refs, memory_order_relaxed);
+    while (count > 0) {
+        if (atomic_compare_exchange_weak_explicit(&item->refs, &count, count + 1, memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void reclaim_retired(void) {
+    if (!atomic_load_explicit(&retired, memory_order_acquire)) {
+        return;
+    }
+    // Only what was retired before the check is unreachable for sure.
+    terminal *list = atomic_exchange(&retired, nullptr);
+    if (users) {
+        while (list) {
+            terminal *next = list->next;
+            list->next = retired;
+            while (!atomic_compare_exchange_weak(&retired, &list->next, list)) {}
+            list = next;
+        }
+        return;
+    }
+    while (list) {
+        terminal *next = list->next;
+        darwin_client_pty_release(&list->handle);
+        free(list);
+        list = next;
+    }
+}
+
+static void retire_terminal(terminal *item) {
+    if (atomic_fetch_sub_explicit(&item->refs, 1, memory_order_acq_rel) == 1) {
+        item->next = retired;
+        while (!atomic_compare_exchange_weak(&retired, &item->next, item)) {}
+    }
+    reclaim_retired();
+}
+
+bool terminal_known_fd(int fd) {
+    return (unsigned)fd < TERMINAL_FDS && atomic_load_explicit(&terminals[fd], memory_order_relaxed) != nullptr;
+}
+
+bool terminal_is_non_terminal(int fd) {
+    return (unsigned)fd < TERMINAL_FDS &&
+           atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal;
+}
+
+void terminal_mark_non_terminal(int fd) {
+    if ((unsigned)fd >= TERMINAL_FDS) {
+        return;
+    }
+    terminal *expected = nullptr;
+    if (atomic_compare_exchange_strong_explicit(&terminals[fd], &expected, &not_terminal, memory_order_release,
+                                                memory_order_relaxed)) {
+        record_high_fd(fd);
+    }
+}
+
+static bool enter(int fd, darwin_pty_handle *handle) {
+    if ((unsigned)fd >= TERMINAL_FDS || !darwin_fd_public(fd)) {
+        return false;
+    }
+    if (atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal) {
+        return false;
+    }
+    ++users;
+    terminal *found = atomic_load_explicit(&terminals[fd], memory_order_acquire);
+    if (!found) {
+        int saved = errno;
+        darwin_pty_handle identified;
+        int error = darwin_client_pty_identify(worker_process.broker, fd, &identified);
+        errno = saved;
+        if (error && error != ENOTTY) {
+            --users;
+            return false;
+        }
+        found = &not_terminal;
+        if (!error) {
+            found = malloc(sizeof(*found));
+            *found = (terminal){.refs = 1, .handle = identified};
+        }
+        terminal *expected = nullptr;
+        if (!atomic_compare_exchange_strong_explicit(&terminals[fd], &expected, found, memory_order_release,
+                                                     memory_order_acquire)) {
+            if (found != &not_terminal) {
+                darwin_client_pty_release(&found->handle);
+                free(found);
+            }
+            found = expected;
+        } else {
+            record_high_fd(fd);
+        }
+    }
+    if (found == &not_terminal) {
+        --users;
+        return false;
+    }
+    *handle = found->handle;
+    return true;
+}
+
+bool terminal_enter(int fd, darwin_pty_handle *handle) {
+    return enter(fd, handle);
+}
+
+void terminal_leave(void) {
+    --users;
+}
+
+void terminal_inherit(int source, int target) {
+    if (source == target || (unsigned)source >= TERMINAL_FDS || (unsigned)target >= TERMINAL_FDS ||
+        !darwin_fd_public(source)) {
+        return;
+    }
+    terminal *found = atomic_load_explicit(&terminals[source], memory_order_relaxed);
+    if (found == &not_terminal) {
+        terminal_mark_non_terminal(target);
+        return;
+    }
+    if (!found) {
+        darwin_pty_handle unused;
+        if (enter(source, &unused)) {
+            terminal_leave();
+        }
+        found = atomic_load_explicit(&terminals[source], memory_order_relaxed);
+        if (found == &not_terminal) {
+            terminal_mark_non_terminal(target);
+            return;
+        }
+        if (!found) {
+            return;
+        }
+    }
+    ++users;
+    found = atomic_load_explicit(&terminals[source], memory_order_acquire);
+    terminal *retained = nullptr;
+    if (found == &not_terminal) {
+        retained = &not_terminal;
+    } else if (found && retain_terminal(found)) {
+        retained = found;
+    }
+    --users;
+    if (!retained) {
+        return;
+    }
+    if (retained == &not_terminal) {
+        terminal_mark_non_terminal(target);
+        return;
+    }
+    terminal *previous = atomic_exchange_explicit(&terminals[target], retained, memory_order_release);
+    record_high_fd(target);
+    if (previous && previous != &not_terminal) {
+        retire_terminal(previous);
+    }
+}
+
+void terminal_forget(int fd) {
+    if ((unsigned)fd >= TERMINAL_FDS) {
+        return;
+    }
+    terminal *found = atomic_exchange_explicit(&terminals[fd], nullptr, memory_order_acq_rel);
+    if (found && found != &not_terminal) {
+        retire_terminal(found);
+        return;
+    }
+    reclaim_retired();
+}
+
+void terminals_reset(void) {
+    users = 0;
+    int high = atomic_exchange_explicit(&terminal_high_fd, -1, memory_order_relaxed);
+    if (high >= TERMINAL_FDS) {
+        high = TERMINAL_FDS - 1;
+    }
+    for (int fd = 0; fd <= high; ++fd) {
+        if (atomic_load_explicit(&terminals[fd], memory_order_relaxed)) {
+            terminal_forget(fd);
+        }
+    }
+    reclaim_retired();
+}
+
+static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
+    if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+        int saved = errno;
+        close(fd);
+        darwin_pty_handle copy = *handle;
+        darwin_client_pty_release(&copy);
+        errno = saved;
+        return -1;
+    }
+    fcntl(fd, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
+    fd = darwin_fd_lift(fd);
+    if (fd < 0) {
+        int saved = errno;
+        darwin_pty_handle copy = *handle;
+        darwin_client_pty_release(&copy);
+        errno = saved;
+        return -1;
+    }
+    if (fd < TERMINAL_FDS) {
+        terminal *item = malloc(sizeof(*item));
+        *item = (terminal){.refs = 1, .handle = *handle};
+        terminal *previous = atomic_exchange_explicit(&terminals[fd], item, memory_order_release);
+        record_high_fd(fd);
+        if (previous && previous != &not_terminal) {
+            retire_terminal(previous);
+        }
+    }
+    stdio_reopened(fd);
+    return fd;
+}
+
+int guest_close(int fd) {
+    if (!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) {
+        return shim_fail(EBADF);
+    }
+    terminal_forget(fd);
+    events_forget(fd);
+    return close(fd);
+}
+
+int guest_dup2(int fd, int target) {
+    if ((!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) ||
+        (!terminal_known_fd(target) && (program_host_file(target) || program_guarded_fd(target)))) {
+        return shim_fail(EBADF);
+    }
+    if (fd != target) {
+        terminal_forget(target);
+        events_forget(target);
+    }
+    int result = dup2(fd, target);
+    if (result >= 0 && fd != target) {
+        terminal_forget(target);
+        terminal_inherit(fd, target);
+        stdio_reopened(target);
+    }
+    return result;
+}
+
+static bool interrupted(int error, uint64_t before) {
+    return error == EINTR && before != signals_interruptions();
+}
+
+// MARK: - Names
+
+static void slave_name(uint32_t pty, char name[TERMINAL_NAME_SIZE]) {
+    snprintf(name, TERMINAL_NAME_SIZE, "/dev/ttys%03u", pty);
+}
+
+static bool parse_slave(const char *path, uint32_t *pty) {
+    static const char prefix[] = "/dev/ttys";
+    if (strncmp(path, prefix, sizeof(prefix) - 1) != 0) {
+        return false;
+    }
+    const char *digits = path + sizeof(prefix) - 1;
+    size_t length = strspn(digits, "0123456789");
+    if (length < 3 || length > 9 || digits[length]) {
+        return false;
+    }
+    *pty = (uint32_t)strtoul(digits, nullptr, 10);
+    return *pty != 0;
+}
+
+static int open_slave(uint32_t pty, int flags) {
+    int fd;
+    darwin_pty_handle handle;
+    int error = darwin_client_pty_open_slave(worker_process.broker, pty, (flags & O_NOCTTY) != 0, &fd, &handle);
+    return error ? shim_fail(error) : adopt(fd, &handle, flags);
+}
+
+static int open_master(int flags, const struct termios *termios, const struct winsize *size,
+                       darwin_pty_handle *handle) {
+    int fd;
+    int error = darwin_client_pty_open_master(worker_process.broker, termios, size, &fd, handle);
+    return error ? shim_fail(error) : adopt(fd, handle, flags);
+}
+
+bool terminal_open(const char *path, int flags, int *fd_out) {
+    uint32_t pty;
+    if (strcmp(path, _PATH_TTY) == 0) {
+        *fd_out = worker_process.pty ? open_slave(0, flags | O_NOCTTY) : shim_fail(ENXIO);
+        return true;
+    }
+    if (strcmp(path, "/dev/ptmx") == 0) {
+        darwin_pty_handle handle;
+        *fd_out = open_master(flags, nullptr, nullptr, &handle);
+        return true;
+    }
+    if (parse_slave(path, &pty)) {
+        *fd_out = open_slave(pty, flags);
+        return true;
+    }
+    return false;
+}
+
+static void describe(struct stat *info, ino_t inode, dev_t device, mode_t permissions) {
+    *info = (struct stat){
+        .st_ino = inode,
+        .st_mode = S_IFCHR | permissions,
+        .st_rdev = device,
+        .st_nlink = 1,
+        .st_blksize = 65536,
+    };
+}
+
+bool terminal_stat_path(const char *path, struct stat *info) {
+    uint32_t pty;
+    if (strcmp(path, _PATH_TTY) == 0) {
+        describe(info, CONTROLLING_INODE, makedev(CONTROLLING_MAJOR, 0), 0666);
+    } else if (strcmp(path, "/dev/ptmx") == 0) {
+        describe(info, MASTER_INODE, makedev(MASTER_MAJOR, 0), 0666);
+    } else if (parse_slave(path, &pty)) {
+        describe(info, SLAVE_INODE + pty, makedev(SLAVE_MAJOR, pty), 0620);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+void terminal_stat(int fd, struct stat *info) {
+    darwin_pty_handle handle;
+    if (S_ISSOCK(info->st_mode) && enter(fd, &handle)) {
+        if (handle.endpoint.master) {
+            describe(info, MASTER_INODE, makedev(MASTER_MAJOR, handle.endpoint.pty), 0666);
+        } else {
+            char name[TERMINAL_NAME_SIZE];
+            slave_name(handle.endpoint.pty, name);
+            terminal_stat_path(name, info);
+        }
+        terminal_leave();
+    }
+}
+
+static int shim_ttyname_r(int fd, char *buffer, size_t size) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return isatty(fd) ? ttyname_r(fd, buffer, size) : errno;
+    }
+    terminal_leave();
+    char name[TERMINAL_NAME_SIZE] = "/dev/ptmx";
+    if (!handle.endpoint.master) {
+        slave_name(handle.endpoint.pty, name);
+    }
+    return strlcpy(buffer, name, size) < size ? 0 : ERANGE;
+}
+WORKER_SHIM(ttyname_r)
+
+static char *shim_ttyname(int fd) {
+    int error = shim_ttyname_r(fd, worker_control->libc.terminal, sizeof(worker_control->libc.terminal));
+    if (error) {
+        errno = error;
+        return nullptr;
+    }
+    return worker_control->libc.terminal;
+}
+WORKER_SHIM(ttyname)
+
+int shim_ptsname_r(int fd, char *buffer, size_t size) {
+    darwin_pty_handle handle;
+    if (!buffer) {
+        return shim_fail(EINVAL);
+    }
+    if (!enter(fd, &handle)) {
+        return shim_fail(fcntl(fd, F_GETFD) < 0 ? EBADF : ENOTTY);
+    }
+    terminal_leave();
+    if (!handle.endpoint.master) {
+        return shim_fail(ENOTTY);
+    }
+    char name[TERMINAL_NAME_SIZE];
+    slave_name(handle.endpoint.pty, name);
+    return strlcpy(buffer, name, size) < size ? 0 : shim_fail(ERANGE);
+}
+WORKER_SHIM(ptsname_r)
+
+static char *shim_ptsname(int fd) {
+    char *name = worker_control->libc.terminal;
+    return shim_ptsname_r(fd, name, sizeof(worker_control->libc.terminal)) == 0 ? name : nullptr;
+}
+WORKER_SHIM(ptsname)
+
+static int check_master(int fd) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return shim_fail(fcntl(fd, F_GETFD) < 0 ? EBADF : ENOTTY);
+    }
+    terminal_leave();
+    return handle.endpoint.master ? 0 : shim_fail(EINVAL);
+}
+WORKER_SHIM_AS(grantpt, check_master)
+WORKER_SHIM_AS(unlockpt, check_master)
+
+static int shim_posix_openpt(int flags) {
+    darwin_pty_handle handle;
+    return open_master(flags, nullptr, nullptr, &handle);
+}
+WORKER_SHIM(posix_openpt)
+
+int guest_openpty(int *master, int *slave, char *name, const struct termios *termios, const struct winsize *size) {
+    darwin_pty_handle handle;
+    int primary = open_master(0, termios, size, &handle);
+    if (primary < 0) {
+        return -1;
+    }
+    int secondary = open_slave(handle.endpoint.pty, O_NOCTTY);
+    if (secondary < 0) {
+        int saved = errno;
+        guest_close(primary);
+        errno = saved;
+        return -1;
+    }
+    *master = primary;
+    *slave = secondary;
+    if (name) {
+        slave_name(handle.endpoint.pty, name);
+    }
+    return 0;
+}
+WORKER_SHIM_AS(openpty, guest_openpty)
+
+int guest_login_tty(int fd) {
+    guest_setsid();
+    if (guest_ioctl(fd, TIOCSCTTY, nullptr) != 0) {
+        return -1;
+    }
+    for (int target = 0; target < 3; ++target) {
+        guest_dup2(fd, target);
+    }
+    if (fd > STDERR_FILENO) {
+        guest_close(fd);
+    }
+    return 0;
+}
+WORKER_SHIM_AS(login_tty, guest_login_tty)
+
+// MARK: - Input and output
+
+static ssize_t read_terminal(const darwin_pty_handle *handle, int fd, void *buffer, size_t size) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        return -1;
+    }
+    for (;;) {
+        uint64_t before = signals_interruptions();
+        size_t count = 0;
+        int error = darwin_client_pty_read(worker_process.broker, handle, fd, buffer, size, (flags & O_NONBLOCK) != 0,
+                                           signals_blocked(SIGTTIN), &count);
+        if (!error) {
+            return (ssize_t)count;
+        }
+        if (error != EINTR || interrupted(error, before)) {
+            return shim_fail(error);
+        }
+    }
+}
+
+ssize_t guest_read(int fd, void *buffer, size_t size) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return read(fd, buffer, size);
+    }
+    ssize_t result = read_terminal(&handle, fd, buffer, size);
+    terminal_leave();
+    return result;
+}
+WORKER_SHIM_AS(read, guest_read)
+
+static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
+    darwin_pty_handle handle;
+    if (count <= 0 || !enter(fd, &handle)) {
+        return readv(fd, vectors, count);
+    }
+    ssize_t result = 0;
+    for (int index = 0; index < count; ++index) {
+        if (vectors[index].iov_len) {
+            result = read_terminal(&handle, fd, vectors[index].iov_base, vectors[index].iov_len);
+            break;
+        }
+    }
+    terminal_leave();
+    return result;
+}
+WORKER_SHIM(readv)
+
+static bool may_write(int fd) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return true;
+    }
+    int error = 0;
+    while (!handle.endpoint.master) {
+        uint64_t before = signals_interruptions();
+        error = darwin_client_pty_prepare_write(worker_process.broker, &handle, worker_process.group,
+                                                signals_blocked(SIGTTOU));
+        if (error != EINTR || interrupted(error, before)) {
+            break;
+        }
+    }
+    terminal_leave();
+    if (error) {
+        errno = error;
+    }
+    return !error;
+}
+
+static ssize_t written(int fd, ssize_t result) {
+    if (result < 0 && errno == EPIPE && guest_isatty(fd)) {
+        errno = EIO;
+    }
+    return result;
+}
+
+ssize_t guest_write(int fd, const void *buffer, size_t size) {
+    return may_write(fd) ? written(fd, write(fd, buffer, size)) : -1;
+}
+WORKER_SHIM_AS(write, guest_write)
+
+static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
+    return may_write(fd) ? written(fd, writev(fd, vectors, count)) : -1;
+}
+WORKER_SHIM(writev)
+
+static ssize_t shim_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
+    return may_write(fd) ? pwrite(fd, buffer, size, offset) : -1;
+}
+WORKER_SHIM(pwrite)
+
+// MARK: - Control
+
+static int control(const darwin_pty_handle *handle, const darwin_pty_control *request) {
+    for (;;) {
+        uint64_t before = signals_interruptions();
+        int error = darwin_client_pty_control(worker_process.broker, handle, request, signals_blocked(SIGTTOU));
+        if (!error) {
+            return 0;
+        }
+        if (error != EINTR || interrupted(error, before)) {
+            return shim_fail(error);
+        }
+    }
+}
+
+static bool revoked(const darwin_pty_handle *handle) {
+    return !handle->endpoint.master && handle->page->revoked_gen > handle->endpoint.revoked_gen;
+}
+
+static int terminal_control(const darwin_pty_handle *handle, unsigned long request, void *argument) {
+    if (revoked(handle)) {
+        return shim_fail(EIO);
+    }
+    const darwin_pty_page *page = handle->page;
+    darwin_pty_control options = {};
+    switch (request) {
+    case TIOCGETA:
+        darwin_pty_page_termios(page, argument);
+        return 0;
+    case TIOCSETA:
+    case TIOCSETAW:
+    case TIOCSETAF:
+        options.action = DARWIN_PTY_SET_TERMIOS;
+        options.argument = request == TIOCSETA ? TCSANOW : request == TIOCSETAW ? TCSADRAIN : TCSAFLUSH;
+        options.termios = *(const struct termios *)argument;
+        return control(handle, &options);
+    case TIOCGWINSZ:
+        darwin_pty_page_window(page, argument);
+        return 0;
+    case TIOCSWINSZ:
+        options.action = DARWIN_PTY_SET_WINDOW;
+        options.window = *(const struct winsize *)argument;
+        return control(handle, &options);
+    case TIOCGPGRP:
+        if (!handle->endpoint.master && worker_process.pty != handle->endpoint.pty) {
+            return shim_fail(ENOTTY);
+        }
+        // Unlike 0, this value is no process group that a program could send signals to by accident.
+        *(int *)argument = page->foreground ?: INT32_MAX;
+        return 0;
+    case TIOCSPGRP:
+        options.action = DARWIN_PTY_SET_FOREGROUND;
+        options.group = *(const int *)argument;
+        return control(handle, &options);
+    case TIOCGSID:
+        if (!page->session) {
+            return shim_fail(ENOTTY);
+        }
+        *(int *)argument = page->session;
+        return 0;
+    case TIOCSCTTY:
+        options.action = DARWIN_PTY_SET_CONTROLLING;
+        if (control(handle, &options) != 0) {
+            return -1;
+        }
+        worker_process.pty = handle->endpoint.pty;
+        return 0;
+    case TIOCNOTTY:
+        options.action = DARWIN_PTY_DROP_CONTROLLING;
+        if (control(handle, &options) != 0) {
+            return -1;
+        }
+        worker_process.pty = 0;
+        return 0;
+    case TIOCDRAIN:
+        options.action = DARWIN_PTY_DRAIN;
+        return control(handle, &options);
+    case TIOCFLUSH: {
+        int which = argument ? *(const int *)argument : 0;
+        options.action = DARWIN_PTY_FLUSH;
+        options.argument = which == FREAD ? TCIFLUSH : which == FWRITE ? TCOFLUSH : TCIOFLUSH;
+        return control(handle, &options);
+    }
+    case TIOCSTOP:
+    case TIOCSTART:
+        options.action = DARWIN_PTY_FLOW;
+        options.argument = request == TIOCSTOP ? TCOOFF : TCOON;
+        return control(handle, &options);
+    case TIOCIXOFF:
+    case TIOCIXON:
+        options.action = DARWIN_PTY_FLOW;
+        options.argument = request == TIOCIXOFF ? TCIOFF : TCION;
+        return control(handle, &options);
+    case FIONREAD:
+        *(int *)argument = (int)(handle->endpoint.master ? page->master_out_avail : page->slave_in_avail);
+        return 0;
+    case TIOCOUTQ:
+        *(int *)argument = handle->endpoint.master ? 0 : (int)page->master_out_avail;
+        return 0;
+    case TIOCGETD:
+        *(int *)argument = TTYDISC;
+        return 0;
+    case TIOCPTYGNAME: {
+        char name[TERMINAL_NAME_SIZE];
+        slave_name(handle->endpoint.pty, name);
+        strlcpy(argument, name, 128);
+        return handle->endpoint.master ? 0 : shim_fail(ENOTTY);
+    }
+    case TIOCPTYGRANT:
+    case TIOCPTYUNLK:
+        return handle->endpoint.master ? 0 : shim_fail(ENOTTY);
+    case TIOCSETD:
+    case TIOCEXCL:
+    case TIOCNXCL:
+    case TIOCSBRK:
+    case TIOCCBRK:
+    case TIOCSDTR:
+    case TIOCCDTR:
+        return 0;
+    default:
+        return shim_fail(ENOTTY);
+    }
+}
+
+int guest_ioctl(int fd, unsigned long request, ...) {
+    va_list arguments;
+    va_start(arguments, request);
+    void *argument = va_arg(arguments, void *);
+    va_end(arguments);
+    darwin_pty_handle handle;
+    if (request == FIONBIO || request == FIOASYNC || request == FIOCLEX || request == FIONCLEX || !enter(fd, &handle)) {
+        return ioctl(fd, request, argument);
+    }
+    int result = terminal_control(&handle, request, argument);
+    terminal_leave();
+    return result;
+}
+WORKER_SHIM_AS(ioctl, guest_ioctl)
+
+int guest_isatty(int fd) {
+    darwin_pty_handle handle;
+    if (enter(fd, &handle)) {
+        terminal_leave();
+        return 1;
+    }
+    return isatty(fd);
+}
+WORKER_SHIM_AS(isatty, guest_isatty)
+
+int guest_tcgetattr(int fd, struct termios *termios) {
+    return guest_ioctl(fd, TIOCGETA, termios);
+}
+WORKER_SHIM_AS(tcgetattr, guest_tcgetattr)
+
+int guest_tcsetattr(int fd, int action, const struct termios *termios) {
+    switch (action & ~TCSASOFT) {
+    case TCSANOW:
+        return guest_ioctl(fd, TIOCSETA, termios);
+    case TCSADRAIN:
+        return guest_ioctl(fd, TIOCSETAW, termios);
+    case TCSAFLUSH:
+        return guest_ioctl(fd, TIOCSETAF, termios);
+    default:
+        return shim_fail(EINVAL);
+    }
+}
+WORKER_SHIM_AS(tcsetattr, guest_tcsetattr)
+
+pid_t guest_tcgetpgrp(int fd) {
+    int group;
+    return guest_ioctl(fd, TIOCGPGRP, &group) == 0 ? group : -1;
+}
+WORKER_SHIM_AS(tcgetpgrp, guest_tcgetpgrp)
+
+int guest_tcsetpgrp(int fd, pid_t group) {
+    int value = group;
+    return guest_ioctl(fd, TIOCSPGRP, &value);
+}
+WORKER_SHIM_AS(tcsetpgrp, guest_tcsetpgrp)
+
+static pid_t shim_tcgetsid(int fd) {
+    int session;
+    return guest_ioctl(fd, TIOCGSID, &session) == 0 ? session : -1;
+}
+WORKER_SHIM(tcgetsid)
+
+static int shim_tcgetwinsize(int fd, struct winsize *size) {
+    return guest_ioctl(fd, TIOCGWINSZ, size);
+}
+WORKER_SHIM(tcgetwinsize)
+
+static int shim_tcsetwinsize(int fd, const struct winsize *size) {
+    return guest_ioctl(fd, TIOCSWINSZ, size);
+}
+WORKER_SHIM(tcsetwinsize)
+
+static int shim_tcdrain(int fd) {
+    return guest_ioctl(fd, TIOCDRAIN, nullptr);
+}
+WORKER_SHIM(tcdrain)
+
+static int shim_tcflush(int fd, int queue) {
+    if (queue != TCIFLUSH && queue != TCOFLUSH && queue != TCIOFLUSH) {
+        return shim_fail(EINVAL);
+    }
+    int which = queue == TCIFLUSH ? FREAD : queue == TCOFLUSH ? FWRITE : FREAD | FWRITE;
+    return guest_ioctl(fd, TIOCFLUSH, &which);
+}
+WORKER_SHIM(tcflush)
+
+static int shim_tcflow(int fd, int action) {
+    switch (action) {
+    case TCOOFF:
+        return guest_ioctl(fd, TIOCSTOP, nullptr);
+    case TCOON:
+        return guest_ioctl(fd, TIOCSTART, nullptr);
+    case TCIOFF:
+        return guest_ioctl(fd, TIOCIXOFF, nullptr);
+    case TCION:
+        return guest_ioctl(fd, TIOCIXON, nullptr);
+    default:
+        return shim_fail(EINVAL);
+    }
+}
+WORKER_SHIM(tcflow)
+
+static int shim_tcsendbreak(int fd, int) {
+    return guest_isatty(fd) ? 0 : -1;
+}
+WORKER_SHIM(tcsendbreak)
+
+// MARK: - Passwords
+
+static volatile sig_atomic_t received[NSIG];
+
+static void remember_signal(int number) {
+    received[number] = 1;
+}
+
+static char *read_passphrase(const char *prompt, char *buffer, size_t size, int flags) {
+    static const int signals[] = {SIGALRM, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU};
+
+    enum { SIGNAL_COUNT = sizeof(signals) / sizeof(*signals) };
+
+    if (!size) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    for (;;) {
+        struct sigaction previous[SIGNAL_COUNT], action = {.sa_handler = remember_signal};
+        int input = STDIN_FILENO, output = STDERR_FILENO, terminal = -1;
+        if (!(flags & RPP_STDIN)) {
+            if (!terminal_open(_PATH_TTY, O_RDWR | O_CLOEXEC, &terminal) || terminal < 0) {
+                if (flags & RPP_REQUIRE_TTY) {
+                    errno = ENOTTY;
+                    return nullptr;
+                }
+            } else {
+                input = output = terminal;
+            }
+        }
+        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
+            received[signals[index]] = 0;
+            guest_sigaction(signals[index], &action, &previous[index]);
+        }
+        struct termios original, silent;
+        bool changed = false;
+        if (guest_tcgetattr(input, &original) == 0) {
+            silent = original;
+            if (!(flags & RPP_ECHO_ON)) {
+                silent.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
+            }
+            silent.c_cc[VSTATUS] = _POSIX_VDISABLE;
+            changed = guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &silent) == 0;
+        }
+        if (!(flags & RPP_STDIN)) {
+            guest_write(output, prompt, strlen(prompt));
+        }
+        char character;
+        size_t length = 0;
+        ssize_t count;
+        while ((count = guest_read(input, &character, 1)) == 1 && character != '\n' && character != '\r') {
+            if (length + 1 < size) {
+                if (flags & RPP_SEVENBIT) {
+                    character &= 0x7F;
+                }
+                if (flags & RPP_FORCELOWER) {
+                    character = (char)tolower((unsigned char)character);
+                }
+                if (flags & RPP_FORCEUPPER) {
+                    character = (char)toupper((unsigned char)character);
+                }
+                buffer[length++] = character;
+            }
+        }
+        buffer[length] = '\0';
+        int saved = errno;
+        if (changed) {
+            if (!(silent.c_lflag & ECHO)) {
+                guest_write(output, "\n", 1);
+            }
+            while (guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &original) != 0 && errno == EINTR &&
+                   !received[SIGTTOU]) {}
+        }
+        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
+            guest_sigaction(signals[index], &previous[index], nullptr);
+        }
+        if (terminal >= 0) {
+            guest_close(terminal);
+        }
+        bool restart = false;
+        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
+            int number = signals[index];
+            if (received[number]) {
+                guest_kill(worker_process.id, number);
+                restart |= number == SIGTSTP || number == SIGTTIN || number == SIGTTOU;
+            }
+        }
+        if (!restart) {
+            errno = saved;
+            return count < 0 ? nullptr : buffer;
+        }
+    }
+}
+WORKER_SHIM_AS(readpassphrase, read_passphrase)
+
+static char *shim_getpass(const char *prompt) {
+    char *buffer = worker_control->libc.password;
+    if (!read_passphrase(prompt, buffer, sizeof(worker_control->libc.password), RPP_ECHO_OFF)) {
+        *buffer = '\0';
+    }
+    return buffer;
+}
+WORKER_SHIM(getpass)

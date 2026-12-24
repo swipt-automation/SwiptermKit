@@ -5,10 +5,21 @@
 #include <stdatomic.h>
 #include <time.h>
 
+#define DARWIN_REGISTRY_VERSION 9
+
 enum {
     DARWIN_SLOT_COUNT = 2048,
     DARWIN_RESERVED_FDS = 256,
+    DARWIN_PROGRAM_INLINE_MAX = 16376,
 };
+
+typedef struct {
+    _Atomic uint32_t sequence;
+    uint32_t size;
+    uint8_t data[DARWIN_PROGRAM_INLINE_MAX];
+} darwin_program_slot;
+
+_Static_assert(sizeof(darwin_program_slot) == 16384);
 
 typedef struct {
     _Atomic pid_t pid;
@@ -35,10 +46,17 @@ typedef struct {
     char data_path[PATH_MAX];
     char runner_path[PATH_MAX];
     int max_files;
+    // The value of darwin_registry_virtual where the registry was created.
+    bool virtual_processes;
     darwin_slot slots[DARWIN_SLOT_COUNT];
+    darwin_program_slot programs[DARWIN_SLOT_COUNT];
 } darwin_registry;
 
-int darwin_registry_map(darwin_container *container, bool create);
+// Set where the broker hands out process identifiers. A slot then belongs to its process until it is released, and
+// `unique_id` is the process that the kernel knows.
+extern bool darwin_registry_virtual;
+
+int darwin_registry_map(darwin_container *container, bool create, char **error_message);
 char *darwin_notify_name(darwin_container *container, const char *name);
 
 darwin_slot *darwin_member(darwin_registry *registry, pid_t pid);

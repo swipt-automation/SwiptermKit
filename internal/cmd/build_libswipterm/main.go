@@ -28,6 +28,7 @@ import (
 const (
 	frameworkName = "CLibSwipterm"
 	darwinName    = "LibSwiptermDarwin"
+	workerName    = "LibSwiptermDarwinWorker"
 	buildPath     = "build"
 	slicesPath    = buildPath + "/frameworks"
 
@@ -418,30 +419,18 @@ func bind() error {
 	return archiveXCFramework(frameworkName)
 }
 
-const darwinModuleMap = `framework module LibSwiptermDarwin {
-    umbrella header "LibSwiptermDarwin.h"
-    export *
-}
-`
-
 func assembleDarwin() error {
 	frameworks := make([]string, len(platforms))
+	workerFrameworks := make([]string, len(platforms))
 	for index, platform := range platforms {
-		err := tool.Run(exec.Command("make", "-C", "Darwin", "SDK="+platform.sdk, "-j"+strconv.Itoa(runtime.NumCPU()), "all"))
+		err := tool.Run(exec.Command("make", "-C", "Darwin", "SDK="+platform.sdk, "-j"+strconv.Itoa(runtime.NumCPU()), "all", "workers"))
 		if err != nil {
 			return err
 		}
 		directory := filepath.Join(buildPath, platform.sdk)
-		frameworks[index], err = createFramework(darwinName, platform, []string{filepath.Join(directory, "libdarwin.a")}, func(contents, resources string) error {
-			err := tool.CopyFile("Darwin/include/"+darwinName+".h", filepath.Join(contents, "Headers", darwinName+".h"), 0o644)
-			if err != nil {
-				return err
-			}
-			err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
-			if err != nil {
-				return err
-			}
-			err = os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(darwinModuleMap), 0o644)
+		libraries := []string{filepath.Join(directory, "libdarwin.a"), filepath.Join(directory, "libdarwin-host.a")}
+		frameworks[index], err = createFramework(darwinName, platform, libraries, func(contents, resources string) error {
+			err := writeDarwinModule(darwinName, contents, "LibSwiptermDarwin.h", "LibSwiptermDarwinExtension.h", "darwin_signer.h")
 			if err != nil || platform.sdk == "iphonesimulator" {
 				return err
 			}
@@ -451,8 +440,41 @@ func assembleDarwin() error {
 		if err != nil {
 			return err
 		}
+		workerFrameworks[index], err = createFramework(workerName, platform, []string{filepath.Join(directory, "libdarwin-worker.a")}, func(contents, resources string) error {
+			err := writeDarwinModule(workerName, contents, "darwin_worker.h")
+			if err != nil {
+				return err
+			}
+			const module = "libdarwin_runner.dylib"
+			return tool.CopyFile(filepath.Join(directory, module), filepath.Join(resources, module), 0o755)
+		})
+		if err != nil {
+			return err
+		}
 	}
-	return createXCFramework(darwinName, frameworks)
+	err := createXCFramework(darwinName, frameworks)
+	if err != nil {
+		return err
+	}
+	return createXCFramework(workerName, workerFrameworks)
+}
+
+func writeDarwinModule(name string, contents string, headers ...string) error {
+	var moduleMap strings.Builder
+	moduleMap.WriteString("framework module " + name + " {\n")
+	for _, header := range headers {
+		err := tool.CopyFile("Darwin/include/"+header, filepath.Join(contents, "Headers", header), 0o644)
+		if err != nil {
+			return err
+		}
+		moduleMap.WriteString("    header \"" + header + "\"\n")
+	}
+	err := os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
+	if err != nil {
+		return err
+	}
+	moduleMap.WriteString("    export *\n}\n")
+	return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(moduleMap.String()), 0o644)
 }
 
 func createFramework(name string, platform platform, objects []string, populate func(contents, resources string) error) (string, error) {

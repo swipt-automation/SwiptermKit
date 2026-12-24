@@ -196,7 +196,13 @@ int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, un
         errno = EXDEV;
         return -1;
     }
-    return renameatx_np(source_at.fd, source_at.name, target_at.fd, target_at.name, flags);
+    if (renameatx_np(source_at.fd, source_at.name, target_at.fd, target_at.name, flags) != 0) {
+        return -1;
+    }
+    if (S_ISDIR(source.host.st_mode) || (target.exists && S_ISDIR(target.host.st_mode))) {
+        darwin_cwd_invalidate(source.mounts);
+    }
+    return 0;
 }
 DARWIN_SHIM(renameatx_np)
 
@@ -261,7 +267,8 @@ ssize_t shim_readlinkat(int dirfd, const char *path, char *buffer, size_t size) 
         (S_ISLNK(node.host.st_mode) && darwin_node_access(&node, R_OK, true) != 0)) {
         return -1;
     }
-    return readlinkat(node.mount->fd, node.rel, buffer, size);
+    darwin_at at = darwin_node_location(&node);
+    return readlinkat(at.fd, at.name, buffer, size);
 }
 DARWIN_SHIM(readlinkat)
 
@@ -303,7 +310,9 @@ int shim_truncate(const char *path, off_t length) {
         return -1;
     }
     int result = ftruncate(fd, length);
-    darwin_close(fd);
+    int saved = errno;
+    (close)(fd);
+    errno = saved;
     return result;
 }
 DARWIN_SHIM(truncate)

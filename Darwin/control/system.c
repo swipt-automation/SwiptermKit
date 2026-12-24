@@ -4,6 +4,7 @@
 #include "control/files.h"
 #include "control/mount.h"
 #include "shared/container.h"
+#include "shared/log.h"
 #include "shared/metadata.h"
 
 #include <errno.h>
@@ -14,40 +15,68 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int mount_devices(darwin_container *container, int root) {
+// Workers provide the terminals themselves, whose devices the sandbox of an app extension does not let them open.
+static int terminal_placeholder(darwin_container *container, const char *name, char host[PATH_MAX],
+                                char **error_message) {
+    if (snprintf(host, PATH_MAX, "%s/%s", container->run_path, name) >= PATH_MAX) {
+        return darwin_error(error_message, "create", host, ENAMETOOLONG);
+    }
+    int fd = openat(container->run_lock, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return darwin_error(error_message, "create", host, errno);
+    }
+    close(fd);
+    return 0;
+}
+
+static int mount_devices(darwin_container *container, int root, char **error_message) {
     if (symlinkat("fd/0", root, "dev/stdin") != 0 || symlinkat("fd/1", root, "dev/stdout") != 0 ||
         symlinkat("fd/2", root, "dev/stderr") != 0) {
-        return errno;
-    }
-    if (mkdirat(container->run_lock, "fd", 0555) != 0) {
-        return errno;
+        return darwin_error(error_message, "create", "/dev/std*", errno);
     }
     char directory[PATH_MAX];
     if (snprintf(directory, sizeof(directory), "%s/fd", container->run_path) >= PATH_MAX) {
-        return ENAMETOOLONG;
+        return darwin_error(error_message, "create", directory, ENAMETOOLONG);
+    }
+    if (mkdirat(container->run_lock, "fd", 0555) != 0) {
+        return darwin_error(error_message, "create", directory, errno);
     }
     darwin_mount_options fd_options = {
         .flags = MNT_NOSUID | MNT_IGNORE_OWNERSHIP,
         .metadata = DARWIN_METADATA_NONE,
         .fd_directory = DARWIN_FD_DIR_PROCESS,
     };
-    int code = darwin_mount_add(container, directory, "/dev/fd", &fd_options);
+    int code = darwin_mount_add(container, directory, "/dev/fd", &fd_options, error_message);
     if (code != 0) {
         return code;
     }
-    static const char *const paths[] = {
-        "/dev/null", "/dev/ptmx", "/dev/random", "/dev/tty", "/dev/urandom", "/dev/zero",
+
+    static const struct {
+        const char *path;
+        uint32_t flags;
+        bool terminal;
+    } devices[] = {
+        {.path = "/dev/null"},    {.path = "/dev/ptmx", .terminal = true},
+        {.path = "/dev/random"},  {.path = "/dev/tty", .flags = MNT_IGNORE_OWNERSHIP, .terminal = true},
+        {.path = "/dev/urandom"}, {.path = "/dev/zero"},
     };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
-        const char *path = paths[i];
+
+    for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
+        const char *path = devices[i].path;
+        const char *host = path;
+        char placeholder[PATH_MAX];
+        if (container->backend != nullptr && devices[i].terminal) {
+            code = terminal_placeholder(container, strrchr(path, '/') + 1, placeholder, error_message);
+            if (code != 0) {
+                return code;
+            }
+            host = placeholder;
+        }
         darwin_mount_options options = {
-            .flags = MNT_NOSUID,
+            .flags = MNT_NOSUID | devices[i].flags,
             .metadata = DARWIN_METADATA_NONE,
         };
-        if (strcmp(path, "/dev/tty") == 0) {
-            options.flags |= MNT_IGNORE_OWNERSHIP;
-        }
-        code = darwin_mount_add(container, path, path, &options);
+        code = darwin_mount_add(container, host, path, &options, error_message);
         if (code != 0) {
             return code;
         }
@@ -55,13 +84,13 @@ static int mount_devices(darwin_container *container, int root) {
     return 0;
 }
 
-static int mount_root(darwin_container *container, int root, const char *root_path) {
+static int mount_root(darwin_container *container, int root, const char *root_path, char **error_message) {
     darwin_mount_options root_options = {
         .flags = MNT_RDONLY,
         .metadata = DARWIN_METADATA_MANIFEST,
         .mount_points = true,
     };
-    int code = darwin_mount_add(container, root_path, "/", &root_options);
+    int code = darwin_mount_add(container, root_path, "/", &root_options, error_message);
     if (code != 0) {
         return code;
     }
@@ -75,14 +104,15 @@ static int mount_root(darwin_container *container, int root, const char *root_pa
         }
         char host[PATH_MAX];
         if (snprintf(host, sizeof(host), "%s/%s", container->system_path, name) >= PATH_MAX) {
-            return ENAMETOOLONG;
+            return darwin_error(error_message, "mount", host, ENAMETOOLONG);
         }
         if (S_ISLNK(entry->mode)) {
-            code = darwin_link_copy(host, root, name);
+            code = darwin_error(error_message, "copy the link", host, darwin_link_copy(host, root, name));
         } else if (mkdirat(root, name, 0755) != 0) {
-            return errno;
+            snprintf(host, sizeof(host), "%s/%s", root_path, name);
+            return darwin_error(error_message, "create", host, errno);
         } else if (strcmp(name, "dev") == 0) {
-            code = mount_devices(container, root);
+            code = mount_devices(container, root, error_message);
         } else {
             char guest[PATH_MAX];
             snprintf(guest, sizeof(guest), "/%s", name);
@@ -92,7 +122,7 @@ static int mount_root(darwin_container *container, int root, const char *root_pa
                 .manifest_prefix = name,
                 .root_volume = true,
             };
-            code = darwin_mount_add(container, host, guest, &options);
+            code = darwin_mount_add(container, host, guest, &options, error_message);
         }
         if (code != 0) {
             return code;
@@ -101,14 +131,14 @@ static int mount_root(darwin_container *container, int root, const char *root_pa
     return 0;
 }
 
-static int mount_firmlinks(darwin_container *container) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/usr/share/firmlinks", container->system_path) >= PATH_MAX) {
-        return ENAMETOOLONG;
+static int mount_firmlinks(darwin_container *container, char **error_message) {
+    char list[PATH_MAX];
+    if (snprintf(list, sizeof(list), "%s/usr/share/firmlinks", container->system_path) >= PATH_MAX) {
+        return darwin_error(error_message, "open", list, ENAMETOOLONG);
     }
-    FILE *file = fopen(path, "re");
+    FILE *file = fopen(list, "re");
     if (file == nullptr) {
-        return errno;
+        return darwin_error(error_message, "open", list, errno);
     }
     darwin_mount_options options = {
         .metadata = DARWIN_METADATA_XATTR,
@@ -126,24 +156,25 @@ static int mount_firmlinks(darwin_container *container) {
         }
         *relative++ = '\0';
         relative[strcspn(relative, "\n")] = '\0';
+        char path[PATH_MAX];
         if (snprintf(path, sizeof(path), "%s/%s", container->data_path, relative) >= PATH_MAX) {
-            code = ENAMETOOLONG;
+            code = darwin_error(error_message, "mount", path, ENAMETOOLONG);
             break;
         }
-        code = darwin_mount_add(container, path, line, &options);
+        code = darwin_mount_add(container, path, line, &options, error_message);
     }
     if (code == 0 && ferror(file)) {
         code = EIO;
     }
     free(line);
     fclose(file);
-    return code;
+    return darwin_error(error_message, "read", list, code);
 }
 
-static int mount_identity(darwin_container *container) {
+static int mount_identity(darwin_container *container, char **error_message) {
     static const char *const names[] = {"SystemVersion.plist", "SystemVersionCompat.plist"};
     if (mkdirat(container->run_lock, "identity", 0700) != 0) {
-        return errno;
+        return darwin_error(error_message, "create the identity in", container->run_path, errno);
     }
     darwin_mount_options options = {
         .flags = MNT_RDONLY,
@@ -151,7 +182,8 @@ static int mount_identity(darwin_container *container) {
         .root_volume = true,
     };
     char digest[DARWIN_SYSTEM_DIGEST_SIZE];
-    int code = darwin_system_digest(container, digest);
+    int code = darwin_error(error_message, "read the digest of", container->system_path,
+                            darwin_system_digest(container, digest));
     for (size_t i = 0; code == 0 && i < sizeof(names) / sizeof(names[0]); ++i) {
         char relative[NAME_MAX];
         char host[PATH_MAX];
@@ -159,12 +191,13 @@ static int mount_identity(darwin_container *container) {
         snprintf(relative, sizeof(relative), "identity/%s", names[i]);
         snprintf(guest, sizeof(guest), "/System/Library/CoreServices/%s", names[i]);
         if (snprintf(host, sizeof(host), "%s/%s", container->run_path, relative) >= PATH_MAX) {
-            return ENAMETOOLONG;
+            return darwin_error(error_message, "write", host, ENAMETOOLONG);
         }
         const char *content = darwin_system_version_plist(digest, i != 0);
-        code = darwin_file_provide(container->run_lock, relative, content, strlen(content), 0644);
+        code = darwin_error(error_message, "write", host,
+                            darwin_file_provide(container->run_lock, relative, content, strlen(content), 0644));
         if (code == 0) {
-            code = darwin_mount_add(container, host, guest, &options);
+            code = darwin_mount_add(container, host, guest, &options, error_message);
         }
     }
     return code;
@@ -177,28 +210,17 @@ int darwin_system_mount(darwin_container *container, char **error_message) {
     }
     char root_path[PATH_MAX];
     if (snprintf(root_path, sizeof(root_path), "%s/root", container->run_path) >= PATH_MAX) {
-        return darwin_path_error(error_message, container->run_path, ENAMETOOLONG);
+        return darwin_error(error_message, "create", root_path, ENAMETOOLONG);
     }
     if (mkdirat(container->run_lock, "root", 0755) != 0) {
-        return darwin_path_error(error_message, root_path, errno);
+        return darwin_error(error_message, "create", root_path, errno);
     }
     int root = openat(container->run_lock, "root", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (root < 0) {
-        return darwin_path_error(error_message, root_path, errno);
+        return darwin_error(error_message, "open", root_path, errno);
     }
-    code = mount_root(container, root, root_path);
+    code = mount_root(container, root, root_path, error_message);
     close(root);
-    if (code != 0) {
-        return darwin_path_error(error_message, root_path, code);
-    }
-    code = mount_firmlinks(container);
-    if (code != 0) {
-        return darwin_path_error(error_message, "firmlinks", code);
-    }
-    code = mount_identity(container);
-    if (code != 0) {
-        return darwin_path_error(error_message, "identity", code);
-    }
-    code = darwin_mounts_publish(container);
-    return code == 0 ? 0 : darwin_path_error(error_message, "mounts", code);
+    return code ?: mount_firmlinks(container, error_message) ?: mount_identity(container, error_message)
+                       ?: darwin_mounts_publish(container, error_message);
 }

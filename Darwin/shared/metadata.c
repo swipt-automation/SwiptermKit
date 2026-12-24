@@ -41,7 +41,7 @@ bool darwin_manifest_attr(const darwin_mount *mount, const char *rel, darwin_att
     const char *prefix = mount->options.manifest_prefix;
     char path[PATH_MAX];
     if (prefix != nullptr && prefix[0] != '\0') {
-        snprintf(path, sizeof(path), strcmp(rel, ".") == 0 ? "%s" : "%s/%s", prefix, rel);
+        snprintf(path, sizeof(path), strcmp(rel, mount->leaf) == 0 ? "%s" : "%s/%s", prefix, rel);
         rel = path;
     }
     const char *key = strcmp(rel, ".") == 0 ? "" : rel;
@@ -141,6 +141,15 @@ void darwin_meta_cache_lock(struct darwin_meta_cache *cache) {
 
 void darwin_meta_cache_unlock(struct darwin_meta_cache *cache) {
     pthread_mutex_unlock(&cache->lock);
+}
+
+void darwin_meta_cache_reset(struct darwin_meta_cache *cache) {
+    if (pthread_mutex_trylock(&cache->lock) == 0) {
+        pthread_mutex_unlock(&cache->lock);
+        return;
+    }
+    memset(cache, 0, sizeof(*cache));
+    pthread_mutex_init(&cache->lock, nullptr);
 }
 
 static metadata_entry *cache_entry(const darwin_mount *mount, const struct stat *info) {

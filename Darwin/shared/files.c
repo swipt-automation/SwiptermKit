@@ -20,14 +20,14 @@ int darwin_map_file(const char *path, void **data, size_t *size) {
             error = errno;
         }
     }
-    close(fd);
+    (close)(fd);
     return error;
 }
 
 int darwin_write_all(int fd, const void *bytes, size_t length) {
     const char *cursor = bytes;
     while (length != 0) {
-        ssize_t n = write(fd, cursor, length);
+        ssize_t n = (write)(fd, cursor, length);
         if (n < 0 && errno == EINTR) {
             continue;
         }

@@ -1,0 +1,16 @@
+#pragma once
+
+#include "shared/common.h"
+
+// Embedded signature fields and lengths are big-endian.
+enum : uint32_t {
+    DARWIN_CSMAGIC_CODEDIRECTORY = 0xfade0c02,
+    DARWIN_CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0,
+    DARWIN_CSMAGIC_ENTITLEMENTS = 0xfade7171,
+    DARWIN_CSMAGIC_DER_ENTITLEMENTS = 0xfade7172,
+    DARWIN_CSMAGIC_BLOBWRAPPER = 0xfade0b01,
+    DARWIN_CSSLOT_REQUIREMENTS = 2,
+    DARWIN_CSSLOT_ENTITLEMENTS = 5,
+    DARWIN_CSSLOT_DER_ENTITLEMENTS = 7,
+    DARWIN_CSSLOT_CMS = 0x10000,
+};

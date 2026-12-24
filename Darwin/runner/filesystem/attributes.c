@@ -341,7 +341,8 @@ int shim_utimensat(int dirfd, const char *path, const struct timespec times[2], 
     if (!path_writable(dirfd, path, flags, "file-write-times", &node) || !times_permitted(&node, -1, times)) {
         return -1;
     }
-    return utimensat(node.mount->fd, node.rel, times, AT_SYMLINK_NOFOLLOW);
+    darwin_at at = darwin_node_location(&node);
+    return utimensat(at.fd, at.name, times, AT_SYMLINK_NOFOLLOW);
 }
 DARWIN_SHIM(utimensat)
 

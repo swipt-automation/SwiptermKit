@@ -133,7 +133,8 @@ bool darwin_node_lookup_host(int dirfd, const char *path, bool follow, darwin_ac
 void darwin_node_created(const darwin_node *node, mode_t mode) {
     darwin_attr attr = {.uid = darwin_cred_current()->uid, .gid = node->parent.gid, .mode = mode};
     struct stat info;
-    if (fstatat(node->mount->fd, node->rel, &info, AT_SYMLINK_NOFOLLOW) == 0) {
+    darwin_at at = darwin_node_location(node);
+    if (fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW) == 0) {
         attr.mode &= info.st_mode | S_ISUID | S_ISGID | S_ISVTX;
         darwin_meta_set(node->mount, -1, node->rel, &info, &attr);
     }

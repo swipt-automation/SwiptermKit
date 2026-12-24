@@ -1,5 +1,9 @@
 #include "runner/sandbox/profile.h"
 
+#ifdef DARWIN_WORKER
+#include "worker/shim.h"
+#endif
+
 #include <ctype.h>
 #include <regex.h>
 #include <stdarg.h>
@@ -33,6 +37,28 @@ typedef struct darwin_profile_rule {
     filter *filter;
 } rule;
 
+#ifdef DARWIN_WORKER
+static int profile_regcomp(regex_t *expression, const char *pattern, int flags) {
+    uintptr_t address = 0;
+    if (worker_symbol("regcomp", &address)) {
+        return ((int (*)(regex_t *, const char *, int))address)(expression, pattern, flags);
+    }
+    return regcomp(expression, pattern, flags);
+}
+
+static void profile_regfree(regex_t *expression) {
+    uintptr_t address = 0;
+    if (worker_symbol("regfree", &address)) {
+        ((void (*)(regex_t *))address)(expression);
+        return;
+    }
+    regfree(expression);
+}
+#else
+#define profile_regcomp regcomp
+#define profile_regfree regfree
+#endif
+
 static void filter_free(filter *filter) {
     if (filter == nullptr) {
         return;
@@ -41,7 +67,7 @@ static void filter_free(filter *filter) {
         filter_free(filter->children[index]);
     }
     if (filter->kind == FILTER_REGEX) {
-        regfree(&filter->regex);
+        profile_regfree(&filter->regex);
     }
     free(filter->children);
     free(filter->path);
@@ -322,7 +348,7 @@ static filter *parse_regex(parser *parser, const node *expression) {
             return nullptr;
         }
         filter *created = filter_create(FILTER_REGEX);
-        int error = regcomp(&created->regex, pattern, REG_EXTENDED | REG_NOSUB);
+        int error = profile_regcomp(&created->regex, pattern, REG_EXTENDED | REG_NOSUB);
         if (error != 0) {
             parse_fail(parser, "invalid regular expression %s", pattern);
             free(pattern);
@@ -472,7 +498,7 @@ static bool filter_matches(const filter *filter, const char *path) {
     case FILTER_PREFIX:
         return strncmp(path, filter->path, strlen(filter->path)) == 0;
     case FILTER_REGEX:
-        return regexec(&filter->regex, path, 0, nullptr, 0) == 0;
+        return filter->regex.re_g != nullptr && regexec(&filter->regex, path, 0, nullptr, 0) == 0;
     case FILTER_ANY:
         for (size_t index = 0; index < filter->count; ++index) {
             if (filter_matches(filter->children[index], path)) {

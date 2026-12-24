@@ -1,6 +1,7 @@
 #include "runner/filesystem/filesystem.h"
 
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/files.h"
 
 #include <errno.h>
@@ -93,7 +94,7 @@ DARWIN_SHIM(mktemp)
 DARWIN_SHIM_AS(_mktemp, shim_mktemp)
 
 static char *shim_tmpnam(char *buffer) {
-    static char tmpnam_buffer[L_tmpnam];
+    DARWIN_STATIC_BUFFER(tmpnam_buffer, L_tmpnam, path);
     static _Atomic unsigned long counter;
     if (buffer == nullptr) {
         buffer = tmpnam_buffer;

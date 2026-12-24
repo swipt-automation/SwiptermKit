@@ -6,6 +6,7 @@
 #include "shared/identity.h"
 #include "shared/log.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,18 +25,33 @@ typedef struct {
     size_t length;
 } missing_symbol;
 
-static uintptr_t base;
+static _Atomic uintptr_t base;
 static missing_symbol *missing;
 static _Atomic size_t missing_count;
 
 int darwin_missing_init(void) {
+    atomic_store_explicit(&base, 0, memory_order_relaxed);
+    missing = nullptr;
+    atomic_store_explicit(&missing_count, 0, memory_order_relaxed);
+    return 0;
+}
+
+static bool missing_ensure(void) {
+    if (missing != nullptr) {
+        return true;
+    }
     void *range = mmap(nullptr, SLOTS * SLOT_SIZE, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (range == MAP_FAILED) {
-        return errno;
+        return false;
     }
-    base = (uintptr_t)range;
-    missing = calloc(SLOTS, sizeof(*missing));
-    return missing == nullptr ? ENOMEM : 0;
+    missing_symbol *table = calloc(SLOTS, sizeof(*table));
+    if (table == nullptr) {
+        munmap(range, SLOTS * SLOT_SIZE);
+        return false;
+    }
+    missing = table;
+    atomic_store_explicit(&base, (uintptr_t)range, memory_order_release);
+    return true;
 }
 
 uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t minimum_version) {
@@ -43,17 +59,24 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         return darwin_missing_class(library, name);
     }
     pthread_mutex_lock(&darwin_locks.missing);
+    if (!missing_ensure()) {
+        pthread_mutex_unlock(&darwin_locks.missing);
+        darwin_log("dyld: cannot allocate unresolved import table\n");
+        abort();
+    }
+    size_t count = atomic_load_explicit(&missing_count, memory_order_relaxed);
     size_t index = 0;
-    for (; index < missing_count; ++index) {
+    for (; index < count; ++index) {
         if (strcmp(missing[index].name, name) == 0 && strcmp(missing[index].library, library) == 0) {
             break;
         }
     }
     if (index == SLOTS) {
+        pthread_mutex_unlock(&darwin_locks.missing);
         darwin_log("dyld: too many unresolved imports\n");
         abort();
     }
-    if (index == missing_count) {
+    if (index == count) {
         missing_symbol *slot = &missing[index];
         slot->library = strdup(library);
         slot->name = strdup(name);
@@ -71,10 +94,11 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         if (length > 0) {
             slot->length = (size_t)length;
         }
-        ++missing_count;
+        atomic_store_explicit(&missing_count, count + 1, memory_order_release);
     }
+    uintptr_t range = atomic_load_explicit(&base, memory_order_relaxed);
     pthread_mutex_unlock(&darwin_locks.missing);
-    return base + index * SLOT_SIZE;
+    return range + index * SLOT_SIZE;
 }
 
 static void *shim_swipterm_missing_symbol(const char *library, const char *name) {
@@ -83,8 +107,16 @@ static void *shim_swipterm_missing_symbol(const char *library, const char *name)
 DARWIN_SHIM(swipterm_missing_symbol)
 
 void darwin_missing_symbol_check(uintptr_t address) {
-    size_t index = (address - base) / SLOT_SIZE;
-    if (index < missing_count) {
+    size_t count = atomic_load_explicit(&missing_count, memory_order_acquire);
+    if (count == 0) {
+        return;
+    }
+    uintptr_t range = atomic_load_explicit(&base, memory_order_relaxed);
+    if (address < range) {
+        return;
+    }
+    size_t index = (address - range) / SLOT_SIZE;
+    if (index < count) {
         write(STDERR_FILENO, missing[index].message, missing[index].length);
         _exit(127);
     }
