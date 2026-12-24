@@ -93,6 +93,8 @@ int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_contr
                                  darwin_pty_handle *handle);
 // Returns ENOTTY when `fd` is not a terminal.
 int darwin_client_pty_identify(mach_port_t broker, int fd, darwin_pty_handle *handle);
+// Returns the endpoint of the master, which no other terminal gets, or ENXIO when there is none.
+int darwin_client_pty_find_master(mach_port_t broker, uint32_t pty, uint32_t *endpoint);
 void darwin_client_pty_release(darwin_pty_handle *handle);
 // `blocked` tells whether the calling thread blocks SIGTTIN, or SIGTTOU in the functions that follow.
 int darwin_client_pty_read(mach_port_t broker, const darwin_pty_handle *handle, int fd, void *buffer, size_t size,

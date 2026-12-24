@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/proc_info.h"
 #include "shared/program.h"
 
 pid_t darwin_visible_parent(pid_t pid);
@@ -16,6 +17,8 @@ static inline pid_t darwin_host_pid(const darwin_slot *slot, pid_t pid) {
     return pid;
 }
 #endif
+// Returns the number of descriptors that are visible in the process, or -1.
+int darwin_member_fds(pid_t host_pid, darwin_fd_info **out);
 int darwin_proc_program(const darwin_slot *slot, pid_t pid, darwin_program *program);
 
 typedef struct {

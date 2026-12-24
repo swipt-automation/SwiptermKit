@@ -16,12 +16,7 @@ bool darwin_node_permits(const darwin_node *node, darwin_access access) {
     if (access == DARWIN_ACCESS_READ) {
         return true;
     }
-    if (access == DARWIN_ACCESS_CREATE) {
-        if (node->exists) {
-            errno = EEXIST;
-            return false;
-        }
-    } else if (!node->exists) {
+    if (!node->exists) {
         errno = ENOENT;
         return false;
     }
@@ -31,21 +26,20 @@ bool darwin_node_permits(const darwin_node *node, darwin_access access) {
     }
     const darwin_cred *cred = darwin_cred_current();
     bool check_owner = access == DARWIN_ACCESS_OWNER;
-    if (access == DARWIN_ACCESS_CREATE || access == DARWIN_ACCESS_REMOVE) {
-        if (access == DARWIN_ACCESS_REMOVE && mount_root(node)) {
+    if (access == DARWIN_ACCESS_REMOVE) {
+        if (mount_root(node)) {
             errno = EBUSY;
             return false;
         }
         if (!node->has_parent) {
-            errno = access == DARWIN_ACCESS_CREATE ? EROFS : EPERM;
+            errno = EPERM;
             return false;
         }
         if (!darwin_cred_permits(cred, &node->parent, W_OK | X_OK, true)) {
             errno = EACCES;
             return false;
         }
-        check_owner =
-            access == DARWIN_ACCESS_REMOVE && (node->parent.mode & S_ISVTX) != 0 && cred->uid != node->parent.uid;
+        check_owner = (node->parent.mode & S_ISVTX) != 0 && cred->uid != node->parent.uid;
     }
     if (cred->uid != 0 && (check_owner || access == DARWIN_ACCESS_WRITE)) {
         darwin_attr attr;
@@ -62,10 +56,25 @@ bool darwin_node_permits(const darwin_node *node, darwin_access access) {
     static const char *const operations[] = {
         [DARWIN_ACCESS_WRITE] = "file-write-data",
         [DARWIN_ACCESS_OWNER] = "file-write-flags",
-        [DARWIN_ACCESS_CREATE] = "file-write-create",
         [DARWIN_ACCESS_REMOVE] = "file-write-unlink",
     };
-    return darwin_sandbox_permits(operations[access], node->guest);
+    return darwin_sandbox_permits(operations[access], node, node->host.st_mode);
+}
+
+bool darwin_node_permits_create(const darwin_node *node, mode_t type) {
+    if (node->exists) {
+        errno = EEXIST;
+        return false;
+    }
+    if ((node->mount->options.flags & MNT_RDONLY) != 0 || !node->has_parent) {
+        errno = EROFS;
+        return false;
+    }
+    if (!darwin_cred_permits(darwin_cred_current(), &node->parent, W_OK | X_OK, true)) {
+        errno = EACCES;
+        return false;
+    }
+    return darwin_sandbox_permits("file-write-create", node, type);
 }
 
 bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at) {
@@ -112,16 +121,25 @@ bool darwin_node_writable(const darwin_node *node, const char *operation) {
         errno = EROFS;
         return false;
     }
-    return darwin_sandbox_permits(operation, node->guest);
+    return darwin_sandbox_permits(operation, node, node->host.st_mode);
 }
 
 bool darwin_fd_writable(int fd, const char *operation, darwin_node *node) {
-    return darwin_fd_visible(fd) && (!darwin_fd_resolve(fd, node) || darwin_node_writable(node, operation));
+    return darwin_fd_visible(fd) &&
+           (!darwin_fd_resolve(fd, node) || (fstat(fd, &node->host) == 0 && darwin_node_writable(node, operation)));
 }
 
 bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
                         darwin_at *at) {
     return darwin_node_resolve_at(dirfd, path, follow, node) && darwin_node_at(node, access, at);
+}
+
+bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node, darwin_at *at) {
+    if (!darwin_node_resolve_at(dirfd, path, false, node) || !darwin_node_permits_create(node, type)) {
+        return false;
+    }
+    *at = darwin_node_location(node);
+    return true;
 }
 
 bool darwin_node_lookup_host(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,

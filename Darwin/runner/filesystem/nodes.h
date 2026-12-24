@@ -6,14 +6,15 @@ typedef enum {
     DARWIN_ACCESS_READ,
     DARWIN_ACCESS_WRITE,
     DARWIN_ACCESS_OWNER,
-    DARWIN_ACCESS_CREATE,
     DARWIN_ACCESS_REMOVE,
 } darwin_access;
 
 bool darwin_node_permits(const darwin_node *node, darwin_access access);
+bool darwin_node_permits_create(const darwin_node *node, mode_t type);
 bool darwin_node_at(const darwin_node *node, darwin_access access, darwin_at *at);
 bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
                         darwin_at *at);
+bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node, darwin_at *at);
 bool darwin_node_lookup_host(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node,
                              char host[PATH_MAX]);
 

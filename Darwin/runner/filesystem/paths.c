@@ -120,10 +120,10 @@ DARWIN_SHIM(remove)
 int shim_mkdirat(int dirfd, const char *path, mode_t mode) {
     DARWIN_NODE(node);
     darwin_at at;
-    if (!darwin_node_lookup(dirfd, path, false, DARWIN_ACCESS_CREATE, &node, &at)) {
+    mode_t guest_mode = S_IFDIR | (mode & ALLPERMS);
+    if (!darwin_node_lookup_create(dirfd, path, guest_mode, &node, &at)) {
         return -1;
     }
-    mode_t guest_mode = S_IFDIR | (mode & ALLPERMS);
     if (mkdirat(at.fd, at.name, darwin_meta_host_mode(guest_mode)) != 0) {
         return -1;
     }
@@ -140,10 +140,10 @@ DARWIN_SHIM(mkdir)
 int shim_mkfifoat(int dirfd, const char *path, mode_t mode) {
     DARWIN_NODE(node);
     darwin_at at;
-    if (!darwin_node_lookup(dirfd, path, false, DARWIN_ACCESS_CREATE, &node, &at)) {
+    mode_t guest_mode = S_IFIFO | (mode & ALLPERMS);
+    if (!darwin_node_lookup_create(dirfd, path, guest_mode, &node, &at)) {
         return -1;
     }
-    mode_t guest_mode = S_IFIFO | (mode & ALLPERMS);
     mode_t host_mode = darwin_meta_host_mode(guest_mode);
     if (__builtin_available(iOS 16, *)) {
         if (mkfifoat(at.fd, at.name, host_mode) != 0) {
@@ -184,19 +184,20 @@ int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, un
     DARWIN_NODE(source);
     DARWIN_NODE(target);
     darwin_at source_at;
-    darwin_at target_at;
     if (!darwin_node_resolve_pair(fromfd, from, tofd, to, false, &source, &target)) {
         return -1;
     }
     bool replaces = target.exists && (flags & RENAME_EXCL) == 0;
     if (!darwin_node_at(&source, DARWIN_ACCESS_REMOVE, &source_at) ||
-        !darwin_node_at(&target, replaces ? DARWIN_ACCESS_REMOVE : DARWIN_ACCESS_CREATE, &target_at)) {
+        !(replaces ? darwin_node_permits(&target, DARWIN_ACCESS_REMOVE)
+                   : darwin_node_permits_create(&target, source.host.st_mode))) {
         return -1;
     }
     if (source.mount->device != target.mount->device) {
         errno = EXDEV;
         return -1;
     }
+    darwin_at target_at = darwin_node_location(&target);
     if (renameatx_np(source_at.fd, source_at.name, target_at.fd, target_at.name, flags) != 0) {
         return -1;
     }
@@ -226,16 +227,16 @@ int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flag
     DARWIN_NODE(source);
     DARWIN_NODE(target);
     darwin_at source_at;
-    darwin_at target_at;
     if (!darwin_node_resolve_pair(fromfd, from, tofd, to, (flags & AT_SYMLINK_FOLLOW) != 0, &source, &target) ||
         !darwin_node_at(&source, DARWIN_ACCESS_READ, &source_at) ||
-        !darwin_node_at(&target, DARWIN_ACCESS_CREATE, &target_at)) {
+        !darwin_node_permits_create(&target, source.host.st_mode)) {
         return -1;
     }
     if (source.mount->device != target.mount->device) {
         errno = EXDEV;
         return -1;
     }
+    darwin_at target_at = darwin_node_location(&target);
     return linkat(source_at.fd, source_at.name, target_at.fd, target_at.name, 0);
 }
 DARWIN_SHIM(linkat)
@@ -248,8 +249,7 @@ DARWIN_SHIM(link)
 int shim_symlinkat(const char *target, int dirfd, const char *path) {
     DARWIN_NODE(node);
     darwin_at at;
-    if (!darwin_node_lookup(dirfd, path, false, DARWIN_ACCESS_CREATE, &node, &at) ||
-        symlinkat(target, at.fd, at.name) != 0) {
+    if (!darwin_node_lookup_create(dirfd, path, S_IFLNK, &node, &at) || symlinkat(target, at.fd, at.name) != 0) {
         return -1;
     }
     darwin_node_created(&node, S_IFLNK | ACCESSPERMS);

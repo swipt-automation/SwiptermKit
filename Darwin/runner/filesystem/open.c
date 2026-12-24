@@ -39,7 +39,7 @@ static int open_location(darwin_at at, int flags, mode_t mode, const protection_
 static int create_file(const darwin_node *node, int flags, mode_t mode, const protection_options *protection) {
     darwin_at at = darwin_node_location(node);
     int fd = -1;
-    if (darwin_node_permits(node, DARWIN_ACCESS_CREATE)) {
+    if (darwin_node_permits_create(node, S_IFREG)) {
         fd = open_location(at, (flags & ~guest_only_flags) | O_CREAT | O_EXCL | O_NOFOLLOW_ANY,
                            darwin_meta_host_mode(mode), protection);
     }
@@ -100,7 +100,7 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
             return -1;
         }
     }
-    if (writing && !darwin_sandbox_permits("file-write-data", node->guest)) {
+    if (writing && !darwin_sandbox_permits("file-write-data", node, info->st_mode)) {
         return -1;
     }
     if (node->mount->options.fd_directory == DARWIN_FD_DIR_PROCESS && strcmp(node->rel, node->mount->leaf) != 0) {
@@ -329,8 +329,8 @@ DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *
     bool creating = (flags & O_CREAT) != 0 && !node.exists;
     bool writing = (flags & O_ACCMODE) != O_RDONLY;
     char host[PATH_MAX];
-    darwin_access access = creating ? DARWIN_ACCESS_CREATE : writing ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ;
-    if (!darwin_node_permits(&node, access) ||
+    if (!(creating ? darwin_node_permits_create(&node, S_IFREG)
+                   : darwin_node_permits(&node, writing ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ)) ||
         (!creating && darwin_node_access(&node, writing ? R_OK | W_OK : R_OK, true) != 0) ||
         darwin_node_host_path(&node, host) != 0) {
         return nullptr;

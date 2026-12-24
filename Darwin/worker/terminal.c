@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/sandbox/sandbox.h"
 #include "worker/control.h"
 #include "worker/events.h"
 #include "worker/shim.h"
@@ -420,6 +421,11 @@ bool terminal_slave_path(int fd, char *buffer, size_t size) {
     return !handle.endpoint.master && strlcpy(buffer, name, size) < size;
 }
 
+bool darwin_terminal_identity(const struct stat *slave, uint32_t *identity) {
+    return major(slave->st_rdev) == SLAVE_MAJOR &&
+           darwin_client_pty_find_master(worker_process.broker, (uint32_t)minor(slave->st_rdev), identity) == 0;
+}
+
 static int shim_ttyname_r(int fd, char *buffer, size_t size) {
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
@@ -493,8 +499,23 @@ static int check_master(int fd) {
     terminal_leave();
     return handle.endpoint.master ? 0 : shim_fail(EINVAL);
 }
-WORKER_SHIM_AS(grantpt, check_master)
 WORKER_SHIM_AS(unlockpt, check_master)
+
+static void issue_extension(uint32_t pty) {
+    char name[TERMINAL_NAME_SIZE];
+    struct stat info;
+    slave_name(pty, name);
+    terminal_stat_path(name, &info);
+    darwin_sandbox_issue_pty(&info);
+}
+
+static int shim_grantpt(int fd) {
+    if (check_master(fd) != 0) {
+        return -1;
+    }
+    return guest_ioctl(fd, TIOCPTYGRANT, nullptr);
+}
+WORKER_SHIM(grantpt)
 
 static int shim_posix_openpt(int flags) {
     darwin_pty_handle handle;
@@ -515,6 +536,7 @@ int guest_openpty(int *master, int *slave, char *name, const struct termios *ter
         errno = saved;
         return -1;
     }
+    issue_extension(handle.endpoint.pty);
     *master = primary;
     *slave = secondary;
     if (name) {
@@ -740,6 +762,10 @@ static int terminal_control(const darwin_pty_handle *handle, unsigned long reque
         return handle->endpoint.master ? 0 : shim_fail(ENOTTY);
     }
     case TIOCPTYGRANT:
+        if (handle->endpoint.master) {
+            issue_extension(handle->endpoint.pty);
+        }
+        [[fallthrough]];
     case TIOCPTYUNLK:
         return handle->endpoint.master ? 0 : shim_fail(ENOTTY);
     case TIOCSETD:

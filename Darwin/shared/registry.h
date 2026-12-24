@@ -5,13 +5,16 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 11
+#define DARWIN_REGISTRY_VERSION 12
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
     DARWIN_RESERVED_FDS = 256,
     DARWIN_PROGRAM_INLINE_MAX = 16376,
     DARWIN_USAGE_COUNT = 2048,
+    // XNU allows no more terminals.
+    DARWIN_PTY_COUNT = 999,
+    DARWIN_PTY_EXTENSIONS = 16,
 };
 
 typedef struct {
@@ -62,6 +65,10 @@ typedef struct {
     int max_files;
     // The value of darwin_registry_virtual where the registry was created.
     bool virtual_processes;
+    _Atomic uint32_t sandbox_count;
+    // What com.apple.sandbox.pty was issued for, by the number of the terminal: its identity in the upper half and the
+    // sandbox in the lower one.
+    _Atomic uint64_t pty_extensions[DARWIN_PTY_COUNT][DARWIN_PTY_EXTENSIONS];
     darwin_slot slots[DARWIN_SLOT_COUNT];
     darwin_program_slot programs[DARWIN_SLOT_COUNT];
     darwin_usage_entry usage[DARWIN_USAGE_COUNT];

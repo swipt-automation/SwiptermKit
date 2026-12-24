@@ -20,6 +20,8 @@ typedef enum {
     FILTER_ANY,
     FILTER_ALL,
     FILTER_NOT,
+    FILTER_VNODE_TYPE,
+    FILTER_PTY,
     FILTER_OTHER,
 } filter_kind;
 
@@ -27,6 +29,7 @@ typedef struct filter {
     filter_kind kind;
     char *path;
     regex_t regex;
+    darwin_vnode_types types;
     struct filter **children;
     size_t count;
 } filter;
@@ -362,6 +365,61 @@ static filter *parse_regex(parser *parser, const node *expression) {
     return any;
 }
 
+static filter *parse_vnode_type(parser *parser, const node *expression) {
+    static const struct {
+        const char *name;
+        darwin_vnode_types type;
+    } names[] = {
+        {"REGULAR-FILE", DARWIN_VNODE_REGULAR_FILE},
+        {"DIRECTORY", DARWIN_VNODE_DIRECTORY},
+        {"BLOCK-DEVICE", DARWIN_VNODE_BLOCK_DEVICE},
+        {"CHARACTER-DEVICE", DARWIN_VNODE_CHARACTER_DEVICE},
+        {"SYMLINK", DARWIN_VNODE_SYMLINK},
+        {"SOCKET", DARWIN_VNODE_SOCKET},
+        {"FIFO", DARWIN_VNODE_FIFO},
+        {"TTY", DARWIN_VNODE_TTY},
+    };
+
+    if (expression->count < 2) {
+        parse_fail(parser, "vnode-type needs a type");
+        return nullptr;
+    }
+    darwin_vnode_types types = DARWIN_VNODE_NONE;
+    for (size_t index = 1; index < expression->count; ++index) {
+        const node *item = expression->items[index];
+        darwin_vnode_types type = DARWIN_VNODE_NONE;
+        for (size_t name = 0; name < sizeof(names) / sizeof(names[0]); ++name) {
+            if (node_is(item, names[name].name)) {
+                type = names[name].type;
+                break;
+            }
+        }
+        if (type == DARWIN_VNODE_NONE) {
+            parse_fail(parser, "invalid vnode-type %s", item->text == nullptr ? "()" : item->text);
+            return nullptr;
+        }
+        types |= type;
+    }
+    filter *created = filter_create(FILTER_VNODE_TYPE);
+    created->types = types;
+    return created;
+}
+
+static filter *parse_extension(parser *parser, const node *expression) {
+    filter_kind kind = FILTER_OTHER;
+    for (size_t index = 1; index < expression->count; ++index) {
+        char *class = evaluate_string(parser, expression->items[index]);
+        if (class == nullptr) {
+            return nullptr;
+        }
+        if (strcmp(class, "com.apple.sandbox.pty") == 0) {
+            kind = FILTER_PTY;
+        }
+        free(class);
+    }
+    return filter_create(kind);
+}
+
 static filter *parse_filter(parser *parser, const node *expression) {
     if (expression->kind != NODE_LIST || expression->count == 0 || expression->items[0]->kind != NODE_SYMBOL) {
         parse_fail(parser, "expected a filter");
@@ -393,6 +451,12 @@ static filter *parse_filter(parser *parser, const node *expression) {
         }
         return parse_filters(parser, expression, 1, FILTER_NOT);
     }
+    if (strcmp(name, "vnode-type") == 0) {
+        return parse_vnode_type(parser, expression);
+    }
+    if (strcmp(name, "extension") == 0) {
+        return parse_extension(parser, expression);
+    }
     return filter_create(FILTER_OTHER);
 }
 
@@ -402,7 +466,8 @@ static void rule_add(darwin_profile *profile, bool allow, const char *operation,
 }
 
 static bool operation_relevant(const char *rule_operation) {
-    if (strcmp(rule_operation, "default") == 0 || strncmp(rule_operation, "file-write", 10) == 0) {
+    if (strcmp(rule_operation, "default") == 0 || strcmp(rule_operation, "pseudo-tty") == 0 ||
+        strncmp(rule_operation, "file-write", 10) == 0) {
         return true;
     }
     size_t length = strlen(rule_operation);
@@ -486,7 +551,11 @@ darwin_profile *darwin_profile_compile(const char *source, const char *const *pa
 
 // MARK: - Evaluation
 
-static bool filter_matches(const filter *filter, const char *path) {
+static bool filter_matches(const filter *filter, const darwin_profile_target *target) {
+    const char *path = target->path;
+    if (filter->path != nullptr && path == nullptr) {
+        return false;
+    }
     switch (filter->kind) {
     case FILTER_LITERAL:
         return strcmp(path, filter->path) == 0;
@@ -501,20 +570,24 @@ static bool filter_matches(const filter *filter, const char *path) {
         return filter->regex.re_g != nullptr && regexec(&filter->regex, path, 0, nullptr, 0) == 0;
     case FILTER_ANY:
         for (size_t index = 0; index < filter->count; ++index) {
-            if (filter_matches(filter->children[index], path)) {
+            if (filter_matches(filter->children[index], target)) {
                 return true;
             }
         }
         return false;
     case FILTER_ALL:
         for (size_t index = 0; index < filter->count; ++index) {
-            if (!filter_matches(filter->children[index], path)) {
+            if (!filter_matches(filter->children[index], target)) {
                 return false;
             }
         }
         return true;
     case FILTER_NOT:
-        return !filter_matches(filter->children[0], path);
+        return !filter_matches(filter->children[0], target);
+    case FILTER_VNODE_TYPE:
+        return (filter->types & target->types) != 0;
+    case FILTER_PTY:
+        return target->pty;
     case FILTER_OTHER:
         return false;
     }
@@ -538,7 +611,7 @@ static size_t operation_distance(const char *rule_operation, const char *operati
 // Seatbelt decides an operation with the rules that name it, falling back to the wildcards that cover it from the
 // narrowest, and then to the default. At each of these steps the last rule whose filter matches decides, and only
 // then the last rule without a filter. An operation that no rule decides is denied.
-bool darwin_profile_allows(const darwin_profile *profile, const char *operation, const char *path) {
+bool darwin_profile_allows(const darwin_profile *profile, const char *operation, const darwin_profile_target *target) {
     for (; profile != nullptr; profile = profile->outer) {
         size_t best = SIZE_MAX;
         bool allow = false;
@@ -549,7 +622,7 @@ bool darwin_profile_allows(const darwin_profile *profile, const char *operation,
                 continue;
             }
             size_t rank = distance * 2 + (entry->filter == nullptr ? 1 : 0);
-            if (rank < best && (entry->filter == nullptr || filter_matches(entry->filter, path))) {
+            if (rank < best && (entry->filter == nullptr || filter_matches(entry->filter, target))) {
                 best = rank;
                 allow = entry->allow;
             }

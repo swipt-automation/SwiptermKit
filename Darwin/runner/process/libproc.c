@@ -186,7 +186,7 @@ static bool fd_listed(pid_t pid, int fd) {
     return pid == (getpid)() ? darwin_fd_visible(fd) : darwin_fd_public(fd);
 }
 
-static int member_fds(pid_t pid, darwin_fd_info **out) {
+int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
     *out = nullptr;
 #ifdef DARWIN_WORKER
     if (pid != (getpid)()) {
@@ -232,12 +232,12 @@ static int member_fds(pid_t pid, darwin_fd_info **out) {
 }
 
 int darwin_fd_list(darwin_fd_info **out) {
-    return member_fds((getpid)(), out);
+    return darwin_member_fds((getpid)(), out);
 }
 
 static int list_fds(pid_t pid, void *buffer, int size) {
     darwin_fd_info *files;
-    int count = member_fds(darwin_host_pid(darwin_member(darwin_runtime.registry, pid), pid), &files);
+    int count = darwin_member_fds(darwin_host_pid(darwin_member(darwin_runtime.registry, pid), pid), &files);
     if (count < 0) {
         return -1;
     }
@@ -296,7 +296,7 @@ static int bsd_info(pid_t pid, int flavor, void *buffer, const darwin_slot *slot
 #ifdef DARWIN_WORKER
         int saved = errno;
 #endif
-        int count = member_fds(darwin_host_pid(slot, pid), &files);
+        int count = darwin_member_fds(darwin_host_pid(slot, pid), &files);
 #ifdef DARWIN_WORKER
         if (count < 0) {
             errno = saved;

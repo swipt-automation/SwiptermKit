@@ -44,13 +44,13 @@ static int copy_claim(const darwin_mount *mount, int fd, const char *rel, const 
 }
 
 int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
-    DARWIN_NODE(node);
-    darwin_at at;
-    if (!darwin_node_lookup(dirfd, path, false, DARWIN_ACCESS_CREATE, &node, &at)) {
-        return -1;
-    }
     struct stat source;
     if (shim_fstat(fd, &source) != 0) {
+        return -1;
+    }
+    DARWIN_NODE(node);
+    darwin_at at;
+    if (!darwin_node_lookup_create(dirfd, path, source.st_mode, &node, &at)) {
         return -1;
     }
     if (fclonefileat(fd, at.fd, at.name, flags) != 0) {
@@ -65,7 +65,6 @@ int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uin
     DARWIN_NODE(source);
     DARWIN_NODE(target);
     darwin_at source_at;
-    darwin_at target_at;
     if (!darwin_node_resolve_at(fromfd, from, (flags & CLONE_NOFOLLOW) == 0, &source) ||
         !darwin_node_resolve_at(tofd, to, false, &target) || !darwin_node_at(&source, DARWIN_ACCESS_READ, &source_at)) {
         return -1;
@@ -80,7 +79,7 @@ int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uin
         errno = EXDEV;
         return -1;
     }
-    if (!darwin_node_at(&target, DARWIN_ACCESS_CREATE, &target_at)) {
+    if (!darwin_node_permits_create(&target, source.host.st_mode)) {
         return -1;
     }
     darwin_node_attr(&source, &attr);
@@ -88,6 +87,7 @@ int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uin
         errno = EACCES;
         return -1;
     }
+    darwin_at target_at = darwin_node_location(&target);
     if (clonefileat(source_at.fd, source_at.name, target_at.fd, target_at.name, flags | CLONE_NOFOLLOW) != 0) {
         return -1;
     }
@@ -151,13 +151,6 @@ int shim_copyfile(const char *from, const char *to, copyfile_state_t state, copy
     if (from != nullptr && (flags & COPYFILE_CHECK) != 0) {
         return copy_checked(host_from, state, flags);
     }
-    if (to != nullptr && (flags & COPYFILE_CHECK) == 0) {
-        if (!darwin_node_resolve_at(AT_FDCWD, to, (flags & COPYFILE_NOFOLLOW_DST) == 0, &target) ||
-            !darwin_node_permits(&target, target.exists ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_CREATE) ||
-            darwin_node_host_path(&target, host_to) != 0) {
-            return -1;
-        }
-    }
     int input = -1, output = -1;
     if (from == nullptr && state != nullptr) {
         if (copyfile_state_get(state, COPYFILE_STATE_SRC_FD, &input) != 0) {
@@ -170,6 +163,15 @@ int shim_copyfile(const char *from, const char *to, copyfile_state_t state, copy
             if (!copy_source(input, &attr)) {
                 return -1;
             }
+        }
+    }
+    if (to != nullptr && (flags & COPYFILE_CHECK) == 0) {
+        if (!darwin_node_resolve_at(AT_FDCWD, to, (flags & COPYFILE_NOFOLLOW_DST) == 0, &target) ||
+            !(target.exists
+                  ? darwin_node_permits(&target, DARWIN_ACCESS_WRITE)
+                  : darwin_node_permits_create(&target, (flags & COPYFILE_PACK) != 0 ? S_IFREG : attr.mode)) ||
+            darwin_node_host_path(&target, host_to) != 0) {
+            return -1;
         }
     }
     if (to == nullptr && state != nullptr) {

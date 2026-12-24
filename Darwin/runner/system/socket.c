@@ -15,8 +15,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static int address_in(const struct sockaddr *address, socklen_t length, darwin_access access,
-                      darwin_socket_address *out) {
+static int address_in(const struct sockaddr *address, socklen_t length, bool binding, darwin_socket_address *out) {
     *out = (darwin_socket_address){};
     if (length > sizeof(out->storage)) {
         return EINVAL;
@@ -37,7 +36,8 @@ static int address_in(const struct sockaddr *address, socklen_t length, darwin_a
     }
     DARWIN_NODE(node);
     char host[PATH_MAX];
-    if (!darwin_node_lookup_host(AT_FDCWD, guest, true, access, &node, host)) {
+    if (!darwin_node_resolve_at(AT_FDCWD, guest, true, &node) ||
+        (binding && !darwin_node_permits_create(&node, S_IFSOCK)) || darwin_node_host_path(&node, host) != 0) {
         return errno;
     }
     return darwin_socket_address_set(darwin_runtime.registry->socket_dir, host, out);
@@ -84,7 +84,7 @@ static void address_out(const struct sockaddr_storage *host, socklen_t host_leng
 
 static int connect_or_bind(int fd, const struct sockaddr *address, socklen_t length, bool binding) {
     darwin_socket_address target;
-    int error = address_in(address, length, binding ? DARWIN_ACCESS_CREATE : DARWIN_ACCESS_READ, &target);
+    int error = address_in(address, length, binding, &target);
     if (error != 0) {
         return shim_fail(error);
     }
@@ -230,7 +230,7 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
         return sendmsg(fd, message, flags);
     }
     darwin_socket_address target;
-    int error = address_in(message->msg_name, message->msg_namelen, DARWIN_ACCESS_READ, &target);
+    int error = address_in(message->msg_name, message->msg_namelen, false, &target);
     if (error != 0) {
         return shim_fail(error);
     }
@@ -252,7 +252,7 @@ static ssize_t shim_sendto(int fd, const void *buffer, size_t size, int flags, c
         return sendto(fd, buffer, size, flags, address, length);
     }
     darwin_socket_address target;
-    int error = address_in(address, length, DARWIN_ACCESS_READ, &target);
+    int error = address_in(address, length, false, &target);
     if (error != 0) {
         return shim_fail(error);
     }

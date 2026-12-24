@@ -889,6 +889,15 @@ static void message_identify(darwin_broker *broker, const broker_pty_identify *o
     broker_reply(request, ENOTTY, nullptr, 0);
 }
 
+static void message_find_master(darwin_broker *broker, const uint32_t *id, request *request) {
+    const pty *pty = pty_find(broker, *id);
+    if (pty && pty->master) {
+        broker_reply(request, 0, &pty->master->id, sizeof(pty->master->id));
+    } else {
+        broker_reply(request, ENXIO, nullptr, 0);
+    }
+}
+
 bool pty_message(darwin_broker *broker, process *process, broker_message *message) {
     request request = {message->reply, message->request};
     message->reply = MACH_PORT_NULL;
@@ -901,6 +910,9 @@ bool pty_message(darwin_broker *broker, process *process, broker_message *messag
         return true;
     case BROKER_PTY_IDENTIFY:
         message_identify(broker, message->data, &request);
+        return true;
+    case BROKER_PTY_FIND_MASTER:
+        message_find_master(broker, message->data, &request);
         return true;
     case BROKER_PTY_READ:
         memcpy(&waiter_add(broker, process, WAITER_READ, request)->read, message->data, sizeof(broker_pty_read));

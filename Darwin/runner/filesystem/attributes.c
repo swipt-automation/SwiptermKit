@@ -241,7 +241,7 @@ static int file_attr_change(int fd, bool set_mode, mode_t mode, uid_t uid, gid_t
         return attr_change(&node, -1, set_mode, mode, uid, gid);
     }
 #endif
-    if (!darwin_fd_writable(fd, operation, &node) || (node.mount != nullptr && fstat(fd, &node.host) != 0)) {
+    if (!darwin_fd_writable(fd, operation, &node)) {
         return -1;
     }
     return attr_change(&node, fd, set_mode, mode, uid, gid);
@@ -317,9 +317,6 @@ static bool times_permitted(darwin_node *node, int fd, const struct timespec tim
     const darwin_cred *cred = darwin_cred_current();
     if (cred->uid == 0 || node->mount == nullptr) {
         return true;
-    }
-    if (fd >= 0 && fstat(fd, &node->host) != 0) {
-        return false;
     }
     darwin_attr attr;
     darwin_meta_get(node->mount, fd, node->rel, &node->host, &attr);
@@ -400,9 +397,6 @@ int shim_fchflags(int fd, unsigned int flags) {
     }
     if (node.mount == nullptr) {
         return fchflags(fd, flags);
-    }
-    if (fstat(fd, &node.host) != 0) {
-        return -1;
     }
     const darwin_cred *cred = darwin_cred_current();
     if (cred->uid != 0) {

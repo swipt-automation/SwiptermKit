@@ -206,6 +206,11 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
             return false;
         }
         node->exists = darwin_fd_visible(fd) && fstat(fd, &node->host) == 0;
+#ifdef DARWIN_WORKER
+        if (node->exists) {
+            terminal_stat(fd, &node->host);
+        }
+#endif
         return node->exists;
     }
 #ifdef DARWIN_WORKER

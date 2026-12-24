@@ -496,6 +496,10 @@ int darwin_client_pty_identify(mach_port_t broker, int fd, darwin_pty_handle *ha
     return call_handle(broker, BROKER_PTY_IDENTIFY, &options, sizeof(options), nullptr, handle);
 }
 
+int darwin_client_pty_find_master(mach_port_t broker, uint32_t pty, uint32_t *endpoint) {
+    return call(broker, BROKER_PTY_FIND_MASTER, &pty, sizeof(pty), endpoint, sizeof(*endpoint));
+}
+
 void darwin_client_pty_release(darwin_pty_handle *handle) {
     vm_deallocate(mach_task_self(), (vm_address_t)handle->page, vm_page_size);
     handle->page = nullptr;

@@ -56,5 +56,33 @@ struct xnu_proc_fileinfo {
 
 static_assert(sizeof(struct xnu_proc_fileinfo) == 24);
 
+// struct vnode_fdinfo
+typedef struct {
+    struct xnu_proc_fileinfo file;
+
+    struct {
+        uint32_t vst_dev;
+        uint16_t vst_mode;
+        uint16_t vst_nlink;
+        uint64_t vst_ino;
+        uid_t vst_uid;
+        gid_t vst_gid;
+        int64_t vst_times[8];
+        off_t vst_size;
+        int64_t vst_blocks;
+        int32_t vst_blksize;
+        uint32_t vst_flags;
+        uint32_t vst_gen;
+        uint32_t vst_rdev;
+        int64_t vst_qspare[2];
+    } stat;
+
+    int32_t type;
+    int32_t pad;
+    int32_t fsid[2];
+} darwin_vnode_fd_info;
+
+static_assert(sizeof(darwin_vnode_fd_info) == 176);
+
 int proc_pidinfo(int pid, int flavor, uint64_t argument, void *buffer, int size);
 int proc_pidfdinfo(int pid, int fd, int flavor, void *buffer, int size);

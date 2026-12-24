@@ -17,9 +17,94 @@
 
 static _Atomic(darwin_profile *) active;
 
-bool darwin_sandbox_permits(const char *operation, const char *guest) {
+static darwin_vnode_types vnode_types(const darwin_node *node, mode_t type) {
+    const darwin_mount *mount = node->mount;
+    // XNU leaves the vnodes of /dev/fd without a type, except those of pipes and sockets.
+    if (mount->options.fd_directory == DARWIN_FD_DIR_PROCESS && strcmp(node->rel, mount->leaf) != 0 &&
+        !S_ISFIFO(type) && !S_ISSOCK(type)) {
+        return DARWIN_VNODE_NONE;
+    }
+    switch (type & S_IFMT) {
+    case S_IFREG:
+        return DARWIN_VNODE_REGULAR_FILE;
+    case S_IFDIR:
+        return DARWIN_VNODE_DIRECTORY;
+    case S_IFBLK:
+        return DARWIN_VNODE_BLOCK_DEVICE;
+    case S_IFCHR:
+        return strcmp(mount->guest, "/dev/tty") == 0 || strcmp(mount->guest, "/dev/ptmx") == 0
+                   ? DARWIN_VNODE_CHARACTER_DEVICE | DARWIN_VNODE_TTY
+                   : DARWIN_VNODE_CHARACTER_DEVICE;
+    case S_IFLNK:
+        return DARWIN_VNODE_SYMLINK;
+    case S_IFSOCK:
+        return DARWIN_VNODE_SOCKET;
+    case S_IFIFO:
+        return DARWIN_VNODE_FIFO;
+    default:
+        return DARWIN_VNODE_NONE;
+    }
+}
+
+static _Atomic uint64_t *pty_extensions(const struct stat *slave) {
+    return darwin_runtime.registry->pty_extensions[(uint32_t)minor(slave->st_rdev) % DARWIN_PTY_COUNT];
+}
+
+static uint64_t pty_extension(uint32_t identity, uint32_t sandbox) {
+    return (uint64_t)identity << 32 | sandbox;
+}
+
+static bool pty_extension_held(const darwin_profile *sandbox, const struct stat *slave) {
+    uint32_t identity;
+    if (!darwin_terminal_identity(slave, &identity)) {
+        return false;
+    }
+    const _Atomic uint64_t *extensions = pty_extensions(slave);
+    for (size_t index = 0; index < DARWIN_PTY_EXTENSIONS; ++index) {
+        if (extensions[index] == pty_extension(identity, sandbox->sandbox)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void darwin_sandbox_issue_pty(const struct stat *slave) {
+    const darwin_profile *sandbox = atomic_load(&active);
+    uint32_t identity;
+    if (sandbox == nullptr || !darwin_profile_allows(sandbox, "pseudo-tty", &(darwin_profile_target){}) ||
+        !darwin_terminal_identity(slave, &identity)) {
+        return;
+    }
+    _Atomic uint64_t *extensions = pty_extensions(slave);
+    uint64_t extension = pty_extension(identity, sandbox->sandbox);
+    for (size_t index = 0; index < DARWIN_PTY_EXTENSIONS; ++index) {
+        uint64_t current = extensions[index];
+        // Those of an earlier terminal with the same number are void.
+        while (current >> 32 != identity) {
+            if (atomic_compare_exchange_weak(&extensions[index], &current, extension)) {
+                return;
+            }
+        }
+        if (current == extension) {
+            return;
+        }
+    }
+}
+
+static bool profile_permits(const darwin_profile *sandbox, const char *operation, const char *path,
+                            const darwin_node *node, darwin_vnode_types types) {
+    darwin_profile_target target = {
+        .path = path,
+        .types = types,
+        .pty = (types & DARWIN_VNODE_CHARACTER_DEVICE) != 0 && pty_extension_held(sandbox, &node->host),
+    };
+    return darwin_profile_allows(sandbox, operation, &target);
+}
+
+bool darwin_sandbox_permits(const char *operation, const darwin_node *node, mode_t type) {
     darwin_profile *sandbox = atomic_load_explicit(&active, memory_order_acquire);
-    if (sandbox == nullptr || darwin_profile_allows(sandbox, operation, guest[0] == '\0' ? "/" : guest)) {
+    if (sandbox == nullptr ||
+        profile_permits(sandbox, operation, guest_display(node->guest), node, vnode_types(node, type))) {
         return true;
     }
     errno = EPERM;
@@ -156,25 +241,23 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
     while (parameters != nullptr && parameters[count] != nullptr) {
         ++count;
     }
-    size_t length;
-    FILE *stream = open_memstream(&sandbox->encoded, &length);
-    if (!stream) {
-        free(loaded);
-        darwin_profile_free(sandbox);
-        return -1;
-    }
     pthread_mutex_lock(&darwin_locks.exec);
     sandbox->outer = atomic_load(&active);
     if (sandbox->outer) {
-        fputs(sandbox->outer->encoded, stream);
+        sandbox->sandbox = sandbox->outer->sandbox;
+        asprintf(&sandbox->encoded, "%s%zu:%zu:%s", sandbox->outer->encoded, count, strlen(source), source);
+    } else {
+        sandbox->sandbox = atomic_fetch_add(&darwin_runtime.registry->sandbox_count, 1) + 1;
+        asprintf(&sandbox->encoded, "%u:%zu:%zu:%s", sandbox->sandbox, count, strlen(source), source);
     }
-    fprintf(stream, "%zu:%zu:%s", count, strlen(source), source);
     free(loaded);
     for (size_t i = 0; i < count; ++i) {
-        fprintf(stream, "%zu:%s", strlen(parameters[i]), parameters[i]);
+        char *previous = sandbox->encoded;
+        asprintf(&sandbox->encoded, "%s%zu:%s", previous, strlen(parameters[i]), parameters[i]);
+        free(previous);
     }
     darwin_program program = {};
-    int code = fclose(stream) == 0 ? darwin_program_read(&darwin_runtime, darwin_self, &program) : errno;
+    int code = darwin_program_read(&darwin_runtime, darwin_self, &program);
     if (!code) {
         program.sandbox = sandbox->encoded;
         code = darwin_program_write(&darwin_runtime, darwin_self, &program);
@@ -211,6 +294,7 @@ static char *read_text(const char **cursor) {
 
 static darwin_profile *decode(const char *profile) {
     const char *cursor = profile;
+    uint32_t name = (uint32_t)read_size(&cursor);
     darwin_profile *sandbox = nullptr;
     while (*cursor != '\0') {
         size_t count = read_size(&cursor);
@@ -231,6 +315,7 @@ static darwin_profile *decode(const char *profile) {
             darwin_profile_free(sandbox);
             return nullptr;
         }
+        next->sandbox = name;
         next->outer = sandbox;
         sandbox = next;
     }
@@ -289,7 +374,8 @@ int shim_sandbox_check(pid_t pid, const char *operation, int type, ...) {
         DARWIN_NODE(node);
         bool resolved = darwin_node_resolve_at(AT_FDCWD, path, true, &node);
         const char *target = !resolved || node.guest[0] == '\0' ? path : node.guest;
-        result = darwin_profile_allows(sandbox, operation, target) ? 0 : 1;
+        darwin_vnode_types types = resolved && node.exists ? vnode_types(&node, node.host.st_mode) : DARWIN_VNODE_NONE;
+        result = profile_permits(sandbox, operation, target, &node, types) ? 0 : 1;
     }
     if (pid != getpid()) {
         darwin_profile_free(sandbox);
