@@ -23,11 +23,18 @@ public extension DarwinRuntime {
                 try await expandXcode(archive, in: directory, as: user) { progress($0 * 0.95) }
                 let (name, version) = try await blocking { try Self.expandedXcode(in: staging) }
                 let developer = "\(directory)/\(name)/Contents/Developer"
+                let environment = ["DEVELOPER_DIR": developer, "HOME": "/var/root", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+                _ = try await run(
+                    "\(developer)/usr/bin/xcodebuild",
+                    arguments: ["-license", "accept"],
+                    as: "root",
+                    environment: environment
+                )
                 _ = try await run(
                     "\(developer)/usr/bin/xcodebuild",
                     arguments: ["-runFirstLaunch"],
                     as: "root",
-                    environment: ["DEVELOPER_DIR": developer, "HOME": "/var/root", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+                    environment: environment
                 )
                 try await blocking { try Self.replace(target, with: staging.appendingPathComponent(name)) }
                 result = .success(version)
@@ -95,4 +102,280 @@ public extension DarwinRuntime {
             try FileManager.default.removeItem(at: url)
         } catch CocoaError.fileNoSuchFile {}
     }
+
+    func xcodeAccounts(as user: String) async throws -> [String] {
+        let account = try await requireAccount(named: user)
+        let (_, entries) = try await loadXcodeAccountEntries(for: account)
+        guard !entries.isEmpty else {
+            return []
+        }
+        let identifiers = entries.compactMap { $0["identifier"] as? String }
+        guard !identifiers.isEmpty else {
+            return []
+        }
+        let values = try await readKeychainItems(
+            identifiers.map { (service: XcodeAccountStore.usernameService, account: $0) },
+            for: account
+        )
+        var usernames: [String] = []
+        for data in values {
+            guard let data, let username = String(data: data, encoding: .utf8), !username.isEmpty else {
+                continue
+            }
+            if !usernames.contains(where: { $0.caseInsensitiveCompare(username) == .orderedSame }) {
+                usernames.append(username)
+            }
+        }
+        return usernames
+    }
+
+    func saveXcodeAccount(
+        username: String,
+        alternateDSID: String,
+        token: String,
+        as user: String
+    ) async throws {
+        let account = try await requireAccount(named: user)
+        let (preferences, entries) = try await loadXcodeAccountEntries(for: account)
+        let resolved = try await resolveXcodeAccountEntries(entries, for: account)
+
+        var existingIdentifier: String?
+        var staleIdentifiers: [String] = []
+        var staleUsernames: [String] = []
+        var keptEntries: [[String: Any]] = []
+
+        for entry in resolved {
+            let matches = entry.username?.caseInsensitiveCompare(username) == .orderedSame
+            if matches {
+                if existingIdentifier == nil {
+                    existingIdentifier = entry.identifier
+                } else {
+                    staleIdentifiers.append(entry.identifier)
+                }
+                if let previous = entry.username, previous != username {
+                    staleUsernames.append(previous)
+                }
+            } else {
+                keptEntries.append(entry.raw)
+            }
+        }
+
+        let identifier = existingIdentifier ?? UUID().uuidString
+        try await writeKeychainItems([
+            (service: XcodeAccountStore.usernameService, account: identifier, data: Data(username.utf8)),
+            (service: XcodeAccountStore.tokenService, account: username, data: Data(token.utf8)),
+            (service: XcodeAccountStore.alternateDSIDService, account: username, data: Data(alternateDSID.utf8)),
+        ], for: account)
+
+        var staleDeletes: [(service: String, account: String)] = staleIdentifiers.map {
+            (service: XcodeAccountStore.usernameService, account: $0)
+        }
+        for staleUsername in staleUsernames {
+            staleDeletes.append((service: XcodeAccountStore.tokenService, account: staleUsername))
+            staleDeletes.append((service: XcodeAccountStore.alternateDSIDService, account: staleUsername))
+        }
+        if !staleDeletes.isEmpty {
+            try await deleteKeychainItems(staleDeletes, for: account)
+        }
+
+        keptEntries.append([
+            "identifier": identifier,
+            "userDescription": username,
+        ])
+        try await saveXcodeAccountEntries(keptEntries, into: preferences, for: account)
+    }
+
+    @discardableResult
+    func removeXcodeAccount(username: String, as user: String) async throws -> String? {
+        let account = try await requireAccount(named: user)
+        let (preferences, entries) = try await loadXcodeAccountEntries(for: account)
+        guard !entries.isEmpty else {
+            return nil
+        }
+        let resolved = try await resolveXcodeAccountEntries(entries, for: account)
+
+        var removedIdentifiers: [String] = []
+        var removedUsernames: [String] = []
+        var keptEntries: [[String: Any]] = []
+
+        for entry in resolved {
+            let candidate = entry.username ?? (entry.raw["userDescription"] as? String)
+            if candidate?.caseInsensitiveCompare(username) == .orderedSame {
+                removedIdentifiers.append(entry.identifier)
+                if let stored = entry.username {
+                    removedUsernames.append(stored)
+                }
+            } else {
+                keptEntries.append(entry.raw)
+            }
+        }
+        guard !removedIdentifiers.isEmpty else {
+            return nil
+        }
+
+        try await saveXcodeAccountEntries(keptEntries, into: preferences, for: account)
+
+        var deletes: [(service: String, account: String)] = removedIdentifiers.map {
+            (service: XcodeAccountStore.usernameService, account: $0)
+        }
+        var seenUsernames: Set<String> = []
+        for name in removedUsernames + [username] where seenUsernames.insert(name).inserted {
+            deletes.append((service: XcodeAccountStore.tokenService, account: name))
+            deletes.append((service: XcodeAccountStore.alternateDSIDService, account: name))
+        }
+        try await deleteKeychainItems(deletes, for: account)
+        return removedUsernames.first ?? username
+    }
+
+    private func requireAccount(named user: String) async throws -> DarwinAccount {
+        guard let account = try await fileSystem.account(named: user) else {
+            throw POSIXError(.ENOENT)
+        }
+        return account
+    }
+
+    private func loadXcodeAccountEntries(for account: DarwinAccount) async throws -> ([String: Any], [[String: Any]]) {
+        let path = "\(account.home)/Library/Preferences/\(XcodeAccountStore.preferencesDomain).plist"
+        let data: Data
+        do {
+            data = try await fileSystem.contents(of: path)
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return ([:], [])
+        }
+        guard let preferences = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+            return ([:], [])
+        }
+        let lists = preferences[XcodeAccountStore.appleIDListsKey] as? [String: Any]
+        let entries = lists?[XcodeAccountStore.productionListKey] as? [[String: Any]] ?? []
+        return (preferences, entries)
+    }
+
+    private func saveXcodeAccountEntries(
+        _ entries: [[String: Any]],
+        into preferences: [String: Any],
+        for account: DarwinAccount
+    ) async throws {
+        var updated = preferences
+        var lists = updated[XcodeAccountStore.appleIDListsKey] as? [String: Any] ?? [:]
+        lists[XcodeAccountStore.productionListKey] = entries
+        updated[XcodeAccountStore.appleIDListsKey] = lists
+        let data = try PropertyListSerialization.data(fromPropertyList: updated, format: .binary, options: 0)
+        let directory = "\(account.home)/Library/Preferences"
+        try await fileSystem.createDirectory(directory, permissions: 0o700, withIntermediateDirectories: true)
+        try await fileSystem.writeFile(
+            "\(directory)/\(XcodeAccountStore.preferencesDomain).plist",
+            contents: data,
+            permissions: 0o600
+        )
+    }
+
+    private func resolveXcodeAccountEntries(
+        _ entries: [[String: Any]],
+        for account: DarwinAccount
+    ) async throws -> [(identifier: String, username: String?, raw: [String: Any])] {
+        let valid = entries.compactMap { entry -> (identifier: String, raw: [String: Any])? in
+            guard let identifier = entry["identifier"] as? String, !identifier.isEmpty else {
+                return nil
+            }
+            return (identifier, entry)
+        }
+        guard !valid.isEmpty else {
+            return []
+        }
+        let values = try await readKeychainItems(
+            valid.map { (service: XcodeAccountStore.usernameService, account: $0.identifier) },
+            for: account
+        )
+        return zip(valid, values).map { item, data in
+            let username = data.flatMap { String(data: $0, encoding: .utf8) }.flatMap { $0.isEmpty ? nil : $0 }
+            return (item.identifier, username, item.raw)
+        }
+    }
+
+    private func readKeychainItems(
+        _ items: [(service: String, account: String)],
+        for account: DarwinAccount
+    ) async throws -> [Data?] {
+        let request: [String: Any] = [
+            "action": "get",
+            "items": items.map { [
+                "service": $0.service,
+                "account": $0.account,
+                "accessGroup": XcodeAccountStore.keychainAccessGroup,
+            ] },
+        ]
+        let output = try await runKeychainHelper(request, for: account)
+        guard let list = try PropertyListSerialization.propertyList(from: Data(output.utf8), format: nil) as? [[String: Any]],
+              list.count == items.count
+        else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return list.map { $0["data"] as? Data }
+    }
+
+    private func writeKeychainItems(
+        _ items: [(service: String, account: String, data: Data)],
+        for account: DarwinAccount
+    ) async throws {
+        let request: [String: Any] = [
+            "action": "set",
+            "items": items.map { [
+                "service": $0.service,
+                "account": $0.account,
+                "accessGroup": XcodeAccountStore.keychainAccessGroup,
+                "data": $0.data,
+            ] },
+        ]
+        _ = try await runKeychainHelper(request, for: account)
+    }
+
+    private func deleteKeychainItems(
+        _ items: [(service: String, account: String)],
+        for account: DarwinAccount
+    ) async throws {
+        let request: [String: Any] = [
+            "action": "delete",
+            "items": items.map { [
+                "service": $0.service,
+                "account": $0.account,
+                "accessGroup": XcodeAccountStore.keychainAccessGroup,
+            ] },
+        ]
+        _ = try await runKeychainHelper(request, for: account)
+    }
+
+    private func runKeychainHelper(_ request: [String: Any], for account: DarwinAccount) async throws -> String {
+        let payload = try PropertyListSerialization.data(fromPropertyList: request, format: .binary, options: 0)
+        var template = Array(FileManager.default.temporaryDirectory.appendingPathComponent("keychain.XXXXXX").path.utf8CString)
+        let descriptor = mkostemp(&template, O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno)!)
+        }
+        unlink(template)
+        let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        try input.write(contentsOf: payload)
+        try input.seek(toOffset: 0)
+        return try await run(
+            "/usr/libexec/swipterm-keychain",
+            as: account.name,
+            environment: [
+                "HOME": account.home,
+                "USER": account.name,
+                "LOGNAME": account.name,
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            ],
+            standardInput: .fileDescriptor(input.fileDescriptor)
+        )
+    }
+}
+
+/// DVTDeveloperAccountManager and com.apple.dt.Xcode.KeychainService credential layout in Xcode.
+private enum XcodeAccountStore {
+    static let preferencesDomain = "com.apple.dt.Xcode"
+    static let appleIDListsKey = "DVTDeveloperAccountManagerAppleIDLists"
+    static let productionListKey = "IDE.Identifiers.Prod"
+    static let keychainAccessGroup = "59GAB85EFG.com.apple.dt.Xcode"
+    static let usernameService = "Xcode-Username"
+    static let tokenService = "Xcode-Token"
+    static let alternateDSIDService = "Xcode-AlternateDSID"
 }
