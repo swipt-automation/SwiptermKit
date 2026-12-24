@@ -16,7 +16,7 @@ type prebuilt struct {
 	files      []string
 }
 
-var nativeKernel = prebuilt{"swipt-automation/swipterm-kernel", "6.12.120-1", []string{"kernel.tar.gz"}}
+var nativeKernel = prebuilt{"swipt-automation/swipterm-kernel", "6.12.120-2", []string{"kernel.tar.gz"}}
 
 // fetch downloads the pinned release, unless the build directory has it or files that were put there by hand.
 func (p prebuilt) fetch() error {
