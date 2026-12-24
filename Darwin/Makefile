@@ -17,7 +17,28 @@ RUN_OBJECTS := $(foreach source,$(RUNNER),$(call object,$(source)))
 LIB := $(BUILD)/libdarwin.a
 BINARY := $(BUILD)/swipterm-darwin-runner
 
-.PHONY: all cli
+# The runner once more, for processes that run several programs. What GUEST names keeps the state of such a program.
+GUEST := $(addprefix runner/loader/,link.c images.c host.c search.c missing.c dyld_process.c dlfcn.c load.c macho.c \
+	segments.c fixups.c classes.c sections.c signature.c) \
+	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c) \
+	$(addprefix runner/filesystem/,directory.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c quarantine.c \
+	descriptors.c) $(wildcard runner/sandbox/*.c) runner/system/user_directories.c shared/program.c
+ADAPTED := $(filter-out $(GUEST) runner/main.c runner/loader/loader.c runner/process/fork.c runner/process/memory.c,$(RUNNER))
+WORKER := $(GUEST) $(ADAPTED) $(wildcard worker/*.c worker/*.m worker/*.S) broker/client.c broker/message.c
+worker_object = $(OUT)/worker/$(subst /,-,$(1)).o
+WORKER_OBJECTS := $(foreach source,$(WORKER),$(call worker_object,$(source)))
+# The module that a worker maps at a fixed address, and what its main executable links to do so.
+MODULE := $(BUILD)/libdarwin_runner.dylib
+BOOTSTRAP_LIB := $(BUILD)/libdarwin-worker.a
+BOOTSTRAP := bootstrap/bootstrap.c broker/client.c broker/message.c shared/log.c
+BOOTSTRAP_OBJECTS := $(foreach source,$(BOOTSTRAP),$(call object,$(source)))
+
+# What the host of such workers needs in addition to LIB.
+HOST := $(wildcard extension/*.c signer/*.c) $(filter-out broker/client.c,$(wildcard broker/*.c))
+HOST_OBJECTS := $(foreach source,$(HOST),$(call object,$(source)))
+HOST_LIB := $(BUILD)/libdarwin-host.a
+
+.PHONY: all cli workers
 all: $(LIB)
 ifneq ($(SDK),iphonesimulator)
 all: $(BINARY)
@@ -29,7 +50,16 @@ $(call object,$(1)): $(1) Makefile
 	@mkdir -p $$(@D)
 	@$$(CC) $$(CFLAGS) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
 endef
-$(foreach source,$(sort $(CONTROL) $(RUNNER)),$(eval $(call compile,$(source))))
+$(foreach source,$(sort $(CONTROL) $(RUNNER) $(HOST) $(BOOTSTRAP)),$(eval $(call compile,$(source))))
+
+define compile_worker
+$(call worker_object,$(1)): $(1) Makefile
+	@mkdir -p $$(@D)
+	@$$(CC) $$(CFLAGS) -DDARWIN_WORKER -fno-exceptions -fno-stack-protector $(2) $$(if $$(filter %.m,$$<),-fobjc-arc) -c $$< -o $$@
+endef
+$(foreach source,$(GUEST),$(eval $(call compile_worker,$(source),-include worker/guest.h)))
+$(foreach source,$(ADAPTED),$(eval $(call compile_worker,$(source),$(if $(filter %.S,$(source)),,-include worker/names.h))))
+$(foreach source,$(filter-out $(GUEST) $(ADAPTED),$(WORKER)),$(eval $(call compile_worker,$(source),)))
 
 $(LIB): $(LIB_OBJECTS)
 	@xcrun libtool -static -no_warning_for_no_symbols -o $@ $^
@@ -40,7 +70,20 @@ ifeq ($(SDK),iphoneos)
 	@codesign --force --sign - --timestamp=none --entitlements runner.entitlements $@
 endif
 
+# The address of the variables is ARENA_VARIABLES of worker/layout.h, relative to the module.
+$(MODULE): $(WORKER_OBJECTS)
+	@$(CC) -dynamiclib -install_name @rpath/$(@F) -o $@ $^ -lobjc -Wl,-segaddr,__GUEST,0x1000000 \
+		-Wl,-no_exported_symbols
+
+$(BOOTSTRAP_LIB): $(BOOTSTRAP_OBJECTS)
+	@xcrun libtool -static -o $@ $^
+
+$(HOST_LIB): $(HOST_OBJECTS)
+	@xcrun libtool -static -no_warning_for_no_symbols -o $@ $^
+
+workers: $(LIB) $(HOST_LIB) $(BOOTSTRAP_LIB) $(MODULE)
+
 $(BUILD)/darwin_run: ../Tools/darwin_run/darwin_run.c $(LIB) include/LibSwiptermDarwin.h
 	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(LIB) -framework CoreFoundation -larchive -o $@
 
--include $(LIB_OBJECTS:.o=.d) $(RUN_OBJECTS:.o=.d)
+-include $(LIB_OBJECTS:.o=.d) $(RUN_OBJECTS:.o=.d) $(WORKER_OBJECTS:.o=.d) $(HOST_OBJECTS:.o=.d) $(BOOTSTRAP_OBJECTS:.o=.d)

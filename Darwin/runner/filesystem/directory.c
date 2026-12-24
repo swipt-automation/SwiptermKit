@@ -194,7 +194,12 @@ static void directory_mount_entry(int fd, struct dirent *entry) {
         if ((length == 0 && strcmp(parent.guest, "/") == 0) ||
             (length == strlen(parent.guest) && strncmp(parent.guest, mount->guest, length) == 0)) {
             struct stat info;
-            if (fstatat(mount->fd, mount->leaf, &info, AT_SYMLINK_NOFOLLOW) == 0) {
+#ifdef DARWIN_WORKER
+            bool found = terminal_stat_path(mount->guest, &info);
+#else
+            bool found = false;
+#endif
+            if (found || fstatat(mount->fd, mount->leaf, &info, AT_SYMLINK_NOFOLLOW) == 0) {
                 entry->d_type = IFTODT(info.st_mode);
                 entry->d_ino = info.st_ino;
             }
@@ -348,7 +353,7 @@ static int scan_fd(int fd, struct dirent ***out, scan_filter filter) {
     }
     DIR *dir = fdopendir(duplicate);
     if (dir == nullptr) {
-        close(duplicate);
+        (close)(duplicate);
         return -1;
     }
     size_t count = 0;

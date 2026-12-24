@@ -4,6 +4,7 @@
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/files.h"
 #include "shared/metadata.h"
 
@@ -62,7 +63,7 @@ static int create_file(const darwin_node *node, int flags, mode_t mode, const pr
     return fd;
 }
 
-static int open_existing(const darwin_node *node, int flags, const protection_options *protection) {
+static int open_existing(const darwin_node *node, int flags, const protection_options *protection, bool *created) {
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
         errno = EEXIST;
         return -1;
@@ -112,8 +113,16 @@ static int open_existing(const darwin_node *node, int flags, const protection_op
             errno = EACCES;
             return -1;
         }
-        return fcntl(fd, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+        *created = true;
+        return darwin_fd_created_from(fcntl(fd, flags & O_CLOEXEC ? F_DUPFD_CLOEXEC : F_DUPFD, 0), fd, true);
     }
+#ifdef DARWIN_WORKER
+    int terminal;
+    if (terminal_open(node->guest, flags, &terminal)) {
+        *created = true;
+        return terminal;
+    }
+#endif
     int host_flags = flags & ~(guest_only_flags | O_EXEC);
     if ((flags & O_SYMLINK) == 0) {
         host_flags |= O_NOFOLLOW_ANY;
@@ -143,9 +152,11 @@ static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const
             errno = ENOENT;
             return -1;
         }
-        int fd = node.exists ? open_existing(&node, flags, protection) : create_file(&node, flags, mode, protection);
+        bool created = false;
+        int fd = node.exists ? open_existing(&node, flags, protection, &created)
+                             : create_file(&node, flags, mode, protection);
         if (fd >= 0 || !create_or_open || errno != (node.exists ? ENOENT : EEXIST)) {
-            return darwin_fd_created(fd);
+            return created ? fd : darwin_fd_created(fd);
         }
     }
 }
@@ -198,7 +209,7 @@ int shim_creat(const char *path, mode_t mode) {
 DARWIN_SHIM(creat)
 
 int shim_opendev(char *path, int flags, int device_flags, char **real_path) {
-    static char opendev_path[PATH_MAX];
+    DARWIN_STATIC_BUFFER(opendev_path, PATH_MAX, path);
     if (real_path != nullptr) {
         *real_path = path;
     }

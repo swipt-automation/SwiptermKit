@@ -22,7 +22,7 @@ static void directory_free(struct darwin_directory *directory) {
         return;
     }
     if (directory->base >= 0) {
-        close(directory->base);
+        (close)(directory->base);
     }
     for (size_t index = 0; index < directory->user_count; ++index) {
         user_entry *user = &directory->users[index];
@@ -149,7 +149,7 @@ static void records_read(int base, const char *kind, struct darwin_directory *di
     DIR *listing = fd < 0 ? nullptr : fdopendir(fd);
     if (listing == nullptr) {
         if (fd >= 0) {
-            close(fd);
+            (close)(fd);
         }
         return;
     }
@@ -233,7 +233,7 @@ struct darwin_directory *darwin_directory_lock(darwin_container *container) {
     directory->base = present ? darwin_fd_private(darwin_node_open_host(&node, O_RDONLY | O_DIRECTORY)) : -1;
     struct stat info;
     if (directory->base >= 0 && fstat(directory->base, &info) != 0) {
-        close(directory->base);
+        (close)(directory->base);
         directory->base = -1;
     }
     if (directory->base >= 0) {

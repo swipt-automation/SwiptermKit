@@ -96,23 +96,30 @@ static int check_regions(const darwin_mount *mount, pid_t pid) {
     }
 }
 
+// The sandbox of an app may keep it from looking into its extensions. What cannot be seen does not count as use there,
+// as unmounting would be impossible while any process of the container runs.
+static int accept_denial(const darwin_container *container, int error) {
+    return container->backend && (error == EPERM || error == EACCES) ? 0 : error;
+}
+
 int darwin_mount_check_use(darwin_container *container, const darwin_mount *mount, pid_t *busy) {
     const darwin_slot *slot = nullptr;
-    pid_t pid;
-    while (darwin_member_next(container->registry, &slot, &pid)) {
-        int error = check_directory(mount, pid);
+    pid_t member;
+    while (darwin_member_next(container->registry, &slot, &member)) {
+        pid_t pid = darwin_registry_virtual ? (pid_t)slot->unique_id : member;
+        int error = accept_denial(container, check_directory(mount, pid));
         if (error == 0) {
-            error = check_threads(mount, pid);
+            error = accept_denial(container, check_threads(mount, pid));
         }
         if (error == 0) {
-            error = check_files(container, mount, slot, pid);
+            error = accept_denial(container, check_files(container, mount, slot, pid));
         }
         if (error == 0) {
-            error = check_regions(mount, pid);
+            error = accept_denial(container, check_regions(mount, pid));
         }
         if (error != 0) {
             if (error == EBUSY && busy != nullptr) {
-                *busy = pid;
+                *busy = member;
             }
             return error;
         }

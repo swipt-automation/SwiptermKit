@@ -109,10 +109,9 @@ int main(int argc, char **argv) {
         if (flags != nullptr) {
             *flags++ = '\0';
         }
-        int mount_error =
-            swipterm_darwin_mount(container, host, guest, flags != nullptr && strcmp(flags, "ro") == 0, 0, 0);
-        if (mount_error != 0) {
-            fprintf(stderr, "darwin_run: mount %s: %s\n", guest, strerror(mount_error));
+        bool read_only = flags != nullptr && strcmp(flags, "ro") == 0;
+        if (swipterm_darwin_mount(container, host, guest, read_only, 0, 0, &error) != 0) {
+            fprintf(stderr, "darwin_run: %s\n", error);
             swipterm_darwin_destroy(container);
             return 1;
         }

@@ -19,7 +19,7 @@ public struct DarwinFileSystem: Sendable {
     /// The host file that `path` names, which need not exist as long as its directory does. Throws `EROFS` for a
     /// `writable` file where the container cannot write.
     public func hostURL(for path: String, writable: Bool = false, followingLast: Bool = true) async throws -> URL {
-        try await runtime.withActiveContainer { container in
+        try await runtime.withContainer { container in
             var host = [CChar](repeating: 0, count: Int(PATH_MAX))
             try checkDarwin(swipterm_darwin_host_path(container, path, followingLast, writable, &host))
             return URL(fileURLWithPath: string(host), isDirectory: false)
@@ -39,7 +39,7 @@ public struct DarwinFileSystem: Sendable {
 
     /// Replaces the file at `path` with one that belongs to the owner of its directory.
     public func writeFile(_ path: String, contents: Data, permissions: mode_t = 0o644) async throws {
-        try await runtime.withActiveContainer { container in
+        try await runtime.withContainer { container in
             try checkDarwin(contents.withUnsafeBytes {
                 swipterm_darwin_write_file(container, path, $0.baseAddress, $0.count, permissions)
             })
@@ -52,13 +52,13 @@ public struct DarwinFileSystem: Sendable {
         permissions: mode_t = 0o755,
         withIntermediateDirectories: Bool
     ) async throws {
-        try await runtime.withActiveContainer { container in
+        try await runtime.withContainer { container in
             try checkDarwin(swipterm_darwin_make_directory(container, path, permissions, withIntermediateDirectories))
         }
     }
 
     public func account(named name: String) async throws -> DarwinAccount? {
-        try await runtime.withActiveContainer { container in
+        try await runtime.withContainer { container in
             var home = [CChar](repeating: 0, count: Int(PATH_MAX))
             var shell = [CChar](repeating: 0, count: Int(PATH_MAX))
             let code = swipterm_darwin_find_user(container, name, &home, &shell)

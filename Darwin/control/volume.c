@@ -131,30 +131,99 @@ static int size_maintain(const char *data_path) {
     return fsctl(data_path, APFSIOC_MAINTAIN_DIR_STATS, &flags, 0) == 0 ? 0 : errno;
 }
 
-int swipterm_darwin_data_create(const char *data_path) {
-    if (mkdir(data_path, 0755) != 0) {
-        return errno;
-    }
-    int error = size_maintain(data_path);
-    if (error != 0) {
-        rmdir(data_path);
-    }
-    return error;
+static bool fsctl_unavailable(int error) {
+    return error == EPERM || error == EACCES || error == ENOTSUP;
 }
 
-int swipterm_darwin_data_size(const char *data_path, int64_t *size_out) {
-    apfs_dir_stats stats = {.flags = APFS_DIR_STATS_FAST_PATH};
-    int status = fsctl(data_path, APFSIOC_GET_DIR_STATS_EXT, &stats, 0);
-    if (status != 0 && errno == ENOTSUP) {
-        int error = size_maintain(data_path);
-        if (error != 0) {
-            return error;
-        }
-        stats = (apfs_dir_stats){.flags = APFS_DIR_STATS_FAST_PATH};
-        status = fsctl(data_path, APFSIOC_GET_DIR_STATS_EXT, &stats, 0);
+static int tree_size(const char *data_path, int64_t *size_out, char **error_message) {
+    char *const roots[] = {(char *)data_path, nullptr};
+    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, nullptr);
+    if (tree == nullptr) {
+        return darwin_error(error_message, "read", data_path, errno);
     }
-    if (status != 0) {
-        return errno;
+    typedef struct {
+        dev_t dev;
+        ino_t ino;
+    } file_id;
+    file_id *seen = nullptr;
+    size_t seen_count = 0;
+    size_t seen_capacity = 0;
+    int64_t total = 0;
+    int error = 0;
+    for (;;) {
+        errno = 0;
+        FTSENT *entry = fts_read(tree);
+        if (entry == nullptr) {
+            error = errno;
+            break;
+        }
+        if (entry->fts_info == FTS_DNR || entry->fts_info == FTS_ERR || entry->fts_info == FTS_NS) {
+            error = darwin_error(error_message, "read", entry->fts_path, entry->fts_errno);
+            break;
+        }
+        if (entry->fts_info != FTS_F && entry->fts_info != FTS_SL && entry->fts_info != FTS_SLNONE) {
+            continue;
+        }
+        const struct stat *st = entry->fts_statp;
+        if (st->st_nlink > 1) {
+            bool duplicate = false;
+            for (size_t i = 0; i < seen_count; ++i) {
+                if (seen[i].dev == st->st_dev && seen[i].ino == st->st_ino) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            if (seen_count == seen_capacity) {
+                size_t next = seen_capacity == 0 ? 64 : seen_capacity * 2;
+                file_id *grown = realloc(seen, next * sizeof(*grown));
+                if (grown == nullptr) {
+                    error = ENOMEM;
+                    break;
+                }
+                seen = grown;
+                seen_capacity = next;
+            }
+            seen[seen_count++] = (file_id){.dev = st->st_dev, .ino = st->st_ino};
+        }
+        total += st->st_size;
+    }
+    free(seen);
+    fts_close(tree);
+    if (error == 0) {
+        *size_out = total;
+    }
+    return darwin_error(error_message, "read", data_path, error);
+}
+
+// iOS sandboxes deny system-fsctl for APFS directory stats (observed on iPadOS 27.2.1 24B156).
+int swipterm_darwin_data_create(const char *data_path, char **error_message) {
+    if (mkdir(data_path, 0755) != 0) {
+        return darwin_error(error_message, "create", data_path, errno);
+    }
+    int error = size_maintain(data_path);
+    if (error != 0 && !fsctl_unavailable(error)) {
+        rmdir(data_path);
+        return darwin_error(error_message, "maintain the size of", data_path, error);
+    }
+    return 0;
+}
+
+int swipterm_darwin_data_size(const char *data_path, int64_t *size_out, char **error_message) {
+    apfs_dir_stats stats = {.flags = APFS_DIR_STATS_FAST_PATH};
+    int error = fsctl(data_path, APFSIOC_GET_DIR_STATS_EXT, &stats, 0) == 0 ? 0 : errno;
+    if (error == ENOTSUP) {
+        error = size_maintain(data_path);
+        if (error == 0) {
+            stats = (apfs_dir_stats){.flags = APFS_DIR_STATS_FAST_PATH};
+            error = fsctl(data_path, APFSIOC_GET_DIR_STATS_EXT, &stats, 0) == 0 ? 0 : errno;
+        }
+    }
+    if (error != 0) {
+        return fsctl_unavailable(error) ? tree_size(data_path, size_out, error_message)
+                                        : darwin_error(error_message, "read the size of", data_path, error);
     }
     *size_out = stats.size;
     return 0;
@@ -288,16 +357,14 @@ int swipterm_darwin_data_export(const char *data_path, const char *archive_path,
                                 const swipterm_darwin_export_file *files, size_t count,
                                 swipterm_darwin_progress_handler progress, void *context, char **error_message) {
     transfer state = {.progress = progress, .context = context, .error_message = error_message};
-    int error = darwin_data_mount_open(data_path, &state.mount);
+    int error = darwin_data_mount_open(data_path, &state.mount, error_message);
     if (error == 0 && flock(state.mount.fd, LOCK_SH | LOCK_NB) != 0) {
-        error = errno;
+        error = darwin_error(error_message, "lock", data_path, errno);
     }
     if (error == 0) {
-        error = swipterm_darwin_data_size(data_path, &state.total);
+        error = swipterm_darwin_data_size(data_path, &state.total, error_message);
     }
-    if (error != 0) {
-        transfer_failed(&state, data_path, error);
-    } else {
+    if (error == 0) {
         int fd = open(archive_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (fd < 0) {
             error = transfer_failed(&state, archive_path, errno);
@@ -415,14 +482,10 @@ int swipterm_darwin_data_import(const char *archive_path, const char *data_path,
         return error;
     }
     state.total = info.st_size;
-    int error = swipterm_darwin_data_create(data_path);
-    if (error != 0) {
-        transfer_failed(&state, data_path, error);
-    } else {
-        error = darwin_data_mount_open(data_path, &state.mount);
-        if (error != 0) {
-            transfer_failed(&state, data_path, error);
-        } else {
+    int error = swipterm_darwin_data_create(data_path, error_message);
+    if (error == 0) {
+        error = darwin_data_mount_open(data_path, &state.mount, error_message);
+        if (error == 0) {
             error = import_archive(&state, fd);
             archive_read_free(state.archive);
         }

@@ -38,7 +38,8 @@ static const uint8_t *slot_blob(const uint8_t *signature, size_t length, uint32_
 }
 
 static const uint8_t *embedded_signature(const darwin_image *image, size_t *length, uint32_t *count) {
-    if (image == nullptr || image->signature == nullptr || image->signature->datasize < SUPERBLOB_HEADER) {
+    if (image == nullptr || image->signature == nullptr || image->slice == nullptr ||
+        image->signature->datasize < SUPERBLOB_HEADER) {
         return nullptr;
     }
     const uint8_t *signature = image->slice + image->signature->dataoff;
@@ -51,6 +52,18 @@ static const uint8_t *embedded_signature(const darwin_image *image, size_t *leng
 }
 
 const uint8_t *darwin_signature_blob(const darwin_image *image, uint32_t slot, uint32_t magic, size_t *size) {
+    if (image != nullptr) {
+        if (slot == DARWIN_CSSLOT_ENTITLEMENTS && magic == DARWIN_CSMAGIC_ENTITLEMENTS &&
+            image->xml_entitlements != nullptr) {
+            *size = image->xml_entitlements_size;
+            return image->xml_entitlements;
+        }
+        if (slot == DARWIN_CSSLOT_DER_ENTITLEMENTS && magic == DARWIN_CSMAGIC_DER_ENTITLEMENTS &&
+            image->der_entitlements != nullptr) {
+            *size = image->der_entitlements_size;
+            return image->der_entitlements;
+        }
+    }
     size_t length;
     uint32_t count;
     const uint8_t *signature = embedded_signature(image, &length, &count);
@@ -61,6 +74,34 @@ const uint8_t *darwin_signature_blob(const darwin_image *image, uint32_t slot, u
         }
     }
     return nullptr;
+}
+
+static uint8_t *copy_blob(const darwin_image *image, uint32_t slot, uint32_t magic, size_t *size_out) {
+    size_t size = 0;
+    const uint8_t *blob = darwin_signature_blob(image, slot, magic, &size);
+    if (blob == nullptr || size == 0) {
+        return nullptr;
+    }
+    uint8_t *copy = malloc(size);
+    if (copy != nullptr) {
+        memcpy(copy, blob, size);
+        *size_out = size;
+    }
+    return copy;
+}
+
+void darwin_signature_detach(darwin_image *image) {
+    if (image == nullptr || image->signature == nullptr || image->slice == nullptr) {
+        return;
+    }
+    if (image->xml_entitlements == nullptr) {
+        image->xml_entitlements =
+            copy_blob(image, DARWIN_CSSLOT_ENTITLEMENTS, DARWIN_CSMAGIC_ENTITLEMENTS, &image->xml_entitlements_size);
+    }
+    if (image->der_entitlements == nullptr) {
+        image->der_entitlements = copy_blob(image, DARWIN_CSSLOT_DER_ENTITLEMENTS, DARWIN_CSMAGIC_DER_ENTITLEMENTS,
+                                            &image->der_entitlements_size);
+    }
 }
 
 static void write_slot(uint8_t *signature, uint32_t index, uint32_t type, size_t offset) {

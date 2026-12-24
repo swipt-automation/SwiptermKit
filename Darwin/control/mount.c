@@ -3,6 +3,7 @@
 #include "control/files.h"
 #include "shared/container.h"
 #include "shared/files.h"
+#include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/namespace.h"
 
@@ -134,7 +135,7 @@ static void mount_point_remove(darwin_mount *mount) {
     }
 }
 
-static int publish(darwin_container *container, const darwin_mounts *mounts) {
+static int publish(darwin_container *container, const darwin_mounts *mounts, char **error_message) {
     darwin_mount_record *records = calloc(mounts->count, sizeof(*records));
     for (size_t i = 0; i < mounts->count; ++i) {
         const darwin_mount *mount = mounts->entries[i];
@@ -164,14 +165,14 @@ static int publish(darwin_container *container, const darwin_mounts *mounts) {
     if (error == 0) {
         atomic_fetch_add_explicit(&container->registry->mount_generation, 1, memory_order_release);
     }
-    return error;
+    return darwin_error(error_message, "write the mounts of", container->run_path, error);
 }
 
-int darwin_mounts_publish(darwin_container *container) {
-    return publish(container, atomic_load(&container->vfs.mounts));
+int darwin_mounts_publish(darwin_container *container, char **error_message) {
+    return publish(container, atomic_load(&container->vfs.mounts), error_message);
 }
 
-static int mount_replace(darwin_container *container, const char *guest, darwin_mount *mount) {
+static int mount_replace(darwin_container *container, const char *guest, darwin_mount *mount, char **error_message) {
     const darwin_mounts *previous = atomic_load(&container->vfs.mounts);
     size_t count = previous == nullptr ? 0 : previous->count;
     if (count != 0 && *guest == '\0') {
@@ -195,7 +196,8 @@ static int mount_replace(darwin_container *container, const char *guest, darwin_
         atomic_fetch_add_explicit(&mount->refs, 1, memory_order_relaxed);
         darwin_mounts_insert(mounts, mount);
     }
-    int error = atomic_load(&container->registry->mount_generation) == 0 ? 0 : publish(container, mounts);
+    int error =
+        atomic_load(&container->registry->mount_generation) == 0 ? 0 : publish(container, mounts, error_message);
     if (error != 0) {
         darwin_mounts_release(mounts);
         return error;
@@ -211,11 +213,11 @@ static int mount_replace(darwin_container *container, const char *guest, darwin_
 }
 
 int darwin_mount_add(darwin_container *container, const char *host_path, const char *guest_path,
-                     const darwin_mount_options *options) {
+                     const darwin_mount_options *options, char **error_message) {
     char host[PATH_MAX];
     struct stat info;
     if (realpath(host_path, host) == nullptr || stat(host, &info) != 0) {
-        return errno;
+        return darwin_error(error_message, "stat", host_path, errno);
     }
     darwin_mount *mount = calloc(1, sizeof(*mount));
     atomic_init(&mount->refs, 1);
@@ -227,10 +229,11 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
     mount->options.manifest_prefix = options->manifest_prefix == nullptr ? nullptr : strdup(options->manifest_prefix);
     char guest[DARWIN_PATH_MAX];
     pthread_mutex_lock(&container->vfs.lock);
-    int error = darwin_mount_open(mount);
+    int error = darwin_mount_open(mount, error_message);
     if (error == 0) {
         error = path_make(container, guest_path, mount->directory, guest, &mount->made, &mount->made_count);
         if (error != 0) {
+            darwin_error(error_message, "make the mount point", guest_path, error);
             mount_point_remove(mount);
         }
     }
@@ -242,18 +245,18 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
                         options->device ?: mount_device_base + container->vfs.next_device++;
         bool busy = options->device != 0 &&
                     strcmp(darwin_mount_covering(atomic_load(&container->vfs.mounts), guest)->guest, guest) == 0;
-        error = busy ? EBUSY : mount_replace(container, guest, mount);
+        error = busy ? EBUSY : mount_replace(container, guest, mount, error_message);
         if (error != 0) {
             mount_point_remove(mount);
         }
     }
     darwin_mount_release(mount);
     pthread_mutex_unlock(&container->vfs.lock);
-    return error;
+    return darwin_error(error_message, "mount", guest_path, error);
 }
 
 int swipterm_darwin_mount(darwin_container *container, const char *host_path, const char *guest_path, bool read_only,
-                          uid_t owner, gid_t group) {
+                          uid_t owner, gid_t group, char **error_message) {
     darwin_mount_options options = {
         .flags = (read_only ? MNT_RDONLY : 0) | MNT_NOSUID,
         .metadata = DARWIN_METADATA_NONE,
@@ -261,11 +264,11 @@ int swipterm_darwin_mount(darwin_container *container, const char *host_path, co
         .group = group,
         .removable = true,
     };
-    return darwin_mount_add(container, host_path, guest_path, &options);
+    return darwin_mount_add(container, host_path, guest_path, &options, error_message);
 }
 
 static int unmount_locked(darwin_container *container, darwin_mount *mount) {
-    int error = mount_replace(container, mount->guest, nullptr);
+    int error = mount_replace(container, mount->guest, nullptr, nullptr);
     if (!error) {
         mount_point_remove(mount);
     }

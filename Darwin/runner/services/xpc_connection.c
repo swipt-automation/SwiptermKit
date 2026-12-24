@@ -213,7 +213,7 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker)
         disconnect_service(c, nullptr, "Registered service exited");
         return nullptr;
     }
-    xpc_object_t reply = darwin_xpc_lookup(broker, c->job);
+    xpc_object_t reply = darwin_xpc_has_broker() ? darwin_xpc_lookup(broker, c->job) : nullptr;
     darwin_conn_identity remote = DARWIN_CONN_UNKNOWN;
     bool host = !reply;
     if (host) {

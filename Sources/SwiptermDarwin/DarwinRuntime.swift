@@ -1,6 +1,6 @@
 import Foundation
 import LibSwiptermDarwin
-import SwiptermDarwinSystem
+@_exported import SwiptermDarwinSystem
 @_exported import SwiptermSupport
 
 public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
@@ -8,18 +8,25 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let data: URL
         let run: URL
         let hostname: String
+        let workers: DarwinWorkers?
+        let systemRoot: URL?
 
-        public init(data: URL, run: URL, hostname: String) {
+        /// Runs processes in `workers`, or else with the runner in the app's bundle, which needs
+        /// ``DarwinRuntime/isSupported``. Without a `systemRoot`, the app's bundle must contain the system.
+        public init(
+            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemRoot: URL? = nil
+        ) {
             self.data = data
             self.run = run
             self.hostname = hostname
+            self.workers = workers
+            self.systemRoot = systemRoot
         }
     }
 
-    private let handle: OpaquePointer
-    private let state = NSCondition()
-    private var isShutDown = false
-    private var activeOperations = 0
+    private let container = ContainerHandle()
+    private let workers: WorkerPool?
+    private let state = NSLock()
     private var registeredCommands: [CommandBox] = []
     private var isInstallingXcode = false
 
@@ -50,13 +57,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             command_resize: InvocationBox.resize,
             command_release: InvocationBox.release
         )
-        guard let runner = Self.runner else {
+        guard let runner = configuration.workers == nil ? Self.runner?.path : "" else {
             throw POSIXError(.ENOENT)
         }
+        workers = configuration.workers.map { [container] in WorkerPool($0, container: container) }
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
-        let code = runner.withUnsafeFileSystemRepresentation { runner in
-            DarwinSystem.root.withUnsafeFileSystemRepresentation { system in
+        let code = runner.withCString { runner in
+            (configuration.systemRoot ?? DarwinSystem.root).withUnsafeFileSystemRepresentation { system in
                 configuration.data.withUnsafeFileSystemRepresentation { data in
                     configuration.run.withUnsafeFileSystemRepresentation { run in
                         configuration.hostname.withCString { hostname in
@@ -68,49 +76,35 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
                                 hostname: hostname,
                                 callbacks: callbacks
                             )
-                            return swipterm_darwin_create(&options, &handle, &message)
+                            return workers?.create(&options, &handle, &message)
+                                ?? swipterm_darwin_create(&options, &handle, &message)
                         }
                     }
                 }
             }
         }
+        if code != 0 {
+            container.close()
+            workers?.stop()
+        }
         try checkDarwin(code, message: message)
-        self.handle = handle!
+        container.open(handle!)
     }
 
     public func shutdown() {
-        state.lock()
-        guard !isShutDown else {
-            state.unlock()
+        guard let handle = container.close() else {
             return
         }
-        isShutDown = true
-        while activeOperations > 0 {
-            state.wait()
-        }
-        state.unlock()
         swipterm_darwin_destroy(handle)
+        workers?.stop()
         registeredCommands.removeAll()
     }
 
-    func withActiveContainer<Result: Sendable>(
+    func withContainer<Result: Sendable>(
         _ body: @escaping @Sendable (OpaquePointer) throws -> Result
     ) async throws -> Result {
-        try state.withLock {
-            guard !isShutDown else {
-                throw POSIXError(.EIO)
-            }
-            activeOperations += 1
-        }
-        defer {
-            state.withLock {
-                activeOperations -= 1
-                state.broadcast()
-            }
-        }
-        let container = UnsafeSendable(value: handle)
-        return try await blocking {
-            try body(container.value)
+        try await blocking { [container] in
+            try container.use(body)
         }
     }
 
@@ -128,9 +122,18 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     public func spawn(_ configuration: DarwinProcess.Configuration) async throws -> DarwinProcess {
-        try await withActiveContainer { container in
-            try DarwinProcess(container: container, configuration)
+        try await withContainer { [workers] container in
+            let id = try DarwinProcess.spawn(configuration, in: container)
+            return workers?.process(id) ?? DarwinProcess(child: id)
         }
+    }
+
+    /// Opens a terminal for processes of this container. The caller closes the slave.
+    public func openTerminal(size: TerminalSize) throws -> (terminal: any TerminalEndpoint, slave: Int32) {
+        guard let workers else {
+            return try PTY.open(size: size)
+        }
+        return try workers.openTerminal(size: size)
     }
 
     /// Shows `hostDirectory` at `guestPath` with its files owned by `owner` and `group`, as external storage: ownership
@@ -139,25 +142,79 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         _ hostDirectory: URL, at guestPath: String, readOnly: Bool, owner: uid_t, group: gid_t
     ) async throws {
         let hostPath = hostDirectory.path
-        try await withActiveContainer { container in
-            try checkDarwin(swipterm_darwin_mount(container, hostPath, guestPath, readOnly, owner, group))
+        try await withContainer { container in
+            var message: UnsafeMutablePointer<CChar>?
+            let code = swipterm_darwin_mount(container, hostPath, guestPath, readOnly, owner, group, &message)
+            try checkDarwin(code, message: message)
         }
     }
 
     public func unmount(at guestPath: String) async throws {
-        try await withActiveContainer { container in
+        try await withContainer { container in
             try checkDarwin(swipterm_darwin_unmount(container, guestPath))
         }
     }
 
     public func registerCommand(named name: String, handler: @escaping HostCommandHandler) async throws {
         let command = CommandBox(name: name, handler: handler)
-        try await withActiveContainer { container in
+        try await withContainer { container in
             let context = Unmanaged.passUnretained(command).toOpaque()
             try checkDarwin(swipterm_darwin_register_command(container, name, context))
             self.state.withLock {
                 self.registeredCommands.append(command)
             }
+        }
+    }
+}
+
+/// Keeps the container alive while it is in use.
+final class ContainerHandle: @unchecked Sendable {
+    private let state = NSCondition()
+    private var pointer: OpaquePointer?
+    private var isClosed = false
+    private var uses = 0
+
+    func open(_ pointer: OpaquePointer) {
+        state.withLock {
+            self.pointer = pointer
+            state.broadcast()
+        }
+    }
+
+    /// Waits until the container was created. Throws once it is being destroyed.
+    func use<Result>(_ body: (OpaquePointer) throws -> Result) throws -> Result {
+        let pointer = try state.withLock {
+            while pointer == nil, !isClosed {
+                state.wait()
+            }
+            guard let pointer, !isClosed else {
+                throw POSIXError(.EIO)
+            }
+            uses += 1
+            return pointer
+        }
+        defer {
+            state.withLock {
+                uses -= 1
+                state.broadcast()
+            }
+        }
+        return try body(pointer)
+    }
+
+    /// Returns the container to destroy, unless it was closed before.
+    @discardableResult
+    func close() -> OpaquePointer? {
+        state.withLock {
+            guard !isClosed else {
+                return nil
+            }
+            isClosed = true
+            state.broadcast()
+            while uses > 0 {
+                state.wait()
+            }
+            return pointer
         }
     }
 }
@@ -182,18 +239,14 @@ struct DarwinInvocationEndpoint: InvocationEndpoint, @unchecked Sendable {
     }
 }
 
-func checkDarwin(_ code: Int32) throws(POSIXError) {
-    if code != 0 {
-        throw POSIXError(POSIXErrorCode(rawValue: code)!)
+/// Frees `message`, which describes the error to the user.
+func checkDarwin(_ code: Int32, message: UnsafeMutablePointer<CChar>? = nil) throws(POSIXError) {
+    defer {
+        free(message)
     }
-}
-
-func checkDarwin(_ code: Int32, message: UnsafeMutablePointer<CChar>?) throws {
     guard code != 0 else {
         return
     }
-    if let message {
-        throw MessageError(consuming: message)
-    }
-    try checkDarwin(code)
+    let description = message.map { [NSLocalizedDescriptionKey: String(cString: $0)] } ?? [:]
+    throw POSIXError(POSIXErrorCode(rawValue: code)!, userInfo: description)
 }

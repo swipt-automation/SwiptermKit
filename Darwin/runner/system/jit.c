@@ -1,6 +1,7 @@
 #include "runner/system/jit.h"
 
 #include "runner/shim.h"
+#include "runner/state.h"
 
 #include <mach/mach.h>
 #include <pthread.h>
@@ -54,11 +55,26 @@ bool darwin_jit_fault(const ucontext_t *context) {
         return true;
     }
     void *page = (void *)(address & ~(uintptr_t)(DARWIN_PAGE_SIZE - 1));
-    return protection == (wanted ^ WRITE_EXECUTE) && mprotect(page, DARWIN_PAGE_SIZE, wanted) == 0;
+    if (protection != (wanted ^ WRITE_EXECUTE) || mprotect(page, DARWIN_PAGE_SIZE, wanted) != 0) {
+        return false;
+    }
+#ifdef DARWIN_WORKER
+    if ((wanted & PROT_EXEC) != 0 && arena_data_overlaps((uintptr_t)page, DARWIN_PAGE_SIZE)) {
+        worker_taint();
+    }
+#endif
+    return true;
 }
+
+#ifdef DARWIN_WORKER
+#define mmap arena_mmap
+#endif
 
 static void *shim_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
     if ((flags & MAP_JIT) != 0) {
+#ifdef DARWIN_WORKER
+        worker_taint();
+#endif
         flags &= ~MAP_JIT;
         fd = VM_MAKE_TAG(JIT_TAG);
         if ((protection & WRITE_EXECUTE) == WRITE_EXECUTE) {
@@ -71,9 +87,22 @@ DARWIN_SHIM(mmap)
 
 static int shim_mprotect(void *address, size_t size, int protection) {
     int current;
+#ifdef DARWIN_WORKER
+    bool wants_exec = (protection & PROT_EXEC) != 0;
+#endif
     if ((protection & WRITE_EXECUTE) == WRITE_EXECUTE && jit_protection((uintptr_t)address, &current)) {
         protection &= ~PROT_EXEC;
     }
+#ifdef DARWIN_WORKER
+    if (size > 0) {
+        uintptr_t start = (uintptr_t)address;
+        if (wants_exec && arena_data_overlaps(start, size)) {
+            worker_taint();
+        } else if (arena_image_overlaps(start, size) && (wants_exec || arena_image_overlaps_exec(start, size))) {
+            worker_taint();
+        }
+    }
+#endif
     return mprotect(address, size, protection);
 }
 DARWIN_SHIM(mprotect)

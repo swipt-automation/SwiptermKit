@@ -14,8 +14,10 @@ typedef enum {
 extern xpc_connection_t host_mach_service(const char *, dispatch_queue_t,
                                           uint64_t) __asm__("_xpc_connection_create_mach_service");
 
+bool darwin_xpc_has_broker(void);
 xpc_connection_t darwin_xpc_broker(void);
 void darwin_xpc_close(xpc_connection_t connection);
+void darwin_xpc_reset(void);
 
 xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope, bool non_launching,
                             const unsigned char *instance);

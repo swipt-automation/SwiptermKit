@@ -63,7 +63,7 @@ static void statfs_place(const darwin_mount *mount, struct statfs *info) {
 }
 
 static int statfs_mount(const darwin_mount *mount, struct statfs *info) {
-    if (fstatfs(mount->fd, info) != 0) {
+    if ((mount->fd >= 0 ? fstatfs(mount->fd, info) : statfs(mount->host, info)) != 0) {
         return -1;
     }
     statfs_place(mount, info);

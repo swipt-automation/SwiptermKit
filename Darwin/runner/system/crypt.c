@@ -1,4 +1,5 @@
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/directory.h"
 
 #include <CommonCrypto/CommonCryptoError.h>
@@ -8,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+enum : size_t { CRYPT_RESULT_SIZE = 512 };
 
 static bool hex_decode(const char *text, size_t length, uint8_t *out) {
     for (size_t index = 0; index < length; ++index) {
@@ -47,9 +50,9 @@ static bool pbkdf2_crypt(const char *key, const char *setting, char *out, size_t
 }
 
 static char *shim_crypt(const char *key, const char *setting) {
-    static _Thread_local char crypt_result[512];
+    DARWIN_THREAD_BUFFER(crypt_result, CRYPT_RESULT_SIZE, crypt_result);
     if (strncmp(setting, PBKDF2_PREFIX, sizeof(PBKDF2_PREFIX) - 1) == 0) {
-        if (!pbkdf2_crypt(key, setting, crypt_result, sizeof(crypt_result))) {
+        if (!pbkdf2_crypt(key, setting, crypt_result, CRYPT_RESULT_SIZE)) {
             errno = EINVAL;
             return nullptr;
         }
@@ -59,7 +62,7 @@ static char *shim_crypt(const char *key, const char *setting) {
     if (result == nullptr) {
         return nullptr;
     }
-    strlcpy(crypt_result, result, sizeof(crypt_result));
+    strlcpy(crypt_result, result, CRYPT_RESULT_SIZE);
     return crypt_result;
 }
 DARWIN_SHIM(crypt)

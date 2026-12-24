@@ -3,12 +3,13 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/log.h"
+#include "shared/universal.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <libkern/OSByteOrder.h>
-#include <mach-o/fat.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -60,93 +61,25 @@ const char *darwin_install_name(const struct mach_header_64 *header) {
 
 // MARK: - Universal files
 
-typedef struct {
-    cpu_type_t type;
-    cpu_subtype_t subtype;
-    uint64_t offset;
-    uint64_t size;
-} slice;
-
-static bool is_universal(const void *bytes, size_t length) {
-    uint32_t magic = length >= sizeof(magic) ? *(const uint32_t *)bytes : 0;
-    return magic == FAT_CIGAM || magic == FAT_CIGAM_64;
-}
-
-static size_t arch_size(const struct fat_header *fat) {
-    return fat->magic == FAT_CIGAM_64 ? sizeof(struct fat_arch_64) : sizeof(struct fat_arch);
-}
-
-static uint32_t slice_count(const void *bytes, size_t length) {
-    const struct fat_header *fat = bytes;
-    uint32_t count = length >= sizeof(*fat) ? OSSwapBigToHostInt32(fat->nfat_arch) : 0;
-    return count <= (length - sizeof(*fat)) / arch_size(fat) ? count : 0;
-}
-
-static slice slice_at(const void *bytes, uint32_t index) {
-    const struct fat_header *fat = bytes;
-    // Both start with the CPU type and subtype.
-    const struct fat_arch *arch = (const void *)((const uint8_t *)(fat + 1) + index * arch_size(fat));
-    slice result = {.type = (cpu_type_t)OSSwapBigToHostInt32(arch->cputype),
-                    .subtype = (cpu_subtype_t)OSSwapBigToHostInt32(arch->cpusubtype)};
-    if (fat->magic == FAT_CIGAM_64) {
-        const struct fat_arch_64 *wide = (const void *)arch;
-        result.offset = OSSwapBigToHostInt64(wide->offset);
-        result.size = OSSwapBigToHostInt64(wide->size);
-    } else {
-        result.offset = OSSwapBigToHostInt32(arch->offset);
-        result.size = OSSwapBigToHostInt32(arch->size);
-    }
-    return result;
-}
-
-static int select_slice(const void *bytes, size_t length, size_t file_size, size_t *offset, size_t *size) {
-    *offset = 0;
-    *size = file_size;
-    if (!is_universal(bytes, length)) {
-        return 0;
-    }
-    uint32_t count = slice_count(bytes, length);
-    if (count == 0) {
-        return ENOEXEC;
-    }
-    bool found = false;
-    for (uint32_t i = 0; i < count; ++i) {
-        slice candidate = slice_at(bytes, i);
-        if (candidate.type != CPU_TYPE_ARM64) {
-            continue;
-        }
-        if (candidate.offset > file_size || candidate.size > file_size - candidate.offset) {
-            return ENOEXEC;
-        }
-        found = true;
-        *offset = candidate.offset;
-        *size = candidate.size;
-        if ((candidate.subtype & ~CPU_SUBTYPE_MASK) != CPU_SUBTYPE_ARM64E) {
-            break;
-        }
-    }
-    return found ? 0 : EBADARCH;
-}
-
 typedef void (^slice_callback)(const struct mach_header *, uint64_t offset, size_t size, bool *stop);
 
 static int visit_slices(const uint8_t *data, size_t length, slice_callback callback) {
     bool stop = false;
-    if (is_universal(data, length)) {
-        uint32_t count = slice_count(data, length);
+    if (darwin_is_universal(data, length)) {
+        uint32_t count = darwin_slice_count(data, length);
         if (count == 0) {
             return EBADMACHO;
         }
-        size_t headers = sizeof(struct fat_header) + count * arch_size((const void *)data);
+        size_t headers = darwin_universal_header_size(data, count);
         for (uint32_t i = 0; i < count; ++i) {
-            slice item = slice_at(data, i);
+            darwin_slice item = darwin_slice_at(data, i);
             if (item.offset < headers || item.size < sizeof(struct mach_header) || item.offset > length ||
                 item.size > length - item.offset) {
                 return EBADMACHO;
             }
         }
         for (uint32_t i = 0; callback != nullptr && !stop && i < count; ++i) {
-            slice item = slice_at(data, i);
+            darwin_slice item = darwin_slice_at(data, i);
             callback((const void *)(data + item.offset), item.offset, (size_t)item.size, &stop);
         }
         return 0;
@@ -197,6 +130,19 @@ DARWIN_SHIM(macho_for_each_slice)
 
 // MARK: - Images
 
+DARWIN_PROCESS_LOCAL static _Atomic int cached_cpusubtype = -1;
+
+static int host_cpusubtype(void) {
+    int subtype = atomic_load_explicit(&cached_cpusubtype, memory_order_relaxed);
+    if (subtype == -1) {
+        int value = 0;
+        size_t size = sizeof(value);
+        subtype = sysctlbyname("hw.cpusubtype", &value, &size, nullptr, 0) == 0 ? value : -2;
+        atomic_store_explicit(&cached_cpusubtype, subtype, memory_order_relaxed);
+    }
+    return subtype;
+}
+
 static int parse_header(darwin_image *image, size_t available) {
     const struct mach_header_64 *header = (const void *)image->slice;
     if (available < sizeof(*header) || header->magic != MH_MAGIC_64 ||
@@ -206,12 +152,8 @@ static int parse_header(darwin_image *image, size_t available) {
     if (header->cputype != CPU_TYPE_ARM64) {
         return EBADARCH;
     }
-    if ((header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
-        int subtype;
-        size_t size = sizeof(subtype);
-        if (sysctlbyname("hw.cpusubtype", &subtype, &size, nullptr, 0) < 0 || subtype != CPU_SUBTYPE_ARM64E) {
-            return EBADARCH;
-        }
+    if ((header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E && host_cpusubtype() != CPU_SUBTYPE_ARM64E) {
+        return EBADARCH;
     }
     image->header = header;
     if (header->sizeofcmds > available - sizeof(*header)) {
@@ -284,7 +226,7 @@ static int parse_header(darwin_image *image, size_t available) {
 int darwin_check_executable(int fd, void *page, size_t length, size_t file_size) {
     darwin_image image = {.slice = page};
     size_t offset;
-    int error = select_slice(page, length, file_size, &offset, &image.slice_size);
+    int error = darwin_select_slice(page, length, file_size, &offset, &image.slice_size);
     if (error) {
         return error;
     }
@@ -309,6 +251,8 @@ int darwin_image_read(darwin_image *image, int fd) {
     }
     image->dev = st.st_dev;
     image->ino = st.st_ino;
+    image->mtime = st.st_mtimespec;
+    image->ctime = st.st_ctimespec;
     image->file_size = (size_t)st.st_size;
     image->file = mmap(nullptr, image->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (image->file == MAP_FAILED) {
@@ -316,7 +260,7 @@ int darwin_image_read(darwin_image *image, int fd) {
         return errno;
     }
     size_t offset;
-    int error = select_slice(image->file, image->file_size, image->file_size, &offset, &image->slice_size);
+    int error = darwin_select_slice(image->file, image->file_size, image->file_size, &offset, &image->slice_size);
     if (error != 0) {
         return error;
     }

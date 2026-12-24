@@ -2,6 +2,7 @@
 
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -74,6 +75,18 @@ darwin_host_library *darwin_host_library_named(const char *name) {
     return library;
 }
 
+static bool shim_swipterm_host_library_is_mapped(const char *host_executable) {
+    if (!host_executable) {
+        return false;
+    }
+    darwin_loader_lock();
+    darwin_host_library *library = darwin_host_library_named(host_executable);
+    bool mapped = library && library->mappings != 0;
+    darwin_loader_unlock();
+    return mapped;
+}
+DARWIN_SHIM(swipterm_host_library_is_mapped)
+
 darwin_host_library *darwin_host_library_open(const char *name) {
     darwin_host_library *library = darwin_host_library_named(name);
     if (library != nullptr) {
@@ -114,6 +127,28 @@ darwin_host_library *darwin_host_library_for_handle(const void *handle) {
     pthread_mutex_unlock(&darwin_locks.host_library);
     return found;
 }
+
+void *darwin_host_library_handle(darwin_host_library *library) {
+#ifdef DARWIN_WORKER
+    if (library->handle == nullptr) {
+        library->handle = dlopen(library->path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST);
+    }
+#endif
+    return library->handle;
+}
+
+#ifdef DARWIN_WORKER
+void darwin_host_libraries_restored(void) {
+    // A mapped library must have run its initializers before the program calls it again.
+    for (size_t i = 0; i < library_count; ++i) {
+        darwin_host_library *library = libraries[i];
+        library->handle = nullptr;
+        if (library->mappings != 0) {
+            darwin_host_library_handle(library);
+        }
+    }
+}
+#endif
 
 void darwin_host_library_map(darwin_host_library *library, bool local) {
     if (!library->mappings++) {

@@ -2,11 +2,24 @@
 
 #include "runner/loader/missing.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "runner/system/jit.h"
 
 #include <signal.h>
 #include <sys/ucontext.h>
 
+#ifdef DARWIN_WORKER
+// A worker keeps the actions of all signals itself.
+#define shim_sigaction guest_sigaction
+#define intercept(sig) true
+#define sigprocmask guest_sigmask
+
+static struct sigaction action_of(int sig) {
+    struct sigaction action = {};
+    guest_sigaction(sig, nullptr, &action);
+    return action;
+}
+#else
 static _Atomic(struct sigaction) handlers[NSIG];
 static bool instructions_missing;
 
@@ -72,6 +85,10 @@ static int shim_sigaction(int sig, const struct sigaction *action, struct sigact
 }
 DARWIN_SHIM(sigaction)
 
+static struct sigaction action_of(int sig) {
+    return atomic_load(&handlers[sig]);
+}
+
 int darwin_signal_init(void) {
     instructions_missing = darwin_instructions_missing();
     const int faults[] = {SIGBUS, SIGSEGV, SIGILL};
@@ -86,6 +103,7 @@ int darwin_signal_init(void) {
     }
     return 0;
 }
+#endif
 
 static sig_t shim_signal(int sig, sig_t handler) {
     if (!intercept(sig)) {
@@ -101,7 +119,7 @@ static int shim_siginterrupt(int sig, int interrupt) {
     if (!intercept(sig)) {
         return siginterrupt(sig, interrupt);
     }
-    struct sigaction action = atomic_load(&handlers[sig]);
+    struct sigaction action = action_of(sig);
     if (interrupt) {
         action.sa_flags &= ~SA_RESTART;
     } else {

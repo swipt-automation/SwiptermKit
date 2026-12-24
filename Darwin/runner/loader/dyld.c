@@ -5,6 +5,10 @@
 #include "runner/shim.h"
 #include "shared/identity.h"
 #include "shared/mounts.h"
+#ifdef DARWIN_WORKER
+#include "worker/shim.h"
+#include <mach-o/ldsyms.h>
+#endif
 
 #include <dlfcn.h>
 #include <string.h>
@@ -121,6 +125,9 @@ static bool shim_dyld_program_sdk_at_least(dyld_build_version_t version) {
 DARWIN_SHIM(dyld_program_sdk_at_least)
 
 static bool image_versions(const struct mach_header *header, uint32_t *sdk, uint32_t *minimum) {
+    if (!header) {
+        return false;
+    }
     const darwin_image *image = darwin_image_containing((uintptr_t)header);
     if (image) {
         if (!image->macos) {
@@ -132,6 +139,12 @@ static bool image_versions(const struct mach_header *header, uint32_t *sdk, uint
             return true;
         }
     } else {
+#ifdef DARWIN_WORKER
+        if (runner_module_header(header)) {
+            *sdk = *minimum = darwin_identity_current()->version;
+            return true;
+        }
+#endif
         Dl_info info;
         if (!dladdr(header, &info) || info.dli_fbase != header) {
             return false;
@@ -147,6 +160,9 @@ extern uint32_t dyld_get_sdk_version(const struct mach_header *header);
 extern uint32_t dyld_get_min_os_version(const struct mach_header *header);
 
 static bool shim_dyld_minos_at_least(const struct mach_header *header, dyld_build_version_t version) {
+    if (!header) {
+        return false;
+    }
     uint32_t sdk, minimum;
     return image_versions(header, &sdk, &minimum) ? macos_release_at_least(minimum, version)
                                                   : dyld_minos_at_least(header, version);
@@ -154,6 +170,9 @@ static bool shim_dyld_minos_at_least(const struct mach_header *header, dyld_buil
 DARWIN_SHIM(dyld_minos_at_least)
 
 static bool shim_dyld_sdk_at_least(const struct mach_header *header, dyld_build_version_t version) {
+    if (!header) {
+        return false;
+    }
     uint32_t sdk, minimum;
     return image_versions(header, &sdk, &minimum) ? macos_release_at_least(sdk, version)
                                                   : dyld_sdk_at_least(header, version);
@@ -161,12 +180,18 @@ static bool shim_dyld_sdk_at_least(const struct mach_header *header, dyld_build_
 DARWIN_SHIM(dyld_sdk_at_least)
 
 static uint32_t shim_dyld_get_sdk_version(const struct mach_header *header) {
+    if (!header) {
+        return 0;
+    }
     uint32_t sdk, minimum;
     return image_versions(header, &sdk, &minimum) ? sdk : dyld_get_sdk_version(header);
 }
 DARWIN_SHIM(dyld_get_sdk_version)
 
 static uint32_t shim_dyld_get_min_os_version(const struct mach_header *header) {
+    if (!header) {
+        return 0;
+    }
     uint32_t sdk, minimum;
     return image_versions(header, &sdk, &minimum) ? minimum : dyld_get_min_os_version(header);
 }
@@ -192,7 +217,7 @@ static const struct mach_header *shim__dyld_get_dlopen_image_header(void *handle
     darwin_host_library *host = darwin_host_library_for_handle(handle);
     if (host) {
         const struct mach_header *(*header)(void *) = dlsym(RTLD_DEFAULT, "_dyld_get_dlopen_image_header");
-        return header ? header(host->handle) : nullptr;
+        return header ? header(darwin_host_library_handle(host)) : nullptr;
     }
     darwin_image *image = darwin_image_for_handle(handle);
     return image != nullptr ? (const struct mach_header *)image->base : nullptr;
@@ -200,10 +225,18 @@ static const struct mach_header *shim__dyld_get_dlopen_image_header(void *handle
 DARWIN_SHIM(_dyld_get_dlopen_image_header)
 
 static intptr_t shim__dyld_get_image_slide(const struct mach_header *header) {
+    if (!header) {
+        return 0;
+    }
     darwin_image *image = darwin_image_containing((uintptr_t)header);
     if (image) {
         return darwin_image_slide(image);
     }
+#ifdef DARWIN_WORKER
+    if (runner_module_header(header)) {
+        return (intptr_t)&_mh_dylib_header;
+    }
+#endif
     intptr_t (*slide)(const struct mach_header *) = dlsym(RTLD_DEFAULT, "_dyld_get_image_slide");
     return slide ? slide(header) : 0;
 }
@@ -214,6 +247,11 @@ static const struct mach_header *shim_dyld_image_header_containing_address(const
     if (image) {
         return (const struct mach_header *)image->base;
     }
+#ifdef DARWIN_WORKER
+    if (runner_module_contains(pointer)) {
+        return (const struct mach_header *)&_mh_dylib_header;
+    }
+#endif
     Dl_info info;
     return dladdr(pointer, &info) ? info.dli_fbase : nullptr;
 }
@@ -224,6 +262,11 @@ static const char *shim_dyld_image_path_containing_address(const void *pointer) 
     if (image) {
         return image->path;
     }
+#ifdef DARWIN_WORKER
+    if (runner_module_contains(pointer)) {
+        return "/usr/lib/libSystem.B.dylib";
+    }
+#endif
     Dl_info info;
     return dladdr(pointer, &info) ? info.dli_fname : nullptr;
 }
@@ -231,6 +274,9 @@ DARWIN_SHIM(dyld_image_path_containing_address)
 
 static void shim_dyld_get_image_versions(const struct mach_header *header,
                                          void (^callback)(uint32_t, uint32_t, uint32_t)) {
+    if (!header) {
+        return;
+    }
     uint32_t sdk, minimum;
     if (image_versions(header, &sdk, &minimum)) {
         callback(PLATFORM_MACOS, sdk, minimum);

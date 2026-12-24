@@ -33,11 +33,11 @@ int darwin_data_lock(const char *path) {
     return fd;
 }
 
-int darwin_data_mount_open(const char *data_path, darwin_mount *mount) {
+int darwin_data_mount_open(const char *data_path, darwin_mount *mount, char **error_message) {
     char host[PATH_MAX];
     *mount = (darwin_mount){.fd = -1};
     if (realpath(data_path, host) == nullptr) {
-        return errno;
+        return darwin_error(error_message, "resolve", data_path, errno);
     }
     *mount = (darwin_mount){
         .fd = -1,
@@ -47,7 +47,7 @@ int darwin_data_mount_open(const char *data_path, darwin_mount *mount) {
         .guest = strdup(""),
         .options = {.metadata = DARWIN_METADATA_XATTR, .owner = DARWIN_DATA_OWNER, .group = DARWIN_DATA_GROUP},
     };
-    return darwin_mount_open(mount);
+    return darwin_mount_open(mount, error_message);
 }
 
 void darwin_data_mount_close(darwin_mount *mount) {
@@ -62,7 +62,7 @@ void darwin_data_mount_close(darwin_mount *mount) {
 int swipterm_darwin_data_set_attributes(const char *data_path, const char *path, uid_t uid, gid_t gid, mode_t mode) {
     darwin_mount mount;
     struct stat info;
-    int error = darwin_data_mount_open(data_path, &mount);
+    int error = darwin_data_mount_open(data_path, &mount, nullptr);
     if (error == 0 && fstatat(mount.fd, path, &info, AT_SYMLINK_NOFOLLOW) != 0) {
         error = errno;
     }
@@ -77,7 +77,7 @@ int swipterm_darwin_data_set_attributes(const char *data_path, const char *path,
 int swipterm_darwin_data_get_attributes(const char *data_path, const char *path, uid_t *uid, gid_t *gid, mode_t *mode) {
     darwin_mount mount;
     struct stat info;
-    int error = darwin_data_mount_open(data_path, &mount);
+    int error = darwin_data_mount_open(data_path, &mount, nullptr);
     if (error == 0 && fstatat(mount.fd, path, &info, AT_SYMLINK_NOFOLLOW) != 0) {
         error = errno;
     }
@@ -249,7 +249,7 @@ int darwin_data_prepare(darwin_container *container, char **error_message) {
     char digest[DARWIN_SYSTEM_DIGEST_SIZE];
     int code = darwin_system_digest(container, digest);
     if (code != 0) {
-        return darwin_path_error(error_message, container->system_path, code);
+        return darwin_error(error_message, "read the digest of", container->system_path, code);
     }
     int data = container->data_lock;
     template_state previous = {};
@@ -259,7 +259,7 @@ int darwin_data_prepare(darwin_container *container, char **error_message) {
         if (previous.file == nullptr) {
             code = errno;
             close(fd);
-            return darwin_path_error(error_message, template_state_name, code);
+            return darwin_error(error_message, "open", template_state_name, code);
         }
         ssize_t length = getline(&previous.line, &previous.capacity, previous.file);
         size_t digest_length = strlen(digest);
@@ -271,7 +271,7 @@ int darwin_data_prepare(darwin_container *container, char **error_message) {
         }
         rewind(previous.file);
     } else if (errno != ENOENT) {
-        return darwin_path_error(error_message, template_state_name, errno);
+        return darwin_error(error_message, "open", template_state_name, errno);
     }
     char temporary[] = ".swipterm-template.XXXXXX";
     fd = mkostempsat_np(data, temporary, 0, O_CLOEXEC);
@@ -311,7 +311,7 @@ int darwin_data_prepare(darwin_container *container, char **error_message) {
         if (fd >= 0) {
             unlinkat(data, temporary, 0);
         }
-        return darwin_path_error(error_message, failed, code);
+        return darwin_error(error_message, "install", failed, code);
     }
     return 0;
 }
@@ -334,13 +334,13 @@ int swipterm_darwin_data_create_home(const char *data_path, const char *path, ui
                                      char **error_message) {
     char full[PATH_MAX];
     if (snprintf(full, sizeof(full), "%s/%s", data_path, path) >= PATH_MAX) {
-        return darwin_path_error(error_message, path, ENAMETOOLONG);
+        return darwin_error(error_message, "create", path, ENAMETOOLONG);
     }
     if (mkdir(full, 0750) != 0 && errno != EEXIST) {
-        return darwin_path_error(error_message, full, errno);
+        return darwin_error(error_message, "create", full, errno);
     }
-    int code = swipterm_darwin_data_set_attributes(data_path, path, uid, gid, 0750);
-    return code == 0 ? 0 : darwin_path_error(error_message, full, code);
+    return darwin_error(error_message, "set the owner of", full,
+                        swipterm_darwin_data_set_attributes(data_path, path, uid, gid, 0750));
 }
 
 int swipterm_darwin_data_create_user(const char *system_path, const char *data_path, const char *name,
@@ -357,21 +357,15 @@ int swipterm_darwin_data_create_user(const char *system_path, const char *data_p
         .data_lock = darwin_data_lock(data_path),
     };
     if (container.data_lock < 0) {
-        return darwin_path_error(error_message, data_path, errno);
+        return darwin_error(error_message, "lock", data_path, errno);
     }
-    int code = darwin_mounts_init(&container);
-    if (code != 0) {
-        darwin_path_error(error_message, system_path, code);
-    } else if ((code = darwin_data_prepare(&container, error_message)) == 0) {
+    int code = darwin_mounts_init(&container, error_message) ?: darwin_data_prepare(&container, error_message);
+    if (code == 0) {
         code = darwin_users_add(&container, name, real_name, uid, primary_gid, home, shell, password, administrator);
         if (code == 0 && administrator && password == nullptr) {
             code = sudoers_nopasswd(&container, name);
         }
-        if (code == EEXIST) {
-            code = 0;
-        } else if (code != 0) {
-            darwin_path_error(error_message, name, code);
-        }
+        code = code == EEXIST ? 0 : darwin_error(error_message, "add the user", name, code);
     }
     darwin_mounts_free(&container);
     close(container.data_lock);

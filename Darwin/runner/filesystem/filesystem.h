@@ -3,6 +3,7 @@
 #include "runner/filesystem/nodes.h"
 
 #include <dirent.h>
+#include <stdio.h>
 #include <sys/mount.h>
 
 int darwin_open_at(int dirfd, const char *path, int flags, mode_t mode);
@@ -11,6 +12,7 @@ int darwin_fd_statfs(int fd, struct statfs *info);
 ssize_t darwin_xattr_list(const char *path, int fd, char *names, size_t size, int options);
 void darwin_quarantine_created(int fd);
 
+FILE *shim_freopen(const char *path, const char *mode, FILE *stream);
 int shim_open(const char *path, int flags, ...);
 int shim_fstat(int fd, struct stat *info);
 int shim_fstatat(int dirfd, const char *path, struct stat *info, int flags);

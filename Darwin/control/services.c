@@ -1,5 +1,7 @@
+#include "control/backend.h"
 #include "control/mount.h"
 #include "control/server.h"
+#include "shared/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -36,7 +38,7 @@ static int mount_directory(darwin_container *container, ipc_packet *packet) {
         .removable = true,
         .device = (dev_t)packet->header.id,
     };
-    return error ?: darwin_mount_add(container, host, path, &options);
+    return error ?: darwin_mount_add(container, host, path, &options, nullptr);
 }
 
 static bool client_receive(client *peer, ipc_packet *packet) {
@@ -69,6 +71,10 @@ static void client_open(darwin_services *server, int fd) {
     peer->server = server;
     peer->fd = fd;
     peer->pid = ipc_peer(fd);
+    const darwin_backend *backend = server->container->backend;
+    if (backend) {
+        peer->pid = backend->process_of(server->container, peer->pid);
+    }
     peer->next = server->clients;
     server->clients = peer;
     dispatch_group_enter(server->group);
@@ -98,10 +104,10 @@ static void client_open(darwin_services *server, int fd) {
     dispatch_activate(peer->reader);
 }
 
-int darwin_services_start(darwin_container *container) {
+int darwin_services_start(darwin_container *container, char **error_message) {
     int fd = ipc_socket(container, "control.sock", true);
     if (fd < 0) {
-        return errno;
+        return darwin_error(error_message, "create control.sock in", container->run_path, errno);
     }
     darwin_services *server = calloc(1, sizeof(*server));
     server->container = container;
@@ -109,7 +115,7 @@ int darwin_services_start(darwin_container *container) {
     if (error) {
         free(server);
         close(fd);
-        return error;
+        return darwin_error(error_message, "write the commands of", container->run_path, error);
     }
     pthread_mutex_init(&server->command_lock, nullptr);
     server->queue = dispatch_queue_create("swipterm.darwin.control", DISPATCH_QUEUE_SERIAL);
@@ -134,10 +140,11 @@ int darwin_services_start(darwin_container *container) {
     if (error) {
         darwin_services_stop(container);
     }
-    return error;
+    return darwin_error(error_message, container->backend ? "start" : "register",
+                        container->backend ? "the service broker" : container->registry->broker_name, error);
 }
 
-void darwin_services_stop(darwin_container *container) {
+void darwin_services_shutdown(darwin_container *container) {
     darwin_services *server = container->services;
     if (!server) {
         return;
@@ -147,9 +154,19 @@ void darwin_services_stop(darwin_container *container) {
         while (server->clients) {
             client_close(server->clients);
         }
-        darwin_broker_stop(server);
+        if (server->broker) {
+            darwin_broker_stop(server);
+        }
     });
     dispatch_group_wait(server->group, DISPATCH_TIME_FOREVER);
+}
+
+void darwin_services_free(darwin_container *container) {
+    darwin_services *server = container->services;
+    if (!server) {
+        return;
+    }
+    dispatch_sync(server->queue, ^{});
     dispatch_release(server->listener);
     dispatch_release(server->group);
     dispatch_release(server->queue);
@@ -157,4 +174,9 @@ void darwin_services_stop(darwin_container *container) {
     pthread_mutex_destroy(&server->command_lock);
     free(server);
     container->services = nullptr;
+}
+
+void darwin_services_stop(darwin_container *container) {
+    darwin_services_shutdown(container);
+    darwin_services_free(container);
 }

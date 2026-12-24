@@ -11,7 +11,9 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef DARWIN_WORKER
 extern int spawn_addfchdir(posix_spawn_file_actions_t *, int) __asm__("_posix_spawn_file_actions_addfchdir_np");
+#endif
 
 typedef struct {
     enum { ACTION_OPEN, ACTION_CLOSE, ACTION_DUP2, ACTION_INHERIT, ACTION_CHDIR, ACTION_FCHDIR } kind;
@@ -106,6 +108,104 @@ static int shim_posix_spawn_file_actions_addfchdir(posix_spawn_file_actions_t *a
 DARWIN_SHIM(posix_spawn_file_actions_addfchdir)
 DARWIN_SHIM_AS(posix_spawn_file_actions_addfchdir_np, shim_posix_spawn_file_actions_addfchdir)
 
+#ifdef DARWIN_WORKER
+static darwin_spawn_file *find_file(darwin_spawn_files *files, int fd) {
+    for (size_t i = 0; i < files->file_count; ++i) {
+        if (files->files[i].target == fd) {
+            return &files->files[i];
+        }
+    }
+    return nullptr;
+}
+
+static void set_file(darwin_spawn_files *files, int fd, int source) {
+    size_t i = 0;
+    while (i < files->file_count && files->files[i].target < fd) {
+        ++i;
+    }
+    if (i == files->file_count || files->files[i].target != fd) {
+        memmove(&files->files[i + 1], &files->files[i], (files->file_count - i) * sizeof(*files->files));
+        ++files->file_count;
+    }
+    files->files[i] = (darwin_spawn_file){.target = fd, .source = source};
+}
+
+static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
+    darwin_spawn_file *file = find_file(files, action->fd);
+    switch (action->kind) {
+    case ACTION_CLOSE:
+        if (!file) {
+            return EBADF;
+        }
+        --files->file_count;
+        memmove(file, file + 1, (size_t)(&files->files[files->file_count] - file) * sizeof(*file));
+        return 0;
+    case ACTION_DUP2:
+        if (!file) {
+            return EBADF;
+        }
+        set_file(files, action->other, file->source);
+        return 0;
+    case ACTION_INHERIT:
+        if (!file) {
+            return EBADF;
+        }
+        file->close_on_exec = file->untouched = false;
+        return 0;
+    case ACTION_FCHDIR:
+        if (!file) {
+            return EBADF;
+        }
+        files->dirfd = file->source;
+        return 0;
+    case ACTION_CHDIR:
+    case ACTION_OPEN: {
+        bool directory = action->kind == ACTION_CHDIR;
+        int flags = directory ? O_SEARCH : action->flags;
+        int fd = darwin_open_at(files->dirfd, action->path, flags | O_CLOEXEC, action->mode);
+        if (fd < 0) {
+            return errno;
+        }
+        files->temporary[files->count++] = fd;
+        if (directory) {
+            files->dirfd = fd;
+        } else {
+            set_file(files, action->fd, fd);
+        }
+        return 0;
+    }
+    }
+}
+
+int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spawn_files *files) {
+    const spawn_actions *list = guest != nullptr ? *guest : nullptr;
+    size_t actions = list ? list->count : 0;
+    *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
+    darwin_fd_info *open;
+    int count = darwin_fd_list(&open);
+    if (count < 0) {
+        return errno;
+    }
+    files->files = malloc(((size_t)count + actions) * sizeof(*files->files));
+    files->temporary = malloc(actions * sizeof(int));
+    for (int i = 0; i < count; ++i) {
+        int flags = fcntl(open[i].fd, F_GETFD);
+        if (flags >= 0) {
+            set_file(files, open[i].fd, open[i].fd);
+            *find_file(files, open[i].fd) = (darwin_spawn_file){.target = open[i].fd,
+                                                                .source = open[i].fd,
+                                                                .close_on_exec = (flags & FD_CLOEXEC) != 0,
+                                                                .untouched = true};
+        }
+    }
+    free(open);
+    int error = 0;
+    for (size_t i = 0; i < actions && !error; ++i) {
+        error = apply_action(files, &list->items[i]);
+    }
+    return error;
+}
+#else
 static int temporary_fd(const spawn_actions *list, int fd) {
     while (fd >= 0) {
         size_t i = 0;
@@ -180,11 +280,16 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
     }
     return error;
 }
+#endif
 
 void darwin_spawn_files_close(darwin_spawn_files *files) {
+#ifdef DARWIN_WORKER
+    free(files->files);
+#else
     if (files->actions) {
         posix_spawn_file_actions_destroy(&files->actions);
     }
+#endif
     for (size_t i = 0; i < files->count; ++i) {
         close(files->temporary[i]);
     }

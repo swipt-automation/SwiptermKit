@@ -13,6 +13,9 @@
 #include <signal.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#ifdef DARWIN_WORKER
+#include "worker/control.h"
+#endif
 
 extern int csops(pid_t pid, unsigned int operation, void *buffer, size_t size);
 extern int csops_audittoken(pid_t, unsigned int, void *, size_t, audit_token_t *);
@@ -24,6 +27,27 @@ extern int kpersona_pidinfo(pid_t pid, void *info);
 extern int ptrace(int request, pid_t pid, caddr_t address, int data);
 extern int task_read_for_pid(mach_port_t task, int pid, mach_port_t *target);
 extern int task_inspect_for_pid(mach_port_t task, int pid, mach_port_t *target);
+
+#ifdef DARWIN_WORKER
+static pid_t host_pid(pid_t pid) {
+    return pid == 0 ? 0 : darwin_host_pid(darwin_member(darwin_runtime.registry, pid), pid);
+}
+
+#define kpersona_pidinfo(pid, ...) kpersona_pidinfo(host_pid(pid), __VA_ARGS__)
+#define csops(pid, ...) csops(host_pid(pid), __VA_ARGS__)
+#define csops_audittoken(pid, ...) csops_audittoken(host_pid(pid), __VA_ARGS__)
+#define ptrace(request, pid, ...) ptrace(request, host_pid(pid), __VA_ARGS__)
+#define task_read_for_pid(task, pid, target) task_read_for_pid(task, host_pid(pid), target)
+#define task_inspect_for_pid(task, pid, target) task_inspect_for_pid(task, host_pid(pid), target)
+#define task_name_for_pid(task, pid, target) task_name_for_pid(task, host_pid(pid), target)
+#define task_for_pid(task, pid, target) task_for_pid(task, host_pid(pid), target)
+#define proc_get_cpumon_params(pid, ...) proc_get_cpumon_params(host_pid(pid), __VA_ARGS__)
+#define proc_set_wakemon_params(pid, ...) proc_set_wakemon_params(host_pid(pid), __VA_ARGS__)
+#define proc_get_dirty(pid, ...) proc_get_dirty(host_pid(pid), __VA_ARGS__)
+#define proc_list_uptrs(pid, ...) proc_list_uptrs(host_pid(pid), __VA_ARGS__)
+#define getpriority(which, who) getpriority(which, (id_t)host_pid((pid_t)(who)))
+#define setpriority(which, who, value) (worker_taint(), setpriority(which, (id_t)host_pid((pid_t)(who)), value))
+#endif
 
 static bool member(pid_t pid) {
     return darwin_member(darwin_runtime.registry, pid) != nullptr;
@@ -232,6 +256,11 @@ kern_return_t shim_pid_for_task(mach_port_name_t task, pid_t *pid) {
     if (result != KERN_SUCCESS) {
         return result;
     }
+#ifdef DARWIN_WORKER
+    if (target == (getpid)()) {
+        target = getpid();
+    }
+#endif
     if (!member(target)) {
         return KERN_FAILURE;
     }

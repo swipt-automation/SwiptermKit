@@ -2,7 +2,10 @@
 
 #include "runner/loader/fixups.h"
 #include "runner/loader/host.h"
+#include "runner/loader/macho.h"
+#include "runner/loader/signature.h"
 #include "runner/runtime.h"
+#include "runner/state.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -13,20 +16,26 @@ darwin_image_list darwin_images;
 size_t darwin_images_published;
 
 // A recursive pthread mutex still identifies the parent thread as its owner in the fork child.
-static pthread_mutex_t loader_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local unsigned loader_depth;
+DARWIN_PROCESS_LOCAL static pthread_mutex_t loader_lock = PTHREAD_MUTEX_INITIALIZER;
+DARWIN_THREAD_STATE(unsigned, loader_depth)
 
 void darwin_loader_lock(void) {
-    if (!loader_depth++) {
+    if (!(*loader_depth_state())++) {
         pthread_mutex_lock(&loader_lock);
     }
 }
 
 void darwin_loader_unlock(void) {
-    if (!--loader_depth) {
+    if (!--*loader_depth_state()) {
         pthread_mutex_unlock(&loader_lock);
     }
 }
+
+#ifdef DARWIN_WORKER
+unsigned darwin_loader_depth(void) {
+    return *loader_depth_state();
+}
+#endif
 
 void darwin_image_list_add(darwin_image_list *list, darwin_image *image) {
     for (size_t i = 0; i < list->count; ++i) {
@@ -91,10 +100,115 @@ size_t darwin_next_load_order(void) {
     return ++order;
 }
 
+static const uint8_t *mapped_slice_pointer(const darwin_image *image, const struct mach_header_64 *header,
+                                           size_t file_offset, size_t size) {
+    if (image->base == 0) {
+        return nullptr;
+    }
+    for (darwin_commands commands = darwin_image_commands(header); darwin_next_command(&commands);) {
+        const struct segment_command_64 *segment = (const void *)commands.command;
+        if (segment->cmd != LC_SEGMENT_64 || segment->initprot == 0 || segment->vmsize == 0) {
+            continue;
+        }
+        if (file_offset >= segment->fileoff && file_offset - segment->fileoff <= segment->filesize &&
+            size <= segment->filesize - (file_offset - segment->fileoff)) {
+            return (const uint8_t *)image->base + (segment->vmaddr - image->vm_base) + (file_offset - segment->fileoff);
+        }
+    }
+    return nullptr;
+}
+
+void darwin_image_detach_file(darwin_image *image) {
+    if (image == nullptr || image->file == nullptr) {
+        return;
+    }
+    if (image == darwin_main_image) {
+        darwin_signature_detach(image);
+    }
+    const struct mach_header_64 *old_header = image->header;
+    const uint8_t *old_slice = image->slice;
+    if (old_header != nullptr && old_slice != nullptr) {
+        size_t header_size = sizeof(*old_header) + old_header->sizeofcmds;
+        const uint8_t *new_header = mapped_slice_pointer(image, old_header, 0, header_size);
+        if (new_header == nullptr) {
+            uint8_t *copy = malloc(header_size);
+            if (copy != nullptr) {
+                memcpy(copy, old_slice, header_size);
+                new_header = copy;
+                image->header_owned = true;
+            }
+        }
+        if (new_header != nullptr) {
+            image->header = (const struct mach_header_64 *)new_header;
+            if (image->install_name != nullptr) {
+                size_t offset = (size_t)((const uint8_t *)image->install_name - old_slice);
+                if (offset < header_size) {
+                    image->install_name = (const char *)(new_header + offset);
+                }
+            }
+            for (uint32_t i = 0; i < image->rpath_count; ++i) {
+                if (image->rpaths[i] != nullptr) {
+                    size_t offset = (size_t)((const uint8_t *)image->rpaths[i] - old_slice);
+                    if (offset < header_size) {
+                        image->rpaths[i] = (char *)(uintptr_t)(new_header + offset);
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < image->dep_count; ++i) {
+                if (image->deps[i].name != nullptr) {
+                    size_t offset = (size_t)((const uint8_t *)image->deps[i].name - old_slice);
+                    if (offset < header_size) {
+                        image->deps[i].name = (const char *)(new_header + offset);
+                    }
+                }
+            }
+        }
+        if (image->exports != nullptr && image->exports_size != 0) {
+            size_t export_offset = (size_t)(image->exports - old_slice);
+            const uint8_t *mapped = mapped_slice_pointer(image, old_header, export_offset, image->exports_size);
+            if (mapped != nullptr) {
+                image->exports = mapped;
+            } else if (export_offset <= image->slice_size && image->exports_size <= image->slice_size - export_offset) {
+                uint8_t *copy = malloc(image->exports_size);
+                if (copy != nullptr) {
+                    memcpy(copy, image->exports, image->exports_size);
+                    image->exports = copy;
+                    image->exports_owned = true;
+                } else {
+                    image->exports = nullptr;
+                    image->exports_size = 0;
+                }
+            } else {
+                image->exports = nullptr;
+                image->exports_size = 0;
+            }
+        }
+    }
+    image->signature = nullptr;
+    image->chained_fixups = nullptr;
+    image->dyld_info = nullptr;
+    image->slice = nullptr;
+    munmap(image->file, image->file_size);
+    image->file = nullptr;
+    image->file_size = 0;
+}
+
 void darwin_image_discard(darwin_image *image) {
     darwin_class_fixups_discard(image);
+    if (image->header_owned) {
+        free((void *)(uintptr_t)image->header);
+    }
+    if (image->exports_owned) {
+        free((void *)(uintptr_t)image->exports);
+    }
+    free(image->xml_entitlements);
+    free(image->der_entitlements);
     if (image->base != 0) {
+#ifdef DARWIN_WORKER
+        arena_release_image(image->base, image->size);
+#else
         munmap((void *)image->base, image->size);
+#endif
     }
     if (image->file != nullptr) {
         munmap(image->file, image->file_size);

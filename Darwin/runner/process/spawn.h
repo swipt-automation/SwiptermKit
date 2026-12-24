@@ -4,8 +4,24 @@
 
 #include <spawn.h>
 
+#ifdef DARWIN_WORKER
 typedef struct {
+    int target;
+    // The descriptor of this process that the new one gets as `target`.
+    int source;
+    bool close_on_exec;
+    // No action mentioned it.
+    bool untouched;
+} darwin_spawn_file;
+#endif
+
+typedef struct {
+#ifdef DARWIN_WORKER
+    darwin_spawn_file *files;
+    size_t file_count;
+#else
     posix_spawn_file_actions_t actions;
+#endif
     int dirfd;
     int *temporary;
     size_t count;

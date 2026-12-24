@@ -10,7 +10,10 @@ typedef struct {
 #define DARWIN_SHIM_AS(symbol, function)                                                                               \
     __attribute__((used, visibility("hidden"), section("__DATA_CONST,__darwin_shims")))                                \
     const darwin_shim darwin_shim_##symbol = {#symbol, (const void *)function};
-#define DARWIN_SHIM(symbol) DARWIN_SHIM_AS(symbol, shim_##symbol)
+// Not in terms of DARWIN_SHIM_AS, so that a macro with the name of the symbol does not apply.
+#define DARWIN_SHIM(symbol)                                                                                            \
+    __attribute__((used, visibility("hidden"), section("__DATA_CONST,__darwin_shims")))                                \
+    const darwin_shim darwin_shim_##symbol = {#symbol, (const void *)shim_##symbol};
 
 static inline int shim_fail(int error) {
     errno = error;

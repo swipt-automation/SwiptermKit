@@ -1,5 +1,6 @@
 #include "runner/services/jobs.h"
 
+#include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/credentials.h"
 
@@ -22,7 +23,7 @@ enum {
 
 static bool guest_service(const char *name, mach_port_t *port, uid_t uid, pid_t pid, const uuid_t instance,
                           uint64_t flags) {
-    if ((flags & BOOTSTRAP_PER_PID_SERVICE) && pid != getpid()) {
+    if (!darwin_xpc_has_broker() || ((flags & BOOTSTRAP_PER_PID_SERVICE) && pid != getpid())) {
         return false;
     }
     darwin_xpc_scope scope = flags & BOOTSTRAP_PRIVILEGED_SERVER ? DARWIN_XPC_PRIVILEGED : DARWIN_XPC_BOOTSTRAP;

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 static int image_map(darwin_library_file *file, darwin_image **out, char **error_message) {
+    char *cause = nullptr;
     int error = file->candidate != nullptr ? 0 : darwin_library_read(file);
     darwin_image *image = file->candidate;
     char host[PATH_MAX];
@@ -23,13 +24,14 @@ static int image_map(darwin_library_file *file, darwin_image **out, char **error
         if (!darwin_image_parse(image, error_message)) {
             return ENOEXEC;
         }
-        error = darwin_image_map(image, file->fd);
+        error = darwin_image_map(image, file->fd, &cause);
     }
     if (error == 0 && image->tlv_size != 0) {
         error = pthread_key_create(&image->tlv_key, free);
     }
     if (error != 0) {
-        darwin_set_error(error_message, "%s: %s", file->path, strerror(error));
+        darwin_set_error(error_message, "%s: %s", file->path, cause != nullptr ? cause : strerror(error));
+        free(cause);
         return error;
     }
     close(file->fd);

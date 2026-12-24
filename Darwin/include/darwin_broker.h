@@ -1,0 +1,214 @@
+#ifndef DARWIN_BROKER_H
+#define DARWIN_BROKER_H
+
+#include <mach/mach.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+#include <uuid/uuid.h>
+
+typedef struct darwin_broker darwin_broker;
+
+typedef struct {
+    uuid_t cache_uuid;
+    uint64_t cache_base;
+    uint64_t arena_base;
+    uint64_t arena_size;
+    uint64_t host_fd_mask;
+    pid_t pid;
+} darwin_worker_identity;
+
+typedef struct {
+    const void *data;
+    size_t size;
+    // Send rights, which include file ports and memory entries. The sender keeps its own rights.
+    const mach_port_t *ports;
+    size_t port_count;
+} darwin_payload;
+
+typedef enum : uint32_t {
+    DARWIN_PTY_EVENT_OUTPUT = 1 << 0,
+    DARWIN_PTY_EVENT_WRITABLE = 1 << 1,
+    DARWIN_PTY_EVENT_EOF = 1 << 2,
+} darwin_pty_event;
+
+// Called in order on a thread of the broker, without its lock held.
+typedef struct {
+    // Starts a worker and hands it `bootstrap`. The callee owns this send right.
+    void (*worker_launch)(void *context, uint64_t worker, mach_port_t bootstrap);
+    void (*worker_kill)(void *context, uint64_t worker);
+    void (*worker_ended)(void *context, uint64_t worker);
+    // `message` describes the error, or is NULL.
+    void (*process_started)(void *context, pid_t process, int error, const char *message);
+    // Any process of the workers ended. Its identifier may be in use again afterwards.
+    void (*process_ended)(void *context, pid_t process);
+    // A process of darwin_broker_spawn ended.
+    void (*process_exited)(void *context, pid_t process, int status);
+    void (*pty_changed)(void *context, uint32_t pty, darwin_pty_event events);
+} darwin_broker_callbacks;
+
+typedef struct {
+    // Launched ahead of use. Up to twice as many stay after their processes ended.
+    size_t idle_workers;
+    size_t max_processes;
+    darwin_broker_callbacks callbacks;
+    // Prepares a file whose code a worker is about to map, on any thread and possibly at the same time as others. The
+    // broker closes the descriptor it returns, and frees the description of an error. NULL when the kernel accepts the
+    // files as they are.
+    int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
+                uint8_t digest_out[32], char **error_message);
+    void *context;
+    // Copied and handed to every worker.
+    const void *worker_data;
+    size_t worker_data_size;
+    mach_port_t service_port;
+} darwin_broker_options;
+
+// Host functions return 0 or an errno value unless they return a count, which is negated on error.
+int darwin_broker_create(const darwin_broker_options *options, darwin_broker **broker_out);
+// Kills all workers. Must not be called from a callback.
+void darwin_broker_destroy(darwin_broker *broker);
+// Reports that a worker could not be launched or that its process ended, for a `reason` that may be NULL.
+void darwin_broker_worker_ended(darwin_broker *broker, uint64_t worker, const char *reason);
+void darwin_broker_trim_idle(darwin_broker *broker, size_t keep);
+int darwin_broker_ended_slot(darwin_broker *broker);
+// Starts a session leader. `pty` becomes its controlling terminal unless it is 0.
+int darwin_broker_spawn(darwin_broker *broker, const darwin_payload *payload, uint32_t pty, pid_t *process_out);
+// Returns the process that runs in the worker with the identifier `pid`, or 0.
+pid_t darwin_broker_process_of_worker(darwin_broker *broker, pid_t pid);
+int darwin_broker_kill(darwin_broker *broker, pid_t process, int signal);
+
+// The functions below are for workers. They return 0 or an errno value.
+
+typedef enum : uint32_t {
+    DARWIN_ASSIGNMENT_FORK,
+    DARWIN_ASSIGNMENT_SPAWN,
+    DARWIN_ASSIGNMENT_EXEC,
+} darwin_assignment_kind;
+
+typedef struct {
+    darwin_assignment_kind kind;
+    pid_t process;
+    pid_t parent;
+    pid_t group;
+    pid_t session;
+    uint32_t pty;
+    mach_port_t broker;
+    // Valid until darwin_client_assignment_dispose. The receiver owns the rights and may take them by clearing entries.
+    const void *data;
+    size_t size;
+    mach_port_t *ports;
+    size_t port_count;
+    void *storage;
+} darwin_assignment;
+
+typedef struct {
+    pid_t process;
+    pid_t parent;
+    pid_t group;
+    pid_t session;
+    uint32_t pty;
+    // The foreground group of the terminal.
+    pid_t foreground;
+    bool stopped;
+    bool zombie;
+} darwin_process_info;
+
+typedef struct {
+    sigset_t ignored;
+    sigset_t caught;
+    bool no_child_stop;
+    bool no_child_wait;
+} darwin_signal_state;
+
+typedef enum : uint32_t {
+    DARWIN_EVENT_SIGNAL,
+    DARWIN_EVENT_GROUP,
+    DARWIN_EVENT_WATCH,
+} darwin_event_kind;
+
+typedef struct {
+    darwin_event_kind kind;
+
+    union {
+        struct {
+            uint64_t sequence;
+            int number;
+            int code;
+            pid_t sender;
+            int status;
+        } signal;
+
+        struct {
+            pid_t parent;
+            pid_t group;
+            pid_t session;
+            uint32_t pty;
+        } group;
+
+        struct {
+            uint64_t id;
+            pid_t process;
+            uint32_t flags;
+            int64_t data;
+        } watch;
+    };
+} darwin_event;
+
+// Copies the data that the host has for workers to `data`.
+int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *identity, mach_port_t *control_out,
+                        void *data, size_t capacity);
+// Reports that the worker is able to run a process, after its start and after each process that it returned from.
+int darwin_client_idle(mach_port_t bootstrap);
+int darwin_client_idle_fds(mach_port_t bootstrap, uint64_t host_fd_mask);
+// Reports that the worker cannot start and is about to exit. The broker launches no others until a process needs one.
+// `message` describes the error, or is NULL.
+int darwin_client_start_failed(mach_port_t bootstrap, int error, const char *message);
+int darwin_client_receive_assignment(mach_port_t control, darwin_assignment *assignment);
+void darwin_client_assignment_dispose(darwin_assignment *assignment);
+// Reports that the image of an assignment is in place and waits until it may run. `events_out` receives the port whose
+// events darwin_client_receive_event returns.
+int darwin_client_ready(mach_port_t broker, mach_port_t *events_out);
+// Reports that an assignment failed. The worker returns to the pool when `recycle_out` is set and must exit otherwise.
+int darwin_client_fail(mach_port_t broker, int error, const char *message, bool clean, bool *recycle_out);
+int darwin_client_receive_event(mach_port_t events, darwin_event *event);
+
+int darwin_client_fork(mach_port_t broker, const darwin_payload *payload, pid_t *process_out);
+int darwin_client_spawn(mach_port_t broker, const darwin_payload *payload, pid_t *process_out);
+// Moves the process to another worker. On success the caller stops its other threads, commits and exits.
+int darwin_client_exec_prepare(mach_port_t broker, const darwin_payload *payload);
+int darwin_client_exec_commit(mach_port_t broker);
+// Reports an execve that completed within the worker.
+int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state);
+int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out);
+
+// Returns EINTR when a signal handler ran before a child was reported. `process_out` is 0 when WNOHANG found none.
+int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out);
+int darwin_client_kill(mach_port_t broker, pid_t process, int signal);
+int darwin_client_set_group(mach_port_t broker, pid_t process, pid_t group);
+int darwin_client_set_session(mach_port_t broker, pid_t *session_out);
+int darwin_client_process_info(mach_port_t broker, pid_t process, darwin_process_info *info);
+int darwin_client_set_signal_state(mach_port_t broker, const darwin_signal_state *state);
+// Reports that the default action of the signal event with `sequence` stopped the process.
+int darwin_client_stopped(mach_port_t broker, int signal, uint64_t sequence);
+int darwin_client_set_timer(mach_port_t broker, uint64_t value_us, uint64_t interval_us, uint64_t *old_value_us,
+                            uint64_t *old_interval_us);
+int darwin_client_watch_process(mach_port_t broker, pid_t process, uint32_t flags, uint64_t id, mach_port_t notify);
+int darwin_client_unwatch_process(mach_port_t broker, uint64_t id);
+
+typedef struct {
+    uint64_t image_id;
+    uint64_t slot_base;
+    uint64_t slot_size;
+    // Signed copy whose slice starts at offset 0, or -1 when source_fd can be mapped directly.
+    int fd;
+} darwin_prepared_image;
+
+// Allocates a deterministic image VA slot and, when a signer is configured, returns a signed descriptor whose slice
+// starts at offset 0. The caller frees the description of an error, which may be NULL.
+int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_offset, size_t slice_size, size_t vmsize,
+                               darwin_prepared_image *out, char **error_message);
+
+#endif

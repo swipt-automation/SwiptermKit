@@ -146,6 +146,7 @@ jobs:
           ditto -x -k build/CLibSwipterm.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermKernel.xcframework.zip Frameworks
           ditto -x -k build/LibSwiptermDarwin.xcframework.zip Frameworks
+          ditto -x -k build/LibSwiptermDarwinWorker.xcframework.zip Frameworks
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}
 
@@ -163,7 +164,7 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release create "$BINARY_TAG" Frameworks/Sources/LibSwipterm/Bindings.swift build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
-            build/LibSwiptermDarwin.xcframework.zip \
+            build/LibSwiptermDarwin.xcframework.zip build/LibSwiptermDarwinWorker.xcframework.zip \
             --target "$GITHUB_SHA" --title "$BINARY_TAG" --notes "LibSwipterm $(git rev-parse --short HEAD)" --prerelease
         env:
           BINARY_TAG: ${{ needs.resolve.outputs.binary-tag }}

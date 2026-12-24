@@ -11,6 +11,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdlib.h>
+#ifdef DARWIN_WORKER
+#include "worker/control.h"
+#endif
 
 // The ProgramVars of dyld, which initializers get.
 static struct {
@@ -37,6 +40,12 @@ bool darwin_link_init(char **apple_strings) {
     objc_load_image = dlsym(RTLD_DEFAULT, "_objc_load_image");
     return objc_map_images != nullptr && objc_load_image != nullptr;
 }
+
+#ifdef DARWIN_WORKER
+void *darwin_link_program_vars(void) {
+    return &program_vars;
+}
+#endif
 
 typedef void (*image_callback)(const struct mach_header *, intptr_t);
 static image_callback *added, *removed;
@@ -143,6 +152,10 @@ int darwin_link_images(size_t first, char **error_message) {
     darwin_xpc_images_added(darwin_images.items + first, end - first);
     darwin_dyld_added(darwin_images.items + first, end - first, first == 0);
 
+    for (size_t i = first; i < end; ++i) {
+        darwin_image_detach_file(darwin_images.items[i]);
+    }
+
     if (mapped < count) {
         objc_map_images(count - mapped, paths + mapped, headers + mapped);
     }
@@ -191,6 +204,13 @@ static void initialize_bottom_up(darwin_image *image, darwin_image_list *upward)
             initializer fn = type == S_INIT_FUNC_OFFSETS
                                  ? (initializer)(image->base + *(const uint32_t *)(address + offset))
                                  : *(initializer *)(address + offset);
+#ifdef DARWIN_WORKER
+            // A program may fork in its initializers, so they run without a caller in the runner.
+            if (worker_control->calls.loading) {
+                calls_add_initializer((void *)fn);
+                continue;
+            }
+#endif
             fn(*program_vars.argc, *program_vars.argv, *program_vars.envp, apple, &program_vars);
         }
     }

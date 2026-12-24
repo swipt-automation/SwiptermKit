@@ -1,3 +1,4 @@
+#include "control/backend.h"
 #include "control/crash.h"
 #include "control/mount.h"
 #include "control/server.h"
@@ -23,6 +24,7 @@ struct broker_peer {
     xpc_connection_t connection;
     dispatch_source_t crashes;
     pid_t pid;
+    pid_t host_pid;
     uint64_t serial;
     service_job *job;
     char *name;
@@ -38,6 +40,7 @@ struct service_job {
     char *version;
     uid_t uid;
     pid_t pid;
+    pid_t owner_pid;
     bool published;
     dispatch_source_t process;
     dispatch_source_t owner;
@@ -70,8 +73,10 @@ static bool member(darwin_services *server, broker_peer *peer) {
 }
 
 static void job_free(service_job *job) {
-    dispatch_source_cancel(job->process);
-    dispatch_release(job->process);
+    if (job->process) {
+        dispatch_source_cancel(job->process);
+        dispatch_release(job->process);
+    }
     if (job->owner) {
         dispatch_source_cancel(job->owner);
         dispatch_release(job->owner);
@@ -159,7 +164,8 @@ static service_job *job_start(darwin_services *server, broker_peer *peer, const 
     }
     pid_t pid;
     char *error = nullptr;
-    int code = swipterm_darwin_spawn(container, &options, &pid, &error);
+    int code = container->backend ? darwin_spawn_service(container, &options, &pid, &error)
+                                  : swipterm_darwin_spawn(container, &options, &pid, &error);
     if (code) {
         darwin_log("launchd: %s: %s\n", label, error ? error : strerror(code));
         free(error);
@@ -173,17 +179,24 @@ static service_job *job_start(darwin_services *server, broker_peer *peer, const 
     job->pid = pid;
     job->next = server->jobs;
     server->jobs = job;
-    job->process = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, server->queue);
-    dispatch_source_set_event_handler(job->process, ^{
-        while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
-        job_exited(server, job);
-    });
-    dispatch_activate(job->process);
-    if (!strncmp(key, "pid/", 4)) {
-        job->owner =
-            dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)peer->pid, DISPATCH_PROC_EXIT, server->queue);
-        dispatch_source_set_event_handler(job->owner, ^{ kill(pid, SIGKILL); });
-        dispatch_activate(job->owner);
+    if (container->backend) {
+        if (!strncmp(key, "pid/", 4)) {
+            job->owner_pid = peer->pid;
+        }
+    } else {
+        job->process =
+            dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, server->queue);
+        dispatch_source_set_event_handler(job->process, ^{
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
+            job_exited(server, job);
+        });
+        dispatch_activate(job->process);
+        if (!strncmp(key, "pid/", 4)) {
+            job->owner = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)peer->pid, DISPATCH_PROC_EXIT,
+                                                server->queue);
+            dispatch_source_set_event_handler(job->owner, ^{ kill(pid, SIGKILL); });
+            dispatch_activate(job->owner);
+        }
     }
 done:
     for (int i = 0; i < 3; ++i) {
@@ -254,7 +267,7 @@ static void publish(darwin_services *server, broker_peer *peer, const char *name
 
 static void register_crash_port(broker_peer *peer, xpc_object_t reply) {
     mach_port_t port;
-    if (!peer->crashes && (peer->crashes = darwin_crash_receiver(peer->pid, &port))) {
+    if (!peer->crashes && (peer->crashes = darwin_crash_receiver(peer->host_pid, &port))) {
         xpc_dictionary_set_mach_send(reply, "crash", port);
     }
 }
@@ -323,13 +336,16 @@ static void job_request(darwin_services *server, broker_peer *peer, xpc_object_t
 static void receive(darwin_services *server, broker_peer *peer, xpc_object_t request) {
     audit_token_t token;
     xpc_dictionary_get_audit_token(request, &token);
-    pid_t pid = (pid_t)token.val[5];
+    pid_t host_pid = (pid_t)token.val[5];
+    const darwin_backend *backend = server->container->backend;
+    pid_t pid = backend ? backend->process_of(server->container, host_pid) : host_pid;
     darwin_slot *slot = darwin_member(server->container->registry, pid);
     if (!slot || peer->pending || peer->name || (peer->serial && slot->unique_id != peer->serial)) {
         xpc_connection_cancel(peer->connection);
         return;
     }
     peer->pid = pid;
+    peer->host_pid = host_pid;
     peer->serial = slot->unique_id;
     const char *lookup_name = xpc_dictionary_get_string(request, "lookup");
     if (lookup_name && xpc_dictionary_get_bool(request, "managed") && !xpc_dictionary_get_string(request, "key")) {
@@ -418,12 +434,15 @@ static void accept_peer(darwin_services *server, xpc_connection_t connection) {
 }
 
 int darwin_broker_start(darwin_services *server) {
-    darwin_registry *registry = server->container->registry;
-    uuid_t uuid;
-    uuid_string_t name;
-    uuid_generate_random(uuid);
-    uuid_unparse_lower(uuid, name);
-    snprintf(registry->broker_name, sizeof(registry->broker_name), "io.swipterm.darwin.%s", name);
+    darwin_container *container = server->container;
+    darwin_registry *registry = container->registry;
+    if (!container->backend) {
+        uuid_t uuid;
+        uuid_string_t name;
+        uuid_generate_random(uuid);
+        uuid_unparse_lower(uuid, name);
+        snprintf(registry->broker_name, sizeof(registry->broker_name), "io.swipterm.darwin.%s", name);
+    }
     dispatch_group_enter(server->group);
     server->broker = xpc_connection_create(nullptr, server->queue);
     xpc_connection_set_event_handler(server->broker, ^(xpc_object_t event) {
@@ -440,6 +459,10 @@ int darwin_broker_start(darwin_services *server) {
     if (!MACH_PORT_VALID(port)) {
         return EIO;
     }
+    if (container->backend) {
+        server->broker_port = port;
+        return 0;
+    }
     kern_return_t result = bootstrap_register(bootstrap_port, registry->broker_name, port);
     mach_port_deallocate(mach_task_self(), port);
     if (result != KERN_SUCCESS) {
@@ -449,10 +472,37 @@ int darwin_broker_start(darwin_services *server) {
     return 0;
 }
 
+void darwin_broker_process_ended(darwin_services *server, pid_t process) {
+    if (!server) {
+        return;
+    }
+    dispatch_async(server->queue, ^{
+        if (!server->broker) {
+            return;
+        }
+        service_job *exited = nullptr;
+        for (service_job *job = server->jobs; job; job = job->next) {
+            if (job->pid == process) {
+                exited = job;
+            }
+            if (job->owner_pid == process) {
+                server->container->backend->kill(server->container, job->pid, SIGKILL);
+            }
+        }
+        if (exited) {
+            job_exited(server, exited);
+        }
+    });
+}
+
 void darwin_broker_stop(darwin_services *server) {
     if (server->submitted) {
         xpc_release(server->submitted);
         server->submitted = nullptr;
+    }
+    if (MACH_PORT_VALID(server->broker_port)) {
+        mach_port_deallocate(mach_task_self(), server->broker_port);
+        server->broker_port = MACH_PORT_NULL;
     }
     xpc_connection_cancel(server->broker);
     xpc_release(server->broker);
@@ -460,11 +510,16 @@ void darwin_broker_stop(darwin_services *server) {
     for (broker_peer *peer = server->peers; peer; peer = peer->next) {
         xpc_connection_cancel(peer->connection);
     }
+    const darwin_backend *backend = server->container->backend;
     while (server->jobs) {
         service_job *job = server->jobs;
         server->jobs = job->next;
-        kill(job->pid, SIGKILL);
-        while (waitpid(job->pid, nullptr, 0) < 0 && errno == EINTR) {}
+        if (backend) {
+            backend->kill(server->container, job->pid, SIGKILL);
+        } else {
+            kill(job->pid, SIGKILL);
+            while (waitpid(job->pid, nullptr, 0) < 0 && errno == EINTR) {}
+        }
         job_free(job);
     }
 }

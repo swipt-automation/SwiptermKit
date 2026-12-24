@@ -41,6 +41,7 @@ struct darwin_mount {
     size_t guest_length;
     const char *host;
     size_t host_length;
+    // AT_FDCWD for a mount of a single file, whose directory may be out of reach. `leaf` is then its whole path.
     int fd;
     const char *leaf;
     bool directory;
@@ -80,7 +81,7 @@ typedef struct {
     size_t manifest_size;
 } darwin_vfs;
 
-enum { DIRECTORY_BUCKETS = 8, DIRECTORY_WAYS = 4 };
+enum { DIRECTORY_BUCKETS = 32, DIRECTORY_WAYS = 4 };
 
 typedef struct {
     dev_t device;
@@ -106,15 +107,29 @@ typedef struct {
     directory_entry entries[DIRECTORY_WAYS];
 } directory_bucket;
 
+typedef struct {
+    _Atomic bool busy;
+    bool valid;
+    uint64_t generation;
+    dev_t device;
+    ino_t inode;
+    uint32_t file_gen;
+    struct timespec birth;
+    darwin_mount *mount;
+    char guest[DARWIN_PATH_MAX];
+    char rel[DARWIN_PATH_MAX];
+} cwd_cache;
+
 struct darwin_mounts {
     _Atomic uint32_t refs;
     size_t count;
     uint64_t path_lengths;
     directory_bucket directories[DIRECTORY_BUCKETS];
+    cwd_cache cwd;
     darwin_mount *entries[];
 };
 
-int darwin_mounts_init(darwin_container *container);
+int darwin_mounts_init(darwin_container *container, char **error_message);
 void darwin_mounts_free(darwin_container *container);
 darwin_mounts *darwin_mounts_acquire(darwin_container *container);
 void darwin_mounts_release(darwin_mounts *mounts);
@@ -123,7 +138,7 @@ darwin_mounts *darwin_mounts_create(size_t capacity);
 void darwin_mounts_insert(darwin_mounts *mounts, darwin_mount *mount);
 void darwin_mounts_swap(darwin_vfs *vfs, darwin_mounts *mounts);
 
-int darwin_mount_open(darwin_mount *mount);
+int darwin_mount_open(darwin_mount *mount, char **error_message);
 void darwin_mount_release(darwin_mount *mount);
 darwin_mount *darwin_mount_covering(const darwin_mounts *mounts, const char *guest);
 darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host, char guest[DARWIN_PATH_MAX]);

@@ -1,7 +1,6 @@
 #include "control/files.h"
 
 #include "shared/files.h"
-#include "shared/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -44,9 +43,4 @@ int darwin_link_copy(const char *source, int directory, const char *name) {
 
 int darwin_remove_tree(const char *path) {
     return removefile(path, nullptr, REMOVEFILE_RECURSIVE) == 0 || errno == ENOENT ? 0 : errno;
-}
-
-int darwin_path_error(char **error_message, const char *path, int error) {
-    darwin_set_error(error_message, "%s: %s", path, strerror(error));
-    return error;
 }

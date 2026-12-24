@@ -5,28 +5,38 @@
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/state.h"
 #include "shared/log.h"
+#ifdef DARWIN_WORKER
+#include "worker/shim.h"
+#include <mach-o/ldsyms.h>
+#endif
 
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static _Thread_local char last_error[PATH_MAX + 128];
-static _Thread_local bool error_pending;
+typedef struct {
+    bool pending;
+    char message[PATH_MAX + 128];
+} lookup_failure;
+DARWIN_THREAD_STATE(lookup_failure, failure)
 
 static void *lookup_error(const char *message) {
-    strlcpy(last_error, message, sizeof(last_error));
-    error_pending = true;
+    lookup_failure *failure = failure_state();
+    strlcpy(failure->message, message, sizeof(failure->message));
+    failure->pending = true;
     return nullptr;
 }
 
 static char *shim_dlerror(void) {
-    if (!error_pending) {
+    lookup_failure *failure = failure_state();
+    if (!failure->pending) {
         return nullptr;
     }
-    error_pending = false;
-    return last_error;
+    failure->pending = false;
+    return failure->message;
 }
 DARWIN_SHIM(dlerror)
 
@@ -139,6 +149,9 @@ static void mark_dependencies(darwin_image *image) {
     }
 }
 
+#ifdef DARWIN_WORKER
+#define __cxa_finalize worker_finalize_image
+#endif
 extern void __cxa_finalize(void *dso);
 
 static void unload_unreachable(void) {
@@ -290,10 +303,16 @@ DARWIN_SHIM(dlsym)
 
 static int shim_dladdr(const void *address, Dl_info *info) {
     darwin_image *image = darwin_image_containing((uintptr_t)address);
-    if (image == nullptr) {
-        return dladdr(address, info);
+    if (image != nullptr) {
+        *info = (Dl_info){.dli_fname = image->path, .dli_fbase = (void *)image->base};
+        return 1;
     }
-    *info = (Dl_info){.dli_fname = image->path, .dli_fbase = (void *)image->base};
-    return 1;
+#ifdef DARWIN_WORKER
+    if (runner_module_contains(address)) {
+        *info = (Dl_info){.dli_fname = "/usr/lib/libSystem.B.dylib", .dli_fbase = (void *)&_mh_dylib_header};
+        return 1;
+    }
+#endif
+    return dladdr(address, info);
 }
 DARWIN_SHIM(dladdr)

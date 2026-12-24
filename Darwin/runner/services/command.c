@@ -68,6 +68,7 @@ static bool report_size(int fd, ipc_kind kind, int error) {
 
 [[noreturn]] void darwin_command_proxy(void) {
     int status = -1;
+    int fd = -1, events = -1;
     struct termios saved;
     bool raw = false;
     char cwd[DARWIN_PATH_MAX];
@@ -79,11 +80,11 @@ static bool report_size(int fd, ipc_kind kind, int error) {
             goto done;
         }
     }
-    int fd = ipc_socket(&darwin_runtime, "control.sock", false);
+    fd = ipc_socket(&darwin_runtime, "control.sock", false);
     if (fd < 0) {
         goto done;
     }
-    int events = kqueue();
+    events = kqueue();
     struct kevent changes[2];
     EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
     EV_SET(&changes[1], SIGWINCH, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
@@ -96,10 +97,13 @@ static bool report_size(int fd, ipc_kind kind, int error) {
     ipc_add_string(&request, cwd);
     ipc_add_strings(&request, darwin_guest.argv);
     ipc_add_strings(&request, darwin_guest.envp);
-    if (!ipc_send(fd, &request)) {
+    bool sent = ipc_send(fd, &request);
+    int send_error = errno;
+    free(request.data);
+    if (!sent) {
+        errno = send_error;
         goto done;
     }
-    free(request.data);
     for (;;) {
         struct kevent event;
         if (kevent(events, nullptr, 0, &event, 1, nullptr) < 0) {
@@ -147,6 +151,12 @@ done:
     }
     if (raw) {
         tcsetattr(0, TCSANOW, &saved);
+    }
+    if (events >= 0) {
+        close(events);
+    }
+    if (fd >= 0) {
+        close(fd);
     }
     _exit(status);
 }

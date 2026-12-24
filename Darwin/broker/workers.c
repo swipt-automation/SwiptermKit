@@ -1,0 +1,579 @@
+#include "broker/state.h"
+
+#include "worker/launch.h"
+
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+enum : uint64_t {
+    WORKER_IDLE_TIMEOUT_NS = 25ULL * NSEC_PER_SEC,
+};
+
+static void worker_account(darwin_broker *broker, const worker *item, int delta) {
+    if (item->state == WORKER_IDLE && !item->killed) {
+        broker->idle_workers_count = (size_t)((ptrdiff_t)broker->idle_workers_count + delta);
+    } else if (item->state == WORKER_LAUNCHING) {
+        broker->launching_workers_count = (size_t)((ptrdiff_t)broker->launching_workers_count + delta);
+    } else if (item->state == WORKER_LEAVING && item->recycling) {
+        broker->recycling_workers_count = (size_t)((ptrdiff_t)broker->recycling_workers_count + delta);
+    }
+}
+
+static size_t limit_idle(darwin_broker *broker, size_t wanted) {
+    size_t used = broker->live_processes;
+    size_t room = broker->options.max_processes > used ? broker->options.max_processes - used : 0;
+    return room < wanted ? room : wanted;
+}
+
+worker *worker_find(darwin_broker *broker, uint64_t id) {
+    return broker_map_get(&broker->workers_by_id, id);
+}
+
+static mach_port_t make_send_right(mach_port_t port) {
+    mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
+    return port;
+}
+
+static bool launch(darwin_broker *broker) {
+    mach_port_t channel = broker_port_create(broker);
+    if (!channel) {
+        return false;
+    }
+    worker *item = calloc(1, sizeof(*item));
+    item->id = ++broker->next_worker;
+    item->state = WORKER_LAUNCHING;
+    item->channel = channel;
+    TAILQ_INSERT_TAIL(&broker->workers, item, entry);
+    broker_map_put(&broker->workers_by_id, item->id, item);
+    broker_map_put(&broker->workers_by_port, channel, item);
+    worker_account(broker, item, +1);
+    broker_callback(broker, CALLBACK_LAUNCH, item->id, 0)->port = make_send_right(channel);
+    return true;
+}
+
+static void end_assignment(darwin_broker *broker, worker *worker) {
+    worker_account(broker, worker, -1);
+    worker->state = WORKER_LEAVING;
+    worker->recycling = false;
+    worker->idle_since = 0;
+    worker_account(broker, worker, +1);
+    worker->process = nullptr;
+    worker->claim = nullptr;
+    if (worker->port) {
+        broker_map_remove(&broker->workers_by_port, worker->port);
+    }
+    if (worker->events) {
+        broker_map_remove(&broker->workers_by_port, worker->events);
+    }
+    broker_port_destroy(&worker->port);
+    broker_right_release(&worker->events);
+}
+
+void worker_kill(darwin_broker *broker, worker *worker) {
+    if (!worker->killed) {
+        worker_account(broker, worker, -1);
+        worker->killed = true;
+        worker_account(broker, worker, +1);
+        broker_callback(broker, CALLBACK_KILL, worker->id, 0);
+        broker->dirty |= BROKER_DIRTY_WORKERS;
+    }
+}
+
+void worker_leave(darwin_broker *broker, worker *worker, request *request, bool clean) {
+    size_t recycle_cap = broker->idle_target < broker->options.idle_workers ? broker->idle_target
+                                                                            : broker->options.idle_workers * 3;
+    if (broker->idle_target >= broker->options.idle_workers && recycle_cap < 16) {
+        recycle_cap = 16;
+    }
+    bool recycle = clean && !worker->killed &&
+                   broker->idle_workers_count + broker->recycling_workers_count < limit_idle(broker, recycle_cap);
+    end_assignment(broker, worker);
+    if (recycle) {
+        worker_account(broker, worker, -1);
+        worker->recycling = true;
+        worker_account(broker, worker, +1);
+    }
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+    broker_reply(request, 0, &worker->recycling, sizeof(worker->recycling));
+}
+
+// Each failure ends one waiting claim, so that as many launches as there are claims show whether others succeed.
+static void launch_failed(darwin_broker *broker, int error, const char *message) {
+    broker->launch_paused = true;
+    claim *queued;
+    TAILQ_FOREACH(queued, &broker->claims, entry) {
+        if (queued->state == CLAIM_QUEUED) {
+            claim_fail(broker, queued, error, message);
+            break;
+        }
+    }
+}
+
+void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
+    TAILQ_REMOVE(&broker->workers, worker, entry);
+    broker_map_remove(&broker->workers_by_id, worker->id);
+    slots_worker_drop(broker, worker);
+    bool launching = worker->state == WORKER_LAUNCHING;
+    claim *assigned = worker->claim;
+    process *running = assigned ? nullptr : worker->process;
+    end_assignment(broker, worker);
+    if (worker->channel) {
+        broker_map_remove(&broker->workers_by_port, worker->channel);
+    }
+    if (worker->control) {
+        broker_map_remove(&broker->workers_by_port, worker->control);
+    }
+    broker_port_destroy(&worker->channel);
+    broker_right_release(&worker->control);
+    broker_callback(broker, CALLBACK_ENDED, worker->id, 0);
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+    if (assigned) {
+        assigned->worker = nullptr;
+        claim_fail(broker, assigned, EAGAIN, reason ?: "the worker ended before the process started");
+    } else if (running) {
+        running->worker = nullptr;
+        running->registry_slot = 0;
+        process_exit(broker, running, SIGKILL);
+    } else if (launching) {
+        launch_failed(broker, EAGAIN, reason ?: "the worker ended before it was ready");
+    }
+    free(worker);
+}
+
+void worker_message(darwin_broker *broker, worker *worker, broker_message *message) {
+    bool launching = worker->state == WORKER_LAUNCHING;
+    if (message->kind == BROKER_WORKER_HELLO && launching && !worker->control) {
+        memcpy(&worker->identity, message->data, sizeof(worker->identity));
+        worker->control = message->ports[0];
+        message->ports[0] = MACH_PORT_NULL;
+        broker_map_put(&broker->workers_by_port, worker->control, worker);
+        request request = {message->reply, message->request};
+        message->reply = MACH_PORT_NULL;
+        if (MACH_PORT_VALID(broker->service_port)) {
+            mach_port_t port = broker->service_port;
+            broker_reply_message(&request,
+                                 (broker_message){.data = broker->options.worker_data,
+                                                  .size = broker->options.worker_data_size,
+                                                  .ports = &port,
+                                                  .port_count = 1},
+                                 MACH_MSG_TYPE_COPY_SEND);
+        } else {
+            broker_reply(&request, 0, broker->options.worker_data, broker->options.worker_data_size);
+        }
+        broker_watch_death(broker, worker->control);
+    } else if (message->kind == BROKER_WORKER_IDLE && launching && worker->control) {
+        if (message->size >= sizeof(uint64_t)) {
+            memcpy(&worker->identity.host_fd_mask, message->data, sizeof(uint64_t));
+        }
+        worker_account(broker, worker, -1);
+        worker->state = WORKER_IDLE;
+        worker->idle_since = broker_now();
+        worker_account(broker, worker, +1);
+        broker->launch_paused = false;
+        broker->dirty |= BROKER_DIRTY_WORKERS;
+    } else if (message->kind == BROKER_WORKER_FAIL && launching) {
+        int error = *(const int32_t *)message->data;
+        char *text = broker_message_copy_text(message, sizeof(int32_t));
+        request request = {message->reply, message->request};
+        message->reply = MACH_PORT_NULL;
+        end_assignment(broker, worker);
+        launch_failed(broker, error, text);
+        free(text);
+        broker->dirty |= BROKER_DIRTY_WORKERS;
+        broker_reply(&request, 0, nullptr, 0);
+    } else if (message->kind == BROKER_WORKER_IDLE && worker->recycling) {
+        if (message->size >= sizeof(uint64_t)) {
+            memcpy(&worker->identity.host_fd_mask, message->data, sizeof(uint64_t));
+        }
+        worker_account(broker, worker, -1);
+        worker->recycling = false;
+        worker->state = WORKER_IDLE;
+        worker->idle_since = broker_now();
+        worker_account(broker, worker, +1);
+        TAILQ_REMOVE(&broker->workers, worker, entry);
+        TAILQ_INSERT_HEAD(&broker->workers, worker, entry);
+        broker->dirty |= BROKER_DIRTY_WORKERS;
+    }
+}
+
+static void assign(darwin_broker *broker, claim *claim, worker *worker) {
+    worker->port = broker_port_create(broker);
+    if (!worker->port) {
+        claim_fail(broker, claim, EAGAIN, nullptr);
+        return;
+    }
+    broker_map_put(&broker->workers_by_port, worker->port, worker);
+    process *process = claim->process;
+    worker_account(broker, worker, -1);
+    worker->state = WORKER_ASSIGNED;
+    worker->idle_since = 0;
+    worker_account(broker, worker, +1);
+    worker->claim = claim;
+    worker->process = process;
+    claim->worker = worker;
+    claim->state = CLAIM_ASSIGNED;
+    claim->assigned_parent = process->parent;
+    slots_transfer_claim(broker, claim, worker);
+    broker_assign assignment = {
+        .kind = claim->kind,
+        .process = process->id,
+        .parent = process->parent,
+        .group = process->group,
+        .session = process->session,
+        .pty = process->pty,
+    };
+    claim->ports[0] = make_send_right(worker->port);
+    broker_message message = {
+        .kind = BROKER_ASSIGN,
+        .data = &assignment,
+        .size = sizeof(assignment),
+        .tail = claim->data,
+        .tail_size = claim->size,
+        .ports = claim->ports,
+        .port_count = claim->port_count,
+    };
+    broker_destination destination = {
+        .port = worker->control, .type = MACH_MSG_TYPE_COPY_SEND, .port_type = MACH_MSG_TYPE_COPY_SEND};
+    kern_return_t result = broker_send(destination, &message);
+    broker_right_release(&claim->ports[0]);
+    if (result != KERN_SUCCESS) {
+        claim_fail(broker, claim, EAGAIN, nullptr);
+    }
+}
+
+static bool same_layout(const worker *left, const worker *right) {
+    return left->identity.cache_base == right->identity.cache_base &&
+           left->identity.arena_base == right->identity.arena_base &&
+           left->identity.arena_size == right->identity.arena_size &&
+           uuid_compare(left->identity.cache_uuid, right->identity.cache_uuid) == 0;
+}
+
+void workers_replenish(darwin_broker *broker) {
+    if (broker->stopping) {
+        return;
+    }
+    size_t queued = 0;
+    claim *claim, *next;
+    TAILQ_FOREACH_SAFE(claim, &broker->claims, entry, next) {
+        if (claim->state != CLAIM_QUEUED) {
+            continue;
+        }
+        worker *candidate = nullptr;
+        worker *fallback = nullptr;
+        bool incompatible = false;
+        worker *item;
+        TAILQ_FOREACH(item, &broker->workers, entry) {
+            if (item->state != WORKER_IDLE || item->killed) {
+                continue;
+            }
+            // A fork restores pointers into the shared cache, which moves when the system replaces it.
+            if (claim->kind == DARWIN_ASSIGNMENT_FORK && !same_layout(item, claim->requester->worker)) {
+                incompatible = true;
+                continue;
+            }
+            if ((item->identity.host_fd_mask & claim->fd_mask) == 0) {
+                candidate = item;
+                break;
+            }
+            if (!fallback) {
+                fallback = item;
+            }
+        }
+        if (!candidate) {
+            candidate = fallback;
+        }
+        if (candidate) {
+            assign(broker, claim, candidate);
+        } else if (incompatible && broker->launching_workers_count == 0) {
+            claim_fail(broker, claim, EAGAIN, nullptr);
+        } else {
+            ++queued;
+        }
+    }
+    size_t wanted = queued + (broker->launch_paused ? 0 : limit_idle(broker, broker->idle_target));
+    for (size_t have = broker->idle_workers_count + broker->launching_workers_count + broker->recycling_workers_count;
+         have < wanted; ++have) {
+        if (!launch(broker)) {
+            break;
+        }
+    }
+}
+
+uint64_t workers_trim(darwin_broker *broker, uint64_t now) {
+    size_t target = limit_idle(broker, broker->idle_target);
+    if (broker->idle_workers_count <= target) {
+        return UINT64_MAX;
+    }
+    uint64_t next = UINT64_MAX;
+    worker *item;
+    TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
+        if (broker->idle_workers_count <= target) {
+            break;
+        }
+        if (item->state != WORKER_IDLE || item->killed || !item->idle_since) {
+            continue;
+        }
+        uint64_t expiry = item->idle_since + WORKER_IDLE_TIMEOUT_NS;
+        if (expiry <= now) {
+            worker_kill(broker, item);
+        } else if (expiry < next) {
+            next = expiry;
+        }
+    }
+    return broker->idle_workers_count > target ? next : UINT64_MAX;
+}
+
+void darwin_broker_trim_idle(darwin_broker *broker, size_t keep) {
+    if (!broker) {
+        return;
+    }
+    pthread_mutex_lock(&broker->lock);
+    if (!broker->stopping) {
+        if (keep < broker->idle_target) {
+            broker->idle_target = keep;
+        }
+        bool killed = false;
+        worker *item;
+        TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
+            if (broker->idle_workers_count <= keep) {
+                break;
+            }
+            if (item->state != WORKER_IDLE || item->killed) {
+                continue;
+            }
+            worker_kill(broker, item);
+            killed = true;
+        }
+        if (killed) {
+            broker_wake(broker);
+        }
+    }
+    pthread_mutex_unlock(&broker->lock);
+}
+
+int claim_check(darwin_broker *broker) {
+    return broker->live_processes < broker->options.max_processes ? 0 : EAGAIN;
+}
+
+static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size_t size, uint32_t *slot_out) {
+    const launch_fd *fds = nullptr;
+    uint32_t fd_count = 0;
+    *slot_out = 0;
+    if (kind == DARWIN_ASSIGNMENT_FORK) {
+        if (size < sizeof(launch_fork)) {
+            return 0;
+        }
+        launch_fork launch;
+        memcpy(&launch, data, sizeof(launch));
+        if (launch.magic != LAUNCH_FORK_MAGIC) {
+            return 0;
+        }
+        size_t fds_size = 0, regions_size = 0, total = 0;
+        if (__builtin_mul_overflow((size_t)launch.state.fd_count, sizeof(launch_fd), &fds_size) ||
+            __builtin_mul_overflow((size_t)launch.region_count, sizeof(fork_region), &regions_size) ||
+            __builtin_add_overflow(sizeof(launch), fds_size, &total) ||
+            __builtin_add_overflow(total, regions_size, &total) || total != size) {
+            return 0;
+        }
+        if (launch.state.slot < UINT32_MAX) {
+            *slot_out = launch.state.slot + 1;
+        }
+        fds = (const launch_fd *)((const uint8_t *)data + sizeof(launch));
+        fd_count = launch.state.fd_count;
+    } else {
+        if (size < sizeof(launch_program)) {
+            return 0;
+        }
+        launch_program launch;
+        memcpy(&launch, data, sizeof(launch));
+        size_t fds_size = 0, total = 0;
+        if (__builtin_mul_overflow((size_t)launch.state.fd_count, sizeof(launch_fd), &fds_size) ||
+            __builtin_add_overflow(offsetof(launch_program, fds), fds_size, &total) ||
+            (total != size && !(launch.state.fd_count == 0 && size == sizeof(launch_program)))) {
+            return 0;
+        }
+        if (launch.state.slot < UINT32_MAX) {
+            *slot_out = launch.state.slot + 1;
+        }
+        fds = (const launch_fd *)((const uint8_t *)data + offsetof(launch_program, fds));
+        fd_count = launch.state.fd_count;
+    }
+    uint64_t mask = 0;
+    for (uint32_t index = 0; index < fd_count; ++index) {
+        launch_fd entry;
+        memcpy(&entry, fds + index, sizeof(entry));
+        if ((uint32_t)entry.fd < 64) {
+            mask |= 1ULL << entry.fd;
+        }
+    }
+    return mask;
+}
+
+void claim_create(darwin_broker *broker, darwin_assignment_kind kind, process *requester, process *process,
+                  request request, const void *data, size_t size, const mach_port_t *ports, size_t port_count) {
+    claim *item = calloc(1, sizeof(*item));
+    item->kind = kind;
+    item->requester = requester;
+    item->process = process;
+    item->request = request;
+    item->data = malloc(size);
+    item->size = size;
+    if (size) {
+        memcpy(item->data, data, size);
+    }
+    // The first is the port of the assignment.
+    item->port_count = port_count + 1;
+    item->ports = calloc(item->port_count, sizeof(mach_port_t));
+    for (size_t index = 0; index < port_count; ++index) {
+        item->ports[index + 1] = ports[index];
+    }
+    uint32_t registry_slot = 0;
+    item->fd_mask = parse_launch(kind, data, size, &registry_slot);
+    if (kind != DARWIN_ASSIGNMENT_EXEC && registry_slot) {
+        process->registry_slot = registry_slot;
+    }
+    if (kind == DARWIN_ASSIGNMENT_FORK) {
+        slots_claim_fork(broker, item, data, size);
+    }
+    TAILQ_INSERT_TAIL(&broker->claims, item, entry);
+    broker->idle_target = broker->options.idle_workers;
+    broker->launch_paused = false;
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+}
+
+static void claim_free(darwin_broker *broker, claim *claim) {
+    TAILQ_REMOVE(&broker->claims, claim, entry);
+    slots_claim_release(broker, claim);
+    if (claim->worker) {
+        claim->worker->claim = nullptr;
+    }
+    for (size_t index = 0; index < claim->port_count; ++index) {
+        broker_right_release(&claim->ports[index]);
+    }
+    broker_right_release(&claim->request.reply);
+    broker_right_release(&claim->ready.reply);
+    free(claim->ports);
+    free(claim->data);
+    free(claim);
+}
+
+void claim_fail(darwin_broker *broker, claim *claim, int error, const char *message) {
+    worker *worker = claim->worker;
+    process *process = claim->process;
+    bool exec = claim->kind == DARWIN_ASSIGNMENT_EXEC;
+    broker_reply(&claim->ready, ECANCELED, nullptr, 0);
+    broker_reply(&claim->request, error, nullptr, 0);
+    claim_free(broker, claim);
+    if (worker) {
+        worker_kill(broker, worker);
+        end_assignment(broker, worker);
+    }
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+    if (exec) {
+        process->holding = false;
+        process_release_signals(broker, process);
+    } else {
+        if (process->hosted) {
+            broker_callback(broker, CALLBACK_STARTED, (uint64_t)process->id, error)->message =
+                message ? strdup(message) : nullptr;
+        }
+        process_remove(broker, process);
+    }
+}
+
+void claims_cancel(darwin_broker *broker, process *requester) {
+    claim *claim, *next;
+    TAILQ_FOREACH_SAFE(claim, &broker->claims, entry, next) {
+        if (claim->requester == requester) {
+            requester->registry_slot = 0;
+            claim_fail(broker, claim, ECANCELED, nullptr);
+        }
+    }
+}
+
+void claim_ready(darwin_broker *broker, worker *worker, broker_message *message) {
+    claim *claim = worker->claim;
+    process *process = claim->process;
+    request ready = {message->reply, message->request};
+    message->reply = MACH_PORT_NULL;
+    if (message->kind == BROKER_FAIL) {
+        const broker_exit *failure = message->data;
+        char *text = broker_message_copy_text(message, sizeof(*failure));
+        bool take_file_emfile = failure->status == EMFILE && text && strstr(text, "receive descriptor") != nullptr;
+        if (take_file_emfile && claim->emfile_retries < 2) {
+            ++claim->emfile_retries;
+            claim->worker = nullptr;
+            claim->state = CLAIM_QUEUED;
+            worker_kill(broker, worker);
+            worker_leave(broker, worker, &ready, false);
+            broker->dirty |= BROKER_DIRTY_WORKERS;
+            free(text);
+            return;
+        }
+        claim->worker = nullptr;
+        worker_leave(broker, worker, &ready, failure->clean);
+        claim_fail(broker, claim, failure->status, text);
+        free(text);
+        return;
+    }
+    worker->events = message->ports[0];
+    message->ports[0] = MACH_PORT_NULL;
+    broker_map_put(&broker->workers_by_port, worker->events, worker);
+    broker_watch_death(broker, worker->events);
+    if (claim->kind == DARWIN_ASSIGNMENT_EXEC) {
+        claim->state = CLAIM_PREPARED;
+        claim->ready = ready;
+        broker_reply(&claim->request, 0, nullptr, 0);
+        return;
+    }
+    pid_t assigned_parent = claim->assigned_parent;
+    process->worker = worker;
+    process->state = PROCESS_RUNNING;
+    process->executed = claim->kind == DARWIN_ASSIGNMENT_SPAWN;
+    if (process->hosted) {
+        broker_callback(broker, CALLBACK_STARTED, (uint64_t)process->id, 0);
+    } else {
+        watches_fire(broker, claim->requester, NOTE_FORK, 0);
+    }
+    broker_reply(&claim->request, 0, &process->id, sizeof(process->id));
+    claim_free(broker, claim);
+    broker_reply(&ready, 0, nullptr, 0);
+    if (process->parent != assigned_parent) {
+        process_send_group(process);
+    }
+    process_release_signals(broker, process);
+}
+
+void claim_commit(darwin_broker *broker, process *process, request *request) {
+    claim *claim;
+    TAILQ_FOREACH(claim, &broker->claims, entry) {
+        if (claim->requester == process && claim->state == CLAIM_PREPARED) {
+            break;
+        }
+    }
+    if (!claim) {
+        broker_reply(request, ECANCELED, nullptr, 0);
+        return;
+    }
+    waiters_drop(broker, process);
+    worker *previous = process->worker;
+    pid_t assigned_parent = claim->assigned_parent;
+    process->worker = claim->worker;
+    process->executed = true;
+    process->signals.caught = 0;
+    struct request ready = claim->ready;
+    claim->ready.reply = MACH_PORT_NULL;
+    claim_free(broker, claim);
+    broker_reply(&ready, 0, nullptr, 0);
+    broker_reply(request, 0, nullptr, 0);
+    end_assignment(broker, previous);
+    process->holding = false;
+    if (process->parent != assigned_parent) {
+        process_send_group(process);
+    }
+    process_release_signals(broker, process);
+    watches_fire(broker, process, NOTE_EXEC, 0);
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+}
