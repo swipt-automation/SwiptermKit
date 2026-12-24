@@ -5,7 +5,6 @@
 #include "runner/loader/missing.h"
 #include "runner/process/process.h"
 #include "runner/runtime.h"
-#include "runner/system/jit.h"
 #include "worker/control.h"
 #include "worker/glue.h"
 #include "worker/shim.h"
@@ -499,9 +498,6 @@ static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context)
     }
     if (number != SIGSEGV && number != SIGBUS) {
         return false;
-    }
-    if (darwin_jit_fault(context)) {
-        return true;
     }
     darwin_missing_symbol_check((uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss));
     darwin_missing_symbol_check((uintptr_t)info->si_addr);

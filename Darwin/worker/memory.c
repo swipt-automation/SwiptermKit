@@ -5,9 +5,88 @@
 
 #include <mach/vm_map.h>
 
+typedef vm_region_submap_short_info_data_64_t region_info;
+
+static bool any_region(uintptr_t address, size_t size, bool (^matches)(const region_info *info)) {
+    uintptr_t end = address + size;
+    while (address < end) {
+        vm_address_t start = address;
+        vm_size_t length;
+        natural_t depth = UINT32_MAX;
+        region_info info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &start, &length, &depth, (vm_region_recurse_info_t)&info, &count) !=
+                KERN_SUCCESS ||
+            start > address) {
+            return false;
+        }
+        if (matches(&info)) {
+            return true;
+        }
+        address = start + length;
+    }
+    return false;
+}
+
+static bool includes_anonymous(uintptr_t address, size_t size) {
+    return any_region(address, size, ^bool(const region_info *info) { return !info->external_pager; });
+}
+
+// XNU reports success when it takes VM_PROT_EXECUTE away from a file that is not signed. Anonymous memory may even keep
+// it, and running that kills the process.
+static bool cannot_execute(uintptr_t address, size_t size) {
+    return any_region(address, size, ^bool(const region_info *info) {
+        return !info->external_pager || !(info->protection & VM_PROT_EXECUTE);
+    });
+}
+
+static void taint_protection(uintptr_t address, size_t size, bool executable) {
+    if ((executable && arena_data_overlaps(address, size)) ||
+        (arena_image_overlaps(address, size) && (executable || arena_image_overlaps_exec(address, size)))) {
+        worker_taint();
+    }
+}
+
 // Memory that a program asks the kernel for must lie in the arena, or a forked child would lack it.
 
+static void *shim_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
+    bool executable = (protection & PROT_EXEC) != 0;
+    if ((flags & MAP_JIT) || (executable && (flags & MAP_ANON))) {
+        errno = flags & MAP_JIT ? EPERM : EACCES;
+        return MAP_FAILED;
+    }
+    void *result = arena_mmap(address, size, protection, flags, fd, offset);
+    if (result != MAP_FAILED && executable && cannot_execute((uintptr_t)result, size)) {
+        arena_munmap(result, size);
+        errno = EACCES;
+        return MAP_FAILED;
+    }
+    return result;
+}
+WORKER_SHIM(mmap)
 WORKER_SHIM_AS(munmap, arena_munmap)
+
+static int shim_mprotect(void *address, size_t size, int protection) {
+    uintptr_t start = (uintptr_t)address;
+    bool executable = (protection & PROT_EXEC) != 0;
+    if (executable && includes_anonymous(start, size)) {
+        return shim_fail(EACCES);
+    }
+    taint_protection(start, size, executable);
+    if (mprotect(address, size, protection) != 0) {
+        return -1;
+    }
+    return executable && cannot_execute(start, size) ? shim_fail(EACCES) : 0;
+}
+WORKER_SHIM(mprotect)
+
+static int shim_pthread_jit_write_protect_supported_np(void) {
+    return 0;
+}
+WORKER_SHIM(pthread_jit_write_protect_supported_np)
+
+static void shim_pthread_jit_write_protect_np(int) {}
+WORKER_SHIM(pthread_jit_write_protect_np)
 
 static kern_return_t allocate(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t size, int flags) {
     if (task != mach_task_self()) {
@@ -78,18 +157,26 @@ static kern_return_t shim_mach_vm_map(vm_map_t task, mach_vm_address_t *address,
                                       mach_vm_offset_t mask, int flags, mem_entry_name_port_t object,
                                       memory_object_offset_t offset, boolean_t copy, vm_prot_t protection,
                                       vm_prot_t maximum, vm_inherit_t inheritance) {
+    bool executable = task == mach_task_self() && (protection & VM_PROT_EXECUTE);
+    if (executable && !MACH_PORT_VALID(object)) {
+        return KERN_PROTECTION_FAILURE;
+    }
     if (task == mach_task_self() && size) {
         if (!(flags & VM_FLAGS_ANYWHERE) && arena_image_overlaps(*address, (size_t)size)) {
             worker_taint();
         }
-        if ((protection & VM_PROT_EXECUTE) &&
-            ((flags & VM_FLAGS_ANYWHERE) || arena_data_overlaps(*address, (size_t)size))) {
+        if (executable && ((flags & VM_FLAGS_ANYWHERE) || arena_data_overlaps(*address, (size_t)size))) {
             worker_taint();
         }
     }
-    return place(task, address, size, mask, flags, ^(mach_vm_address_t *target, int placement) {
+    kern_return_t result = place(task, address, size, mask, flags, ^(mach_vm_address_t *target, int placement) {
         return mach_vm_map(task, target, size, 0, placement, object, offset, copy, protection, maximum, inheritance);
     });
+    if (result == KERN_SUCCESS && executable && cannot_execute(*address, (size_t)size)) {
+        shim_mach_vm_deallocate(task, *address, size);
+        return KERN_PROTECTION_FAILURE;
+    }
+    return result;
 }
 WORKER_SHIM(mach_vm_map)
 WORKER_SHIM_AS(vm_map, shim_mach_vm_map)
@@ -117,16 +204,17 @@ WORKER_SHIM_AS(vm_remap, shim_mach_vm_remap)
 
 static kern_return_t shim_mach_vm_protect(vm_map_t task, mach_vm_address_t address, mach_vm_size_t size,
                                           boolean_t set_maximum, vm_prot_t new_protection) {
-    if (task == mach_task_self() && size) {
-        bool wants_exec = (new_protection & VM_PROT_EXECUTE) != 0;
-        if (wants_exec && arena_data_overlaps(address, (size_t)size)) {
-            worker_taint();
-        } else if (arena_image_overlaps(address, (size_t)size) &&
-                   (wants_exec || arena_image_overlaps_exec(address, (size_t)size))) {
-            worker_taint();
-        }
+    if (task != mach_task_self()) {
+        return mach_vm_protect(task, address, size, set_maximum, new_protection);
     }
-    return mach_vm_protect(task, address, size, set_maximum, new_protection);
+    bool executable = !set_maximum && (new_protection & VM_PROT_EXECUTE);
+    if (executable && includes_anonymous(address, (size_t)size)) {
+        return KERN_PROTECTION_FAILURE;
+    }
+    taint_protection(address, (size_t)size, executable);
+    kern_return_t result = mach_vm_protect(task, address, size, set_maximum, new_protection);
+    return result == KERN_SUCCESS && executable && cannot_execute(address, (size_t)size) ? KERN_PROTECTION_FAILURE
+                                                                                         : result;
 }
 WORKER_SHIM(mach_vm_protect)
 WORKER_SHIM_AS(vm_protect, shim_mach_vm_protect)
