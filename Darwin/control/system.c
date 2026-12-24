@@ -203,6 +203,20 @@ static int mount_identity(darwin_container *container, char **error_message) {
     return code;
 }
 
+// Only iOS has them. The base system links the alert sounds of macOS to them.
+static int mount_sounds(darwin_container *container, char **error_message) {
+    static const char path[] = "/System/Library/Audio/UISounds";
+    if (access(path, F_OK) != 0) {
+        return 0;
+    }
+    darwin_mount_options options = {
+        .flags = MNT_RDONLY,
+        .metadata = DARWIN_METADATA_NONE,
+        .root_volume = true,
+    };
+    return darwin_mount_add(container, path, path, &options, error_message);
+}
+
 int darwin_system_mount(darwin_container *container, char **error_message) {
     int code = darwin_data_prepare(container, error_message);
     if (code != 0) {
@@ -222,5 +236,5 @@ int darwin_system_mount(darwin_container *container, char **error_message) {
     code = mount_root(container, root, root_path, error_message);
     close(root);
     return code ?: mount_firmlinks(container, error_message) ?: mount_identity(container, error_message)
-                       ?: darwin_mounts_publish(container, error_message);
+                       ?: mount_sounds(container, error_message) ?: darwin_mounts_publish(container, error_message);
 }

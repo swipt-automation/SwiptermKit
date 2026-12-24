@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
+#include "runner/shim.h"
 #include "shared/files.h"
 #include "shared/ipc.h"
 #include "shared/log.h"
@@ -53,6 +54,37 @@ int darwin_command_lookup(const char *path, bool *found) {
     return 0;
 }
 
+static int command_connect(const char *path, char *const *argv, const int stdio[3]) {
+    char cwd[DARWIN_PATH_MAX];
+    if (!shim_getcwd(cwd, sizeof(cwd))) {
+        return -1;
+    }
+    int fd = ipc_socket(&darwin_runtime, "control.sock", false);
+    if (fd < 0) {
+        return -1;
+    }
+    ipc_packet request = {.header.kind = IPC_COMMAND, .fds = (int *)stdio, .count = 3};
+    ipc_add_string(&request, path);
+    ipc_add_string(&request, cwd);
+    ipc_add_strings(&request, argv);
+    ipc_add_strings(&request, darwin_guest.envp);
+    bool sent = ipc_send(fd, &request);
+    int error = errno;
+    free(request.data);
+    if (!sent) {
+        close(fd);
+        errno = error;
+        return -1;
+    }
+    return fd;
+}
+DARWIN_SHIM_AS(swipterm_command_open, command_connect)
+
+static void command_close(int fd) {
+    close(fd);
+}
+DARWIN_SHIM_AS(swipterm_command_close, command_close)
+
 static bool report_size(int fd, ipc_kind kind, int error) {
     struct winsize size = {};
     if (!error && ioctl(0, TIOCGWINSZ, &size) && (kind == IPC_TERMINAL_RAW || ioctl(1, TIOCGWINSZ, &size))) {
@@ -71,16 +103,12 @@ static bool report_size(int fd, ipc_kind kind, int error) {
     int fd = -1, events = -1;
     struct termios saved;
     bool raw = false;
-    char cwd[DARWIN_PATH_MAX];
-    if (!shim_getcwd(cwd, sizeof(cwd))) {
-        goto done;
-    }
     for (int index = 0; index < 3; ++index) {
         if (fcntl(index, F_GETFD) < 0 && open("/dev/null", index ? O_WRONLY : O_RDONLY) < 0) {
             goto done;
         }
     }
-    fd = ipc_socket(&darwin_runtime, "control.sock", false);
+    fd = command_connect(darwin_guest.path, darwin_guest.argv, (const int[]){0, 1, 2});
     if (fd < 0) {
         goto done;
     }
@@ -89,19 +117,6 @@ static bool report_size(int fd, ipc_kind kind, int error) {
     EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
     EV_SET(&changes[1], SIGWINCH, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
     if (events < 0 || kevent(events, changes, 2, nullptr, 0, nullptr) < 0) {
-        goto done;
-    }
-    int stdio[] = {0, 1, 2};
-    ipc_packet request = {.header.kind = IPC_COMMAND, .fds = stdio, .count = 3};
-    ipc_add_string(&request, darwin_guest.path);
-    ipc_add_string(&request, cwd);
-    ipc_add_strings(&request, darwin_guest.argv);
-    ipc_add_strings(&request, darwin_guest.envp);
-    bool sent = ipc_send(fd, &request);
-    int send_error = errno;
-    free(request.data);
-    if (!sent) {
-        errno = send_error;
         goto done;
     }
     for (;;) {
