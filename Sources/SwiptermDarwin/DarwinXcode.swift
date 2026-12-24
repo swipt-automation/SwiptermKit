@@ -227,6 +227,27 @@ public extension DarwinRuntime {
         return removedUsernames.first ?? username
     }
 
+    func virtualMac(of user: String) async throws -> DarwinVirtualMac {
+        let output = try await runHelper("swipterm-anisette", arguments: ["status"], for: requireAccount(named: user))
+        return try PropertyListDecoder().decode(DarwinVirtualMac.self, from: Data(output.utf8))
+    }
+
+    /// The server registers the virtual Mac of `user` again when it doesn’t know it.
+    func setAnisetteServer(_ server: String, for user: String) async throws {
+        _ = try await runHelper("swipterm-anisette", arguments: ["server", server], for: requireAccount(named: user))
+    }
+
+    /// The headers that identify the virtual Mac of `user` in a request to Apple. Registers it with Apple when it isn’t
+    /// yet, and again when `renewing`.
+    func virtualMacHeaders(of user: String, renewing: Bool = false) async throws -> [String: String] {
+        let output = try await runHelper(
+            "swipterm-anisette",
+            arguments: [renewing ? "renew" : "headers"],
+            for: requireAccount(named: user)
+        )
+        return try PropertyListDecoder().decode([String: String].self, from: Data(output.utf8))
+    }
+
     private func requireAccount(named user: String) async throws -> DarwinAccount {
         guard let account = try await fileSystem.account(named: user) else {
             throw POSIXError(.ENOENT)
@@ -355,8 +376,18 @@ public extension DarwinRuntime {
         let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         try input.write(contentsOf: payload)
         try input.seek(toOffset: 0)
-        return try await run(
-            "/usr/libexec/swipterm-keychain",
+        return try await runHelper("swipterm-keychain", for: account, standardInput: .fileDescriptor(input.fileDescriptor))
+    }
+
+    private func runHelper(
+        _ name: String,
+        arguments: [String] = [],
+        for account: DarwinAccount,
+        standardInput: DarwinProcess.StandardIO = .null
+    ) async throws -> String {
+        try await run(
+            "/usr/libexec/\(name)",
+            arguments: arguments,
             as: account.name,
             environment: [
                 "HOME": account.home,
@@ -364,8 +395,21 @@ public extension DarwinRuntime {
                 "LOGNAME": account.name,
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             ],
-            standardInput: .fileDescriptor(input.fileDescriptor)
+            standardInput: standardInput
         )
+    }
+}
+
+/// The Mac that Xcode signs in to Apple as when the device doesn’t let apps use its own identity.
+public struct DarwinVirtualMac: Decodable, Sendable {
+    /// The URL of the anisette server, which creates the one-time passwords of the Mac.
+    public let server: String
+    /// Whether Apple knows the Mac. The Xcode of the container uses it from then on.
+    public let isRegistered: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case server = "Server"
+        case isRegistered = "Registered"
     }
 }
 
