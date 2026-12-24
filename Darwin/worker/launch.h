@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     // The place of the process in the registry of the container.
     uint32_t slot;
+    char name[DARWIN_PROCESS_NAME_SIZE];
     uint32_t fd_count;
     sigset_t mask;
     mode_t umask;

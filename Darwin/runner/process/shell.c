@@ -1,5 +1,6 @@
 #include "runner/process/spawn.h"
 
+#include "runner/process/process.h"
 #include "runner/shim.h"
 
 #include <crt_externs.h>
@@ -16,7 +17,7 @@
 
 static int shell_wait(pid_t pid) {
     int status;
-    while (waitpid(pid, &status, 0) < 0) {
+    while (shim_waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) {
             return -1;
         }

@@ -12,6 +12,8 @@ typedef struct darwin_backend {
     pid_t (*process_of)(darwin_container *container, pid_t peer);
     int (*kill)(darwin_container *container, pid_t process, int signal);
     void (*kill_all)(darwin_container *container);
+    // Brings `usage` of the registry up to date.
+    void (*count_usage)(darwin_container *container);
     void (*destroy)(darwin_container *container);
 } darwin_backend;
 

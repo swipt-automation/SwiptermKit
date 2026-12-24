@@ -17,7 +17,7 @@
 
 bool darwin_registry_virtual;
 
-static uint64_t unique_id(pid_t pid) {
+static uint64_t unique_id(pid_t pid, bool zombie) {
     struct {
         uint8_t uuid[16];
         uint64_t unique_id;
@@ -26,7 +26,7 @@ static uint64_t unique_id(pid_t pid) {
         uint32_t reserved[5];
     } info;
 
-    int size = proc_pidinfo(pid, XNU_PROC_PIDUNIQIDENTIFIERINFO, 0, &info, sizeof(info));
+    int size = proc_pidinfo(pid, XNU_PROC_PIDUNIQIDENTIFIERINFO, zombie, &info, sizeof(info));
     return size == sizeof(info) ? info.unique_id : 0;
 }
 
@@ -102,12 +102,16 @@ char *darwin_notify_name(darwin_container *container, const char *name) {
     return prefixed;
 }
 
-static bool slot_alive(const darwin_slot *slot, pid_t pid) {
+static bool slot_belongs(const darwin_slot *slot, pid_t pid, bool zombie) {
     if (darwin_registry_virtual) {
         return pid > 0;
     }
-    uint64_t id = unique_id(pid);
+    uint64_t id = unique_id(pid, zombie);
     return id != 0 && id == slot->unique_id;
+}
+
+static bool slot_alive(const darwin_slot *slot, pid_t pid) {
+    return slot_belongs(slot, pid, false);
 }
 
 bool darwin_member_next(const darwin_registry *registry, const darwin_slot **slot, pid_t *pid) {
@@ -123,16 +127,24 @@ bool darwin_member_next(const darwin_registry *registry, const darwin_slot **slo
     return false;
 }
 
-darwin_slot *darwin_member(darwin_registry *registry, pid_t pid) {
+static darwin_slot *find_slot(darwin_registry *registry, pid_t pid, bool zombie) {
     if (pid > 0) {
         for (size_t i = 0; i < DARWIN_SLOT_COUNT; ++i) {
             darwin_slot *slot = &registry->slots[i];
-            if (slot->pid == pid && slot_alive(slot, pid)) {
+            if (slot->pid == pid && slot_belongs(slot, pid, zombie)) {
                 return slot;
             }
         }
     }
     return nullptr;
+}
+
+darwin_slot *darwin_member(darwin_registry *registry, pid_t pid) {
+    return find_slot(registry, pid, false);
+}
+
+darwin_slot *darwin_member_or_zombie(darwin_registry *registry, pid_t pid) {
+    return find_slot(registry, pid, true);
 }
 
 void darwin_slot_load(const darwin_slot *slot, darwin_cred *cred) {
@@ -185,7 +197,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         if (pid < 0 && (kill(-pid, 0) == 0 || errno != ESRCH)) {
             continue;
         }
-        if (pid > 0 && slot_alive(slot, pid)) {
+        if (pid > 0 && slot_belongs(slot, pid, true)) {
             continue;
         }
         if (!atomic_compare_exchange_strong(&slot->pid, &pid, owner)) {
@@ -197,6 +209,8 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->sequence = 0;
         slot->responsible = 0;
         slot->quarantine = 0;
+        slot->counted_ticks = 0;
+        slot->counted_energy = 0;
         darwin_program_slot *program = &container->registry->programs[i];
         uint32_t seq = (atomic_load_explicit(&program->sequence, memory_order_relaxed) + 1) | 1;
         atomic_store_explicit(&program->sequence, seq, memory_order_relaxed);
@@ -211,7 +225,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
 }
 
 int darwin_slot_publish(darwin_slot *slot, pid_t pid) {
-    uint64_t id = darwin_registry_virtual ? (uint64_t)(getpid)() : unique_id(pid);
+    uint64_t id = darwin_registry_virtual ? (uint64_t)(getpid)() : unique_id(pid, false);
     if (id == 0) {
         return ESRCH;
     }

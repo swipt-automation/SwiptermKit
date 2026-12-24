@@ -112,8 +112,10 @@ int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *ide
         return ENOMEM;
     }
     mach_port_insert_right(mach_task_self(), control, control, MACH_MSG_TYPE_MAKE_SEND);
+    mach_port_t ports[2] = {control};
+    task_get_special_port(mach_task_self(), TASK_NAME_PORT, &ports[1]);
     broker_message message = {
-        .kind = BROKER_WORKER_HELLO, .data = identity, .size = sizeof(*identity), .ports = &control, .port_count = 1};
+        .kind = BROKER_WORKER_HELLO, .data = identity, .size = sizeof(*identity), .ports = ports, .port_count = 2};
     broker_packet packet;
     int error = call_message(bootstrap, &message, false, &packet);
     if (!error && packet.message.size > capacity) {
@@ -137,6 +139,7 @@ int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *ide
     }
     broker_packet_dispose(&packet);
     mach_port_deallocate(mach_task_self(), control);
+    mach_port_deallocate(mach_task_self(), ports[1]);
     if (error) {
         mach_port_mod_refs(mach_task_self(), control, MACH_PORT_RIGHT_RECEIVE, -1);
         return error;
@@ -271,8 +274,8 @@ int darwin_client_exec_commit(mach_port_t broker) {
     return call(broker, BROKER_EXEC_COMMIT, nullptr, 0, nullptr, 0);
 }
 
-int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state) {
-    return call(broker, BROKER_EXECUTED, state, state ? sizeof(*state) : 0, nullptr, 0);
+int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const char *name) {
+    return call_text(broker, BROKER_EXECUTED, state, sizeof(*state), name, nullptr, 0);
 }
 
 int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out) {

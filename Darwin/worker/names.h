@@ -32,6 +32,7 @@
 #define setpgid(process, group) guest_setpgid(process, group)
 #define kill(process, signal) guest_kill(process, signal)
 #define waitpid(process, status, options) guest_waitpid(process, status, options)
+#define shim_waitpid(process, status, options) guest_waitpid(process, status, options)
 #define exit(status) guest_exit(status)
 #define _exit(status) worker_exit(status)
 #define dispatch_main() guest_dispatch_main()

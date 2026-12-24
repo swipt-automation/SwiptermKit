@@ -5,12 +5,13 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 9
+#define DARWIN_REGISTRY_VERSION 10
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
     DARWIN_RESERVED_FDS = 256,
     DARWIN_PROGRAM_INLINE_MAX = 16376,
+    DARWIN_USAGE_COUNT = 2048,
 };
 
 typedef struct {
@@ -30,7 +31,18 @@ typedef struct {
     _Atomic pid_t responsible;
     _Atomic uint32_t quarantine;
     _Atomic uint32_t credentials[sizeof(darwin_cred) / sizeof(uint32_t)];
+    // The part of what a process of the runner used that is in `usage` of the registry.
+    _Atomic uint64_t counted_ticks;
+    _Atomic uint64_t counted_energy;
+    char name[DARWIN_PROCESS_NAME_SIZE];
 } darwin_slot;
+
+typedef struct {
+    _Atomic uint32_t state;
+    char name[DARWIN_PROCESS_NAME_SIZE];
+    _Atomic uint64_t cpu_ticks;
+    _Atomic uint64_t energy_nanojoules;
+} darwin_usage_entry;
 
 typedef struct {
     uint32_t magic;
@@ -50,6 +62,7 @@ typedef struct {
     bool virtual_processes;
     darwin_slot slots[DARWIN_SLOT_COUNT];
     darwin_program_slot programs[DARWIN_SLOT_COUNT];
+    darwin_usage_entry usage[DARWIN_USAGE_COUNT];
 } darwin_registry;
 
 // Set where the broker hands out process identifiers. A slot then belongs to its process until it is released, and
@@ -60,6 +73,8 @@ int darwin_registry_map(darwin_container *container, bool create, char **error_m
 char *darwin_notify_name(darwin_container *container, const char *name);
 
 darwin_slot *darwin_member(darwin_registry *registry, pid_t pid);
+// Finds a process that may have ended, as long as its parent did not wait for it.
+darwin_slot *darwin_member_or_zombie(darwin_registry *registry, pid_t pid);
 bool darwin_member_next(const darwin_registry *registry, const darwin_slot **slot, pid_t *pid);
 void darwin_slot_load(const darwin_slot *slot, darwin_cred *cred);
 bool darwin_slot_read(const darwin_slot *slot, pid_t pid, darwin_cred *cred);

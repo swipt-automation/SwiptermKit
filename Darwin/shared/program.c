@@ -133,7 +133,12 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
     return 0;
 }
 
-int darwin_program_write(darwin_container *container, const darwin_slot *slot, const darwin_program *program) {
+static void set_name(darwin_slot *slot, const char *path) {
+    const char *leaf = strrchr(path, '/');
+    strlcpy(slot->name, leaf ? leaf + 1 : path, sizeof(slot->name));
+}
+
+int darwin_program_write(darwin_container *container, darwin_slot *slot, const darwin_program *program) {
     program_header header = {.session = program->session, .proxy = program->proxy, .prepared = program->prepared};
     const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
@@ -147,6 +152,7 @@ int darwin_program_write(darwin_container *container, const darwin_slot *slot, c
         serialize_program(program, &header, entry->data);
         entry->size = (uint32_t)size;
         atomic_store_explicit(&entry->sequence, seq + 1, memory_order_release);
+        set_name(slot, program->path);
         return 0;
     }
     char *buffer = malloc(size);
@@ -171,14 +177,16 @@ int darwin_program_write(darwin_container *container, const darwin_slot *slot, c
     }
     if (code == 0) {
         write_inline_bytes(entry, nullptr, 0);
+        set_name(slot, program->path);
     }
     return code;
 }
 
-int darwin_program_link(darwin_container *container, const darwin_slot *from, const darwin_slot *to) {
+int darwin_program_link(darwin_container *container, const darwin_slot *from, darwin_slot *to) {
     if (from == to) {
         return 0;
     }
+    memcpy(to->name, from->name, sizeof(to->name));
     darwin_program_slot *target_entry = &container->registry->programs[darwin_slot_index(container, to)];
     uint32_t seq = (atomic_load_explicit(&target_entry->sequence, memory_order_relaxed) + 1) | 1;
     atomic_store_explicit(&target_entry->sequence, seq, memory_order_relaxed);

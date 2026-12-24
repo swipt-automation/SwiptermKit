@@ -57,18 +57,6 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         }
     }
 
-    public struct ProcessEnergySample: Sendable, Equatable {
-        public let name: String
-        public let energyNanojoules: UInt64
-        public let cpuMicroseconds: UInt64
-
-        public init(name: String, energyNanojoules: UInt64, cpuMicroseconds: UInt64) {
-            self.name = name
-            self.energyNanojoules = energyNanojoules
-            self.cpuMicroseconds = cpuMicroseconds
-        }
-    }
-
     public enum HaltReason: Hashable, Sendable {
         case reboot
         case powerOff

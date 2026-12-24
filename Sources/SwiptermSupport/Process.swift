@@ -20,6 +20,18 @@ public enum ProcessTermination: Hashable, Sendable {
     }
 }
 
+public struct ProcessEnergySample: Sendable, Equatable {
+    public let name: String
+    public let energyNanojoules: UInt64
+    public let cpuMicroseconds: UInt64
+
+    public init(name: String, energyNanojoules: UInt64, cpuMicroseconds: UInt64) {
+        self.name = name
+        self.energyNanojoules = energyNanojoules
+        self.cpuMicroseconds = cpuMicroseconds
+    }
+}
+
 package final class TerminationState: @unchecked Sendable {
     private let lock = NSLock()
     private var termination: ProcessTermination?

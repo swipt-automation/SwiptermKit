@@ -708,6 +708,8 @@ static void process_started(void *context, pid_t, int error, const char *message
 
 static void process_ended(void *, pid_t) {}
 
+static void process_used(void *, const char *, uint64_t, uint64_t) {}
+
 static void process_exited(void *context, pid_t process, int status) {
     host *host = context;
     pthread_mutex_lock(&host->lock);
@@ -751,6 +753,7 @@ static void open_host(host *host, size_t idle, size_t maximum, bool broken) {
         .callbacks = {worker_launch, worker_kill, worker_ended, process_started, process_ended, process_exited,
                       pty_changed},
         .sign = sign,
+        .process_used = process_used,
         .context = host,
         .worker_data = worker_data,
         .worker_data_size = sizeof(worker_data),

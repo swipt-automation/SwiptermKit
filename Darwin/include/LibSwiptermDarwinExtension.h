@@ -39,7 +39,7 @@ typedef struct {
 } swipterm_darwin_workers;
 
 // The runner path of `options` is not used. swipterm_darwin_spawn hands out process identifiers that only
-// swipterm_darwin_kill knows.
+// swipterm_darwin_kill knows, and swipterm_darwin_process_ended is not needed for them.
 int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options, const swipterm_darwin_workers *workers,
                                         swipterm_darwin_container **container_out, char **error_message);
 // Reports that an extension could not be started or that its process ended, for a `reason` that may be NULL.

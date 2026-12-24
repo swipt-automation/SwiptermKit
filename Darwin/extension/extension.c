@@ -6,6 +6,7 @@
 #include "darwin_pty.h"
 #include "shared/log.h"
 #include "shared/namespace.h"
+#include "shared/usage.h"
 #include "worker/launch.h"
 
 #include <errno.h>
@@ -174,6 +175,10 @@ static int sign(void *context, int source, off_t offset, size_t size, int *fd, u
     return options->sign(options->context, source, offset, size, fd, digest, error_message);
 }
 
+static void process_used(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy) {
+    darwin_usage_add(((workers *)context)->container->registry, name, cpu_ticks, energy);
+}
+
 // MARK: - Processes
 
 static int add_file(int fd, mach_port_t *ports, size_t *count) {
@@ -266,6 +271,7 @@ static int spawn_process(darwin_container *container, const swipterm_darwin_spaw
         .fd_count = 3,
         .umask = 022,
     };
+    strlcpy(launch->state.name, slot->name, sizeof(launch->state.name));
     mach_port_t ports[4];
     size_t count = 0;
     int error = add_file(cwd, ports, &count);
@@ -314,6 +320,10 @@ static void kill_all(darwin_container *container) {
     }
 }
 
+static void count_usage(darwin_container *container) {
+    darwin_broker_count_usage(workers_of(container)->broker);
+}
+
 static void destroy(darwin_container *container) {
     workers *workers = workers_of(container);
     if (!workers) {
@@ -339,6 +349,7 @@ static const darwin_backend backend = {
     .process_of = process_of,
     .kill = kill_process,
     .kill_all = kill_all,
+    .count_usage = count_usage,
     .destroy = destroy,
 };
 
@@ -368,6 +379,7 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .process_exited = process_exited,
                       .pty_changed = terminal_changed},
         .sign = callbacks->sign ? sign : nullptr,
+        .process_used = process_used,
         .context = workers,
         .worker_data = container->run_path,
         .worker_data_size = strlen(container->run_path) + 1,

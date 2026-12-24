@@ -52,6 +52,17 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darw
 void swipterm_darwin_destroy(swipterm_darwin_container *container);
 int swipterm_darwin_spawn(swipterm_darwin_container *container, const swipterm_darwin_spawn_options *options,
                           pid_t *pid_out, char **error_message);
+// Must precede waitpid(2) for a process that swipterm_darwin_spawn started, for swipterm_darwin_collect_usage to report
+// all that it used.
+void swipterm_darwin_process_ended(swipterm_darwin_container *container, pid_t process);
+
+// `name` is valid during the call.
+typedef void (*swipterm_darwin_usage_handler)(void *context, const char *name, uint64_t cpu_nanoseconds,
+                                              uint64_t energy_nanojoules);
+// Reports what the processes of the container used since the last report, including those that ended. A name may come
+// up several times. Reports nothing yet when all of them together used less than `minimum_cpu_nanoseconds`.
+void swipterm_darwin_collect_usage(swipterm_darwin_container *container, uint64_t minimum_cpu_nanoseconds,
+                                   void *context, swipterm_darwin_usage_handler handler);
 
 // Makes `host_path` visible at `guest_path`. Its files belong to `owner` and `group`, ownership changes are ignored and
 // set-ID bits have no effect, as on external storage. The mount point and its missing ancestors are made where the

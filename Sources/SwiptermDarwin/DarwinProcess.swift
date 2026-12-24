@@ -61,12 +61,13 @@ public final class DarwinProcess: Sendable {
         self.kill = kill
     }
 
-    convenience init(child id: pid_t) {
+    convenience init(child id: pid_t, of container: ContainerHandle) {
         let state = TerminationState()
         let queue = DispatchQueue(label: "SwiptermDarwin.Process")
         let source = DispatchSource.makeProcessSource(identifier: id, eventMask: .exit, queue: queue)
         source.setEventHandler {
             source.cancel()
+            try? container.use { swipterm_darwin_process_ended($0, id) }
             var status: Int32 = 0
             while waitpid(id, &status, 0) < 0, errno == EINTR {}
             state.exit(ProcessTermination(status: status))

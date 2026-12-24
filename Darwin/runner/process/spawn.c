@@ -3,6 +3,7 @@
 #include "runner/process/executable.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
+#include "shared/usage.h"
 
 #include <crt_externs.h>
 #include <errno.h>
@@ -32,6 +33,9 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             pthread_mutex_unlock(&darwin_locks.exec);
             return error;
         }
+#ifndef DARWIN_WORKER
+        darwin_usage_count(darwin_runtime.registry, getpid());
+#endif
     }
     int error = darwin_program_write(&darwin_runtime, slot, &request->program);
     if (!error) {

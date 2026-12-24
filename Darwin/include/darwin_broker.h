@@ -59,6 +59,9 @@ typedef struct {
     // files as they are.
     int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
+    // Reports what a process with this name used since the last call, in the unit of mach_absolute_time and in
+    // nanojoules. Called with the lock of the broker held.
+    void (*process_used)(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy);
     void *context;
     // Copied and handed to every worker.
     const void *worker_data;
@@ -79,6 +82,8 @@ int darwin_broker_spawn(darwin_broker *broker, const darwin_payload *payload, ui
 // Returns the process that runs in the worker with the identifier `pid`, or 0.
 pid_t darwin_broker_process_of_worker(darwin_broker *broker, pid_t pid);
 int darwin_broker_kill(darwin_broker *broker, pid_t process, int signal);
+// Calls `process_used` for the processes that run.
+void darwin_broker_count_usage(darwin_broker *broker);
 
 // The functions below are for workers. They return 0 or an errno value.
 
@@ -180,8 +185,8 @@ int darwin_client_spawn(mach_port_t broker, const darwin_payload *payload, pid_t
 // Moves the process to another worker. On success the caller stops its other threads, commits and exits.
 int darwin_client_exec_prepare(mach_port_t broker, const darwin_payload *payload);
 int darwin_client_exec_commit(mach_port_t broker);
-// Reports an execve that completed within the worker.
-int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state);
+// Reports that the worker replaced its program with the one called `name`.
+int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const char *name);
 int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out);
 
 // Returns EINTR when a signal handler ran before a child was reported. `process_out` is 0 when WNOHANG found none.

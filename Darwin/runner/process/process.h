@@ -12,3 +12,4 @@ bool darwin_instruction_emulate(ucontext_t *context);
 int darwin_process_prepare(darwin_program *program);
 
 int shim_kill(pid_t pid, int signal);
+pid_t shim_waitpid(pid_t pid, int *status, int options);

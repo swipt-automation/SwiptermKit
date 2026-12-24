@@ -71,8 +71,31 @@ static void end_assignment(darwin_broker *broker, worker *worker) {
     broker_right_release(&worker->events);
 }
 
+void worker_count_usage(darwin_broker *broker, worker *worker) {
+    task_power_info_v2_data_t info;
+    mach_msg_type_number_t count = TASK_POWER_INFO_V2_COUNT;
+    if (!worker->process || task_info(worker->task, TASK_POWER_INFO_V2, (task_info_t)&info, &count) != KERN_SUCCESS) {
+        return;
+    }
+    uint64_t ticks = info.cpu_energy.total_user + info.cpu_energy.total_system;
+    broker->options.process_used(broker->options.context, worker->process->name, ticks - worker->counted_ticks,
+                                 info.task_energy - worker->counted_energy);
+    worker->counted_ticks = ticks;
+    worker->counted_energy = info.task_energy;
+}
+
+void darwin_broker_count_usage(darwin_broker *broker) {
+    pthread_mutex_lock(&broker->lock);
+    worker *item;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        worker_count_usage(broker, item);
+    }
+    pthread_mutex_unlock(&broker->lock);
+}
+
 void worker_kill(darwin_broker *broker, worker *worker) {
     if (!worker->killed) {
+        worker_count_usage(broker, worker);
         worker_account(broker, worker, -1);
         worker->killed = true;
         worker_account(broker, worker, +1);
@@ -127,6 +150,7 @@ void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
     }
     broker_port_destroy(&worker->channel);
     broker_right_release(&worker->control);
+    broker_right_release(&worker->task);
     broker_callback(broker, CALLBACK_ENDED, worker->id, 0);
     broker->dirty |= BROKER_DIRTY_WORKERS;
     if (assigned) {
@@ -147,7 +171,8 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
     if (message->kind == BROKER_WORKER_HELLO && launching && !worker->control) {
         memcpy(&worker->identity, message->data, sizeof(worker->identity));
         worker->control = message->ports[0];
-        message->ports[0] = MACH_PORT_NULL;
+        worker->task = message->ports[1];
+        message->ports[0] = message->ports[1] = MACH_PORT_NULL;
         broker_map_put(&broker->workers_by_port, worker->control, worker);
         request request = {message->reply, message->request};
         message->reply = MACH_PORT_NULL;
@@ -357,7 +382,8 @@ int claim_check(darwin_broker *broker) {
     return broker->live_processes < broker->options.max_processes ? 0 : EAGAIN;
 }
 
-static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size_t size, uint32_t *slot_out) {
+static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size_t size, uint32_t *slot_out,
+                             char name_out[DARWIN_PROCESS_NAME_SIZE]) {
     const launch_fd *fds = nullptr;
     uint32_t fd_count = 0;
     *slot_out = 0;
@@ -380,6 +406,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
         if (launch.state.slot < UINT32_MAX) {
             *slot_out = launch.state.slot + 1;
         }
+        strlcpy(name_out, launch.state.name, DARWIN_PROCESS_NAME_SIZE);
         fds = (const launch_fd *)((const uint8_t *)data + sizeof(launch));
         fd_count = launch.state.fd_count;
     } else {
@@ -397,6 +424,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
         if (launch.state.slot < UINT32_MAX) {
             *slot_out = launch.state.slot + 1;
         }
+        strlcpy(name_out, launch.state.name, DARWIN_PROCESS_NAME_SIZE);
         fds = (const launch_fd *)((const uint8_t *)data + offsetof(launch_program, fds));
         fd_count = launch.state.fd_count;
     }
@@ -430,9 +458,12 @@ void claim_create(darwin_broker *broker, darwin_assignment_kind kind, process *r
         item->ports[index + 1] = ports[index];
     }
     uint32_t registry_slot = 0;
-    item->fd_mask = parse_launch(kind, data, size, &registry_slot);
-    if (kind != DARWIN_ASSIGNMENT_EXEC && registry_slot) {
-        process->registry_slot = registry_slot;
+    item->fd_mask = parse_launch(kind, data, size, &registry_slot, item->name);
+    if (kind != DARWIN_ASSIGNMENT_EXEC) {
+        memcpy(process->name, item->name, sizeof(process->name));
+        if (registry_slot) {
+            process->registry_slot = registry_slot;
+        }
     }
     if (kind == DARWIN_ASSIGNMENT_FORK) {
         slots_claim_fork(broker, item, data, size);
@@ -560,6 +591,8 @@ void claim_commit(darwin_broker *broker, process *process, request *request) {
     waiters_drop(broker, process);
     worker *previous = process->worker;
     pid_t assigned_parent = claim->assigned_parent;
+    worker_count_usage(broker, previous);
+    memcpy(process->name, claim->name, sizeof(process->name));
     process->worker = claim->worker;
     process->executed = true;
     process->signals.caught = 0;

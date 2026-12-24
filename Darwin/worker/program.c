@@ -411,6 +411,7 @@ void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) 
         .priority = priority,
         .has_limits = dirty,
     };
+    strlcpy(state->name, slot->name, sizeof(state->name));
     umask(state->umask);
     if (dirty) {
         memcpy(state->limits, cached_limits, sizeof(state->limits));

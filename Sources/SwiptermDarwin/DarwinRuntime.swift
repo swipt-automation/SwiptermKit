@@ -122,9 +122,27 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     }
 
     public func spawn(_ configuration: DarwinProcess.Configuration) async throws -> DarwinProcess {
-        try await withContainer { [workers] container in
-            let id = try DarwinProcess.spawn(configuration, in: container)
-            return workers?.process(id) ?? DarwinProcess(child: id)
+        try await withContainer { [workers, container] handle in
+            let id = try DarwinProcess.spawn(configuration, in: handle)
+            return workers?.process(id) ?? DarwinProcess(child: id, of: container)
+        }
+    }
+
+    /// Returns what the processes of the container used since the last call, including those that ended. Returns nothing
+    /// yet when all of them together used less than `minimumCPUNanoseconds`.
+    public func collectProcessEnergy(minimumCPUNanoseconds: UInt64 = 0) async throws -> [ProcessEnergySample] {
+        try await withContainer { container in
+            var samples: [ProcessEnergySample] = []
+            withUnsafeMutablePointer(to: &samples) { samples in
+                swipterm_darwin_collect_usage(container, minimumCPUNanoseconds, samples) { context, name, cpu, energy in
+                    context!.assumingMemoryBound(to: [ProcessEnergySample].self).pointee.append(ProcessEnergySample(
+                        name: String(cString: name!),
+                        energyNanojoules: energy,
+                        cpuMicroseconds: cpu / 1000
+                    ))
+                }
+            }
+            return samples
         }
     }
 

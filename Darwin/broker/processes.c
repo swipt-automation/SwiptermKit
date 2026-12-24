@@ -1,7 +1,5 @@
 #include "broker/state.h"
 
-#include "shared/common.h"
-
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -715,7 +713,11 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
     case BROKER_EXEC_COMMIT:
         claim_commit(broker, process, &request);
         return;
-    case BROKER_EXECUTED:
+    case BROKER_EXECUTED: {
+        char *name = broker_message_copy_text(message, sizeof(process->signals));
+        worker_count_usage(broker, process->worker);
+        strlcpy(process->name, name ?: "", sizeof(process->name));
+        free(name);
         process->executed = true;
         if (message->size >= sizeof(process->signals)) {
             memcpy(&process->signals, message->data, sizeof(process->signals));
@@ -725,9 +727,11 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         broker_reply(&request, 0, nullptr, 0);
         watches_fire(broker, process, NOTE_EXEC, 0);
         return;
+    }
     case BROKER_EXIT: {
         const broker_exit *exited = message->data;
         worker *worker = process->worker;
+        worker_count_usage(broker, worker);
         process->worker = nullptr;
         process_exit(broker, process, exited->status);
         worker_leave(broker, worker, &request, exited->clean);

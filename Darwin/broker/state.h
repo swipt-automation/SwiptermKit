@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broker/protocol.h"
+#include "shared/common.h"
 
 #include <dispatch/dispatch.h>
 #include <pthread.h>
@@ -111,7 +112,10 @@ struct worker {
     bool killed;
     mach_port_t channel;
     mach_port_t control;
+    mach_port_t task;
     darwin_worker_identity identity;
+    uint64_t counted_ticks;
+    uint64_t counted_energy;
     uint64_t idle_since;
     uint64_t *slot_refs;
     size_t slot_ref_count;
@@ -141,6 +145,7 @@ struct claim {
     claim_state state;
     process *requester;
     process *process;
+    char name[DARWIN_PROCESS_NAME_SIZE];
     worker *worker;
     request request;
     // The new worker of an exec, held until the commit.
@@ -166,6 +171,7 @@ typedef enum {
 struct process {
     TAILQ_ENTRY(process) entry;
     pid_t id;
+    char name[DARWIN_PROCESS_NAME_SIZE];
     pid_t parent;
     pid_t group;
     pid_t session;
@@ -370,6 +376,8 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
 // `reason` may be NULL.
 void worker_ended(darwin_broker *broker, worker *worker, const char *reason);
 void worker_kill(darwin_broker *broker, worker *worker);
+// Attributes what the worker used since the last call to its process.
+void worker_count_usage(darwin_broker *broker, worker *worker);
 // Ends the assignment of a worker and tells it whether it returns to the pool.
 void worker_leave(darwin_broker *broker, worker *worker, request *request, bool clean);
 void workers_replenish(darwin_broker *broker);

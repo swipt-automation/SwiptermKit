@@ -4,6 +4,7 @@
 #include "broker/protocol.h"
 #include "runner/loader/missing.h"
 #include "runner/process/process.h"
+#include "runner/runtime.h"
 #include "runner/system/jit.h"
 #include "worker/control.h"
 #include "worker/glue.h"
@@ -380,7 +381,7 @@ int signals_publish_executed(void) {
     darwin_signal_state next = current_signal_state();
     published_signals = next;
     worker_process.signals_published = true;
-    int error = darwin_client_executed(worker_process.broker, &next);
+    int error = darwin_client_executed(worker_process.broker, &next, darwin_self->name);
     os_unfair_lock_unlock(&publish_lock);
     return error;
 }
