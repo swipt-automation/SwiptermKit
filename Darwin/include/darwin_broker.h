@@ -52,7 +52,6 @@ typedef struct {
 typedef struct {
     // Launched ahead of use. Up to twice as many stay after their processes ended.
     size_t idle_workers;
-    size_t max_processes;
     darwin_broker_callbacks callbacks;
     // Prepares a file whose code a worker is about to map, on any thread and possibly at the same time as others. The
     // broker closes the descriptor it returns, and frees the description of an error. NULL when the kernel accepts the

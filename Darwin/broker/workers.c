@@ -21,12 +21,6 @@ static void worker_account(darwin_broker *broker, const worker *item, int delta)
     }
 }
 
-static size_t limit_idle(darwin_broker *broker, size_t wanted) {
-    size_t used = broker->live_processes;
-    size_t room = broker->options.max_processes > used ? broker->options.max_processes - used : 0;
-    return room < wanted ? room : wanted;
-}
-
 worker *worker_find(darwin_broker *broker, uint64_t id) {
     return broker_map_get(&broker->workers_by_id, id);
 }
@@ -105,13 +99,13 @@ void worker_kill(darwin_broker *broker, worker *worker) {
 }
 
 void worker_leave(darwin_broker *broker, worker *worker, request *request, bool clean) {
-    size_t recycle_cap = broker->idle_target < broker->options.idle_workers ? broker->idle_target
-                                                                            : broker->options.idle_workers * 3;
+    size_t recycle_cap =
+        broker->idle_target < broker->options.idle_workers ? broker->idle_target : broker->options.idle_workers * 3;
     if (broker->idle_target >= broker->options.idle_workers && recycle_cap < 16) {
         recycle_cap = 16;
     }
-    bool recycle = clean && !worker->killed &&
-                   broker->idle_workers_count + broker->recycling_workers_count < limit_idle(broker, recycle_cap);
+    bool recycle =
+        clean && !worker->killed && broker->idle_workers_count + broker->recycling_workers_count < recycle_cap;
     end_assignment(broker, worker);
     if (recycle) {
         worker_account(broker, worker, -1);
@@ -317,7 +311,7 @@ void workers_replenish(darwin_broker *broker) {
             ++queued;
         }
     }
-    size_t wanted = queued + (broker->launch_paused ? 0 : limit_idle(broker, broker->idle_target));
+    size_t wanted = queued + (broker->launch_paused ? 0 : broker->idle_target);
     for (size_t have = broker->idle_workers_count + broker->launching_workers_count + broker->recycling_workers_count;
          have < wanted; ++have) {
         if (!launch(broker)) {
@@ -327,7 +321,7 @@ void workers_replenish(darwin_broker *broker) {
 }
 
 uint64_t workers_trim(darwin_broker *broker, uint64_t now) {
-    size_t target = limit_idle(broker, broker->idle_target);
+    size_t target = broker->idle_target;
     if (broker->idle_workers_count <= target) {
         return UINT64_MAX;
     }
@@ -376,10 +370,6 @@ void darwin_broker_trim_idle(darwin_broker *broker, size_t keep) {
         }
     }
     pthread_mutex_unlock(&broker->lock);
-}
-
-int claim_check(darwin_broker *broker) {
-    return broker->live_processes < broker->options.max_processes ? 0 : EAGAIN;
 }
 
 static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size_t size, uint32_t *slot_out,

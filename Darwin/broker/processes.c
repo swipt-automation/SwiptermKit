@@ -51,7 +51,6 @@ process *process_create(darwin_broker *broker, const process *parent) {
     }
     TAILQ_INSERT_TAIL(&broker->processes, item, entry);
     broker_map_put(&broker->processes_by_id, (uint64_t)(uint32_t)item->id, item);
-    ++broker->live_processes;
     return item;
 }
 
@@ -66,9 +65,6 @@ void process_remove(darwin_broker *broker, process *process) {
     }
     if (process->state == PROCESS_STOPPED) {
         --broker->stopped_processes;
-    }
-    if (process->state != PROCESS_ZOMBIE) {
-        --broker->live_processes;
     }
     broker_map_remove(&broker->processes_by_id, (uint64_t)(uint32_t)process->id);
     TAILQ_REMOVE(&broker->processes, process, entry);
@@ -320,9 +316,6 @@ void process_exit(darwin_broker *broker, process *process, int status) {
     if (process->state == PROCESS_STOPPED) {
         --broker->stopped_processes;
     }
-    if (process->state != PROCESS_ZOMBIE) {
-        --broker->live_processes;
-    }
     process->state = PROCESS_ZOMBIE;
     broker->dirty |= BROKER_DIRTY_WAITERS | BROKER_DIRTY_PTYS | BROKER_DIRTY_WORKERS;
     broker_callback(broker, CALLBACK_PROCESS_ENDED, (uint64_t)process->id, 0);
@@ -573,11 +566,6 @@ static void begin_claim(darwin_broker *broker, process *process, broker_message 
     if (kind == DARWIN_ASSIGNMENT_EXEC) {
         process->holding = true;
     } else {
-        int error = claim_check(broker);
-        if (error) {
-            broker_reply(&request, error, nullptr, 0);
-            return;
-        }
         target = process_create(broker, process);
     }
     claim_create(broker, kind, process, target, request, message->data, message->size, message->ports,
@@ -820,7 +808,7 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
 int darwin_broker_spawn(darwin_broker *broker, const darwin_payload *payload, uint32_t pty, pid_t *process_out) {
     pthread_mutex_lock(&broker->lock);
     struct pty *terminal = pty ? pty_find(broker, pty) : nullptr;
-    int error = pty && !terminal ? ENXIO : terminal && terminal->session ? EPERM : claim_check(broker);
+    int error = pty && !terminal ? ENXIO : terminal && terminal->session ? EPERM : 0;
     if (!error) {
         process *process = process_create(broker, nullptr);
         if (terminal) {

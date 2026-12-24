@@ -16,7 +16,6 @@ typedef enum : uint32_t {
 typedef struct {
     // How many extensions to keep ready. Up to twice as many wait for new processes after old ones ended.
     size_t idle_workers;
-    size_t max_processes;
 
     // These are called in order on one thread and must not call swipterm_darwin_destroy.
 

@@ -7,20 +7,17 @@ public struct DarwinWorkers: Sendable {
     let launcher: any DarwinWorkerLauncher
     let signer: DarwinSigner?
     let idle: Int
-    let maximum: Int
 
     /// Keeps `idle` extensions ready for new processes. Without a `signer`, the kernel must accept the files of the
     /// container as they are.
     public init(
         launcher: any DarwinWorkerLauncher,
         signer: DarwinSigner?,
-        idle: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 6), 8),
-        maximum: Int = 128
+        idle: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 6), 8)
     ) {
         self.launcher = launcher
         self.signer = signer
         self.idle = idle
-        self.maximum = maximum
     }
 }
 
@@ -107,7 +104,6 @@ final class WorkerPool: @unchecked Sendable {
     ) -> Int32 {
         var callbacks = swipterm_darwin_workers(
             idle_workers: self.options.idle,
-            max_processes: self.options.maximum,
             worker_launch: { context, id, bootstrap in
                 WorkerPool.from(context).launch(id, bootstrap: bootstrap)
             },

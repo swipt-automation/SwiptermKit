@@ -315,19 +315,6 @@ static int program_repeat(void) {
     return 0;
 }
 
-static int program_limit(void) {
-    pid_t children[2], refused;
-    CHECK(!start("sleep", 0, nullptr, 0, &children[0]) && !start("sleep", 0, nullptr, 0, &children[1]));
-    CHECK(start("exit", 0, nullptr, 0, &refused) == EAGAIN);
-    for (int index = 0; index < 2; ++index) {
-        CHECK(!darwin_client_kill(guest.broker, children[index], SIGKILL));
-        wait_for(children[index], 0);
-    }
-    CHECK(!start("exit", 0, nullptr, 0, &children[0]));
-    CHECK(wait_for(children[0], 0) == 0);
-    return 0;
-}
-
 static darwin_pty_handle terminal;
 
 static size_t read_terminal(char *text, size_t size) {
@@ -565,7 +552,6 @@ static const struct {
     {"exec", program_exec},
     {"handoff", program_handoff},
     {"repeat", program_repeat},
-    {"limit", program_limit},
     {"background_read", program_background_read},
     {"background_write", program_background_write},
     {"survivor", program_survivor},
@@ -740,7 +726,7 @@ static int sign(void *, int source_fd, off_t slice_offset, size_t slice_size, in
     return *fd_out < 0 ? errno : 0;
 }
 
-static void open_host(host *host, size_t idle, size_t maximum, bool broken) {
+static void open_host(host *host, size_t idle, bool broken) {
     memset(host, 0, sizeof(*host));
     host->broken = broken;
     pthread_mutex_init(&host->lock, nullptr);
@@ -749,7 +735,6 @@ static void open_host(host *host, size_t idle, size_t maximum, bool broken) {
     CHECK(_NSGetExecutablePath(host->executable, &size) == 0);
     darwin_broker_options options = {
         .idle_workers = idle,
-        .max_processes = maximum,
         .callbacks = {worker_launch, worker_kill, worker_ended, process_started, process_ended, process_exited,
                       pty_changed},
         .sign = sign,
@@ -865,7 +850,7 @@ static int count_launches(host *host) {
 // Workers that cannot start are not launched over and over, and a process that needs one learns why.
 static void run_broken(void) {
     static host host;
-    open_host(&host, 4, 32, true);
+    open_host(&host, 4, true);
     for (int attempt = 0; attempt < 2; ++attempt) {
         spawn(&host, "children", 0, 0, nullptr, 0);
         struct timespec deadline;
@@ -894,7 +879,7 @@ int main(int argc, char **argv) {
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     static host host;
-    open_host(&host, 4, 32, false);
+    open_host(&host, 4, false);
     run(&host, "children", 0);
     run(&host, "orphans", 0);
     run(&host, "memory", 0);
@@ -908,9 +893,6 @@ int main(int argc, char **argv) {
     CHECK(host.launches >= before + 15);
     run(&host, "openpty", 0);
     run_terminal(&host);
-    darwin_broker_destroy(host.broker);
-    open_host(&host, 1, 3, false);
-    run(&host, "limit", 0);
     darwin_broker_destroy(host.broker);
     run_broken();
     printf("all passed\n");

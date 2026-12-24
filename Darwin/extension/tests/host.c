@@ -227,7 +227,8 @@ static int run(char *const argv[]) {
 }
 
 // Signs an ad hoc copy, as the kernel of a Mac refuses team identifiers that Apple did not issue.
-static int sign_copy(int source, off_t offset, size_t size, int *fd_out, char path_out[PATH_MAX], char **error_message) {
+static int sign_copy(int source, off_t offset, size_t size, int *fd_out, char path_out[PATH_MAX],
+                     char **error_message) {
     char path[PATH_MAX];
     snprintf(path, sizeof(path), "%s/extension-test.XXXXXX", getenv("TMPDIR") ?: "/tmp");
     int fd = mkstemp(path);
@@ -333,7 +334,6 @@ void host_open(host *host, const char *worker, const char *system, const char *d
         .system_path = system, .data_path = data, .run_path = run_path, .hostname = "extension-test"};
     swipterm_darwin_workers workers = {
         .idle_workers = 4,
-        .max_processes = 64,
         .worker_launch = worker_launch,
         .worker_kill = worker_kill,
         .worker_ended = worker_ended,

@@ -336,7 +336,6 @@ struct darwin_broker {
     size_t idle_workers_count;
     size_t launching_workers_count;
     size_t recycling_workers_count;
-    size_t live_processes;
     size_t stopped_processes;
     dispatch_group_t signing;
     broker_map workers_by_id;
@@ -384,7 +383,6 @@ void workers_replenish(darwin_broker *broker);
 uint64_t workers_trim(darwin_broker *broker, uint64_t now);
 void claim_create(darwin_broker *broker, darwin_assignment_kind kind, process *requester, process *process,
                   request request, const void *data, size_t size, const mach_port_t *ports, size_t port_count);
-int claim_check(darwin_broker *broker);
 void claims_cancel(darwin_broker *broker, process *requester);
 void claim_ready(darwin_broker *broker, worker *worker, broker_message *message);
 // `message` may be NULL.

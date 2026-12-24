@@ -370,7 +370,6 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
     pthread_cond_init(&workers->changed, nullptr);
     darwin_broker_options broker = {
         .idle_workers = callbacks->idle_workers,
-        .max_processes = callbacks->max_processes,
         .callbacks = {.worker_launch = worker_launch,
                       .worker_kill = worker_kill,
                       .worker_ended = worker_ended,
