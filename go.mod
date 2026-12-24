@@ -4,8 +4,8 @@ go 1.26.8
 
 require (
 	github.com/miekg/dns v1.1.72
-	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
-	github.com/sagernet/sing-tun v0.9.7-0.20261220151313-aed5b13ba140
+	github.com/sagernet/sing v0.9.7-0.20261221041315-4600cb2a55be
+	github.com/sagernet/sing-tun v0.9.7-0.20261224151349-44768507daec
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
@@ -30,7 +30,7 @@ require (
 	github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 // indirect
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077 // indirect
 	github.com/sagernet/nftables v0.3.0-mod.4.0.20261114074246-0b310c3e010b // indirect
-	github.com/sagernet/sing-usbip v0.0.0-20261221003954-546702904739
+	github.com/sagernet/sing-usbip v0.0.0-20261224151353-15aa21b7d738
 	github.com/vishvananda/netns v0.0.4 // indirect
 	go4.org/netipx v0.0.0-20231129151722-fdeea329fbba // indirect
 	golang.org/x/exp v0.0.0-20250711185948-6ae5c78190dc // indirect
