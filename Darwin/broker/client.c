@@ -585,3 +585,18 @@ int darwin_client_pty_control(mach_port_t broker, const darwin_pty_handle *handl
     broker_packet_dispose(&packet);
     return error;
 }
+
+int darwin_client_pty_get_mode(mach_port_t broker, uint32_t pty, mode_t *mode) {
+    broker_pty_mode options = {.pty = pty};
+    uint32_t value;
+    int error = call(broker, BROKER_PTY_MODE, &options, sizeof(options), &value, sizeof(value));
+    if (!error) {
+        *mode = (mode_t)value;
+    }
+    return error;
+}
+
+int darwin_client_pty_set_mode(mach_port_t broker, uint32_t pty, mode_t mode) {
+    broker_pty_mode options = {.pty = pty, .mode = mode, .set = true};
+    return call(broker, BROKER_PTY_MODE, &options, sizeof(options), nullptr, 0);
+}

@@ -1,5 +1,6 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/root.h"
 #include "runner/shim.h"
 #include "shared/files.h"
 #include "shared/descriptors.h"
@@ -323,6 +324,7 @@ char *shim_realpath(const char *path, char *resolved) {
     if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_stat(&node, &info) != 0) {
         return nullptr;
     }
+    darwin_root_strip(node.guest);
     const char *display = guest_display(node.guest);
     if (resolved == nullptr) {
         return strdup(display);

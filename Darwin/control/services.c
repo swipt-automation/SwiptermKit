@@ -1,6 +1,6 @@
 #include "control/backend.h"
+#include "control/launchd.h"
 #include "control/mount.h"
-#include "control/server.h"
 #include "shared/log.h"
 
 #include <errno.h>
@@ -135,6 +135,7 @@ int darwin_services_start(darwin_container *container, char **error_message) {
         dispatch_group_leave(server->group);
     });
     container->services = server;
+    darwin_launchd_start(server);
     dispatch_activate(server->listener);
     error = darwin_broker_start(server);
     if (error) {

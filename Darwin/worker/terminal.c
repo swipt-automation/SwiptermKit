@@ -374,15 +374,25 @@ static void describe(struct stat *info, ino_t inode, dev_t device, mode_t permis
 
 bool terminal_stat_path(const char *path, struct stat *info) {
     uint32_t pty;
+    mode_t mode;
     if (strcmp(path, _PATH_TTY) == 0) {
         describe(info, CONTROLLING_INODE, makedev(CONTROLLING_MAJOR, 0), 0666);
     } else if (strcmp(path, "/dev/ptmx") == 0) {
         describe(info, MASTER_INODE, makedev(MASTER_MAJOR, 0), 0666);
-    } else if (parse_slave(path, &pty)) {
-        describe(info, SLAVE_INODE + pty, makedev(SLAVE_MAJOR, pty), 0620);
+    } else if (parse_slave(path, &pty) && darwin_client_pty_get_mode(worker_process.broker, pty, &mode) == 0) {
+        describe(info, SLAVE_INODE + pty, makedev(SLAVE_MAJOR, pty), mode);
     } else {
         return false;
     }
+    return true;
+}
+
+bool terminal_set_mode(const char *path, mode_t mode, int *error) {
+    uint32_t pty;
+    if (!parse_slave(path, &pty)) {
+        return false;
+    }
+    *error = darwin_client_pty_set_mode(worker_process.broker, pty, mode);
     return true;
 }
 
@@ -392,12 +402,22 @@ void terminal_stat(int fd, struct stat *info) {
         if (handle.endpoint.master) {
             describe(info, MASTER_INODE, makedev(MASTER_MAJOR, handle.endpoint.pty), 0666);
         } else {
-            char name[TERMINAL_NAME_SIZE];
-            slave_name(handle.endpoint.pty, name);
-            terminal_stat_path(name, info);
+            describe(info, SLAVE_INODE + handle.endpoint.pty, makedev(SLAVE_MAJOR, handle.endpoint.pty),
+                     (mode_t)atomic_load_explicit(&handle.page->mode, memory_order_relaxed));
         }
         terminal_leave();
     }
+}
+
+bool terminal_slave_path(int fd, char *buffer, size_t size) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return false;
+    }
+    terminal_leave();
+    char name[TERMINAL_NAME_SIZE];
+    slave_name(handle.endpoint.pty, name);
+    return !handle.endpoint.master && strlcpy(buffer, name, size) < size;
 }
 
 static int shim_ttyname_r(int fd, char *buffer, size_t size) {
@@ -447,6 +467,23 @@ static char *shim_ptsname(int fd) {
     return shim_ptsname_r(fd, name, sizeof(worker_control->libc.terminal)) == 0 ? name : nullptr;
 }
 WORKER_SHIM(ptsname)
+
+// devname(3) searches the device directory of the host, which the sandbox hides.
+static char *shim_devname_r(dev_t device, mode_t type, char *buffer, int size) {
+    if (type != S_IFCHR || major(device) != SLAVE_MAJOR) {
+        return devname_r(device, type, buffer, size);
+    }
+    char name[TERMINAL_NAME_SIZE];
+    slave_name(minor(device), name);
+    const char *leaf = name + sizeof(_PATH_DEV) - 1;
+    return strlcpy(buffer, leaf, (size_t)size) < (size_t)size ? buffer : nullptr;
+}
+WORKER_SHIM(devname_r)
+
+static char *shim_devname(dev_t device, mode_t type) {
+    return shim_devname_r(device, type, worker_control->libc.terminal, sizeof(worker_control->libc.terminal));
+}
+WORKER_SHIM(devname)
 
 static int check_master(int fd) {
     darwin_pty_handle handle;

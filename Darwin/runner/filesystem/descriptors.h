@@ -17,3 +17,5 @@ int darwin_fd_reserve(int fd);
 int darwin_fd_list(darwin_fd_info **out);
 
 int shim_getdtablesize(void);
+int shim_getrlimit(int resource, struct rlimit *limit);
+int shim_setrlimit(int resource, const struct rlimit *limit);

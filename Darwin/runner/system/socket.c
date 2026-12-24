@@ -3,6 +3,7 @@
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/socket_address.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,40 +15,9 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct {
-    struct sockaddr_storage storage;
-    socklen_t length;
-    // What a path in `storage` is relative to, unless it is empty.
-    char directory[PATH_MAX];
-} host_address;
-
-extern int pthread_chdir_np(const char *path);
-extern int pthread_fchdir_np(int fd);
-
-static int shorten_path(const char *host, host_address *out) {
-    struct sockaddr_un *un = (struct sockaddr_un *)&out->storage;
-    const char *name = strrchr(host, '/') + 1;
-    if (strlcpy(un->sun_path, name, sizeof(un->sun_path)) >= sizeof(un->sun_path)) {
-        return ENAMETOOLONG;
-    }
-    strlcpy(out->directory, host, (size_t)(name - host) + 1);
-    return 0;
-}
-
-static bool address_enter(const host_address *address) {
-    return !*address->directory || pthread_chdir_np(address->directory) == 0;
-}
-
-static void address_leave(const host_address *address) {
-    if (*address->directory) {
-        int saved = errno;
-        pthread_fchdir_np(-1);
-        errno = saved;
-    }
-}
-
-static int address_in(const struct sockaddr *address, socklen_t length, darwin_access access, host_address *out) {
-    *out = (host_address){};
+static int address_in(const struct sockaddr *address, socklen_t length, darwin_access access,
+                      darwin_socket_address *out) {
+    *out = (darwin_socket_address){};
     if (length > sizeof(out->storage)) {
         return EINVAL;
     }
@@ -70,32 +40,7 @@ static int address_in(const struct sockaddr *address, socklen_t length, darwin_a
     if (!darwin_node_lookup_host(AT_FDCWD, guest, true, access, &node, host)) {
         return errno;
     }
-    memset(un->sun_path, 0, sizeof(un->sun_path));
-    if (strlen(host) < sizeof(un->sun_path)) {
-        strcpy(un->sun_path, host);
-    } else if (!*darwin_runtime.registry->socket_dir) {
-        int error = shorten_path(host, out);
-        if (error != 0) {
-            return error;
-        }
-    } else {
-        // XNU follows the last symlink for AF_UNIX bind as well as connect.
-        snprintf(un->sun_path, sizeof(un->sun_path), "%s/u%016llx", darwin_runtime.registry->socket_dir,
-                 path_inode(host));
-        if (symlink(host, un->sun_path) != 0) {
-            if (errno != EEXIST) {
-                return errno;
-            }
-            char target[PATH_MAX];
-            ssize_t n = readlink(un->sun_path, target, sizeof(target));
-            if (n < 0 || (size_t)n != strlen(host) || memcmp(target, host, (size_t)n)) {
-                return n < 0 ? errno : EADDRINUSE;
-            }
-        }
-    }
-    out->length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(un->sun_path) + 1);
-    un->sun_len = (uint8_t)out->length;
-    return 0;
+    return darwin_socket_address_set(darwin_runtime.registry->socket_dir, host, out);
 }
 
 static void address_out(const struct sockaddr_storage *host, socklen_t host_length, struct sockaddr *address,
@@ -119,7 +64,7 @@ static void address_out(const struct sockaddr_storage *host, socklen_t host_leng
                 path = target;
             }
         }
-        if (darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
+        if (darwin_path_to_guest(path, guest)) {
             const char *name = guest;
             char cwd[DARWIN_PATH_MAX];
             if (strlen(name) >= sizeof(un->sun_path) && shim_getcwd(cwd, sizeof(cwd)) &&
@@ -138,17 +83,17 @@ static void address_out(const struct sockaddr_storage *host, socklen_t host_leng
 // MARK: - Connections
 
 static int connect_or_bind(int fd, const struct sockaddr *address, socklen_t length, bool binding) {
-    host_address target;
+    darwin_socket_address target;
     int error = address_in(address, length, binding ? DARWIN_ACCESS_CREATE : DARWIN_ACCESS_READ, &target);
     if (error != 0) {
         return shim_fail(error);
     }
-    if (!address_enter(&target)) {
+    if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
     const struct sockaddr *host = (const struct sockaddr *)&target.storage;
     int result = binding ? bind(fd, host, target.length) : connect(fd, host, target.length);
-    address_leave(&target);
+    darwin_socket_address_leave(&target);
     return result;
 }
 
@@ -284,7 +229,7 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     if (message->msg_name == nullptr) {
         return sendmsg(fd, message, flags);
     }
-    host_address target;
+    darwin_socket_address target;
     int error = address_in(message->msg_name, message->msg_namelen, DARWIN_ACCESS_READ, &target);
     if (error != 0) {
         return shim_fail(error);
@@ -292,11 +237,11 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *message, int flags) {
     struct msghdr copy = *message;
     copy.msg_name = &target.storage;
     copy.msg_namelen = target.length;
-    if (!address_enter(&target)) {
+    if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
     ssize_t count = sendmsg(fd, &copy, flags);
-    address_leave(&target);
+    darwin_socket_address_leave(&target);
     return count;
 }
 DARWIN_SHIM(sendmsg)
@@ -306,16 +251,16 @@ static ssize_t shim_sendto(int fd, const void *buffer, size_t size, int flags, c
     if (address == nullptr) {
         return sendto(fd, buffer, size, flags, address, length);
     }
-    host_address target;
+    darwin_socket_address target;
     int error = address_in(address, length, DARWIN_ACCESS_READ, &target);
     if (error != 0) {
         return shim_fail(error);
     }
-    if (!address_enter(&target)) {
+    if (!darwin_socket_address_enter(&target)) {
         return -1;
     }
     ssize_t count = sendto(fd, buffer, size, flags, (const struct sockaddr *)&target.storage, target.length);
-    address_leave(&target);
+    darwin_socket_address_leave(&target);
     return count;
 }
 DARWIN_SHIM(sendto)

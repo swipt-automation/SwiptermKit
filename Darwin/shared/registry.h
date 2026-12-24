@@ -5,7 +5,7 @@
 #include <stdatomic.h>
 #include <time.h>
 
-#define DARWIN_REGISTRY_VERSION 10
+#define DARWIN_REGISTRY_VERSION 11
 
 enum {
     DARWIN_SLOT_COUNT = 2048,
@@ -30,6 +30,8 @@ typedef struct {
     _Atomic uint32_t sequence;
     _Atomic pid_t responsible;
     _Atomic uint32_t quarantine;
+    // The nice value of a virtual process. The sandbox of an extension denies setpriority(2).
+    _Atomic int32_t priority;
     _Atomic uint32_t credentials[sizeof(darwin_cred) / sizeof(uint32_t)];
     // The part of what a process of the runner used that is in `usage` of the registry.
     _Atomic uint64_t counted_ticks;

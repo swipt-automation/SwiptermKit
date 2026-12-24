@@ -1,6 +1,7 @@
 #include "control/backend.h"
 #include "control/data.h"
 #include "control/files.h"
+#include "control/launchd.h"
 #include "control/server.h"
 #include "control/system.h"
 #include "shared/directory.h"
@@ -276,25 +277,24 @@ static int spawn_runner(darwin_container *container, const swipterm_darwin_spawn
     return code;
 }
 
-static int spawn_container(darwin_container *container, const swipterm_darwin_spawn_options *options, bool service,
-                           pid_t *pid_out, char **error_message) {
-    darwin_cred cred;
-    if (!darwin_users_login(container, options->user, &cred)) {
-        darwin_set_error(error_message, "%s: no such user", options->user);
-        return ENOENT;
-    }
-    darwin_slot *slot = darwin_slot_claim(container, &cred);
+static int spawn_container(darwin_container *container, const swipterm_darwin_spawn_options *options,
+                           const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
+                           char **error_message) {
+    darwin_slot *slot = darwin_slot_claim(container, cred);
     darwin_program program = {
         .path = (char *)options->path,
         .argv = (char **)options->argv,
         .envp = (char **)options->envp,
         .session = options->session,
     };
+    if (attributes) {
+        program.attributes = *attributes;
+    }
     int code = slot ? darwin_program_write(container, slot, &program) : EAGAIN;
     if (!code) {
         if (container->backend) {
-            code = service ? container->backend->spawn_service(container, options, slot, pid_out, error_message)
-                           : container->backend->spawn(container, options, slot, pid_out, error_message);
+            code = attributes ? container->backend->spawn_service(container, options, slot, pid_out, error_message)
+                              : container->backend->spawn(container, options, slot, pid_out, error_message);
         } else {
             code = spawn_runner(container, options, slot, pid_out, error_message);
         }
@@ -307,10 +307,23 @@ static int spawn_container(darwin_container *container, const swipterm_darwin_sp
 
 int swipterm_darwin_spawn(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
                           char **error_message) {
-    return spawn_container(container, options, false, pid_out, error_message);
+    darwin_cred cred;
+    if (!darwin_users_login(container, options->user, &cred)) {
+        darwin_set_error(error_message, "%s: no such user", options->user);
+        return ENOENT;
+    }
+    swipterm_darwin_spawn_options session = *options;
+    const char **environment = options->session ? darwin_launch_session(container, cred.uid, options->envp) : nullptr;
+    if (environment) {
+        session.envp = environment;
+    }
+    int error = spawn_container(container, &session, &cred, nullptr, pid_out, error_message);
+    darwin_strings_free(environment);
+    return error;
 }
 
-int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
+int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
+                         const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
                          char **error_message) {
-    return spawn_container(container, options, true, pid_out, error_message);
+    return spawn_container(container, options, cred, attributes, pid_out, error_message);
 }

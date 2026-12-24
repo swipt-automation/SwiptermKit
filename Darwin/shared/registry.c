@@ -209,6 +209,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
         slot->sequence = 0;
         slot->responsible = 0;
         slot->quarantine = 0;
+        slot->priority = 0;
         slot->counted_ticks = 0;
         slot->counted_energy = 0;
         darwin_program_slot *program = &container->registry->programs[i];

@@ -10,7 +10,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static int append_history(darwin_container *container, const struct utmpx *record) {
+int darwin_wtmpx_append(darwin_container *container, const struct utmpx *record) {
     int fd = darwin_wtmpx_open(container);
     if (fd < 0) {
         return errno;
@@ -27,7 +27,7 @@ struct utmpx *darwin_utmpx_record(struct _utmpx *db, const struct utmpx *entry) 
     if (result == nullptr) {
         return nullptr;
     }
-    int error = append_history(db->container, result);
+    int error = darwin_wtmpx_append(db->container, result);
     if (error) {
         darwin_log("wtmpx: %s\n", strerror(error));
     }

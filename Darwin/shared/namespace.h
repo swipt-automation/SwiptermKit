@@ -35,8 +35,9 @@ typedef enum {
     LOOKUP_EXCLUSIVE,
 } darwin_lookup;
 
-bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, int dirfd, const char *path,
-                         darwin_lookup lookup, darwin_node *node);
+// `root` is the directory that absolute paths start from, as its path in the container without a trailing slash.
+bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, const char *root, int dirfd,
+                         const char *path, darwin_lookup lookup, darwin_node *node);
 bool darwin_node_sibling(const darwin_node *source, const char *name, darwin_node *target);
 bool darwin_node_locate(int fd, darwin_node *node);
 void darwin_node_release(darwin_node *node);

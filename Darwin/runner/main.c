@@ -1,6 +1,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/mounts.h"
+#include "runner/filesystem/root.h"
 #include "runner/loader/loader.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
@@ -79,6 +80,9 @@ static int start(const char *run_path, unsigned index, char **error_message) {
         return code;
     }
     darwin_users_init(&darwin_runtime);
+    if (darwin_guest.root && (code = darwin_root_set(darwin_guest.root))) {
+        return code;
+    }
     if (darwin_guest.sandbox && (code = darwin_sandbox_load(darwin_guest.sandbox))) {
         return code;
     }
@@ -88,7 +92,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     if (darwin_guest.proxy) {
         darwin_command_proxy();
     }
-    code = darwin_fd_enter();
+    code = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
     return code ?: darwin_fork_init();
 }
 

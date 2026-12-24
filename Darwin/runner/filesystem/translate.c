@@ -1,15 +1,22 @@
 #include "runner/filesystem/resolve.h"
 
+#include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 
+static bool resolve_path(const char *path, bool follow, darwin_node *node) {
+    return darwin_node_resolve(&darwin_runtime, nullptr, darwin_root(), AT_FDCWD, path,
+                               follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
+}
+
 static bool path_to_host(const char *path, char host[PATH_MAX], bool follow) {
     DARWIN_NODE(node);
-    if (darwin_namespace_resolve(&darwin_runtime, path, follow, &node)) {
+    if (resolve_path(path, follow, &node)) {
         return darwin_node_host_path(&node, host) == 0;
     }
     if (errno != ENOENT) {
@@ -33,7 +40,7 @@ static bool path_to_host(const char *path, char host[PATH_MAX], bool follow) {
             break;
         }
         *slash = '\0';
-        if (!darwin_namespace_resolve(&darwin_runtime, prefix, true, &node)) {
+        if (!resolve_path(prefix, true, &node)) {
             if (errno == ENOENT) {
                 continue;
             }
@@ -59,6 +66,7 @@ static bool path_to_host(const char *path, char host[PATH_MAX], bool follow) {
 
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     if (host[0] == '/' && darwin_guest_path_from_host(&darwin_runtime, host, guest)) {
+        darwin_root_strip(guest);
         return true;
     }
     strlcpy(guest, host, DARWIN_PATH_MAX);

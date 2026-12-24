@@ -27,6 +27,8 @@ typedef struct {
     _Atomic uint32_t revoked_gen;
     _Atomic uint32_t slave_epoch;
     _Atomic uint32_t master_epoch;
+    // The permissions of the slave device.
+    _Atomic uint32_t mode;
 } darwin_pty_page;
 
 // Host side of a terminal whose master is not a descriptor.
@@ -99,6 +101,9 @@ int darwin_client_pty_read(mach_port_t broker, const darwin_pty_handle *handle, 
 int darwin_client_pty_prepare_write(mach_port_t broker, const darwin_pty_handle *handle, pid_t group, bool blocked);
 int darwin_client_pty_control(mach_port_t broker, const darwin_pty_handle *handle, const darwin_pty_control *control,
                               bool blocked);
+// Return ENOENT when the terminal does not exist.
+int darwin_client_pty_get_mode(mach_port_t broker, uint32_t pty, mode_t *mode);
+int darwin_client_pty_set_mode(mach_port_t broker, uint32_t pty, mode_t mode);
 // Tells whether a descriptor that polls as readable is, after it discards markers of input that is gone.
 bool darwin_client_pty_readable(mach_port_t broker, const darwin_pty_handle *handle, int fd);
 

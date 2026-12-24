@@ -1,6 +1,7 @@
 #include "control/mount.h"
 
 #include "control/files.h"
+#include "control/launchd.h"
 #include "shared/container.h"
 #include "shared/files.h"
 #include "shared/log.h"
@@ -252,6 +253,9 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
     }
     darwin_mount_release(mount);
     pthread_mutex_unlock(&container->vfs.lock);
+    if (error == 0) {
+        darwin_launch_mounted(container);
+    }
     return darwin_error(error_message, "mount", guest_path, error);
 }
 

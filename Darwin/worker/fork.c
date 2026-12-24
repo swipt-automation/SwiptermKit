@@ -251,6 +251,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         slot->max_files = darwin_self->max_files;
         slot->responsible = darwin_responsible_pid(darwin_self);
         slot->quarantine = darwin_self->quarantine;
+        slot->priority = darwin_self->priority;
         slot->dyld_info = darwin_self->dyld_info;
         payload_state(&launch.state, slot, *mask);
         error = payload_directory(&ports, AT_FDCWD);

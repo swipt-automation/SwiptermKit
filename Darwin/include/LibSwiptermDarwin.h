@@ -64,6 +64,10 @@ typedef void (*swipterm_darwin_usage_handler)(void *context, const char *name, u
 void swipterm_darwin_collect_usage(swipterm_darwin_container *container, uint64_t minimum_cpu_nanoseconds,
                                    void *context, swipterm_darwin_usage_handler handler);
 
+// Starts what the property lists of launchd in the container ask for: the daemons, and the agents of `user` if the
+// container has that user. Until then a daemon only starts once a process looks up a service that it provides.
+void swipterm_darwin_start_services(swipterm_darwin_container *container, const char *user);
+
 // Makes `host_path` visible at `guest_path`. Its files belong to `owner` and `group`, ownership changes are ignored and
 // set-ID bits have no effect, as on external storage. The mount point and its missing ancestors are made where the
 // container keeps its own files (its root directory, the data layer and writable mounts) and go away on unmount;

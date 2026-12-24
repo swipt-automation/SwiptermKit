@@ -19,7 +19,11 @@ void terminals_reset(void);
 // Opens a terminal device of the container. Returns false when the path is not one.
 bool terminal_open(const char *path, int flags, int *fd_out);
 bool terminal_stat_path(const char *path, struct stat *info);
+// Returns false when the path is not a slave device.
+bool terminal_set_mode(const char *path, mode_t mode, int *error);
 void terminal_stat(int fd, struct stat *info);
+// Finds the path of the slave device behind a descriptor.
+bool terminal_slave_path(int fd, char *buffer, size_t size);
 
 ssize_t guest_read(int fd, void *buffer, size_t size);
 ssize_t guest_write(int fd, const void *buffer, size_t size);

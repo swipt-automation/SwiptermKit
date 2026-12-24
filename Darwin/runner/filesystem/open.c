@@ -140,10 +140,8 @@ static int open_guest(int dirfd, const char *path, int flags, mode_t mode, const
         }
         if ((flags & O_RESOLVE_BENEATH) != 0) {
             DARWIN_NODE(base);
-            if (path[0] == '/' ||
-                (dirfd == AT_FDCWD ? shim_getcwd(base.guest, sizeof(base.guest)) == nullptr
-                                   : !darwin_fd_resolve(dirfd, &base)) ||
-                (strcmp(base.guest, "/") != 0 && !path_within(node.guest, base.guest, strlen(base.guest)))) {
+            if (path[0] == '/' || !darwin_node_resolve_at(dirfd, ".", true, &base) ||
+                !path_within(node.guest, base.guest, strlen(base.guest))) {
                 errno = ENOTCAPABLE;
                 return -1;
             }

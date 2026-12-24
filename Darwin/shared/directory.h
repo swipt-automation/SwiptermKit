@@ -9,6 +9,8 @@
 
 typedef struct {
     char *name;
+    // All of its names.
+    char *names;
     char *gecos;
     char *home;
     char *shell;
@@ -20,6 +22,7 @@ typedef struct {
 
 typedef struct {
     char *name;
+    char *names;
     char *uuid;
     gid_t gid;
     char *members;

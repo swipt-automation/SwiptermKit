@@ -251,6 +251,7 @@ static int create(darwin_broker *broker, const struct termios *termios, const st
     item->page_entry = entry;
     item->hosted = hosted;
     item->slave_epoch = item->master_epoch = 1;
+    store(item->page->mode, S_IRUSR | S_IWUSR | S_IWGRP);
     TAILQ_INIT(&item->slaves);
     if (termios) {
         item->termios = *termios;
@@ -928,6 +929,20 @@ bool pty_message(darwin_broker *broker, process *process, broker_message *messag
         if (endpoint) {
             mark(endpoint);
         }
+        return true;
+    }
+    case BROKER_PTY_MODE: {
+        const broker_pty_mode *options = message->data;
+        pty *pty = pty_find(broker, options->pty);
+        if (!pty) {
+            broker_reply(&request, ENOENT, nullptr, 0);
+            return true;
+        }
+        if (options->set) {
+            store(pty->page->mode, options->mode);
+        }
+        uint32_t mode = atomic_load_explicit(&pty->page->mode, memory_order_relaxed);
+        broker_reply(&request, 0, &mode, sizeof(mode));
         return true;
     }
     default:

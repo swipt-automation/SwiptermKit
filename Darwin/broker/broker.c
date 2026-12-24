@@ -167,7 +167,7 @@ static void port_died(darwin_broker *broker, mach_port_t port) {
 // What a worker needs while it puts the image of a process in place.
 static bool allowed_early(mach_msg_id_t kind) {
     return kind == BROKER_SIGN_PREPARE || kind == BROKER_SET_GROUP || kind == BROKER_SET_SESSION ||
-           kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY;
+           kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY || kind == BROKER_PTY_MODE;
 }
 
 static void receive(darwin_broker *broker, broker_packet *packet) {

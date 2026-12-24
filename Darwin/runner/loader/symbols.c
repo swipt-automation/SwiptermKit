@@ -239,19 +239,16 @@ static void dlsym_cache_store(const void *handle, const char *name, uintptr_t ad
 static bool shim_has_host_state(const char *base) {
     const char *unprefixed = base + strspn(base, "_");
     return strncmp(unprefixed, "notify_", 7) == 0 || strncmp(unprefixed, "xpc_", 4) == 0 ||
-           strncmp(unprefixed, "dispatch_", 9) == 0 ||
-           strcmp(unprefixed, "bootstrap_look_up") == 0 ||
-           strcmp(unprefixed, "bootstrap_look_up2") == 0 ||
-           strcmp(unprefixed, "bootstrap_look_up3") == 0 ||
+           strncmp(unprefixed, "dispatch_", 9) == 0 || strcmp(unprefixed, "bootstrap_look_up") == 0 ||
+           strcmp(unprefixed, "bootstrap_look_up2") == 0 || strcmp(unprefixed, "bootstrap_look_up3") == 0 ||
            strcmp(unprefixed, "bootstrap_look_up_per_user") == 0 ||
            strcmp(unprefixed, "container_xpc_connection_is_shared") == 0 ||
            strcmp(unprefixed, "launch_version_for_user_service_4coresim") == 0 ||
            strcmp(unprefixed, "swipterm_crash_reporting") == 0 ||
            strcmp(unprefixed, "swipterm_distributed_listen") == 0 ||
-           strcmp(unprefixed, "swipterm_launch_job") == 0 ||
+           strcmp(unprefixed, "swipterm_launchd_request") == 0 ||
            strcmp(unprefixed, "swipterm_notify_register_host_check") == 0 ||
-           strcmp(unprefixed, "swipterm_xpc_register_listener") == 0 ||
-           strcmp(unprefixed, "swipterm_objc_route") == 0;
+           strcmp(unprefixed, "swipterm_xpc_register_listener") == 0 || strcmp(unprefixed, "swipterm_objc_route") == 0;
 }
 
 static lookup_result override_resolve(const char *library, const char *name, bool flat, uintptr_t *address) {

@@ -71,7 +71,8 @@ void darwin_load_chain_release(darwin_load_chain *link) {
 static const char *loader_directory(darwin_load_chain *link) {
     if (link->loader_directory == nullptr) {
         char host[PATH_MAX], guest[DARWIN_PATH_MAX];
-        const char *path = realpath(link->image->host_path, host) != nullptr && darwin_path_to_guest(host, guest)
+        const char *path = realpath(link->image->host_path, host) != nullptr &&
+                                   darwin_guest_path_from_host(&darwin_runtime, host, guest)
                                ? guest
                                : link->image->path;
         const char *slash = strrchr(path, '/');

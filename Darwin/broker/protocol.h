@@ -40,6 +40,7 @@ typedef enum : int32_t {
     BROKER_PTY_CONTROL,
     BROKER_PTY_CHECK_TOSTOP,
     BROKER_PTY_REARM_MARKER,
+    BROKER_PTY_MODE,
 } broker_kind;
 
 typedef struct {
@@ -125,6 +126,12 @@ typedef struct {
     bool blocked;
     darwin_pty_control control;
 } broker_pty_control;
+
+typedef struct {
+    uint32_t pty;
+    uint32_t mode;
+    bool set;
+} broker_pty_mode;
 
 typedef struct {
     // The queue became empty.

@@ -21,8 +21,8 @@ BINARY := $(BUILD)/swipterm-darwin-runner
 GUEST := $(addprefix runner/loader/,link.c images.c host.c search.c missing.c dyld_process.c dlfcn.c load.c macho.c \
 	segments.c fixups.c classes.c sections.c signature.c) \
 	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c) \
-	$(addprefix runner/filesystem/,directory.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c quarantine.c \
-	descriptors.c) $(wildcard runner/sandbox/*.c) runner/system/user_directories.c shared/program.c
+	$(addprefix runner/filesystem/,directory.c root.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c \
+	quarantine.c descriptors.c) $(wildcard runner/sandbox/*.c) runner/system/user_directories.c shared/program.c
 ADAPTED := $(filter-out $(GUEST) runner/main.c runner/loader/loader.c runner/process/fork.c runner/process/memory.c \
 	runner/process/wait.c,$(RUNNER))
 WORKER := $(GUEST) $(ADAPTED) $(wildcard worker/*.c worker/*.m worker/*.S) broker/client.c broker/message.c

@@ -20,6 +20,7 @@ typedef struct {
     bool session;
     bool proxy;
     bool prepared;
+    darwin_program_attributes attributes;
 } program_header;
 
 static void program_path(darwin_container *container, const darwin_slot *slot, char path[PATH_MAX]) {
@@ -38,11 +39,13 @@ static size_t vector_size(char **values, uint32_t *count) {
 static void serialize_program(const darwin_program *program, const program_header *header, void *buffer) {
     const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
+    const char *root = program->root ?: "";
     memcpy(buffer, header, sizeof(*header));
     char *cursor = (char *)buffer + sizeof(*header);
     cursor = stpcpy(cursor, program->path) + 1;
     cursor = stpcpy(cursor, exec_path) + 1;
     cursor = stpcpy(cursor, sandbox) + 1;
+    cursor = stpcpy(cursor, root) + 1;
     for (uint32_t i = 0; i < header->argc; ++i) {
         cursor = stpcpy(cursor, program->argv[i]) + 1;
     }
@@ -111,7 +114,8 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
     memcpy(name, header + 1, size - sizeof(*header));
     char *exec_path = name + strlen(name) + 1;
     char *sandbox = exec_path + strlen(exec_path) + 1;
-    char *cursor = sandbox + strlen(sandbox) + 1;
+    char *root = sandbox + strlen(sandbox) + 1;
+    char *cursor = root + strlen(root) + 1;
     for (uint32_t i = 0; i < header->argc; ++i) {
         argv[i] = cursor;
         cursor += strlen(cursor) + 1;
@@ -126,9 +130,11 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
         .argv = argv,
         .envp = envp,
         .sandbox = *sandbox ? sandbox : nullptr,
+        .root = *root ? root : nullptr,
         .session = header->session,
         .proxy = header->proxy,
         .prepared = header->prepared,
+        .attributes = header->attributes,
     };
     return 0;
 }
@@ -139,11 +145,17 @@ static void set_name(darwin_slot *slot, const char *path) {
 }
 
 int darwin_program_write(darwin_container *container, darwin_slot *slot, const darwin_program *program) {
-    program_header header = {.session = program->session, .proxy = program->proxy, .prepared = program->prepared};
+    program_header header = {
+        .session = program->session,
+        .proxy = program->proxy,
+        .prepared = program->prepared,
+        .attributes = program->attributes,
+    };
     const char *exec_path = program->exec_path ?: "";
     const char *sandbox = program->sandbox ?: "";
+    const char *root = program->root ?: "";
     size_t size = sizeof(header) + vector_size(program->argv, &header.argc) + vector_size(program->envp, &header.envc);
-    size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + 3;
+    size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + strlen(root) + 4;
     darwin_program_slot *entry = &container->registry->programs[darwin_slot_index(container, slot)];
     if (size <= DARWIN_PROGRAM_INLINE_MAX) {
         uint32_t seq = (atomic_load_explicit(&entry->sequence, memory_order_relaxed) + 1) | 1;

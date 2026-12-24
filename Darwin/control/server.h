@@ -2,6 +2,7 @@
 
 #include "shared/container.h"
 #include "shared/ipc.h"
+#include "shared/program.h"
 
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
@@ -10,7 +11,7 @@
 
 typedef struct darwin_services darwin_services;
 typedef struct client client;
-typedef struct service_job service_job;
+typedef struct service_process service_process;
 typedef struct broker_peer broker_peer;
 typedef struct command command;
 
@@ -23,8 +24,10 @@ struct darwin_services {
     xpc_connection_t broker;
     mach_port_t broker_port;
     broker_peer *peers;
-    service_job *jobs;
-    xpc_object_t submitted;
+    service_process *processes;
+    struct launch_domain *domains;
+    // The user whose agents run, whose domain also serves the processes of users without one.
+    uid_t login;
     pthread_mutex_t command_lock;
     command *commands;
 };
@@ -45,7 +48,8 @@ void darwin_services_shutdown(darwin_container *container);
 void darwin_services_free(darwin_container *container);
 void darwin_services_stop(darwin_container *container);
 
-int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options, pid_t *pid_out,
+int darwin_spawn_service(darwin_container *container, const swipterm_darwin_spawn_options *options,
+                         const darwin_cred *cred, const darwin_program_attributes *attributes, pid_t *pid_out,
                          char **error_message);
 
 bool darwin_command_receive(client *peer, ipc_packet *packet);
@@ -55,7 +59,12 @@ void darwin_commands_free(darwin_services *server);
 
 int darwin_broker_start(darwin_services *server);
 void darwin_broker_stop(darwin_services *server);
-void darwin_broker_process_ended(darwin_services *server, pid_t process);
+// Answers those who wait for the process, which is no longer listed.
+void darwin_broker_service_ended(darwin_services *server, service_process *process);
+
+// Reports what happened to the processes of a container with a backend.
+void darwin_service_exited(darwin_services *server, pid_t process, int status);
+void darwin_service_owner_ended(darwin_services *server, pid_t process);
 
 typedef struct darwin_login darwin_login;
 

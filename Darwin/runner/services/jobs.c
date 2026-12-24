@@ -1,8 +1,8 @@
 #include "runner/services/jobs.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "shared/directory.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 
@@ -24,153 +24,6 @@
 extern xpc_endpoint_t xpc_endpoint_create_mach_port_4sim(mach_port_t);
 #endif
 
-typedef enum {
-    PROCESS,
-    USER,
-    SYSTEM,
-} job_domain;
-
-typedef struct {
-    const char *name;
-    uid_t uid;
-    const unsigned char *instance;
-    xpc_object_t request;
-} job_search;
-
-static void add_variable(xpc_object_t environment, const char *key, const char *value) {
-    char *entry;
-    asprintf(&entry, "%s=%s", key, value);
-    xpc_array_set_string(environment, XPC_ARRAY_APPEND, entry);
-    free(entry);
-}
-
-static bool build_job(job_search *search, const char *path, xpc_object_t info, job_domain domain) {
-    bool bundle = domain == PROCESS;
-    const char *label = xpc_dictionary_get_string(info, bundle ? "CFBundleIdentifier" : "Label");
-    if (!label) {
-        return false;
-    }
-    xpc_object_t options = info;
-    const char *version = nullptr;
-    char executable[DARWIN_PATH_MAX];
-    const char *program;
-    xpc_object_t arguments = nullptr;
-    if (bundle) {
-        const char *file = xpc_dictionary_get_string(info, "CFBundleExecutable");
-        if (!file || strcmp(search->name, label)) {
-            return false;
-        }
-        snprintf(executable, sizeof(executable), "%s/Contents/MacOS/%s", path, file);
-        program = executable;
-        options = xpc_dictionary_get_dictionary(info, "XPCService");
-        const char *type = options ? xpc_dictionary_get_string(options, "ServiceType") : nullptr;
-        if (type && !strcmp(type, "User")) {
-            domain = USER;
-            version = xpc_dictionary_get_string(info, "CFBundleVersion");
-        } else if (type && !strcmp(type, "System")) {
-            domain = SYSTEM;
-        }
-    } else {
-        xpc_object_t names = xpc_dictionary_get_dictionary(info, "MachServices");
-        if (!names || !xpc_dictionary_get_value(names, search->name) || xpc_dictionary_get_bool(info, "Disabled")) {
-            return false;
-        }
-        arguments = xpc_dictionary_get_array(info, "ProgramArguments");
-        program = xpc_dictionary_get_string(info, "Program");
-        if (!program && arguments && xpc_array_get_count(arguments)) {
-            program = xpc_array_get_string(arguments, 0);
-        }
-        if (!program) {
-            return false;
-        }
-    }
-    xpc_object_t request = search->request;
-    uuid_string_t instance = {};
-    if (search->instance) {
-        uuid_unparse(search->instance, instance);
-    }
-    char *key;
-    switch (domain) {
-    case PROCESS:
-        asprintf(&key, "pid/%llu/%s/%s", (unsigned long long)darwin_self->unique_id, instance, label);
-        break;
-    case USER:
-        asprintf(&key, bundle ? "user/%u/%s/%s" : "agent/%u/%s/%s", search->uid, instance, label);
-        break;
-    case SYSTEM:
-        asprintf(&key, bundle ? "system/%s/%s" : "daemon/%s/%s", instance, label);
-        break;
-    }
-    xpc_dictionary_set_string(request, "key", key);
-    xpc_dictionary_set_bool(request, "isolated", domain == PROCESS || search->instance);
-    free(key);
-    xpc_dictionary_set_string(request, "label", label);
-    // A declared job owns its name even when its configured user cannot be resolved.
-    uid_t uid = domain == SYSTEM ? 0 : search->uid;
-    char username[256];
-    const char *user = options ? xpc_dictionary_get_string(options, "UserName") : nullptr;
-    if (user) {
-        darwin_cred cred;
-        if (!darwin_users_login(&darwin_runtime, user, &cred)) {
-            return true;
-        }
-        uid = cred.uid;
-    } else if (darwin_users_name(&darwin_runtime, uid, username, sizeof(username))) {
-        user = username;
-    } else {
-        return true;
-    }
-    xpc_dictionary_set_string(request, "user", user);
-    if (version) {
-        xpc_dictionary_set_string(request, "version", version);
-    }
-    xpc_dictionary_set_string(request, "path", program);
-    if (options) {
-        static const char *const paths[] = {"WorkingDirectory", "StandardInPath", "StandardOutPath",
-                                            "StandardErrorPath"};
-        for (size_t i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
-            const char *value = xpc_dictionary_get_string(options, paths[i]);
-            if (value) {
-                xpc_dictionary_set_string(request, paths[i], value);
-            }
-        }
-    }
-    if (arguments && xpc_array_get_count(arguments)) {
-        xpc_dictionary_set_value(request, "argv", arguments);
-    } else {
-        xpc_object_t argv = xpc_array_create_empty();
-        xpc_array_set_string(argv, XPC_ARRAY_APPEND, program);
-        xpc_dictionary_set_value(request, "argv", argv);
-        xpc_release(argv);
-    }
-    xpc_object_t variables = options ? xpc_dictionary_get_dictionary(options, "EnvironmentVariables") : nullptr;
-    xpc_object_t environment = xpc_array_create_empty();
-    if (variables) {
-        xpc_dictionary_apply(variables, ^bool(const char *key, xpc_object_t value) {
-            if (xpc_get_type(value) == XPC_TYPE_STRING && strcmp(key, "XPC_SERVICE_INSTANCE")) {
-                add_variable(environment, key, xpc_string_get_string_ptr(value));
-            }
-            return true;
-        });
-    }
-    add_variable(environment, "PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    add_variable(environment, "USER", user);
-    add_variable(environment, "LOGNAME", user);
-    char home[DARWIN_PATH_MAX], shell[DARWIN_PATH_MAX];
-    if (darwin_users_home(&darwin_runtime, uid, home, shell)) {
-        add_variable(environment, "HOME", home);
-        add_variable(environment, "SHELL", shell);
-    }
-    add_variable(environment, "XPC_SERVICE_NAME", label);
-    add_variable(environment, "XPC_FLAGS", "0x0");
-    if (search->instance) {
-        add_variable(environment, "XPC_SERVICE_INSTANCE", instance);
-    }
-    xpc_dictionary_set_value(request, "envp", environment);
-    xpc_release(environment);
-    return true;
-}
-
 static xpc_object_t pending_images;
 static xpc_object_t bundle_services;
 
@@ -191,39 +44,33 @@ static xpc_object_t read_plist(const char *path) {
     return darwin_plist_read(darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC));
 }
 
-static bool search_jobs(job_search *search, const char *directory, job_domain domain) {
+static void publish_services(const char *directory) {
     int fd = darwin_namespace_open(&darwin_runtime, directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) {
-        return false;
+        return;
     }
     DIR *listing = fdopendir(fd);
     if (!listing) {
         close(fd);
-        return false;
+        return;
     }
-    bool found = false;
-    const char *suffix = domain == PROCESS ? ".xpc" : ".plist";
+    const char *suffix = ".xpc";
     size_t length = strlen(suffix);
-    for (struct dirent *entry; !found && (entry = readdir(listing));) {
+    for (struct dirent *entry; (entry = readdir(listing));) {
         if (entry->d_name[0] == '.' || entry->d_namlen <= length ||
             strcmp(entry->d_name + entry->d_namlen - length, suffix)) {
             continue;
         }
         char path[DARWIN_PATH_MAX], plist[DARWIN_PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
-        snprintf(plist, sizeof(plist), "%s%s", path, domain == PROCESS ? "/Contents/Info.plist" : "");
+        snprintf(plist, sizeof(plist), "%s/Contents/Info.plist", path);
         xpc_object_t info = read_plist(plist);
         if (info) {
-            if (domain == PROCESS) {
-                publish_service(path, info);
-            } else {
-                found = build_job(search, path, info, domain);
-            }
+            publish_service(path, info);
             xpc_release(info);
         }
     }
     closedir(listing);
-    return found;
 }
 
 static void add_image(const char *path) {
@@ -265,7 +112,7 @@ static void add_image(const char *path) {
     if (matches) {
         char directory[DARWIN_PATH_MAX];
         snprintf(directory, sizeof(directory), "%s/XPCServices", root);
-        search_jobs(nullptr, directory, PROCESS);
+        publish_services(directory);
     }
 }
 
@@ -313,45 +160,60 @@ static void shim_xpc_add_bundle(const char *path, int flags) {
     pthread_mutex_lock(&darwin_locks.bundles);
     char directory[DARWIN_PATH_MAX];
     snprintf(directory, sizeof(directory), "%s/Contents/XPCServices", path);
-    search_jobs(nullptr, directory, PROCESS);
+    publish_services(directory);
     snprintf(directory, sizeof(directory), "%s/XPCServices", path);
-    search_jobs(nullptr, directory, PROCESS);
+    publish_services(directory);
     pthread_mutex_unlock(&darwin_locks.bundles);
 }
 DARWIN_SHIM(xpc_add_bundle)
 
-static void find_job(job_search *search, darwin_xpc_scope scope) {
-    if (scope == DARWIN_XPC_BOOTSTRAP || scope == DARWIN_XPC_BUNDLE) {
-        shim_xpc_init_services();
-        pthread_mutex_lock(&darwin_locks.bundles);
-        xpc_object_t service = xpc_dictionary_get_dictionary(bundle_services, search->name);
-        pthread_mutex_unlock(&darwin_locks.bundles);
-        if (service) {
-            build_job(search, xpc_dictionary_get_string(service, "path"),
-                      xpc_dictionary_get_dictionary(service, "info"), PROCESS);
-            return;
-        }
-        if (scope == DARWIN_XPC_BUNDLE) {
-            return;
-        }
+static xpc_object_t bundled_service(const char *name) {
+    shim_xpc_init_services();
+    pthread_mutex_lock(&darwin_locks.bundles);
+    xpc_object_t service = xpc_dictionary_get_dictionary(bundle_services, name);
+    pthread_mutex_unlock(&darwin_locks.bundles);
+    return service;
+}
+
+// Describes the process of a bundled service like a job. Returns whether it belongs to this process alone.
+static bool describe_service(xpc_object_t request, xpc_object_t service, uid_t uid, const unsigned char *instance) {
+    xpc_object_t info = xpc_dictionary_get_dictionary(service, "info");
+    const char *label = xpc_dictionary_get_string(info, "CFBundleIdentifier");
+    xpc_object_t options = xpc_dictionary_get_dictionary(info, "XPCService");
+    const char *type = options ? xpc_dictionary_get_string(options, "ServiceType") : nullptr;
+    bool user = type && !strcmp(type, "User");
+    bool system = type && !strcmp(type, "System");
+    uuid_string_t suffix = {};
+    if (instance) {
+        uuid_unparse(instance, suffix);
     }
-    if (scope != DARWIN_XPC_PRIVILEGED) {
-        char home[DARWIN_PATH_MAX];
-        if (darwin_users_home(&darwin_runtime, search->uid, home, nullptr)) {
-            char agents[DARWIN_PATH_MAX];
-            snprintf(agents, sizeof(agents), "%s/Library/LaunchAgents", home);
-            if (search_jobs(search, agents, USER)) {
-                return;
-            }
-        }
-        if (search_jobs(search, "/Library/LaunchAgents", USER) ||
-            search_jobs(search, "/System/Library/LaunchAgents", USER)) {
-            return;
-        }
+    char *key;
+    if (user) {
+        asprintf(&key, "user/%u/%s/%s", uid, suffix, label);
+    } else if (system) {
+        asprintf(&key, "system/%s/%s", suffix, label);
+    } else {
+        asprintf(&key, "pid/%llu/%s/%s", (unsigned long long)darwin_self->unique_id, suffix, label);
     }
-    if (!search_jobs(search, "/Library/LaunchDaemons", SYSTEM)) {
-        search_jobs(search, "/System/Library/LaunchDaemons", SYSTEM);
+    char program[DARWIN_PATH_MAX];
+    snprintf(program, sizeof(program), "%s/Contents/MacOS/%s", xpc_dictionary_get_string(service, "path"),
+             xpc_dictionary_get_string(info, "CFBundleExecutable"));
+    xpc_object_t definition = options ? xpc_copy(options) : xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(definition, "Program", program);
+    xpc_object_t description = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(description, "key", key);
+    xpc_dictionary_set_string(description, "label", label);
+    xpc_dictionary_set_int64(description, "uid", system ? -1 : (int64_t)uid);
+    xpc_dictionary_set_value(description, "definition", definition);
+    const char *version = user ? xpc_dictionary_get_string(info, "CFBundleVersion") : nullptr;
+    if (version) {
+        xpc_dictionary_set_string(description, "version", version);
     }
+    xpc_dictionary_set_value(request, "service", description);
+    xpc_release(description);
+    xpc_release(definition);
+    free(key);
+    return !user && !system;
 }
 
 // MARK: - Broker
@@ -418,67 +280,73 @@ static xpc_object_t broker_request(xpc_object_t request) {
     return reply;
 }
 
-// A managed system job is supplied by a running guest service instead of a LaunchDaemons plist.
-static xpc_object_t launch_job(const char *label, xpc_object_t plist) {
-    xpc_object_t request = xpc_dictionary_create_empty();
-    xpc_dictionary_set_string(request, "job_label", label);
-    if (plist) {
-        xpc_dictionary_set_value(request, "definition", plist);
+// Performs a request of the interfaces of launchd. Returns the reply, or NULL after setting errno.
+static xpc_object_t launchd_request(xpc_object_t request) {
+    xpc_object_t reply = broker_request(xpc_retain(request));
+    int error = xpc_get_type(reply) == XPC_TYPE_DICTIONARY ? (int)xpc_dictionary_get_int64(reply, "error") : EIO;
+    if (error) {
+        xpc_release(reply);
+        errno = error;
+        return nullptr;
     }
-    xpc_object_t reply = broker_request(request);
-    int error = EIO;
-    xpc_object_t result = nullptr;
-    if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY) {
-        error = (int)xpc_dictionary_get_int64(reply, "errno");
-        result = xpc_dictionary_get_dictionary(reply, "definition");
-        if (result) {
-            xpc_retain(result);
+    return reply;
+}
+DARWIN_SHIM_AS(swipterm_launchd_request, launchd_request)
+
+static int shim_launch_activate_socket(const char *name, int **descriptors, size_t *count) {
+    *descriptors = nullptr;
+    *count = 0;
+    xpc_object_t request = xpc_dictionary_create_empty();
+    xpc_dictionary_set_string(request, "launchd", "activate");
+    xpc_dictionary_set_string(request, "socket", name);
+    xpc_object_t reply = launchd_request(request);
+    xpc_release(request);
+    if (!reply) {
+        return errno;
+    }
+    xpc_object_t sockets = xpc_dictionary_get_array(reply, "descriptors");
+    size_t available = xpc_array_get_count(sockets);
+    *descriptors = calloc(available, sizeof(**descriptors));
+    for (size_t i = 0; i < available; ++i) {
+        int fd = darwin_fd_created(xpc_array_dup_fd(sockets, i));
+        if (fd >= 0) {
+            (*descriptors)[(*count)++] = fd;
         }
     }
     xpc_release(reply);
-    if (!result) {
-        errno = error ?: ENOENT;
-    }
-    return result;
+    return 0;
 }
-DARWIN_SHIM_AS(swipterm_launch_job, launch_job)
+DARWIN_SHIM(launch_activate_socket)
 
 xpc_object_t darwin_xpc_job(const char *name, uid_t uid, darwin_xpc_scope scope, bool non_launching,
                             const unsigned char *instance) {
     xpc_object_t request = xpc_dictionary_create_empty();
-    job_search search = {name, uid, instance, request};
-    find_job(&search, scope);
-    if (scope != DARWIN_XPC_BUNDLE && !xpc_dictionary_get_string(request, "key")) {
-        xpc_dictionary_set_bool(request, "managed", true);
-        if (instance) {
-            xpc_dictionary_set_uuid(request, "instance", instance);
-        }
-    }
-    if (scope == DARWIN_XPC_BUNDLE || scope == DARWIN_XPC_PRIVILEGED) {
-        xpc_dictionary_set_bool(request, "isolated", true);
-    }
+    xpc_object_t service =
+        scope == DARWIN_XPC_BOOTSTRAP || scope == DARWIN_XPC_BUNDLE ? bundled_service(name) : nullptr;
+    bool isolated = service ? describe_service(request, service, uid, instance)
+                            : scope == DARWIN_XPC_BUNDLE || scope == DARWIN_XPC_PRIVILEGED;
     xpc_dictionary_set_string(request, "lookup", name);
+    xpc_dictionary_set_int64(request, "uid", uid);
+    xpc_dictionary_set_bool(request, "bundle", scope == DARWIN_XPC_BUNDLE);
+    xpc_dictionary_set_bool(request, "privileged", scope == DARWIN_XPC_PRIVILEGED);
+    xpc_dictionary_set_bool(request, "isolated", isolated || instance);
     xpc_dictionary_set_bool(request, "non_launching", non_launching);
+    if (instance) {
+        xpc_dictionary_set_uuid(request, "instance", instance);
+    }
     return request;
 }
 
 xpc_object_t darwin_xpc_lookup(xpc_connection_t broker, xpc_object_t request) {
+    bool service = xpc_dictionary_get_value(request, "service") != nullptr;
+    if (!service && xpc_dictionary_get_bool(request, "bundle")) {
+        return nullptr;
+    }
     xpc_object_t reply = xpc_connection_send_message_with_reply_sync(broker, request);
     if (xpc_get_type(reply) == XPC_TYPE_DICTIONARY && !xpc_dictionary_get_value(reply, "endpoint") &&
-        !xpc_dictionary_get_string(request, "key")) {
-        xpc_object_t definition = xpc_dictionary_get_dictionary(reply, "definition");
-        job_search search = {xpc_dictionary_get_string(request, "lookup"), 0,
-                             xpc_dictionary_get_uuid(request, "instance"), request};
-        bool isolated = xpc_dictionary_get_bool(request, "isolated");
-        bool found = definition && build_job(&search, nullptr, definition, SYSTEM);
+        !xpc_dictionary_get_bool(reply, "declared")) {
         xpc_release(reply);
-        if (!found) {
-            return nullptr;
-        }
-        if (isolated) {
-            xpc_dictionary_set_bool(request, "isolated", true);
-        }
-        reply = xpc_connection_send_message_with_reply_sync(broker, request);
+        return nullptr;
     }
     return reply;
 }

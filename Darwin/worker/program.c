@@ -4,6 +4,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/mounts.h"
+#include "runner/filesystem/root.h"
 #include "runner/loader/dyld_process.h"
 #include "runner/loader/link.h"
 #include "runner/loader/load.h"
@@ -59,7 +60,6 @@ static int save_variables(void) {
 
 static struct rlimit initial_limits[RLIM_NLIMITS];
 static struct rlimit cached_limits[RLIM_NLIMITS];
-static int initial_priority;
 static bool limits_dirty;
 // Descriptors that the system opened in the process before the first program.
 static fd_set host_files;
@@ -398,22 +398,15 @@ int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t co
 }
 
 void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) {
-    int priority = initial_priority;
-    bool dirty = limits_dirty;
-    if (worker_tainted) {
-        priority = getpriority(PRIO_PROCESS, 0);
-        dirty |= priority != initial_priority;
-    }
     *state = (launch_state){
         .slot = (uint32_t)darwin_slot_index(&darwin_runtime, slot),
         .mask = mask,
         .umask = umask(0),
-        .priority = priority,
-        .has_limits = dirty,
+        .has_limits = limits_dirty,
     };
     strlcpy(state->name, slot->name, sizeof(state->name));
     umask(state->umask);
-    if (dirty) {
+    if (limits_dirty) {
         memcpy(state->limits, cached_limits, sizeof(state->limits));
     }
 }
@@ -422,10 +415,6 @@ void payload_apply_state(const launch_state *state) {
     umask(state->umask);
     if (!state->has_limits) {
         return;
-    }
-    if (state->priority != initial_priority && state->priority != getpriority(PRIO_PROCESS, 0)) {
-        setpriority(PRIO_PROCESS, 0, state->priority);
-        worker_taint();
     }
     for (int resource = 0; resource < RLIM_NLIMITS; ++resource) {
         const struct rlimit *limit = &state->limits[resource];
@@ -510,6 +499,12 @@ static int prepare_program(char **error_message) {
                     ?: init_files(error_message);
     if (error) {
         return error;
+    }
+    if (darwin_guest.root) {
+        error = darwin_error(error_message, "set", "the root directory", darwin_root_set(darwin_guest.root));
+        if (error) {
+            return error;
+        }
     }
     if (darwin_guest.sandbox) {
         error = darwin_error(error_message, "load", "the sandbox profile", darwin_sandbox_load(darwin_guest.sandbox));
@@ -602,7 +597,7 @@ static void run_program(void *context) {
         guest_sigmask(SIG_SETMASK, &mask, nullptr);
         darwin_command_proxy();
     }
-    int fd_error = darwin_fd_enter();
+    int fd_error = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
     if (!error) {
         error = fd_error;
     }
@@ -885,7 +880,6 @@ int program_init(char **error_message) {
         getrlimit(resource, &initial_limits[resource]);
         cached_limits[resource] = initial_limits[resource];
     }
-    initial_priority = getpriority(PRIO_PROCESS, 0);
     limits_dirty = false;
     darwin_mapping_prepare = prepare_mapping;
     darwin_unwind_init();

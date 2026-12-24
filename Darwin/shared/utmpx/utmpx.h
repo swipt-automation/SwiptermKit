@@ -64,6 +64,8 @@ struct utmpx *darwin_getutxline(struct _utmpx *, const struct utmpx *);
 struct utmpx *darwin_pututxline(struct _utmpx *, const struct utmpx *);
 /* darwin_pututxline for the database of the container, which also keeps a history and notifies of changes. */
 struct utmpx *darwin_utmpx_record(struct _utmpx *, const struct utmpx *);
+/* Add a record to the history of the container alone. Returns an errno code. */
+int darwin_wtmpx_append(darwin_container *, const struct utmpx *);
 
 const struct utmpx *darwin_utmpx_working_copy(const struct utmpx *, struct utmpx *temp, int onlyid);
 void darwin_utmpx_decode(const struct utmpx32 *, struct utmpx *);

@@ -1,6 +1,7 @@
 #include "runner/process/procinfo.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
@@ -132,6 +133,7 @@ static int process_info(const darwin_slot *slot, pid_t pid, int flavor, uint64_t
     info->pbi_flags = (info->pbi_flags & ~XNU_PROC_FLAG_CONTROLT) | (process.pty ? XNU_PROC_FLAG_CONTROLT : 0);
     info->e_tdev = process.pty ? (uint32_t)makedev(16, process.pty) : (uint32_t)NODEV;
     info->e_tpgid = (uint32_t)process.foreground;
+    info->pbi_nice = slot->priority;
     return bytes;
 #else
     return __proc_info(XNU_PROC_INFO_CALL_PIDINFO, host_pid, flavor, argument, buffer, size);
@@ -214,11 +216,11 @@ static int member_fds(pid_t pid, darwin_fd_info **out) {
     bool self = pid == (getpid)();
     for (int i = 0; i < bytes / (int)sizeof(*files); ++i) {
 #ifdef DARWIN_WORKER
-        bool listed = self ? darwin_fd_public(files[i].fd) &&
-                                 (terminal_known_fd(files[i].fd) ||
-                                  (!program_host_file(files[i].fd) &&
-                                   !program_guarded_fd_type(files[i].fd, files[i].type)))
-                           : darwin_fd_public(files[i].fd);
+        bool listed =
+            self ? darwin_fd_public(files[i].fd) &&
+                       (terminal_known_fd(files[i].fd) ||
+                        (!program_host_file(files[i].fd) && !program_guarded_fd_type(files[i].fd, files[i].type)))
+                 : darwin_fd_public(files[i].fd);
 #else
         bool listed = self ? darwin_fd_visible(files[i].fd) : darwin_fd_public(files[i].fd);
 #endif
@@ -251,7 +253,7 @@ static int list_fds(pid_t pid, void *buffer, int size) {
 
 static void guest_path(char *path) {
     char guest[DARWIN_PATH_MAX];
-    if (*path && darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
+    if (*path && darwin_path_to_guest(path, guest)) {
         memset(path, 0, MAXPATHLEN);
         strlcpy(path, guest, MAXPATHLEN);
     }

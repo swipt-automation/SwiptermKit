@@ -1,5 +1,6 @@
 #include "runner/filesystem/resolve.h"
 
+#include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "shared/descriptors.h"
 
@@ -15,7 +16,7 @@ static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin
         return false;
     }
     const darwin_cred *cred = darwin_cred_current();
-    bool resolved = darwin_node_resolve(&darwin_runtime, cred, dirfd, path, lookup, node);
+    bool resolved = darwin_node_resolve(&darwin_runtime, cred, darwin_root(), dirfd, path, lookup, node);
     if (path[0] != '/' || (resolved ? node->exists : errno != ENOENT)) {
         return resolved;
     }
@@ -32,7 +33,7 @@ static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin
             return true;
         }
     }
-    return darwin_node_resolve(&darwin_runtime, cred, AT_FDCWD, guest, lookup, node);
+    return darwin_node_resolve(&darwin_runtime, cred, "", AT_FDCWD, guest, lookup, node);
 }
 
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node) {

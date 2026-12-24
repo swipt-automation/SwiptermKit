@@ -19,11 +19,13 @@ int main(int argc, char **argv) {
     // name:uid[:password], an administrator
     char *users[4];
     int user_count = 0;
+    // Whose agents run next to the daemons.
+    const char *login = nullptr;
     static const char usage[] =
-        "usage: darwin_run [-u user] [-d directory] [-m host:guest[:ro]] [-U name:uid[:password]] "
+        "usage: darwin_run [-u user] [-d directory] [-m host:guest[:ro]] [-U name:uid[:password]] [-s user] "
         "system data path [argument ...]\n";
     int option;
-    while ((option = getopt(argc, argv, "d:m:u:U:")) != -1) {
+    while ((option = getopt(argc, argv, "d:m:s:u:U:")) != -1) {
         switch (option) {
         case 'U':
             if (user_count < 4) {
@@ -34,6 +36,9 @@ int main(int argc, char **argv) {
             if (mount_count < 16) {
                 mounts[mount_count++] = optarg;
             }
+            break;
+        case 's':
+            login = optarg;
             break;
         case 'd':
             working_directory = optarg;
@@ -115,6 +120,9 @@ int main(int argc, char **argv) {
             swipterm_darwin_destroy(container);
             return 1;
         }
+    }
+    if (login != nullptr) {
+        swipterm_darwin_start_services(container, login);
     }
     const char *path = argv[optind + 2];
     const char **arguments = (const char **)&argv[optind + 2];

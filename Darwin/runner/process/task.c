@@ -1,5 +1,6 @@
 #include "runner/process/process.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/loader/image.h"
 #include "runner/process/credentials.h"
 #include "runner/process/entitlements.h"
@@ -11,7 +12,9 @@
 #include <string.h>
 #include <mach/mach.h>
 #include <signal.h>
+#include <sys/param.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
@@ -127,7 +130,38 @@ int shim_killpg(pid_t group, int signal) {
 }
 DARWIN_SHIM(killpg)
 
+#ifdef DARWIN_WORKER
+static int process_priority(pid_t pid, const int *value) {
+    darwin_slot *slot = darwin_member(darwin_runtime.registry, pid);
+    darwin_cred target;
+    if (!slot || !darwin_slot_cred(slot, pid, &target)) {
+        return shim_fail(ESRCH);
+    }
+    if (!value) {
+        return slot->priority;
+    }
+    const darwin_cred *caller = darwin_cred_current();
+    if (caller->uid && caller->ruid && caller->uid != target.uid && caller->ruid != target.uid) {
+        return shim_fail(EPERM);
+    }
+    int priority = MAX(PRIO_MIN, MIN(*value, PRIO_MAX));
+    if (priority < slot->priority && caller->uid) {
+        return shim_fail(EACCES);
+    }
+    slot->priority = priority;
+    return 0;
+}
+#else
+static int process_priority(pid_t pid, const int *value) {
+    return value ? setpriority(PRIO_PROCESS, (id_t)pid, *value) : getpriority(PRIO_PROCESS, (id_t)pid);
+}
+#endif
+
 static int priority(int which, id_t who, const int *value) {
+    if (which == PRIO_PROCESS) {
+        pid_t pid = who ? (pid_t)who : getpid();
+        return member(pid) ? process_priority(pid, value) : shim_fail(ESRCH);
+    }
     if (which != PRIO_USER && which != PRIO_PGRP) {
         if (who != 0 && !member((pid_t)who)) {
             return shim_fail(ESRCH);
@@ -148,7 +182,7 @@ static int priority(int which, id_t who, const int *value) {
             continue;
         }
         errno = 0;
-        int result = value ? setpriority(PRIO_PROCESS, (id_t)pid, *value) : getpriority(PRIO_PROCESS, (id_t)pid);
+        int result = process_priority(pid, value);
         if (result == -1 && errno != 0) {
             error = errno;
         } else if (result < best) {
@@ -171,6 +205,46 @@ int shim_setpriority(int which, id_t who, int value) {
     return priority(which, who, &value);
 }
 DARWIN_SHIM(setpriority)
+
+#ifdef DARWIN_WORKER
+int shim_nice(int increment) {
+    int value = shim_getpriority(PRIO_PROCESS, 0) + increment;
+    if (shim_setpriority(PRIO_PROCESS, 0, value) != 0) {
+        return errno == EACCES ? shim_fail(EPERM) : -1;
+    }
+    return shim_getpriority(PRIO_PROCESS, 0);
+}
+DARWIN_SHIM(nice)
+#endif
+
+int darwin_process_apply(const darwin_program_attributes *attributes) {
+    if (!attributes->present) {
+        return 0;
+    }
+    umask(attributes->umask);
+    if (attributes->priority) {
+        // Only root of the host may raise the priority.
+        shim_setpriority(PRIO_PROCESS, 0, attributes->priority);
+    }
+    for (int resource = 0; resource < RLIM_NLIMITS; ++resource) {
+        bool soft = attributes->soft & (1u << resource), hard = attributes->hard & (1u << resource);
+        struct rlimit limit;
+        if (!soft && !hard) {
+            continue;
+        }
+        if (shim_getrlimit(resource, &limit) != 0) {
+            return errno;
+        }
+        if (hard) {
+            limit.rlim_max = MIN(limit.rlim_max, attributes->limits[resource].rlim_max);
+        }
+        limit.rlim_cur = MIN(soft ? attributes->limits[resource].rlim_cur : limit.rlim_cur, limit.rlim_max);
+        if (shim_setrlimit(resource, &limit) != 0) {
+            return errno;
+        }
+    }
+    return 0;
+}
 
 int shim_kpersona_pidinfo(pid_t pid, void *info) {
     return self_or_member(pid) ? kpersona_pidinfo(pid, info) : shim_fail(ESRCH);

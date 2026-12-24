@@ -27,6 +27,7 @@ static void directory_free(struct darwin_directory *directory) {
     for (size_t index = 0; index < directory->user_count; ++index) {
         user_entry *user = &directory->users[index];
         free(user->name);
+        free(user->names);
         free(user->gecos);
         free(user->home);
         free(user->shell);
@@ -36,6 +37,7 @@ static void directory_free(struct darwin_directory *directory) {
     for (size_t index = 0; index < directory->group_count; ++index) {
         group_entry *group = &directory->groups[index];
         free(group->name);
+        free(group->names);
         free(group->uuid);
         free(group->members);
         free(group->member_uuids);
@@ -175,6 +177,7 @@ static void user_record_add(struct darwin_directory *directory, xpc_object_t rec
         (user.name = record_string(record, "name")) == nullptr) {
         return;
     }
+    user.names = record_list(record, "name");
     user.gecos = record_string(record, "realname");
     user.home = record_string(record, "home");
     user.shell = record_string(record, "shell");
@@ -189,6 +192,7 @@ static void group_record_add(struct darwin_directory *directory, xpc_object_t re
     if (!record_id(record, "gid", &group.gid) || (group.name = record_string(record, "name")) == nullptr) {
         return;
     }
+    group.names = record_list(record, "name");
     group.uuid = record_string(record, "generateduid");
     group.members = record_list(record, "users");
     group.member_uuids = record_list(record, "groupmembers");
@@ -254,9 +258,25 @@ void darwin_directory_unlock(darwin_container *container) {
     pthread_mutex_unlock(&container->directory_lock);
 }
 
+static bool list_contains(const char *list, const char *item) {
+    if (list == nullptr || item == nullptr) {
+        return false;
+    }
+    size_t length = strlen(item);
+    for (const char *cursor = list; *cursor != '\0';) {
+        size_t member = strcspn(cursor, ",");
+        if (member == length && strncasecmp(cursor, item, length) == 0) {
+            return true;
+        }
+        cursor += member;
+        cursor += *cursor == ',' ? 1 : 0;
+    }
+    return false;
+}
+
 const user_entry *darwin_user_by_name(const struct darwin_directory *directory, const char *name) {
     for (size_t index = 0; index < directory->user_count; ++index) {
-        if (strcmp(directory->users[index].name, name) == 0) {
+        if (list_contains(directory->users[index].names, name)) {
             return &directory->users[index];
         }
     }
@@ -274,7 +294,7 @@ const user_entry *darwin_user_by_uid(const struct darwin_directory *directory, u
 
 const group_entry *darwin_group_by_name(const struct darwin_directory *directory, const char *name) {
     for (size_t index = 0; index < directory->group_count; ++index) {
-        if (strcmp(directory->groups[index].name, name) == 0) {
+        if (list_contains(directory->groups[index].names, name)) {
             return &directory->groups[index];
         }
     }
@@ -288,22 +308,6 @@ const group_entry *darwin_group_by_gid(const struct darwin_directory *directory,
         }
     }
     return nullptr;
-}
-
-static bool list_contains(const char *list, const char *item) {
-    if (list == nullptr || item == nullptr) {
-        return false;
-    }
-    size_t length = strlen(item);
-    for (const char *cursor = list; *cursor != '\0';) {
-        size_t member = strcspn(cursor, ",");
-        if (member == length && strncasecmp(cursor, item, length) == 0) {
-            return true;
-        }
-        cursor += member;
-        cursor += *cursor == ',' ? 1 : 0;
-    }
-    return false;
 }
 
 bool darwin_group_has_user(const group_entry *group, const char *name, const char *uuid) {

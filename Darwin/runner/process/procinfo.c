@@ -98,6 +98,7 @@ static bool kinfo_host(const darwin_slot *slot, pid_t pid, struct kinfo_proc *in
     struct extern_proc *proc = &info->kp_proc;
     struct eproc *eproc = &info->kp_eproc;
     proc->p_pid = pid;
+    proc->p_nice = (char)slot->priority;
     proc->p_stat = process.zombie ? SZOMB : process.stopped ? SSTOP : SRUN;
     proc->p_flag = (proc->p_flag & ~P_CONTROLT) | P_LP64 | (process.pty ? P_CONTROLT : 0);
     eproc->e_ppid = process.parent;

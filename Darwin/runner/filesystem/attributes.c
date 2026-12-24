@@ -1,5 +1,7 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/root.h"
+#include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
 #include "shared/metadata.h"
@@ -11,6 +13,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <utime.h>
+#ifdef DARWIN_WORKER
+#include "worker/terminal.h"
+#endif
 
 // MARK: - Attribute lists
 
@@ -109,6 +114,7 @@ int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned in
     if ((request->commonattr & ATTR_CMN_FULLPATH) != 0) {
         DARWIN_NODE(node);
         if (darwin_fd_resolve(fd, &node)) {
+            darwin_root_strip(node.guest);
             fullpath_attributes(request, options, guest_display(node.guest), buffer, size);
         }
     }
@@ -125,6 +131,7 @@ int shim_getattrlistat(int dirfd, const char *path, void *list, void *buffer, si
     if (getattrlist(host, list, buffer, size, (unsigned int)options | FSOPT_NOFOLLOW) != 0) {
         return -1;
     }
+    darwin_root_strip(node.guest);
     fullpath_attributes(list, (unsigned int)options, guest_display(node.guest), buffer, size);
     return 0;
 }
@@ -201,6 +208,12 @@ static int attr_change(const darwin_node *node, int fd, bool set_mode, mode_t mo
             attr.mode &= ~(S_ISUID | S_ISGID);
         }
     }
+#ifdef DARWIN_WORKER
+    int error;
+    if (terminal_set_mode(node->guest, attr.mode & ACCESSPERMS, &error)) {
+        return error ? shim_fail(error) : 0;
+    }
+#endif
     return darwin_meta_set(node->mount, fd, node->rel, &node->host, &attr);
 }
 
@@ -217,8 +230,18 @@ static bool path_writable(int dirfd, const char *path, int flags, const char *op
 
 static int file_attr_change(int fd, bool set_mode, mode_t mode, uid_t uid, gid_t gid) {
     DARWIN_NODE(node);
-    if (!darwin_fd_writable(fd, set_mode ? "file-write-mode" : "file-write-owner", &node) ||
-        (node.mount != nullptr && fstat(fd, &node.host) != 0)) {
+    const char *operation = set_mode ? "file-write-mode" : "file-write-owner";
+#ifdef DARWIN_WORKER
+    char terminal[PATH_MAX];
+    if (terminal_slave_path(fd, terminal, sizeof(terminal))) {
+        if (!darwin_namespace_resolve(&darwin_runtime, terminal, false, &node) ||
+            !darwin_node_writable(&node, operation)) {
+            return -1;
+        }
+        return attr_change(&node, -1, set_mode, mode, uid, gid);
+    }
+#endif
+    if (!darwin_fd_writable(fd, operation, &node) || (node.mount != nullptr && fstat(fd, &node.host) != 0)) {
         return -1;
     }
     return attr_change(&node, fd, set_mode, mode, uid, gid);

@@ -22,7 +22,6 @@ typedef struct {
     uint32_t fd_count;
     sigset_t mask;
     mode_t umask;
-    int32_t priority;
     // Whether the resource limits are not those of a new worker.
     bool has_limits;
     struct rlimit limits[RLIM_NLIMITS];

@@ -16,6 +16,8 @@
 #include <string.h>
 #include <sys/queue.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sysexits.h>
 #include <unistd.h>
 
 static_assert((int)SWIPTERM_DARWIN_TERMINAL_OUTPUT == (int)DARWIN_PTY_EVENT_OUTPUT &&
@@ -127,7 +129,7 @@ static void process_started(void *context, pid_t process, int error, const char 
             } else {
                 release_slot(registry, process, -1);
             }
-            darwin_broker_process_ended(workers->container->services, process);
+            darwin_service_exited(workers->container->services, process, W_EXITCODE(EX_CONFIG, 0));
         }
         return;
     }
@@ -141,7 +143,7 @@ static void process_started(void *context, pid_t process, int error, const char 
 static void process_ended(void *context, pid_t process) {
     workers *workers = context;
     release_slot(workers->container->registry, process, darwin_broker_ended_slot(workers->broker));
-    darwin_broker_process_ended(workers->container->services, process);
+    darwin_service_owner_ended(workers->container->services, process);
 }
 
 static void process_exited(void *context, pid_t process, int status) {
@@ -159,7 +161,9 @@ static void process_exited(void *context, pid_t process, int status) {
     if (login) {
         darwin_login_end(login);
     }
-    if (!service) {
+    if (service) {
+        darwin_service_exited(workers->container->services, process, status);
+    } else {
         workers->options.process_exited(workers->options.context, process, status);
     }
 }

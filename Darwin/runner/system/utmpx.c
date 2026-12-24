@@ -181,3 +181,66 @@ static struct lastlogx *shim_getlastlogx(uid_t uid, struct lastlogx *log) {
     return darwin_users_name(&darwin_runtime, uid, user, sizeof(user)) ? shim_getlastlogxbyname(user, log) : nullptr;
 }
 DARWIN_SHIM(getlastlogx)
+
+// MARK: - Interface of utmp
+
+// The SDK of iOS has no utmp.h.
+struct utmp {
+    char ut_line[8];
+    char ut_name[8];
+    char ut_host[16];
+    long ut_time;
+};
+
+static void shim_getutmp(const struct utmpx *record, struct utmp *result) {
+    memcpy(result->ut_line, record->ut_line, sizeof(result->ut_line));
+    memcpy(result->ut_name, record->ut_user, sizeof(result->ut_name));
+    memcpy(result->ut_host, record->ut_host, sizeof(result->ut_host));
+    result->ut_time = record->ut_tv.tv_sec;
+}
+DARWIN_SHIM(getutmp)
+
+static void shim_getutmpx(const struct utmp *record, struct utmpx *result) {
+    *result = (struct utmpx){.ut_type = USER_PROCESS, .ut_pid = getpid(), .ut_tv.tv_sec = record->ut_time};
+    memcpy(result->ut_line, record->ut_line, sizeof(record->ut_line));
+    memcpy(result->ut_user, record->ut_name, sizeof(record->ut_name));
+    memcpy(result->ut_host, record->ut_host, sizeof(record->ut_host));
+}
+DARWIN_SHIM(getutmpx)
+
+static void shim_login(const struct utmp *user) {
+    struct utmpx record;
+    shim_getutmpx(user, &record);
+    record.ut_type |= (short)UTMPX_AUTOFILL_MASK;
+    shim_setutxent();
+    shim_pututxline(&record);
+    shim_endutxent();
+}
+DARWIN_SHIM(login)
+
+static int shim_logout(const char *line) {
+    struct utmpx record = {.ut_type = (short)(UTMPX_AUTOFILL_MASK | UTMPX_DEAD_IF_CORRESPONDING_MASK | DEAD_PROCESS)};
+    strncpy(record.ut_line, line, sizeof(record.ut_line));
+    gettimeofday(&record.ut_tv, nullptr);
+    shim_setutxent();
+    bool found = shim_pututxline(&record) != nullptr;
+    shim_endutxent();
+    return found;
+}
+DARWIN_SHIM(logout)
+
+static void shim_logwtmp(const char *line, const char *user, const char *host) {
+    struct utmpx record = {};
+    if (strcmp(line, "~") == 0) {
+        record.ut_type = strcmp(user, "reboot") == 0 ? BOOT_TIME : SHUTDOWN_TIME;
+    } else {
+        record.ut_type = *user ? USER_PROCESS : DEAD_PROCESS;
+        record.ut_pid = getpid();
+        strncpy(record.ut_line, line, sizeof(record.ut_line));
+        strncpy(record.ut_user, user, sizeof(record.ut_user));
+        strncpy(record.ut_host, host, sizeof(record.ut_host));
+    }
+    gettimeofday(&record.ut_tv, nullptr);
+    darwin_wtmpx_append(&darwin_runtime, &record);
+}
+DARWIN_SHIM(logwtmp)

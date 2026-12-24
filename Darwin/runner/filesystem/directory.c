@@ -1,6 +1,7 @@
 #include "runner/filesystem/filesystem.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/filesystem/root.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/files.h"
@@ -75,7 +76,7 @@ char *shim_getcwd(char *buffer, size_t size) {
     if (getcwd(host, sizeof(host)) == nullptr) {
         return nullptr;
     }
-    if (!darwin_guest_path_from_host(&darwin_runtime, host, guest)) {
+    if (!darwin_path_to_guest(host, guest)) {
         errno = ENOENT;
         return nullptr;
     }
@@ -103,9 +104,25 @@ char *shim_getwd(char *buffer) {
 DARWIN_SHIM(getwd)
 
 int shim_chroot(const char *path) {
-    (void)path;
-    errno = EPERM;
-    return -1;
+    if (darwin_cred_current()->uid != 0) {
+        errno = EPERM;
+        return -1;
+    }
+    DARWIN_NODE(node);
+    struct stat info;
+    if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_stat(&node, &info) != 0) {
+        return -1;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    int error = darwin_root_set(node.guest);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 DARWIN_SHIM(chroot)
 

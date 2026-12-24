@@ -474,9 +474,7 @@ int shim_fcntl(int fd, int command, ...) {
         if (fcntl(fd, command, host) != 0) {
             return -1;
         }
-        if (!darwin_guest_path_from_host(&darwin_runtime, host, (char *)argument)) {
-            strcpy((char *)argument, host);
-        }
+        darwin_path_to_guest(host, (char *)argument);
         return 0;
     }
     }

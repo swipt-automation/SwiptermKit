@@ -393,13 +393,13 @@ static bool resolve_cwd(darwin_mounts *mounts, uint64_t generation, darwin_node 
     return true;
 }
 
-static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const darwin_cred *cred, int dirfd,
-                         const char *path, darwin_node *node, lookup_walk *walk) {
+static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const darwin_cred *cred, const char *root,
+                         int dirfd, const char *path, darwin_node *node, lookup_walk *walk) {
     char pending[DARWIN_PATH_MAX];
     const char *cursor = path;
     node->has_parent = false;
     node->has_base_fd = false;
-    node->guest[0] = '\0';
+    strcpy(node->guest, root);
     bool classified = false;
     if (path[0] != '/') {
         if (dirfd == AT_FDCWD) {
@@ -455,7 +455,9 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
             continue;
         }
         if (component_length == 2 && cursor[-1] == '.' && cursor[-2] == '.') {
-            pop_component(node->guest);
+            if (strcmp(node->guest, root) != 0) {
+                pop_component(node->guest);
+            }
             node->has_parent = false;
             if (!classify(mounts, node, nullptr, !last, walk)) {
                 return false;
@@ -503,7 +505,7 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
         memmove(pending + target_length, cursor, rest_length + 1);
         memcpy(pending, walk->target, target_length);
         if (walk->target[0] == '/') {
-            node->guest[0] = '\0';
+            strcpy(node->guest, root);
             kept_parent = false;
         } else {
             pop_component(node->guest);
@@ -533,8 +535,8 @@ void darwin_node_release(darwin_node *node) {
     node->mounts = nullptr;
 }
 
-bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, int dirfd, const char *path,
-                         darwin_lookup mode, darwin_node *node) {
+bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, const char *root, int dirfd,
+                         const char *path, darwin_lookup mode, darwin_node *node) {
     if (path[0] == '\0') {
         errno = ENOENT;
         return false;
@@ -557,13 +559,13 @@ bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, i
     walk.link = false;
     walk.target[0] = '\0';
     walk.mode = mode == LOOKUP_EXCLUSIVE && path[length - 1] == '/' ? LOOKUP_NOFOLLOW : mode;
-    bool resolved = resolve_with(mounts, mount_generation, cred, dirfd, path, node, &walk);
+    bool resolved = resolve_with(mounts, mount_generation, cred, root, dirfd, path, node, &walk);
     walk_set_directory(&walk, nullptr);
     return resolved;
 }
 
 bool darwin_namespace_resolve(darwin_container *container, const char *path, bool follow, darwin_node *node) {
-    return darwin_node_resolve(container, nullptr, AT_FDCWD, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
+    return darwin_node_resolve(container, nullptr, "", AT_FDCWD, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
 
 bool darwin_node_sibling(const darwin_node *source, const char *name, darwin_node *target) {

@@ -55,17 +55,22 @@ static int mount_devices(darwin_container *container, int root, char **error_mes
         const char *path;
         uint32_t flags;
         bool terminal;
+        bool console;
     } devices[] = {
-        {.path = "/dev/null"},    {.path = "/dev/ptmx", .terminal = true},
-        {.path = "/dev/random"},  {.path = "/dev/tty", .flags = MNT_IGNORE_OWNERSHIP, .terminal = true},
-        {.path = "/dev/urandom"}, {.path = "/dev/zero"},
+        {.path = "/dev/console", .console = true},
+        {.path = "/dev/null"},
+        {.path = "/dev/ptmx", .terminal = true},
+        {.path = "/dev/random"},
+        {.path = "/dev/tty", .flags = MNT_IGNORE_OWNERSHIP, .terminal = true},
+        {.path = "/dev/urandom"},
+        {.path = "/dev/zero"},
     };
 
     for (size_t i = 0; i < sizeof(devices) / sizeof(devices[0]); ++i) {
         const char *path = devices[i].path;
         const char *host = path;
         char placeholder[PATH_MAX];
-        if (container->backend != nullptr && devices[i].terminal) {
+        if (devices[i].console || (container->backend != nullptr && devices[i].terminal)) {
             code = terminal_placeholder(container, strrchr(path, '/') + 1, placeholder, error_message);
             if (code != 0) {
                 return code;
@@ -75,6 +80,9 @@ static int mount_devices(darwin_container *container, int root, char **error_mes
         darwin_mount_options options = {
             .flags = MNT_NOSUID | devices[i].flags,
             .metadata = DARWIN_METADATA_NONE,
+            // The console belongs to the user who logged in.
+            .owner = devices[i].console ? DARWIN_DATA_OWNER : 0,
+            .group = devices[i].console ? DARWIN_DATA_GROUP : 0,
         };
         code = darwin_mount_add(container, host, path, &options, error_message);
         if (code != 0) {

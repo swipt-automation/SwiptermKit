@@ -200,7 +200,8 @@ static xpc_connection_t host_service(darwin_conn *c) {
     return service;
 }
 
-static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker) {
+// A connection that only probes does not start the job that declares its name.
+static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker, bool probe) {
     pthread_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t service = c->service ? xpc_retain(c->service) : nullptr;
     bool ended = c->invalidation != nullptr;
@@ -213,6 +214,7 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker)
         disconnect_service(c, nullptr, "Registered service exited");
         return nullptr;
     }
+    xpc_dictionary_set_bool(c->job, "probe", probe);
     xpc_object_t reply = darwin_xpc_has_broker() ? darwin_xpc_lookup(broker, c->job) : nullptr;
     darwin_conn_identity remote = DARWIN_CONN_UNKNOWN;
     bool host = !reply;
@@ -227,7 +229,11 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker)
         if (remote.serial && remote.serial == xpc_dictionary_get_uint64(reply, "serial")) {
             service = xpc_dictionary_create_connection(reply, "endpoint");
         }
+    } else if (probe) {
+        xpc_release(reply);
+        return nullptr;
     }
+    bool declared = reply && xpc_dictionary_get_bool(reply, "declared");
     if (reply) {
         xpc_release(reply);
     }
@@ -252,7 +258,7 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker)
     ended = c->invalidation != nullptr;
     if (!ended) {
         c->host = host;
-        c->transient = !host && !xpc_dictionary_get_string(c->job, "key");
+        c->transient = !host && !declared;
         c->service = xpc_retain(service);
         c->remote = remote;
     }
@@ -400,10 +406,10 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
         c->job = darwin_xpc_job(c->name, c->uid, scope, c->non_launching, c->has_instance ? c->instance : nullptr);
         // Native clients report unknown names on activation, even without a
         // first send. Leave declared guest jobs cold until a message arrives.
-        if (!xpc_dictionary_get_string(c->job, "key")) {
+        if (!xpc_dictionary_get_value(c->job, "service")) {
             xpc_retain(connection);
             dispatch_async(c->send_queue, ^{
-                xpc_connection_t service = connect_service(c, connection);
+                xpc_connection_t service = connect_service(c, connection, true);
                 if (service) {
                     xpc_release(service);
                 }
@@ -477,7 +483,7 @@ static void shim_xpc_connection_send_message(xpc_connection_t connection, xpc_ob
     xpc_retain(connection);
     xpc_retain(message);
     dispatch_async(c->send_queue, ^{
-        xpc_connection_t service = connect_service(c, connection);
+        xpc_connection_t service = connect_service(c, connection, false);
         if (service) {
             xpc_connection_send_message(service, message);
             xpc_release(service);
@@ -523,7 +529,7 @@ static void shim_xpc_connection_send_message_with_reply(xpc_connection_t connect
     xpc_retain(connection);
     xpc_retain(message);
     dispatch_async(c->send_queue, ^{
-        xpc_connection_t service = connect_service(c, connection);
+        xpc_connection_t service = connect_service(c, connection, false);
         if (service) {
             xpc_connection_send_message_with_reply(service, message, target, ^(xpc_object_t reply) {
                 handler(reply_result(c, service, reply));
@@ -549,7 +555,7 @@ static xpc_object_t shim_xpc_connection_send_message_with_reply_sync(xpc_connect
         return xpc_connection_send_message_with_reply_sync(connection, message);
     }
     __block xpc_connection_t service;
-    dispatch_sync(c->send_queue, ^{ service = connect_service(c, connection); });
+    dispatch_sync(c->send_queue, ^{ service = connect_service(c, connection, false); });
     if (!service) {
         return xpc_retain(ERROR_INVALID);
     }

@@ -154,6 +154,13 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         return try workers.openTerminal(size: size)
     }
 
+    /// Starts the daemons and the agents of `user` that the property lists of launchd in the container ask for.
+    public func startServices(for user: String) async throws {
+        try await withContainer { container in
+            swipterm_darwin_start_services(container, user)
+        }
+    }
+
     /// Shows `hostDirectory` at `guestPath` with its files owned by `owner` and `group`, as external storage: ownership
     /// changes are ignored and set-ID bits have no effect.
     public func mount(

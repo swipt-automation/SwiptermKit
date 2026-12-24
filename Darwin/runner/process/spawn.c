@@ -1,5 +1,6 @@
 #include "runner/process/spawn.h"
 
+#include "runner/filesystem/root.h"
 #include "runner/process/executable.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
@@ -59,6 +60,7 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             }
             if (!replace) {
                 slot->quarantine = darwin_self->quarantine;
+                slot->priority = darwin_self->priority;
             }
 #ifdef DARWIN_WORKER
             pthread_mutex_unlock(&darwin_locks.fd);
@@ -122,9 +124,11 @@ static int spawn_process(pid_t *pid, const char *file, const posix_spawn_file_ac
     darwin_spawn_files files;
     int error = darwin_spawn_files_open(actions, &files);
     if (!error) {
-        darwin_launch request = {
-            .cred = *darwin_cred_current(),
-            .program = {.argv = (char **)argv, .envp = (char **)envp, .sandbox = (char *)darwin_sandbox_profile()}};
+        darwin_launch request = {.cred = *darwin_cred_current(),
+                                 .program = {.argv = (char **)argv,
+                                             .envp = (char **)envp,
+                                             .sandbox = (char *)darwin_sandbox_profile(),
+                                             .root = (char *)darwin_root()}};
         if (flags & POSIX_SPAWN_RESETIDS) {
             request.cred.uid = request.cred.ruid;
             request.cred.groups[0] = request.cred.rgid;
@@ -158,9 +162,11 @@ static int shim_posix_spawnp(pid_t *pid, const char *file, const posix_spawn_fil
 DARWIN_SHIM(posix_spawnp)
 
 static int exec_process(const char *file, char *const argv[], char *const envp[], const char *path) {
-    darwin_launch request = {
-        .cred = *darwin_cred_current(),
-        .program = {.argv = (char **)argv, .envp = (char **)envp, .sandbox = (char *)darwin_sandbox_profile()}};
+    darwin_launch request = {.cred = *darwin_cred_current(),
+                             .program = {.argv = (char **)argv,
+                                         .envp = (char **)envp,
+                                         .sandbox = (char *)darwin_sandbox_profile(),
+                                         .root = (char *)darwin_root()}};
     int error = darwin_executable_find(&request, AT_FDCWD, file, path);
     if (!error) {
         error = run_program(&request, true, false, nullptr, nullptr, nullptr);
