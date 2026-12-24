@@ -1426,6 +1426,12 @@ static int attach_default_virtio(vmm_machine_t *vm, const vmm_config_t *config) 
             return -ENOMEM;
         }
     }
+    if (config->host_callbacks->audio_start) {
+        vm->virtio_devs[VMM_VIRTIO_SLOT_SOUND] = virtio_snd_create(vm, VMM_VIRTIO_SLOT_SOUND, config->host_callbacks);
+        if (!vm->virtio_devs[VMM_VIRTIO_SLOT_SOUND]) {
+            return -ENOMEM;
+        }
+    }
     return 0;
 }
 

@@ -25,6 +25,7 @@ typedef struct vmm_config {
     uint8_t snapshot_key[32];
     const char *cmdline;
     swipterm_network *network;
+    const swipterm_callbacks *host_callbacks;
     void *callback_ctx;
     void (*on_halt)(void *ctx, bool reboot);
     void (*on_disk_growth)(void *ctx);

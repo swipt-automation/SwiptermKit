@@ -2,6 +2,7 @@
 #define VMM_VIRTIO_VIRTIO_MMIO_H
 
 #include "../common/vmm_types.h"
+#include "../include/CSwiptermKit/swipterm.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,7 +10,6 @@
 #include <sys/uio.h>
 
 typedef struct virtio_dev virtio_dev_t;
-typedef struct swipterm_network swipterm_network;
 
 uint64_t virtio_mmio_read(virtio_dev_t *dev, uint32_t offset, uint32_t size);
 void virtio_mmio_write(virtio_dev_t *dev, uint32_t offset, uint32_t size, uint64_t val);
@@ -26,6 +26,7 @@ size_t virtio_net_push_rx(virtio_dev_t *net, const struct iovec *iovs, const uin
 uint64_t virtio_net_features(virtio_dev_t *net);
 virtio_dev_t *virtio_balloon_create(vmm_machine_t *vm, uint32_t slot);
 virtio_dev_t *virtio_rng_create(vmm_machine_t *vm, uint32_t slot);
+virtio_dev_t *virtio_snd_create(vmm_machine_t *vm, uint32_t slot, const swipterm_callbacks *callbacks);
 virtio_dev_t *virtio_fs_create(vmm_machine_t *vm, uint32_t slot,
                                const char *tag, const char *host_root, bool read_only);
 

@@ -25,6 +25,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         let consoleOutput: (@Sendable (Data) -> Void)?
         let haltHandler: (@Sendable (HaltReason) -> Void)?
         let clipboard: (any LinuxClipboard)?
+        let audio: (any LinuxAudio)?
 
         public init(
             root: URL,
@@ -35,7 +36,8 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             blocksDevicePairing: Bool = false,
             consoleOutput: (@Sendable (Data) -> Void)? = nil,
             haltHandler: (@Sendable (HaltReason) -> Void)? = nil,
-            clipboard: (any LinuxClipboard)? = nil
+            clipboard: (any LinuxClipboard)? = nil,
+            audio: (any LinuxAudio)? = nil
         ) {
             self.root = root
             self.initMode = initMode
@@ -46,6 +48,7 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             self.consoleOutput = consoleOutput
             self.haltHandler = haltHandler
             self.clipboard = clipboard
+            self.audio = audio
         }
     }
 
@@ -191,7 +194,8 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         let callbacks = RuntimeCallbacks(
             consoleOutput: configuration.initMode == .system ? configuration.consoleOutput : nil,
             haltHandler: configuration.haltHandler,
-            clipboard: configuration.clipboard
+            clipboard: configuration.clipboard,
+            audio: configuration.audio
         )
         let network = try createNetwork(configuration.blocksDevicePairing)!
         for (port, enabled) in configuration.forwarding {

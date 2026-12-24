@@ -40,6 +40,7 @@ enum {
     VIRTIO_SLOT_FS_COUNT = 7,
     VIRTIO_SLOT_DISK_BASE = 12,
     VIRTIO_SLOT_DISK_COUNT = 4,
+    VIRTIO_SLOT_SOUND = 16,
 };
 
 typedef struct ev_node ev_node_t;

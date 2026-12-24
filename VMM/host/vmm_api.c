@@ -2303,7 +2303,7 @@ static int initramfs_get(uint8_t digest[CC_SHA256_DIGEST_LENGTH], const uint8_t 
 
 static void compute_snapshot_key(const uint8_t initramfs_digest[CC_SHA256_DIGEST_LENGTH], const boot_plan_t *plan,
                                  const char *cmdline, uint8_t key[CC_SHA256_DIGEST_LENGTH]) {
-    static const char tag[] = "swipterm-boot-5";
+    static const char tag[] = "swipterm-boot-6";
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
     CC_SHA256_Update(&ctx, tag, sizeof(tag));
@@ -2497,6 +2497,7 @@ static int boot_native_machine(swipterm_runtime *rt, const swipterm_kernel *kern
         .root_disk_path = disk_path,
         .cmdline = cmdline,
         .network = rt->network,
+        .host_callbacks = &rt->callbacks,
         .callback_ctx = rt,
         .on_halt = vmm_on_halt,
         .on_disk_growth = reclaim_mark_dirty,
@@ -2539,6 +2540,7 @@ static int boot_machine(swipterm_runtime *rt, const swipterm_options *options, b
         .root_disk_path = disk_path,
         .cmdline = cmdline,
         .network = rt->network,
+        .host_callbacks = &rt->callbacks,
         .callback_ctx = rt,
         .on_halt = vmm_on_halt,
         .on_disk_growth = reclaim_mark_dirty,

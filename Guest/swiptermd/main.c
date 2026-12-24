@@ -599,7 +599,8 @@ static int setup_boot_devices(void) {
         if (rc < 0)
             return rc;
     }
-    return 0;
+    rc = virtio_mmio_bind(VIRTIO_MMIO_ADDR(VIRTIO_SLOT_SOUND));
+    return rc == -ENODEV ? 0 : rc;
 }
 
 static bool virtiofs_available(void) {

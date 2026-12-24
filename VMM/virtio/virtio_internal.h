@@ -18,6 +18,7 @@ enum : uint32_t {
     VIRTIO_ID_RNG = 4,
     VIRTIO_ID_BALLOON = 5,
     VIRTIO_ID_VSOCK = 19,
+    VIRTIO_ID_SOUND = 25,
     VIRTIO_ID_FS = 26,
 };
 

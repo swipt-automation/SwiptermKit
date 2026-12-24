@@ -14,7 +14,7 @@ private func isReady(_ descriptor: Int32, for event: Int32) -> Bool {
 }
 
 public final class PipeReader: @unchecked Sendable {
-    private let fileDescriptor: Int32
+    public let fileDescriptor: Int32
     private let queue = DispatchQueue(label: "SwiptermSupport.PipeReader")
     private let events: DispatchEventSource
     private var requests: [IORequest<Data?>] = []
@@ -93,7 +93,7 @@ public final class PipeReader: @unchecked Sendable {
 }
 
 public final class PipeWriter: @unchecked Sendable {
-    private let fileDescriptor: Int32
+    public let fileDescriptor: Int32
     private let queue = DispatchQueue(label: "SwiptermSupport.PipeWriter")
     private let events: DispatchEventSource
     private var requests: [(data: Data, request: IORequest<Void>)] = []

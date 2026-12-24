@@ -84,6 +84,17 @@ typedef struct {
     size_t length;
 } swipterm_clipboard_item;
 
+typedef struct swipterm_audio_stream swipterm_audio_stream;
+
+typedef struct {
+    bool captures;
+    bool is_float;
+    uint32_t bits_per_sample;
+    uint32_t channels;
+    uint32_t sample_rate;
+    uint32_t period_frames;
+} swipterm_audio_format;
+
 typedef struct {
     void *context;
     void (*console_output)(void *context, const void *data, size_t length);
@@ -103,6 +114,9 @@ typedef struct {
     void (*device_close)(void *file);
     int (*clipboard_read)(void *context, const char *mime, void **data_out, size_t *length_out);
     void (*clipboard_write)(void *context, size_t count, const swipterm_clipboard_item *items);
+    // Returns the context of audio_stop. The host releases the stream when it no longer transfers.
+    void *(*audio_start)(void *context, swipterm_audio_stream *stream, const swipterm_audio_format *format);
+    void (*audio_stop)(void *context);
 } swipterm_callbacks;
 
 typedef enum {
@@ -216,6 +230,10 @@ void swipterm_invocation_release(swipterm_invocation *invocation);
 
 int swipterm_register_device(swipterm_runtime *runtime, const char *path, void *context);
 int swipterm_set_clipboard_offers(swipterm_runtime *runtime, size_t count, const char *const *mimes);
+
+// Returns the number of bytes that the guest had ready, or room for. The latency is the one of the hardware, in frames.
+size_t swipterm_audio_stream_transfer(swipterm_audio_stream *stream, void *data, size_t length, uint32_t latency);
+void swipterm_audio_stream_release(swipterm_audio_stream *stream);
 
 typedef void (*swipterm_usage_handler)(void *context, size_t count, const char *const *names,
                                        const uint64_t *energy_nanojoules, const uint64_t *cpu_microseconds);

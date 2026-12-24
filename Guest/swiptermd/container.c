@@ -1,6 +1,7 @@
 #include "swiptermd.h"
 #include "sock_addr_bpf.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -434,6 +435,39 @@ static int assemble_dev(void) {
     return 0;
 }
 
+static int assemble_sound(void) {
+    DIR *dir = opendir("/sys/class/sound");
+    if (!dir)
+        return errno == ENOENT ? 0 : -errno;
+    int rc = 0;
+    if (mkdir(GUEST_ROOT "/dev/snd", 0755) < 0 || mkdir(GUEST_ROOT "/run/udev", 0755) < 0 ||
+        mkdir(GUEST_ROOT "/run/udev/data", 0755) < 0)
+        rc = -errno;
+    struct dirent *entry;
+    while (rc == 0 && (entry = readdir(dir)) != NULL) {
+        if (entry->d_name[0] == '.')
+            continue;
+        char path[PATH_MAX];
+        if (strncmp(entry->d_name, "card", 4) == 0) {
+            // PulseAudio and PipeWire skip cards that udev has not initialized.
+            snprintf(path, sizeof(path), GUEST_ROOT "/run/udev/data/+sound:%s", entry->d_name);
+            rc = write_file(AT_FDCWD, path, "E:SOUND_INITIALIZED=1\n", O_CREAT | O_EXCL, 0644);
+            continue;
+        }
+        dev_t devnum;
+        snprintf(path, sizeof(path), "/sys/class/sound/%s/dev", entry->d_name);
+        rc = sysfs_devnum(path, &devnum);
+        if (rc == 0)
+            rc = device_permit(S_IFCHR, major(devnum), minor(devnum));
+        if (rc == 0) {
+            snprintf(path, sizeof(path), GUEST_ROOT "/dev/snd/%s", entry->d_name);
+            rc = make_device(path, S_IFCHR | 0666, major(devnum), minor(devnum));
+        }
+    }
+    closedir(dir);
+    return rc;
+}
+
 static int mount_optional_sysfs(const char *type, const char *path) {
     if (mount(type, path, type, api_mount_flags | MS_RDONLY, NULL) < 0 && errno != ENOENT && errno != ENODEV)
         return -errno;
@@ -613,6 +647,8 @@ int container_assemble(void) {
         rc = -errno;
     if (rc == 0)
         rc = assemble_run();
+    if (rc == 0)
+        rc = assemble_sound();
     if (rc == 0)
         assemble_kernel_modules();
     return rc;

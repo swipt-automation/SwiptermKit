@@ -7,15 +7,18 @@ final class RuntimeCallbacks: Sendable {
     let consoleOutput: (@Sendable (Data) -> Void)?
     let haltHandler: (@Sendable (LinuxRuntime.HaltReason) -> Void)?
     let clipboard: (any LinuxClipboard)?
+    let audio: (any LinuxAudio)?
 
     init(
         consoleOutput: (@Sendable (Data) -> Void)?,
         haltHandler: (@Sendable (LinuxRuntime.HaltReason) -> Void)?,
-        clipboard: (any LinuxClipboard)?
+        clipboard: (any LinuxClipboard)?,
+        audio: (any LinuxAudio)?
     ) {
         self.consoleOutput = consoleOutput
         self.haltHandler = haltHandler
         self.clipboard = clipboard
+        self.audio = audio
     }
 
     func makeTable() -> swipterm_callbacks {
@@ -121,7 +124,9 @@ final class RuntimeCallbacks: Sendable {
                     }
                 }
                 clipboard.write(decoded)
-            } : nil
+            } : nil,
+            audio_start: audio != nil ? LinuxAudioStream.start : nil,
+            audio_stop: LinuxAudioStream.stop
         )
     }
 }
