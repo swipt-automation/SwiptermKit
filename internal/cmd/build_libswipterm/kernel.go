@@ -4,7 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 
+	"github.com/sagernet/sing/common"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
 	"golang.org/x/sync/errgroup"
@@ -23,48 +26,53 @@ var kernelRuntimeSources = []string{
 	kernelRuntimePath + "/modules.S",
 }
 
+var kernelFlags = []string{"-O2", "-g", "-Wall", "-Wextra", "-Werror", "-fvisibility=hidden"}
+
 func buildKernel() error {
-	err := os.MkdirAll(kernelPath, 0o755)
+	archive := filepath.Join(buildPath, nativeKernel.files[0])
+	inputs, err := glob(kernelRuntimePath+"/*", kernelRuntimePath+"/include/*")
 	if err != nil {
 		return err
 	}
-	err = tool.Run(exec.Command("tar", "-xf", filepath.Join(buildPath, nativeKernel.files[0]), "-C", kernelPath))
-	if err != nil {
-		return err
+	inputs = append(common.Filter(inputs, func(path string) bool { return filepath.Ext(path) != "" }), archive)
+	signature := []string{strings.Join(kernelFlags, " ")}
+	for _, platform := range platforms {
+		sdkVersion, err := tool.Output(exec.Command("xcrun", "--sdk", platform.sdk, "--show-sdk-version"))
+		if err != nil {
+			return err
+		}
+		signature = append(signature, sdkVersion)
 	}
-	frameworks := make([]string, len(platforms))
-	var group errgroup.Group
-	for index, platform := range platforms {
-		group.Go(func() error {
-			objects, err := buildKernelObjects(platform)
+	extract := sync.OnceValue(func() error {
+		err := os.MkdirAll(kernelPath, 0o755)
+		if err != nil {
+			return err
+		}
+		return tool.Run(exec.Command("tar", "-xf", archive, "-C", kernelPath))
+	})
+	return updateXCFramework(kernelFrameworkName, inputs, strings.Join(signature, "\n"), func(platform platform) (string, error) {
+		err := extract()
+		if err != nil {
+			return "", err
+		}
+		objects, err := buildKernelObjects(platform)
+		if err != nil {
+			return "", err
+		}
+		return createFramework(kernelFrameworkName, platform, objects, func(contents, _ string) error {
+			header := kernelFrameworkName + ".h"
+			err := tool.CopyFile(filepath.Join(kernelRuntimePath, "include", header), filepath.Join(contents, "Headers", header), 0o644)
 			if err != nil {
 				return err
 			}
-			framework, err := createFramework(kernelFrameworkName, platform, objects, func(contents, _ string) error {
-				header := kernelFrameworkName + ".h"
-				err := tool.CopyFile(filepath.Join(kernelRuntimePath, "include", header), filepath.Join(contents, "Headers", header), 0o644)
-				if err != nil {
-					return err
-				}
-				err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
-				if err != nil {
-					return err
-				}
-				return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(
-					"framework module "+kernelFrameworkName+" {\n    umbrella header \""+header+"\"\n    export *\n}\n"), 0o644)
-			})
+			err = os.MkdirAll(filepath.Join(contents, "Modules"), 0o755)
 			if err != nil {
 				return err
 			}
-			frameworks[index] = framework
-			return nil
+			return os.WriteFile(filepath.Join(contents, "Modules", "module.modulemap"), []byte(
+				"framework module "+kernelFrameworkName+" {\n    umbrella header \""+header+"\"\n    export *\n}\n"), 0o644)
 		})
-	}
-	err = group.Wait()
-	if err != nil {
-		return err
-	}
-	return createXCFramework(kernelFrameworkName, frameworks)
+	})
 }
 
 func buildKernelObjects(platform platform) ([]string, error) {
@@ -85,11 +93,10 @@ func buildKernelObjects(platform platform) ([]string, error) {
 		output := filepath.Join(directory, filepath.Base(source)+".o")
 		objects[1+index] = output
 		group.Go(func() error {
-			arguments := []string{
-				"--sdk", platform.sdk, "clang", "-target", platform.target, "-isysroot", sdkPath, "-O2", "-g",
-				"-Wall", "-Wextra", "-Werror", "-fvisibility=hidden",
+			arguments := append([]string{
+				"--sdk", platform.sdk, "clang", "-target", platform.target, "-isysroot", sdkPath,
 				"-I" + kernelRuntimePath + "/include", "-I" + input,
-			}
+			}, kernelFlags...)
 			if filepath.Ext(source) == ".c" {
 				arguments = append(arguments, "-std=gnu2x")
 			}

@@ -134,7 +134,7 @@ jobs:
         if: needs.resolve.outputs.binary-exists != 'true'
         run: |
           gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build
-          go run ./internal/cmd/build_libswipterm
+          go run ./internal/cmd/build_libswipterm -archive
         env:
           GUEST_TAG: ${{ needs.resolve.outputs.guest-tag }}
 
