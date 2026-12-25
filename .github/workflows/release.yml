@@ -88,7 +88,7 @@ jobs:
       - resolve
       - guest
     if: ${{ always() && needs.resolve.result == 'success' && (needs.guest.result == 'success' || needs.guest.result == 'skipped') }}
-    runs-on: xcode-27
+    runs-on: blacksmith-6vcpu-macos-27
     timeout-minutes: 60
     steps:
       - name: Checkout
