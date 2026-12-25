@@ -2,6 +2,7 @@ import CSwiptermKit
 import Foundation
 import LibSwipterm
 @_exported import SwiptermSupport
+import System
 
 public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     public struct Configuration: Sendable {
@@ -92,10 +93,40 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
     /// `x16 = 0` detaches), and the debugger is asked to detach before this returns.
     public static func prepareJIT() throws {
         var message: UnsafeMutablePointer<CChar>?
-        guard swipterm_jit_prepare(&message) else {
+        guard swipterm_jit_prepare(nil, nil, &message) else {
             throw MessageError(consuming: message)
         }
     }
+
+    #if os(iOS)
+        /// Takes ownership of `debugServer`, a new connection to `com.apple.internal.dt.remote.debugproxy` of this device.
+        /// No other debugger may be attached to the process, which stops for about a second.
+        public static func prepareJIT(debugServer: FileDescriptor) async throws {
+            try await blocking {
+                defer { try? debugServer.close() }
+                var message: UnsafeMutablePointer<CChar>?
+                let isPrepared = withUnsafePointer(to: debugServer.rawValue) {
+                    swipterm_jit_prepare({ context, address, size, message in
+                        let start = UInt64(UInt(bitPattern: address))
+                        do {
+                            try enableJIT(
+                                context!.load(as: Int32.self),
+                                getpid(),
+                                [MemoryRange(start: start, end: start + UInt64(size))]
+                            )
+                            return true
+                        } catch {
+                            message?.pointee = strdup(error.localizedDescription)
+                            return false
+                        }
+                    }, UnsafeMutableRawPointer(mutating: $0), &message)
+                }
+                guard isPrepared else {
+                    throw MessageError(consuming: message)
+                }
+            }
+        }
+    #endif
 
     public var fileSystem: LinuxFileSystem {
         LinuxFileSystem(runtime: self)
