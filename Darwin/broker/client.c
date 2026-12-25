@@ -410,6 +410,25 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_of
     return error;
 }
 
+bool darwin_client_jit_available(mach_port_t broker) {
+    bool available = false;
+    return call(broker, BROKER_JIT_AVAILABLE, nullptr, 0, &available, sizeof(available)) == 0 && available;
+}
+
+int darwin_client_enable_jit(mach_port_t broker, const struct mach_vm_range *memory, size_t count, char *message,
+                             size_t capacity) {
+    broker_message request = {.kind = BROKER_ENABLE_JIT, .data = memory, .size = count * sizeof(*memory)};
+    broker_packet packet;
+    int error = call_message(broker, &request, false, &packet);
+    size_t size = MIN(packet.message.size, capacity - 1);
+    if (size) {
+        memcpy(message, packet.message.data, size);
+    }
+    message[size] = '\0';
+    broker_packet_dispose(&packet);
+    return error;
+}
+
 void darwin_pty_page_termios(const darwin_pty_page *page, struct termios *termios) {
     uint32_t sequence;
     do {

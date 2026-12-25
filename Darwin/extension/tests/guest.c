@@ -471,7 +471,6 @@ static int exec_target(char **arguments) {
     CHECK(umask(0) == 027);
     char directory[MAXPATHLEN];
     CHECK(getcwd(directory, sizeof(directory)) && strcmp(directory, "/usr") == 0);
-    CHECK(strcmp(getenv("NODE_OPTIONS"), "--jitless") == 0);
     CHECK(write(1, "started", 7) == 7);
     return 31;
 }

@@ -1,6 +1,7 @@
 #include "shared/mach_vm_compat.h"
 #include "worker/arena.h"
 #include "worker/control.h"
+#include "worker/jit.h"
 #include "worker/shim.h"
 
 #include <mach/vm_map.h>
@@ -51,8 +52,19 @@ static void taint_protection(uintptr_t address, size_t size, bool executable) {
 
 static void *shim_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
     bool executable = (protection & PROT_EXEC) != 0;
-    if ((flags & MAP_JIT) || (executable && (flags & MAP_ANON))) {
-        errno = flags & MAP_JIT ? EPERM : EACCES;
+    if (flags & MAP_JIT) {
+        if ((flags & (MAP_FIXED | MAP_SHARED)) || !(flags & MAP_ANON)) {
+            errno = EINVAL;
+            return MAP_FAILED;
+        }
+        return jit_mmap(size);
+    }
+    if ((flags & MAP_FIXED) && (flags & MAP_ANON) && jit_contains((uintptr_t)address, size)) {
+        jit_clear((uintptr_t)address, size);
+        return address;
+    }
+    if (executable && (flags & MAP_ANON)) {
+        errno = EACCES;
         return MAP_FAILED;
     }
     void *result = arena_mmap(address, size, protection, flags, fd, offset);
@@ -64,11 +76,34 @@ static void *shim_mmap(void *address, size_t size, int protection, int flags, in
     return result;
 }
 WORKER_SHIM(mmap)
-WORKER_SHIM_AS(munmap, arena_munmap)
+
+static int shim_munmap(void *address, size_t size) {
+    if ((uintptr_t)address % DARWIN_PAGE_SIZE == 0 && jit_contains((uintptr_t)address, size)) {
+        jit_munmap((uintptr_t)address, size);
+        return 0;
+    }
+    return arena_munmap(address, size);
+}
+WORKER_SHIM(munmap)
+
+static int shim_madvise(void *address, size_t size, int advice) {
+    if (!jit_contains((uintptr_t)address, size)) {
+        return madvise(address, size, advice);
+    }
+    if (advice == MADV_ZERO) {
+        jit_clear((uintptr_t)address, size);
+    }
+    return 0;
+}
+WORKER_SHIM(madvise)
+WORKER_SHIM_AS(posix_madvise, shim_madvise)
 
 static int shim_mprotect(void *address, size_t size, int protection) {
     uintptr_t start = (uintptr_t)address;
     bool executable = (protection & PROT_EXEC) != 0;
+    if (jit_contains(start, size)) {
+        return 0;
+    }
     if (executable && includes_anonymous(start, size)) {
         return shim_fail(EACCES);
     }
@@ -81,7 +116,7 @@ static int shim_mprotect(void *address, size_t size, int protection) {
 WORKER_SHIM(mprotect)
 
 static int shim_pthread_jit_write_protect_supported_np(void) {
-    return 0;
+    return jit_available();
 }
 WORKER_SHIM(pthread_jit_write_protect_supported_np)
 
@@ -124,7 +159,7 @@ static kern_return_t shim_mach_vm_deallocate(vm_map_t task, mach_vm_address_t ad
         return mach_vm_deallocate(task, address, size);
     }
     mach_vm_address_t start = address & ~(mach_vm_address_t)(DARWIN_PAGE_SIZE - 1);
-    return !size || arena_munmap((void *)start, address + size - start) == 0 ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
+    return !size || shim_munmap((void *)start, address + size - start) == 0 ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
 }
 WORKER_SHIM(mach_vm_deallocate)
 WORKER_SHIM_AS(vm_deallocate, shim_mach_vm_deallocate)
@@ -185,6 +220,10 @@ static kern_return_t shim_mach_vm_remap(vm_map_t task, mach_vm_address_t *addres
                                         mach_vm_offset_t mask, int flags, vm_map_t source,
                                         mach_vm_address_t source_address, boolean_t copy, vm_prot_t *protection,
                                         vm_prot_t *maximum, vm_inherit_t inheritance) {
+    if (task == mach_task_self() && source == task && !(flags & VM_FLAGS_ANYWHERE) && jit_contains(*address, size)) {
+        *protection = *maximum = VM_PROT_READ | VM_PROT_EXECUTE;
+        return jit_write(*address, (const void *)source_address, size) ? KERN_SUCCESS : KERN_PROTECTION_FAILURE;
+    }
     if (task == mach_task_self() && size && !(flags & VM_FLAGS_ANYWHERE) &&
         arena_image_overlaps(*address, (size_t)size)) {
         worker_taint();
@@ -206,6 +245,9 @@ static kern_return_t shim_mach_vm_protect(vm_map_t task, mach_vm_address_t addre
                                           boolean_t set_maximum, vm_prot_t new_protection) {
     if (task != mach_task_self()) {
         return mach_vm_protect(task, address, size, set_maximum, new_protection);
+    }
+    if (jit_contains(address, size)) {
+        return KERN_SUCCESS;
     }
     bool executable = !set_maximum && (new_protection & VM_PROT_EXECUTE);
     if (executable && includes_anonymous(address, (size_t)size)) {

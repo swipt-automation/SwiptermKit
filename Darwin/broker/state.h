@@ -337,7 +337,7 @@ struct darwin_broker {
     size_t launching_workers_count;
     size_t recycling_workers_count;
     size_t stopped_processes;
-    dispatch_group_t signing;
+    dispatch_group_t requests;
     broker_map workers_by_id;
     broker_map workers_by_port;
     broker_map processes_by_id;

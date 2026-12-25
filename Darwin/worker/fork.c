@@ -13,6 +13,7 @@
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
+#include "worker/jit.h"
 #include "worker/shim.h"
 #include "worker/launch.h"
 #include "worker/process.h"
@@ -121,8 +122,10 @@ static void take_memory(snapshot *snapshot) {
                                                .size = region->size});
             return;
         }
+        // The child gets it as data and makes it executable once it writes there.
+        bool jit = (region->protection & VM_PROT_EXECUTE) && jit_is_prepared(region->address);
         vm_prot_t protection = region->protection & VM_PROT_WRITE ? VM_PROT_DEFAULT : VM_PROT_READ;
-        bool upgradable = protection == VM_PROT_READ && (region->max_protection & VM_PROT_WRITE);
+        bool upgradable = protection == VM_PROT_READ && !jit && (region->max_protection & VM_PROT_WRITE);
         if (run.address + run.size != region->address || run.protection != protection || run.upgradable != upgradable) {
             add_memory(snapshot, run);
             if (snapshot->error) {
@@ -148,7 +151,7 @@ static void take_memory(snapshot *snapshot) {
             }
         }
         run.size += region->size;
-        if (region->protection != protection) {
+        if (region->protection != protection && !jit) {
             add_region(snapshot,
                        (fork_region){.kind = FORK_REGION_PROTECT,
                                      .protection = region->protection,
@@ -267,6 +270,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         error = libc_capture(&environment);
     }
     if (!error) {
+        jit_lock();
         heap_lock();
         arena_lock();
         stdio_capture();
@@ -274,6 +278,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         take_memory(&snapshot);
         arena_unlock();
         heap_unlock();
+        jit_unlock();
         guest_free(environment);
         error = snapshot.error;
         if (snapshot.error_message) {

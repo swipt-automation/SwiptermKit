@@ -436,16 +436,6 @@ void payload_apply_state(const launch_state *state) {
 
 // MARK: - Starting
 
-static char *find_variable(char **environment, const char *name) {
-    size_t length = strlen(name);
-    for (; *environment; ++environment) {
-        if (strncmp(*environment, name, length) == 0 && (*environment)[length] == '=') {
-            return *environment;
-        }
-    }
-    return nullptr;
-}
-
 static int finish_arguments(int *count_out) {
     size_t count = 0, variables = 0;
     while (darwin_guest.argv[count]) {
@@ -459,17 +449,13 @@ static int finish_arguments(int *count_out) {
         return ENOMEM;
     }
     // Startup code finds envp and apple directly after argv.
-    char **pointers = guest_calloc(count + variables + 6, sizeof(char *));
+    char **pointers = guest_calloc(count + variables + 5, sizeof(char *));
     if (!pointers) {
         return ENOMEM;
     }
     memcpy(pointers, darwin_guest.argv, count * sizeof(char *));
     char **environment = pointers + count + 1;
     memcpy(environment, darwin_guest.envp, variables * sizeof(char *));
-    if (!find_variable(darwin_guest.envp, "NODE_OPTIONS")) {
-        // Programs may write to their environment.
-        environment[variables++] = guest_strdup("NODE_OPTIONS=--jitless");
-    }
     environment[variables + 1] = executable;
     darwin_guest.argv = pointers;
     darwin_guest.envp = environment;

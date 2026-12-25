@@ -166,8 +166,9 @@ static void port_died(darwin_broker *broker, mach_port_t port) {
 
 // What a worker needs while it puts the image of a process in place.
 static bool allowed_early(mach_msg_id_t kind) {
-    return kind == BROKER_SIGN_PREPARE || kind == BROKER_SET_GROUP || kind == BROKER_SET_SESSION ||
-           kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY || kind == BROKER_PTY_MODE;
+    return kind == BROKER_SIGN_PREPARE || kind == BROKER_JIT_AVAILABLE || kind == BROKER_SET_GROUP ||
+           kind == BROKER_SET_SESSION || kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY ||
+           kind == BROKER_PTY_MODE;
 }
 
 static void receive(darwin_broker *broker, broker_packet *packet) {
@@ -328,7 +329,7 @@ static void destroy(darwin_broker *broker) {
     broker_map_free(&broker->ptys_by_id);
     broker_map_free(&broker->endpoints_by_id);
     free(broker->endpoints_by_stat);
-    dispatch_release(broker->signing);
+    dispatch_release(broker->requests);
     pthread_mutex_destroy(&broker->lock);
     free((void *)broker->options.worker_data);
     free(broker);
@@ -342,7 +343,7 @@ int darwin_broker_create(const darwin_broker_options *options, darwin_broker **b
         memcpy(worker_data, options->worker_data, options->worker_data_size);
     }
     broker->options.worker_data = worker_data;
-    broker->signing = dispatch_group_create();
+    broker->requests = dispatch_group_create();
     pthread_mutex_init(&broker->lock, nullptr);
     TAILQ_INIT(&broker->workers);
     TAILQ_INIT(&broker->image_slots);
@@ -408,7 +409,7 @@ void darwin_broker_destroy(darwin_broker *broker) {
     broker_wake(broker);
     pthread_mutex_unlock(&broker->lock);
     pthread_join(broker->thread, nullptr);
-    dispatch_group_wait(broker->signing, DISPATCH_TIME_FOREVER);
+    dispatch_group_wait(broker->requests, DISPATCH_TIME_FOREVER);
     worker *item;
     TAILQ_FOREACH(item, &broker->workers, entry) {
         worker_kill(broker, item);

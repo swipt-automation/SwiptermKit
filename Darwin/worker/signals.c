@@ -7,6 +7,7 @@
 #include "runner/runtime.h"
 #include "worker/control.h"
 #include "worker/glue.h"
+#include "worker/jit.h"
 #include "worker/shim.h"
 #include "worker/process.h"
 
@@ -327,8 +328,10 @@ static int install_action(int number, bool force) {
         host.sa_sigaction = glue_signal;
         host.sa_mask = action->sa_mask;
         host.sa_flags = action->sa_flags & ~(custom ? SA_RESETHAND : 0);
-        if (!custom) {
+        if (!custom || is_fault(number)) {
             sigfillset(&host.sa_mask);
+        }
+        if (!custom) {
             host.sa_flags = SA_RESTART | SA_ONSTACK;
         }
         host.sa_flags |= SA_SIGINFO;
@@ -499,6 +502,9 @@ static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context)
     if (number != SIGSEGV && number != SIGBUS) {
         return false;
     }
+    if (jit_handle_fault((uintptr_t)info->si_addr, context)) {
+        return true;
+    }
     darwin_missing_symbol_check((uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss));
     darwin_missing_symbol_check((uintptr_t)info->si_addr);
     return false;
@@ -570,7 +576,13 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
     frame->arguments[1] = (uintptr_t)&frame->info;
     frame->arguments[2] = (uintptr_t)interrupted;
     sigset_t blocked = interrupted->uc_sigmask | action.sa_mask;
-    thread_current()->mask = action.sa_flags & SA_NODEFER ? blocked : blocked | sigmask(number);
+    if (!(action.sa_flags & SA_NODEFER)) {
+        blocked |= sigmask(number);
+    }
+    thread_current()->mask = blocked;
+    if (is_fault(number)) {
+        pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
+    }
     errno = saved;
     return true;
 }

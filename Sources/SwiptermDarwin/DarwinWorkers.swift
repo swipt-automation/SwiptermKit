@@ -6,17 +6,20 @@ import SwiptermSupport
 public struct DarwinWorkers: Sendable {
     let launcher: any DarwinWorkerLauncher
     let signer: DarwinSigner?
+    let jit: (any DarwinJITDebugger)?
     let idle: Int
 
     /// Keeps `idle` extensions ready for new processes. Without a `signer`, the kernel must accept the files of the
-    /// container as they are.
+    /// container as they are. Without `jit`, programs cannot run code that they generate.
     public init(
         launcher: any DarwinWorkerLauncher,
         signer: DarwinSigner?,
+        jit: (any DarwinJITDebugger)?,
         idle: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 6), 8)
     ) {
         self.launcher = launcher
         self.signer = signer
+        self.jit = jit
         self.idle = idle
     }
 }
@@ -31,6 +34,15 @@ public protocol DarwinWorkerLauncher: Sendable {
 public protocol DarwinWorker: Sendable {
     /// Ends the process of the extension, even when it is still starting.
     func kill()
+}
+
+/// Debugs the extensions whose programs generate code.
+public protocol DarwinJITDebugger: Sendable {
+    /// Whether `enableJIT` may succeed. Must not block.
+    var isAvailable: Bool { get }
+
+    /// Attaches to the process, writes to every page of the memory and detaches.
+    func enableJIT(for process: pid_t, in memory: [Range<UInt64>]) async throws
 }
 
 /// Signs the code of containers with a development certificate. Containers may share it.
@@ -74,6 +86,29 @@ public final class DarwinSigner: @unchecked Sendable {
         message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
     ) -> Int32 {
         darwin_signed_cache_open(cache, source, offset, size, signed, digest, message)
+    }
+}
+
+private extension DarwinJITDebugger {
+    func enableJIT(
+        for process: pid_t, in memory: [Range<UInt64>], message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+    ) -> Int32 {
+        nonisolated(unsafe) var failure: (any Error)?
+        let finished = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                try await enableJIT(for: process, in: memory)
+            } catch {
+                failure = error
+            }
+            finished.signal()
+        }
+        finished.wait()
+        guard let failure else {
+            return 0
+        }
+        message?.pointee = strdup(failure.localizedDescription)
+        return EPERM
     }
 }
 
@@ -125,6 +160,13 @@ final class WorkerPool: @unchecked Sendable {
             sign: self.options.signer == nil ? nil : { context, source, offset, size, signed, digest, message in
                 WorkerPool.from(context).options.signer!
                     .sign(source, offset: offset, size: size, signed: signed, digest: digest, message: message)
+            },
+            jit_available: self.options.jit == nil ? nil : { context in
+                WorkerPool.from(context).options.jit!.isAvailable
+            },
+            enable_jit: self.options.jit == nil ? nil : { context, process, memory, count, message in
+                let memory = UnsafeBufferPointer(start: memory, count: count).map { $0.min_address ..< $0.max_address }
+                return WorkerPool.from(context).options.jit!.enableJIT(for: process, in: memory, message: message)
             },
             context: Unmanaged.passRetained(self).toOpaque()
         )

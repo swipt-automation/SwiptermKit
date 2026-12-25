@@ -612,7 +612,7 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
     typeof(broker->options.sign) prepare = broker->options.sign;
     void *context = broker->options.context;
     uint64_t worker_id = requester->id;
-    dispatch_group_async(broker->signing, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_group_async(broker->requests, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         struct request reply = request;
         int fd = -1;
         uint8_t digest[32] = {};
@@ -685,6 +685,28 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
             broker_reply_message(&reply, answer, 0);
         }
         free(text);
+    });
+}
+
+static void enable_jit(darwin_broker *broker, const worker *requester, const broker_message *message, request request) {
+    typeof(broker->options.enable_jit) enable = broker->options.enable_jit;
+    if (!enable) {
+        broker_reply(&request, ENOTSUP, nullptr, 0);
+        return;
+    }
+    void *context = broker->options.context;
+    pid_t pid = requester->identity.pid;
+    size_t count = message->size / sizeof(struct mach_vm_range);
+    struct mach_vm_range *memory = calloc(count, sizeof(*memory));
+    memcpy(memory, message->data, count * sizeof(*memory));
+    dispatch_group_async(broker->requests, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        struct request reply = request;
+        char *text = nullptr;
+        broker_message answer = {.error = enable(context, pid, memory, count, &text)};
+        broker_message_add_text(&answer, text);
+        broker_reply_message(&reply, answer, 0);
+        free(text);
+        free(memory);
     });
 }
 
@@ -798,6 +820,14 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
     }
     case BROKER_SIGN_PREPARE:
         sign(broker, requester, message, request);
+        return;
+    case BROKER_JIT_AVAILABLE: {
+        bool available = broker->options.jit_available && broker->options.jit_available(broker->options.context);
+        broker_reply(&request, 0, &available, sizeof(available));
+        return;
+    }
+    case BROKER_ENABLE_JIT:
+        enable_jit(broker, requester, message, request);
         return;
     default:
         message->reply = request.reply;
