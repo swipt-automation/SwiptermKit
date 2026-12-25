@@ -1,6 +1,15 @@
 .text
 .p2align 2
 
+.globl _jit_debugger_request
+_jit_debugger_request:
+    mov w16, w2
+.globl _jit_debugger_trap
+.alt_entry _jit_debugger_trap
+_jit_debugger_trap:
+    brk #0xf00d
+    ret
+
 // void jit_perform(uint64_t registers[32], const void *vectors, const void *stub)
 .globl _jit_perform
 _jit_perform:

@@ -16,6 +16,7 @@ void jit_clear(uintptr_t address, size_t size);
 void jit_munmap(uintptr_t address, size_t size);
 bool jit_write(uintptr_t address, const void *source, size_t size);
 
+bool jit_handle_trap(ucontext_t *context);
 bool jit_handle_fault(uintptr_t address, ucontext_t *context);
 
 void jit_lock(void);

@@ -189,10 +189,9 @@ static bool jit_available(void *context) {
     return options->jit_available(options->context);
 }
 
-static int enable_jit(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count,
-                      char **error_message) {
+static int attach_jit(void *context, pid_t pid, char **error_message) {
     const swipterm_darwin_workers *options = &((workers *)context)->options;
-    return options->enable_jit(options->context, pid, memory, count, error_message);
+    return options->attach_jit(options->context, pid, error_message);
 }
 
 static void process_used(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy) {
@@ -443,7 +442,7 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .pty_changed = terminal_changed},
         .sign = callbacks->sign ? sign : nullptr,
         .jit_available = callbacks->jit_available ? jit_available : nullptr,
-        .enable_jit = callbacks->enable_jit ? enable_jit : nullptr,
+        .attach_jit = callbacks->attach_jit ? attach_jit : nullptr,
         .process_used = process_used,
         .context = workers,
         .worker_data = container->run_path,

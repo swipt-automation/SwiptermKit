@@ -58,11 +58,10 @@ typedef struct {
     // files as they are.
     int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
-    // Whether enable_jit may succeed. Called with the lock of the broker held. NULL when it cannot.
+    // Whether attach_jit may succeed. Called with the lock of the broker held. NULL when it cannot.
     bool (*jit_available)(void *context);
-    // Has a debugger attach to a worker, write to every page of the memory and detach, on any thread and possibly at
-    // the same time as others. The broker frees the description of an error.
-    int (*enable_jit)(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count, char **error_message);
+    // Attaches to a worker on any thread and possibly at the same time as others. The broker frees the error.
+    int (*attach_jit)(void *context, pid_t pid, char **error_message);
     // Reports what a process with this name used since the last call, in the unit of mach_absolute_time and in
     // nanojoules. Called with the lock of the broker held.
     void (*process_used)(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy);
@@ -222,7 +221,6 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_of
 
 bool darwin_client_jit_available(mach_port_t broker);
 // Makes nothing but system calls. `message` receives the description of an error, or an empty string.
-int darwin_client_enable_jit(mach_port_t broker, const struct mach_vm_range *memory, size_t count, char *message,
-                             size_t capacity);
+int darwin_client_attach_jit(mach_port_t broker, char *message, size_t capacity);
 
 #endif

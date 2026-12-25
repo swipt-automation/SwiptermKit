@@ -38,11 +38,11 @@ public protocol DarwinWorker: Sendable {
 
 /// Debugs the extensions whose programs generate code.
 public protocol DarwinJITDebugger: Sendable {
-    /// Whether `enableJIT` may succeed. Must not block.
+    /// Whether `attach` may succeed. Must not block.
     var isAvailable: Bool { get }
 
-    /// Attaches to the process, writes to every page of the memory and detaches.
-    func enableJIT(for process: pid_t, in memory: [Range<UInt64>]) async throws
+    /// Returns once the debugger is ready to answer the worker's `brk #0xf00d` requests.
+    func attach(to process: pid_t) async throws
 }
 
 /// Signs the code of containers with a development certificate. Containers may share it.
@@ -90,14 +90,12 @@ public final class DarwinSigner: @unchecked Sendable {
 }
 
 private extension DarwinJITDebugger {
-    func enableJIT(
-        for process: pid_t, in memory: [Range<UInt64>], message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
-    ) -> Int32 {
+    func attach(to process: pid_t, message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
         nonisolated(unsafe) var failure: (any Error)?
         let finished = DispatchSemaphore(value: 0)
         Task {
             do {
-                try await enableJIT(for: process, in: memory)
+                try await attach(to: process)
             } catch {
                 failure = error
             }
@@ -164,9 +162,8 @@ final class WorkerPool: @unchecked Sendable {
             jit_available: self.options.jit == nil ? nil : { context in
                 WorkerPool.from(context).options.jit!.isAvailable
             },
-            enable_jit: self.options.jit == nil ? nil : { context, process, memory, count, message in
-                let memory = UnsafeBufferPointer(start: memory, count: count).map { $0.min_address ..< $0.max_address }
-                return WorkerPool.from(context).options.jit!.enableJIT(for: process, in: memory, message: message)
+            attach_jit: self.options.jit == nil ? nil : { context, process, message in
+                WorkerPool.from(context).options.jit!.attach(to: process, message: message)
             },
             context: Unmanaged.passRetained(self).toOpaque()
         )

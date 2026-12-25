@@ -34,11 +34,10 @@ typedef struct {
     // thread. NULL when the kernel accepts the files of containers as they are.
     int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
-    // Whether enable_jit may succeed. Must not block. NULL without support for JIT.
+    // Whether attach_jit may succeed. Must not block. NULL without support for JIT.
     bool (*jit_available)(void *context);
-    // Has a debugger attach to the process of an extension, write to every page of the memory and detach, or returns an
-    // errno value and a description that the caller frees. Called on any thread.
-    int (*enable_jit)(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count, char **error_message);
+    // Returns when the debugger is attached, or returns an errno value and a description that the caller frees.
+    int (*attach_jit)(void *context, pid_t pid, char **error_message);
     void *context;
 } swipterm_darwin_workers;
 

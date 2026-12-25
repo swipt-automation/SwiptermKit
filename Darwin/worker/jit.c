@@ -44,6 +44,8 @@ typedef struct {
 } request;
 
 extern void jit_perform(uint64_t registers[32], const void *vectors, const void *stub);
+extern uintptr_t jit_debugger_request(uintptr_t address, size_t size, unsigned command);
+extern const uint32_t jit_debugger_trap;
 
 static struct {
     os_unfair_lock lock;
@@ -165,6 +167,16 @@ static uintptr_t find_unused(size_t size) {
 
 // MARK: - Preparation
 
+bool jit_handle_trap(ucontext_t *context) {
+    _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
+    if (state->__pc != (uintptr_t)&jit_debugger_trap) {
+        return false;
+    }
+    state->__x[0] = 0;
+    state->__pc += 4;
+    return true;
+}
+
 static int map_alias(range range) {
     mach_vm_address_t alias = alias_of(range.address);
     vm_prot_t protection, maximum;
@@ -183,18 +195,29 @@ static int map_alias(range range) {
 }
 
 static int prepare_mappings(request *request) {
-    struct mach_vm_range memory[sizeof(request->ranges) / sizeof(*request->ranges)];
     for (size_t index = 0; index < request->count; ++index) {
         void *address = (void *)request->ranges[index].address;
         size_t size = request->ranges[index].size;
-        memory[index] = (struct mach_vm_range){(uintptr_t)address, (uintptr_t)address + size};
         if (mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED ||
             mprotect(address, size, PROT_READ | PROT_EXEC) != 0) {
             return errno;
         }
     }
-    int error = darwin_client_enable_jit(worker_process.broker, memory, request->count, request->message,
-                                         sizeof(request->message));
+    int error = darwin_client_attach_jit(worker_process.broker, request->message, sizeof(request->message));
+    if (error) {
+        return error;
+    }
+    sigset_t trap = sigmask(SIGTRAP), previous;
+    pthread_sigmask(SIG_UNBLOCK, &trap, &previous);
+    for (size_t index = 0; index < request->count; ++index) {
+        range region = request->ranges[index];
+        if (jit_debugger_request(region.address, region.size, 1) != region.address) {
+            error = EPERM;
+            break;
+        }
+    }
+    jit_debugger_request(0, 0, 0);
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     for (size_t index = 0; index < request->count && !error; ++index) {
         error = map_alias(request->ranges[index]);
     }

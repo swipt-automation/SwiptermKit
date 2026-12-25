@@ -415,9 +415,8 @@ bool darwin_client_jit_available(mach_port_t broker) {
     return call(broker, BROKER_JIT_AVAILABLE, nullptr, 0, &available, sizeof(available)) == 0 && available;
 }
 
-int darwin_client_enable_jit(mach_port_t broker, const struct mach_vm_range *memory, size_t count, char *message,
-                             size_t capacity) {
-    broker_message request = {.kind = BROKER_ENABLE_JIT, .data = memory, .size = count * sizeof(*memory)};
+int darwin_client_attach_jit(mach_port_t broker, char *message, size_t capacity) {
+    broker_message request = {.kind = BROKER_ATTACH_JIT};
     broker_packet packet;
     int error = call_message(broker, &request, false, &packet);
     size_t size = MIN(packet.message.size, capacity - 1);

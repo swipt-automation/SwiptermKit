@@ -138,10 +138,7 @@ typedef struct {
 bool swipterm_jit_is_prepared(void);
 bool swipterm_jit_is_enabled(void);
 void swipterm_jit_set_enabled(bool enabled);
-// Attaches a debugger to this process, has it write to every page of the memory and detaches it.
-typedef bool (*swipterm_jit_debugger)(void *context, void *address, size_t size, char **error_message);
-// Without a `debugger`, one that answers `brk #0xf00d` has to be attached on iOS.
-bool swipterm_jit_prepare(swipterm_jit_debugger debugger, void *context, char **error_message);
+bool swipterm_jit_prepare(char **error_message);
 
 int swipterm_root_kernels(const char *root_path, char ***releases_out, size_t *count_out);
 void swipterm_free_strings(char **strings, size_t count);
