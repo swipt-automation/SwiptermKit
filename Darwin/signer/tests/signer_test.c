@@ -213,7 +213,7 @@ static void test_formats(const darwin_signer *signer) {
     CHECK(darwin_signed_cache_open(cache, source, 0, (size_t)status_of(source).st_size + 1, &fd, nullptr, nullptr) ==
           EINVAL);
     close(source);
-    CHECK(run("test $(ls -A cache | wc -l) -eq 4") == 0);
+    CHECK(run("test $(ls cache | wc -l) -eq 4") == 0);
     darwin_signed_cache_destroy(cache);
 }
 
@@ -364,7 +364,7 @@ static void test_concurrency(const darwin_signer *signer) {
         pthread_join(threads[i], nullptr);
         CHECK(requests[i].inode == requests[0].inode);
     }
-    CHECK(run("test $(ls -A cache | wc -l) -eq 1") == 0);
+    CHECK(run("test $(ls cache | wc -l) -eq 1") == 0);
     darwin_signed_cache_destroy(cache);
 }
 

@@ -136,69 +136,40 @@ int darwin_hash_range(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA25
     return error;
 }
 
+static void hash_pages(const uint8_t *bytes, size_t size, uint8_t *hashes) {
+    for (size_t offset = 0; offset < size; offset += PAGE_SIZE_4K) {
+        CC_SHA256(bytes + offset, (CC_LONG)MIN(size - offset, PAGE_SIZE_4K), hashes);
+        hashes += HASH_SIZE;
+    }
+}
+
 int darwin_hash_slice(int fd, off_t offset, size_t size, uint8_t digest[CC_SHA256_DIGEST_LENGTH],
                       uint8_t **page_hashes_out, size_t *page_count_out, uint8_t **buffer_out, size_t buffer_limit) {
-    *page_hashes_out = nullptr;
-    *page_count_out = 0;
-    if (buffer_out != nullptr) {
-        *buffer_out = nullptr;
-    }
     size_t page_count = howmany(size, PAGE_SIZE_4K);
-    uint8_t *page_hashes = page_count == 0 ? nullptr : malloc(page_count * HASH_SIZE);
-    if (page_count != 0 && page_hashes == nullptr) {
-        return ENOMEM;
-    }
-    if (buffer_out != nullptr && size > 0 && size <= buffer_limit) {
-        uint8_t *buffer = malloc(size);
-        if (buffer == nullptr) {
-            free(page_hashes);
-            return ENOMEM;
-        }
-        int error = read_exactly(fd, buffer, size, offset);
-        if (error != 0) {
-            free(buffer);
-            free(page_hashes);
-            return error;
-        }
-        CC_SHA256(buffer, (CC_LONG)size, digest);
-        for (size_t i = 0; i < page_count; ++i) {
-            size_t pos = i * PAGE_SIZE_4K;
-            CC_SHA256(buffer + pos, (CC_LONG)MIN(size - pos, PAGE_SIZE_4K), page_hashes + i * HASH_SIZE);
-        }
-        *page_hashes_out = page_hashes;
-        *page_count_out = page_count;
-        *buffer_out = buffer;
-        return 0;
-    }
-    uint8_t *chunk = size == 0 ? nullptr : malloc(MIN(size, READ_SIZE));
-    if (size != 0 && chunk == nullptr) {
-        free(page_hashes);
-        return ENOMEM;
-    }
-    CC_SHA256_CTX context;
-    CC_SHA256_Init(&context);
-    int error = 0;
-    uint8_t *hash_cursor = page_hashes;
-    for (size_t done = 0; done < size && error == 0;) {
-        size_t count = MIN(size - done, READ_SIZE);
-        error = read_exactly(fd, chunk, count, offset + (off_t)done);
+    size_t capacity = size <= buffer_limit ? size : READ_SIZE;
+    uint8_t *page_hashes = malloc(page_count * HASH_SIZE);
+    uint8_t *buffer = malloc(capacity);
+    int error = page_hashes == nullptr || buffer == nullptr ? ENOMEM : 0;
+    for (size_t done = 0; done < size && error == 0; done += capacity) {
+        size_t count = MIN(size - done, capacity);
+        error = read_exactly(fd, buffer, count, offset + (off_t)done);
         if (error == 0) {
-            CC_SHA256_Update(&context, chunk, (CC_LONG)count);
-            for (size_t page = 0; page < count; page += PAGE_SIZE_4K) {
-                CC_SHA256(chunk + page, (CC_LONG)MIN(count - page, PAGE_SIZE_4K), hash_cursor);
-                hash_cursor += HASH_SIZE;
-            }
-            done += count;
+            hash_pages(buffer, count, page_hashes + done / PAGE_SIZE_4K * HASH_SIZE);
         }
     }
-    CC_SHA256_Final(digest, &context);
-    free(chunk);
     if (error != 0) {
+        free(buffer);
         free(page_hashes);
         return error;
     }
+    CC_SHA256(page_hashes, (CC_LONG)(page_count * HASH_SIZE), digest);
+    if (size > buffer_limit) {
+        free(buffer);
+        buffer = nullptr;
+    }
     *page_hashes_out = page_hashes;
     *page_count_out = page_count;
+    *buffer_out = buffer;
     return 0;
 }
 
@@ -219,9 +190,8 @@ static int hash_page_range(int fd, size_t start_page, size_t end_page, size_t co
     for (size_t offset = start_offset; offset < end_offset && error == 0; offset += chunk_cap) {
         size_t count = MIN(end_offset - offset, chunk_cap);
         error = read_exactly(fd, buffer, count, (off_t)offset);
-        for (size_t page = 0; page < count && error == 0; page += PAGE_SIZE_4K) {
-            CC_SHA256(buffer + page, (CC_LONG)MIN(count - page, PAGE_SIZE_4K), hashes);
-            hashes += HASH_SIZE;
+        if (error == 0) {
+            hash_pages(buffer, count, hashes + (offset - start_offset) / PAGE_SIZE_4K * HASH_SIZE);
         }
     }
     if (buffer != page_buffer) {

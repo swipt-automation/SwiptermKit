@@ -6,10 +6,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/clonefile.h>
+#include <sys/mman.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -32,6 +34,7 @@ enum {
 static_assert(CC_SHA256_DIGEST_LENGTH == 32);
 
 static const char staging_prefix[] = "staging.";
+static const char recent_name[] = ".recent-1";
 
 typedef struct {
     dev_t device;
@@ -44,8 +47,9 @@ typedef struct {
 typedef struct {
     file_version version;
     off_t offset;
-    size_t size;
+    _Atomic size_t size;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    uint64_t last_used;
 } recent_file;
 
 typedef struct {
@@ -78,7 +82,7 @@ struct darwin_signed_cache {
     uint64_t bytes_added;
     uint64_t last_lru_ns;
     content_lock *contents;
-    recent_file recent[RECENT_SETS][RECENT_WAYS];
+    recent_file (*recent)[RECENT_WAYS];
     fd_lru_entry fd_lru[FD_LRU_SLOTS];
     size_t fd_lru_count;
     size_t fd_lru_cap;
@@ -194,21 +198,30 @@ static size_t recent_set_index(const source_slice *source) {
     return (size_t)((hash >> 32) % RECENT_SETS);
 }
 
+static int map_recent(darwin_signed_cache *cache) {
+    int fd = openat(cache->directory, recent_name, O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return errno;
+    }
+    size_t size = RECENT_SETS * sizeof(*cache->recent);
+    void *recent =
+        ftruncate(fd, (off_t)size) == 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    int error = recent == MAP_FAILED ? errno : 0;
+    close(fd);
+    cache->recent = recent;
+    return error;
+}
+
 static bool recall_digest(darwin_signed_cache *cache, source_slice *source) {
     pthread_mutex_lock(&cache->lock);
     recent_file *set = cache->recent[recent_set_index(source)];
     bool found = false;
-    for (size_t i = 0; i < RECENT_WAYS; ++i) {
+    for (size_t i = 0; i < RECENT_WAYS && !found; ++i) {
         if (set[i].size == source->size && set[i].offset == source->offset &&
             same_version(&set[i].version, &source->version)) {
-            recent_file hit = set[i];
-            if (i > 0) {
-                memmove(&set[1], &set[0], i * sizeof(*set));
-                set[0] = hit;
-            }
-            memcpy(source->digest, hit.digest, sizeof(source->digest));
+            memcpy(source->digest, set[i].digest, sizeof(source->digest));
+            set[i].last_used = next_lru_timestamp(cache);
             found = true;
-            break;
         }
     }
     pthread_mutex_unlock(&cache->lock);
@@ -218,19 +231,24 @@ static bool recall_digest(darwin_signed_cache *cache, source_slice *source) {
 static void remember_digest(darwin_signed_cache *cache, const source_slice *source) {
     pthread_mutex_lock(&cache->lock);
     recent_file *set = cache->recent[recent_set_index(source)];
-    size_t victim = RECENT_WAYS - 1;
+    recent_file *entry = &set[0];
     for (size_t i = 0; i < RECENT_WAYS; ++i) {
         if (set[i].version.inode == source->version.inode && set[i].version.device == source->version.device &&
             set[i].offset == source->offset) {
-            victim = i;
+            entry = &set[i];
             break;
         }
+        if (set[i].last_used < entry->last_used) {
+            entry = &set[i];
+        }
     }
-    if (victim > 0) {
-        memmove(&set[1], &set[0], victim * sizeof(*set));
-    }
-    set[0] = (recent_file){.version = source->version, .offset = source->offset, .size = source->size};
-    memcpy(set[0].digest, source->digest, sizeof(set[0].digest));
+    atomic_store_explicit(&entry->size, 0, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    entry->version = source->version;
+    entry->offset = source->offset;
+    memcpy(entry->digest, source->digest, sizeof(entry->digest));
+    entry->last_used = next_lru_timestamp(cache);
+    atomic_store_explicit(&entry->size, source->size, memory_order_release);
     pthread_mutex_unlock(&cache->lock);
 }
 
@@ -480,8 +498,8 @@ static int make_copy(const darwin_signed_cache *cache, const source_slice *sourc
     snprintf(staging, sizeof(staging), "%s%08x%08x", staging_prefix, arc4random(), arc4random());
     format_hash(source->digest, identifier);
     int fd = -1;
-    int error = darwin_error(error_message, "copy", "the file",
-                             stage_slice(cache, source, source_buffer, staging, &fd));
+    int error =
+        darwin_error(error_message, "copy", "the file", stage_slice(cache, source, source_buffer, staging, &fd));
     if (source_changed(source)) {
         error = EAGAIN;
     }
@@ -528,7 +546,7 @@ static void visit_files(int directory, void (^visitor)(const char *name)) {
         return;
     }
     for (struct dirent *entry; (entry = readdir(stream)) != nullptr;) {
-        if (entry->d_type == DT_REG) {
+        if (entry->d_type == DT_REG && strcmp(entry->d_name, recent_name) != 0) {
             visitor(entry->d_name);
         }
     }
@@ -774,6 +792,13 @@ int darwin_signed_cache_create(const char *directory, uint64_t capacity, const d
         return ENOMEM;
     }
     cache->directory = fd;
+    int error = map_recent(cache);
+    if (error != 0) {
+        darwin_set_error(error_message, "%s/%s: %s", directory, recent_name, strerror(error));
+        close(fd);
+        free(cache);
+        return error;
+    }
     cache->capacity = capacity;
     cache->signer = signer;
     cache->total_bytes = total_bytes;
@@ -814,6 +839,7 @@ void darwin_signed_cache_destroy(darwin_signed_cache *cache) {
     for (size_t i = 0; i < cache->fd_lru_count; ++i) {
         close(cache->fd_lru[i].fd);
     }
+    munmap(cache->recent, RECENT_SETS * sizeof(*cache->recent));
     close(cache->directory);
     pthread_mutex_destroy(&cache->evict_lock);
     pthread_mutex_destroy(&cache->lock);
