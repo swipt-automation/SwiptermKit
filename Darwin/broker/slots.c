@@ -29,9 +29,8 @@ static size_t hash_image_key(const image_key *key) {
         memcpy(&h1, key->sha256 + 8, sizeof(h1));
         return broker_hash_u64(h0 ^ h1 ^ 1ULL);
     }
-    uint64_t value = key->stat.dev ^ (key->stat.ino * 0x9e3779b97f4a7c15ULL) ^
-                     ((uint64_t)key->stat.slice_offset << 1) ^ key->stat.slice_size ^
-                     (uint64_t)key->stat.mtime_sec ^ (uint64_t)key->stat.mtime_nsec;
+    uint64_t value = key->stat.dev ^ (key->stat.ino * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)key->stat.slice_offset << 1) ^
+                     key->stat.slice_size ^ (uint64_t)key->stat.mtime_sec ^ (uint64_t)key->stat.mtime_nsec;
     return broker_hash_u64(value ^ 2ULL);
 }
 

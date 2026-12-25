@@ -59,9 +59,8 @@ static _Atomic uint32_t users;
 
 static void record_high_fd(int fd) {
     int high = atomic_load_explicit(&terminal_high_fd, memory_order_relaxed);
-    while (fd > high &&
-           !atomic_compare_exchange_weak_explicit(&terminal_high_fd, &high, fd, memory_order_relaxed,
-                                                  memory_order_relaxed)) {}
+    while (fd > high && !atomic_compare_exchange_weak_explicit(&terminal_high_fd, &high, fd, memory_order_relaxed,
+                                                               memory_order_relaxed)) {}
 }
 
 static bool retain_terminal(terminal *item) {
@@ -111,8 +110,7 @@ bool terminal_known_fd(int fd) {
 }
 
 bool terminal_is_non_terminal(int fd) {
-    return (unsigned)fd < TERMINAL_FDS &&
-           atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal;
+    return (unsigned)fd < TERMINAL_FDS && atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal;
 }
 
 void terminal_mark_non_terminal(int fd) {

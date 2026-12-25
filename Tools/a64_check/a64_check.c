@@ -1205,7 +1205,7 @@ static int command_stats(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "-j") == 0) {
         char *jit_error = nullptr;
-        if (!swipterm_jit_prepare(&jit_error)) {
+        if (!swipterm_jit_prepare(nullptr, nullptr, &jit_error)) {
             fprintf(stderr, "swipterm_jit_prepare: %s\n", jit_error ? jit_error : "failed");
             free(jit_error);
             fprintf(stderr, "executable memory is unavailable\n");

@@ -526,8 +526,8 @@ void arena_release_image(uintptr_t base, size_t size) {
                     exec_ranges[pos] = exec_ranges[pos - 1];
                     --pos;
                 }
-                exec_ranges[pos] = (arena_exec_range){
-                    .address = mapping->address, .size = mapping->size, .offset = mapping->offset};
+                exec_ranges[pos] =
+                    (arena_exec_range){.address = mapping->address, .size = mapping->size, .offset = mapping->offset};
                 ++exec_count;
             }
         }

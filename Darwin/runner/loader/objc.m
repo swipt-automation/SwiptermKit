@@ -122,7 +122,7 @@ static int make_replacement_directory(const char *directory, char path[PATH_MAX]
 }
 
 static NSString *foundation_constant(const char *name) {
-    return *(NSString *__unsafe_unretained *)dlsym(RTLD_DEFAULT, name);
+    return *(NSString * __unsafe_unretained *)dlsym(RTLD_DEFAULT, name);
 }
 
 static NSError *replacement_error(int error) {
@@ -210,9 +210,7 @@ DARWIN_OVERRIDE(FOUNDATION, "_OBJC_CLASS_$_NSFileManager", .resolve = file_manag
 
 void darwin_objc_init(void) {
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        objc_setHook_getImageName(image_name, &previous_image_name);
-    });
+    dispatch_once(&once, ^{ objc_setHook_getImageName(image_name, &previous_image_name); });
     file_manager_class();
 }
 

@@ -22,7 +22,6 @@ enum : uint32_t {
     JIT_REGION_MIN = 16U << 20,
     JIT_PAGE_SIZE = 16U << 10,
     JIT_PROBE_STEP = 1U << 20,
-    JIT_BRK_F00D = 0xD43E01A0U,
     JIT_PROBE_VALUE = 0x5A17U,
 };
 
@@ -32,18 +31,12 @@ enum : uint32_t {
 #define JIT_DUAL_MAPPING 1
 #endif
 
-#if JIT_DUAL_MAPPING && !TARGET_OS_SIMULATOR
-#define JIT_DEBUGGER_HANDSHAKE 1
-#include <sys/sysctl.h>
-#else
-#define JIT_DEBUGGER_HANDSHAKE 0
-#endif
-
 _Atomic uint32_t cpu_jit_generation = 1;
 extern const uint32_t cpu_fast_base_offset;
 
 static struct {
     pthread_mutex_t prepare_lock;
+    pthread_mutex_t reserve_lock;
     _Atomic bool available;
     _Atomic bool prepared;
     _Atomic bool enabled;
@@ -56,6 +49,7 @@ static struct {
     uint32_t users;
 } jit_region = {
     .prepare_lock = PTHREAD_MUTEX_INITIALIZER,
+    .reserve_lock = PTHREAD_MUTEX_INITIALIZER,
     .enabled = true,
     .owner_lock = OS_UNFAIR_LOCK_INIT,
 };
@@ -124,15 +118,15 @@ static uintptr_t jit_reserve_va_locked(void) {
     return 0;
 }
 
+static uintptr_t jit_reserve_va(void) {
+    pthread_mutex_lock(&jit_region.reserve_lock);
+    uintptr_t address = jit_reserve_va_locked();
+    pthread_mutex_unlock(&jit_region.reserve_lock);
+    return address;
+}
+
 void cpu_jit_reserve(void) {
-    if (swipterm_jit_is_prepared()) {
-        return;
-    }
-    pthread_mutex_lock(&jit_region.prepare_lock);
-    if (!atomic_load_explicit(&jit_region.prepared, memory_order_relaxed)) {
-        (void)jit_reserve_va_locked();
-    }
-    pthread_mutex_unlock(&jit_region.prepare_lock);
+    (void)jit_reserve_va();
 }
 #else
 void cpu_jit_reserve(void) {
@@ -162,33 +156,6 @@ static uintptr_t jit_reserve(char **error_message) {
         jit_set_error(error_message, "no 16 MiB virtual address range within 4 GiB of interpreter base");
     }
     return 0;
-}
-#endif
-
-#if JIT_DEBUGGER_HANDSHAKE
-__attribute__((naked, noinline)) static void *jit_debugger_prepare(void *address, size_t length) {
-    __asm__("mov x16, #1\n"
-            "brk #0xf00d\n"
-            "ret\n");
-}
-
-__attribute__((naked, noinline)) static void jit_debugger_detach(void) {
-    __asm__("mov x16, #0\n"
-            "brk #0xf00d\n"
-            "ret\n");
-}
-
-static void jit_trap_handler(int signal, siginfo_t *info, void *context) {
-    (void)info;
-    arm_thread_state64_t *state = &((ucontext_t *)context)->uc_mcontext->__ss;
-    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(*state);
-    if (*(const uint32_t *)pc != JIT_BRK_F00D) {
-        struct sigaction action = {.sa_handler = SIG_DFL};
-        sigaction(signal, &action, nullptr);
-        return;
-    }
-    state->__x[0] = 0;
-    arm_thread_state64_set_pc_fptr(*state, (void *)(pc + 4));
 }
 #endif
 
@@ -234,8 +201,8 @@ static bool jit_probe(uint8_t *rx, uint8_t *rw, char **error_message) {
     return ok;
 }
 
-static bool jit_prepare_region(char **error_message) {
-    uintptr_t rx = jit_reserve_va_locked();
+static bool jit_prepare_region(swipterm_jit_enable enable, void *context, char **error_message) {
+    uintptr_t rx = jit_reserve_va();
     uint32_t size = jit_region.size;
     vm_address_t rw = 0;
     bool ok = rx != 0;
@@ -249,7 +216,7 @@ static bool jit_prepare_region(char **error_message) {
             jit_set_error(error_message, "mprotect(PROT_READ | PROT_EXEC) at %p failed: %s", (void *)rx, strerror(errno));
             ok = false;
         }
-    } else if (ok) {
+    } else if (ok && enable(context, nullptr, 0)) {
         // Before iOS 26 the RW side must be the original entry and the RX side its remap (QEMU split-wx does the same);
         // executing an RX original through an RW remap is SIGKILLed (seen on iOS 17.3.1 A17).
         kern_return_t kr = vm_allocate(mach_task_self(), &rw, size, VM_FLAGS_ANYWHERE);
@@ -270,31 +237,11 @@ static bool jit_prepare_region(char **error_message) {
                 ok = false;
             }
         }
+    } else {
+        ok = false;
     }
-#if JIT_DEBUGGER_HANDSHAKE
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
-    struct kinfo_proc info = {0};
-    size_t info_size = sizeof(info);
-    bool traced = sysctl(mib, 4, &info, &info_size, nullptr, 0) == 0 && (info.kp_proc.p_flag & P_TRACED) != 0;
-    if (traced) {
-        struct sigaction saved, action = {.sa_sigaction = jit_trap_handler, .sa_flags = SA_SIGINFO};
-        sigaction(SIGTRAP, &action, &saved);
-        if (ok && jit_debugger_prepare((void *)rx, size) != (void *)rx) {
-            if (__builtin_available(iOS 26.0, *)) {
-                jit_set_error(error_message, "debugger refused to prepare %u MiB region at %p", size >> 20, (void *)rx);
-                ok = false;
-            }
-        }
-        jit_debugger_detach();
-        sigaction(SIGTRAP, &saved, nullptr);
-    } else if (ok) {
-        if (__builtin_available(iOS 26.0, *)) {
-            jit_set_error(error_message, "debugger is not attached (P_TRACED is clear)");
-            ok = false;
-        }
-    }
-#endif
     if (__builtin_available(iOS 26.0, *)) {
+        ok = ok && enable(context, (void *)rx, size);
         if (ok) {
             vm_prot_t current, maximum;
             kern_return_t kr = vm_remap(mach_task_self(), &rw, size, 0, VM_FLAGS_ANYWHERE, mach_task_self(), rx,
@@ -321,19 +268,22 @@ static bool jit_prepare_region(char **error_message) {
         }
         if (rx != 0) {
             if (mmap((void *)rx, size, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED) {
+                pthread_mutex_lock(&jit_region.reserve_lock);
                 vm_deallocate(mach_task_self(), rx, size);
                 jit_region.reserved = 0;
+                pthread_mutex_unlock(&jit_region.reserve_lock);
             }
         }
         return false;
     }
-    jit_region.reserved = 0;
     jit_region.rx = (uint8_t *)rx;
     jit_region.rw = (uint8_t *)rw;
     return true;
 }
 #else
-static bool jit_prepare_region(char **error_message) {
+static bool jit_prepare_region(swipterm_jit_enable enable, void *context, char **error_message) {
+    (void)enable;
+    (void)context;
     uintptr_t rx = jit_reserve(error_message);
     if (rx == 0) {
         return false;
@@ -366,14 +316,14 @@ void swipterm_jit_set_enabled(bool enabled) {
     }
 }
 
-bool swipterm_jit_prepare(char **error_message) {
+bool swipterm_jit_prepare(swipterm_jit_enable enable, void *context, char **error_message) {
     if (error_message != nullptr) {
         *error_message = nullptr;
     }
     atomic_store_explicit(&jit_region.available, true, memory_order_relaxed);
     pthread_mutex_lock(&jit_region.prepare_lock);
     bool prepared = atomic_load_explicit(&jit_region.prepared, memory_order_relaxed);
-    if (!prepared && jit_prepare_region(error_message)) {
+    if (!prepared && jit_prepare_region(enable, context, error_message)) {
         prepared = true;
         atomic_store_explicit(&jit_region.prepared, true, memory_order_release);
         atomic_fetch_add_explicit(&cpu_jit_generation, 1, memory_order_release);

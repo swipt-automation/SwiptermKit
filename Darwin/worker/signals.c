@@ -57,7 +57,7 @@ static default_action default_of(int number) {
 }
 
 static bool is_fault(int number) {
-    return number == SIGSEGV || number == SIGBUS || number == SIGILL || number == SIGTRAP;
+    return number == SIGSEGV || number == SIGBUS || number == SIGILL;
 }
 
 // MARK: - Events
@@ -496,9 +496,6 @@ static void restore_context(ucontext_t *context) {
 }
 
 static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context) {
-    if (number == SIGTRAP) {
-        return jit_handle_trap(context);
-    }
     if (number == SIGILL) {
         return darwin_instruction_emulate(context);
     }

@@ -141,10 +141,12 @@ static int tree_size(const char *data_path, int64_t *size_out, char **error_mess
     if (tree == nullptr) {
         return darwin_error(error_message, "read", data_path, errno);
     }
+
     typedef struct {
         dev_t dev;
         ino_t ino;
     } file_id;
+
     file_id *seen = nullptr;
     size_t seen_count = 0;
     size_t seen_capacity = 0;

@@ -38,11 +38,10 @@ public protocol DarwinWorker: Sendable {
 
 /// Debugs the extensions whose programs generate code.
 public protocol DarwinJITDebugger: Sendable {
-    /// Whether `attach` may succeed. Must not block.
+    /// Whether `enableJIT` may succeed. Must not block.
     var isAvailable: Bool { get }
 
-    /// Returns once the debugger is ready to answer the worker's `brk #0xf00d` requests.
-    func attach(to process: pid_t) async throws
+    func enableJIT(for process: pid_t, in memory: [Range<UInt64>]) async throws
 }
 
 /// Signs the code of containers with a development certificate. Containers may share it.
@@ -86,27 +85,6 @@ public final class DarwinSigner: @unchecked Sendable {
         message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
     ) -> Int32 {
         darwin_signed_cache_open(cache, source, offset, size, signed, digest, message)
-    }
-}
-
-private extension DarwinJITDebugger {
-    func attach(to process: pid_t, message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
-        nonisolated(unsafe) var failure: (any Error)?
-        let finished = DispatchSemaphore(value: 0)
-        Task {
-            do {
-                try await attach(to: process)
-            } catch {
-                failure = error
-            }
-            finished.signal()
-        }
-        finished.wait()
-        guard let failure else {
-            return 0
-        }
-        message?.pointee = strdup(failure.localizedDescription)
-        return EPERM
     }
 }
 
@@ -162,8 +140,16 @@ final class WorkerPool: @unchecked Sendable {
             jit_available: self.options.jit == nil ? nil : { context in
                 WorkerPool.from(context).options.jit!.isAvailable
             },
-            attach_jit: self.options.jit == nil ? nil : { context, process, message in
-                WorkerPool.from(context).options.jit!.attach(to: process, message: message)
+            enable_jit: self.options.jit == nil ? nil : { context, process, memory, count, message in
+                let memory = UnsafeBufferPointer(start: memory, count: count).map { $0.min_address ..< $0.max_address }
+                let debugger = WorkerPool.from(context).options.jit!
+                do {
+                    try waiting { try await debugger.enableJIT(for: process, in: memory) }
+                    return 0
+                } catch {
+                    message?.pointee = strdup(error.localizedDescription)
+                    return EPERM
+                }
             },
             context: Unmanaged.passRetained(self).toOpaque()
         )

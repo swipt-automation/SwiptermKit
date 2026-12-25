@@ -88,12 +88,20 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
         set { swipterm_jit_set_enabled(newValue) }
     }
 
-    /// On iOS the process must be attached to a debugger that answers `brk #0xf00d` (`x16 = 1` prepares the region,
-    /// `x16 = 0` detaches), and the debugger is asked to detach before this returns.
-    public static func prepareJIT() throws {
-        var message: UnsafeMutablePointer<CChar>?
-        guard swipterm_jit_prepare(&message) else {
-            throw MessageError(consuming: message)
+    public static func prepareJIT(
+        enableJIT: @escaping @Sendable (_ memory: [Range<UInt64>]) async throws -> Void
+    ) async throws {
+        try await blocking {
+            let preparation = JITPreparation(enableJIT: enableJIT)
+            var message: UnsafeMutablePointer<CChar>?
+            let isPrepared = swipterm_jit_prepare({ context, address, size in
+                let start = UInt64(UInt(bitPattern: address))
+                return Unmanaged<JITPreparation>.fromOpaque(context!).takeUnretainedValue()
+                    .enable(in: size == 0 ? [] : [start ..< start + UInt64(size)])
+            }, Unmanaged.passUnretained(preparation).toOpaque(), &message)
+            guard isPrepared else {
+                throw preparation.failure ?? MessageError(consuming: message)
+            }
         }
     }
 
@@ -513,6 +521,25 @@ public final class LinuxRuntime: HostCommandRegistry, @unchecked Sendable {
             }
             try check(code)
             return box.samples
+        }
+    }
+}
+
+private final class JITPreparation {
+    private let enableJIT: @Sendable ([Range<UInt64>]) async throws -> Void
+    private(set) var failure: (any Error)?
+
+    init(enableJIT: @escaping @Sendable ([Range<UInt64>]) async throws -> Void) {
+        self.enableJIT = enableJIT
+    }
+
+    func enable(in memory: [Range<UInt64>]) -> Bool {
+        do {
+            try waiting { [enableJIT] in try await enableJIT(memory) }
+            return true
+        } catch {
+            failure = error
+            return false
         }
     }
 }

@@ -138,7 +138,8 @@ typedef struct {
 bool swipterm_jit_is_prepared(void);
 bool swipterm_jit_is_enabled(void);
 void swipterm_jit_set_enabled(bool enabled);
-bool swipterm_jit_prepare(char **error_message);
+typedef bool (*swipterm_jit_enable)(void *context, void *address, size_t size);
+bool swipterm_jit_prepare(swipterm_jit_enable enable, void *context, char **error_message);
 
 int swipterm_root_kernels(const char *root_path, char ***releases_out, size_t *count_out);
 void swipterm_free_strings(char **strings, size_t count);

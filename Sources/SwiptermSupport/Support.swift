@@ -8,6 +8,21 @@ package func blocking<Result: Sendable>(_ body: @escaping @Sendable () throws ->
     }
 }
 
+package func waiting(for body: @escaping @Sendable () async throws -> Void) throws {
+    nonisolated(unsafe) var result = Swift.Result<Void, any Error>.success(())
+    let finished = DispatchSemaphore(value: 0)
+    Task {
+        do {
+            try await body()
+        } catch {
+            result = .failure(error)
+        }
+        finished.signal()
+    }
+    finished.wait()
+    try result.get()
+}
+
 package func withCStringArray<Result>(
     _ strings: [String],
     _ body: (UnsafePointer<UnsafePointer<CChar>?>) throws -> Result

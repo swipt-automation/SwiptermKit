@@ -142,19 +142,10 @@ static fallback_entry fallbacks[] = {
 
     {.name = "hw.machine", .mib = {CTL_HW, HW_MACHINE}, .length = 2, .type = CTLTYPE_STRING},
     {.name = "hw.model", .mib = {CTL_HW, HW_MODEL}, .length = 2, .type = CTLTYPE_STRING},
-    {.name = "hw.ncpu",
-     .mib = {CTL_HW, HW_NCPU},
-     .length = 2,
-     .type = CTLTYPE_INT,
-     .kind = FALLBACK_INT,
-     .number = 1},
+    {.name = "hw.ncpu", .mib = {CTL_HW, HW_NCPU}, .length = 2, .type = CTLTYPE_INT, .kind = FALLBACK_INT, .number = 1},
     {.name = "hw.pagesize_compat", .mib = {CTL_HW, HW_PAGESIZE}, .length = 2, .type = CTLTYPE_INT},
     {.name = "hw.memsize", .mib = {CTL_HW, HW_MEMSIZE}, .length = 2, .type = CTLTYPE_QUAD},
-    {.name = "hw.activecpu",
-     .mib = {CTL_HW, HW_AVAILCPU},
-     .length = 2,
-     .type = CTLTYPE_INT,
-     .kind = FALLBACK_NCPU},
+    {.name = "hw.activecpu", .mib = {CTL_HW, HW_AVAILCPU}, .length = 2, .type = CTLTYPE_INT, .kind = FALLBACK_NCPU},
 };
 
 static bool synthesize_proc_translated;
@@ -516,9 +507,8 @@ static int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, voi
         return finish_override(&request, old_size, error);
     }
     if (fallback_name2oid(name, length, &request, new_value, new_size, true, &error) ||
-        (new_value == nullptr &&
-         (fallback_meta(name, length, &request, true, &error) ||
-          fallback_value(name, length, &request, true, &error)))) {
+        (new_value == nullptr && (fallback_meta(name, length, &request, true, &error) ||
+                                  fallback_value(name, length, &request, true, &error)))) {
         return finish_override(&request, old_size, error);
     }
     int saved = errno;
@@ -528,9 +518,8 @@ static int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, voi
     int host_error = errno;
     if ((host_error == EPERM || host_error == EACCES) &&
         (fallback_name2oid(name, length, &request, new_value, new_size, false, &error) ||
-         (new_value == nullptr &&
-          (fallback_meta(name, length, &request, false, &error) ||
-           fallback_value(name, length, &request, false, &error))))) {
+         (new_value == nullptr && (fallback_meta(name, length, &request, false, &error) ||
+                                   fallback_value(name, length, &request, false, &error))))) {
         if (error == 0) {
             errno = saved;
         }
