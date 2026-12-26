@@ -20,19 +20,23 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "CLibSwipterm",
-            path: "Frameworks/CLibSwipterm.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.a75d94b07e2b/CLibSwipterm.xcframework.zip",
+            checksum: "a08e971281606c1c189862fb6d08c2446960b0746c7f67a356c9beb300acbdcd"
         ),
         .binaryTarget(
             name: "LibSwiptermKernel",
-            path: "Frameworks/LibSwiptermKernel.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.a75d94b07e2b/LibSwiptermKernel.xcframework.zip",
+            checksum: "64a82f1d7306339c2927196d91b93f86366df7948ae92db2ef0f15963dbee2de"
         ),
         .binaryTarget(
             name: "LibSwiptermDarwin",
-            path: "Frameworks/LibSwiptermDarwin.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.a75d94b07e2b/LibSwiptermDarwin.xcframework.zip",
+            checksum: "5e2005d6a0ef6ce31338018f236496cc60f9cc482a77472ad06dc7f4a68f8349"
         ),
         .binaryTarget(
             name: "LibSwiptermDarwinWorker",
-            path: "Frameworks/LibSwiptermDarwinWorker.xcframework"
+            url: "https://github.com/swipt-automation/SwiptermKit/releases/download/binary.a75d94b07e2b/LibSwiptermDarwinWorker.xcframework.zip",
+            checksum: "85b4d1632cdd7ef571965adcd7e2f86e80651333e77723a06f8935a8009c9170"
         ),
         .target(
             name: "LibSwipterm",
