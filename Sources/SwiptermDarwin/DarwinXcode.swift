@@ -25,40 +25,22 @@ public extension DarwinRuntime {
             let result: Result<String, any Error>
             do {
                 try await expandXcode(archive, in: directory, as: user) { progress(.extracting($0)) }
-                let (name, bundle) = try await blocking { try Self.expandedXcode(in: staging) }
-                progress(.installingPackages)
-                try await prepareXcode(at: "\(directory)/\(name)/Contents/Developer")
-                let path = try await installationPath(for: bundle)
-                let target = try await fileSystem.hostURL(for: path, writable: true, followingLast: false)
-                let source = staging.appendingPathComponent(name)
-                try await blocking { try Self.replace(target, with: source) }
-                do {
-                    try await updateDefaultXcode(keepingManualSelection: true, prepared: path)
-                } catch {
-                    try await blocking { try Self.replace(source, with: target) }
-                    throw error
+                let xcode = try await blocking {
+                    let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
+                    guard names.count == 1, let xcode = DarwinXcode(
+                        at: staging.appendingPathComponent(names[0]), directory: directory, archive: archive
+                    ) else { throw CocoaError(.fileReadCorruptFile) }
+                    return xcode
                 }
-                result = .success(path)
+                progress(.installingPackages)
+                try await prepareXcode(at: xcode.developerDirectory)
+                result = .success(try await updateXcodes(.install(xcode)))
             } catch {
                 result = .failure(error)
             }
             try? await blocking { try Self.removeIfPresent(staging) }
             return try result.get()
         }
-    }
-
-    private func installationPath(for bundle: XcodeBundle) async throws -> String {
-        if let installed = try await installedXcodes().first(where: { $0.build == bundle.build }) {
-            return installed.path
-        }
-        for path in ["/Applications/Xcode.app", "/Applications/Xcode-\(bundle.version).app"] {
-            let target = try await fileSystem.hostURL(for: path, writable: true, followingLast: false)
-            var info = stat()
-            if lstat(target.path, &info) != 0 {
-                return path
-            }
-        }
-        return "/Applications/Xcode-\(bundle.version)-\(bundle.build).app"
     }
 
     private func expandXcode(
@@ -133,22 +115,6 @@ public extension DarwinRuntime {
             of: #"\n\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\."#, options: .regularExpression, range: start ..< log.endIndex
         )
         return String(log[start ..< (nextLine?.lowerBound ?? log.endIndex)])
-    }
-
-    private static func expandedXcode(in staging: URL) throws -> (name: String, bundle: XcodeBundle) {
-        let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
-        guard names.count == 1, let bundle = XcodeBundle(at: staging.appendingPathComponent(names[0])) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        return (names[0], bundle)
-    }
-
-    private static func replace(_ target: URL, with source: URL) throws {
-        var info = stat()
-        let flags = lstat(target.path, &info) == 0 ? RENAME_SWAP : RENAME_EXCL
-        guard renamex_np(source.path, target.path, UInt32(flags)) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno)!)
-        }
     }
 
     internal static func removeIfPresent(_ url: URL) throws {
