@@ -7,6 +7,7 @@
 
 extern size_t arena_size;
 extern uintptr_t arena_data;
+extern uintptr_t arena_files;
 
 enum : size_t {
     ARENA_ACTIVE_IMAGES = 256,
@@ -15,6 +16,10 @@ enum : size_t {
 
 static inline bool arena_contains(const void *address) {
     return (uintptr_t)address - ARENA_BASE < arena_size;
+}
+
+static inline bool arena_file_range(uintptr_t address, size_t size) {
+    return arena_files && address - arena_files < ARENA_FILE_SIZE && size <= ARENA_FILE_SIZE - (address - arena_files);
 }
 
 static inline bool arena_image_range(uintptr_t address, size_t size) {
@@ -40,11 +45,12 @@ static inline bool arena_data_overlaps(uintptr_t address, size_t size) {
     }
     uintptr_t limit = ARENA_BASE + arena_size;
     uintptr_t end = size > UINTPTR_MAX - address ? UINTPTR_MAX : address + size;
-    return address < limit && end > arena_data;
+    return (address < limit && end > arena_data) ||
+           (arena_files && address < arena_files + ARENA_FILE_SIZE && end > arena_files);
 }
 
 // Maps the permanent state within the arena that the process reserved. Returns an errno value.
-int arena_init(size_t size);
+int arena_init(size_t size, uintptr_t file_base);
 // Unmaps everything that belongs to the program.
 void arena_reset(void);
 

@@ -155,7 +155,7 @@ WORKER_SHIM(mach_vm_allocate)
 WORKER_SHIM_AS(vm_allocate, shim_mach_vm_allocate)
 
 static kern_return_t shim_mach_vm_deallocate(vm_map_t task, mach_vm_address_t address, mach_vm_size_t size) {
-    if (task != mach_task_self() || !arena_contains((void *)address)) {
+    if (task != mach_task_self() || (!arena_contains((void *)address) && !arena_file_range(address, 1))) {
         return mach_vm_deallocate(task, address, size);
     }
     mach_vm_address_t start = address & ~(mach_vm_address_t)(DARWIN_PAGE_SIZE - 1);

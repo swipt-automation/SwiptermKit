@@ -14,13 +14,21 @@ enum : size_t {
     CONTROL_CODE_MAPPINGS = 512,
 };
 
+typedef struct {
+    uintptr_t base;
+    size_t page_count;
+    size_t cursor;
+    size_t high_water;
+    uint64_t *pages;
+} arena_page_map;
+
 // Lies at the same address in every worker. A forked child gets a copy.
 typedef struct {
     uintptr_t stack_guard;
     uint64_t fork_generation;
 
-    size_t page_cursor;
-    size_t page_high_water;
+    arena_page_map data;
+    arena_page_map files;
     uint64_t pages[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
 
     code_mapping code[CONTROL_CODE_MAPPINGS];
@@ -39,6 +47,7 @@ typedef struct {
     signals_state signals;
     calls_state calls;
     libc_state libc;
+    uint64_t file_pages[(ARENA_FILE_SIZE / DARWIN_PAGE_SIZE) / 64];
 } worker_state;
 
 #define worker_control ((worker_state *)ARENA_CONTROL)

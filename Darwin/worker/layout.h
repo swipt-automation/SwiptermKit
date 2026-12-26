@@ -10,13 +10,14 @@ enum : uint64_t {
     ARENA_SIZE = 0x180000000,
     // Needs the com.apple.developer.kernel.extended-virtual-addressing entitlement.
     ARENA_SIZE_EXTENDED = 0x1000000000,
+    ARENA_FILE_SIZE = 1ull << 40,
 
     // Code and variables of the runner, which a forked child has already.
     ARENA_MODULE = ARENA_BASE,
     // Everything that describes the program, starting with the variables of the runner that do.
     ARENA_VARIABLES = ARENA_BASE + (16 << 20),
     ARENA_CONTROL = ARENA_BASE + (17 << 20),
-    ARENA_STREAMS = ARENA_BASE + (24 << 20),
+    ARENA_STREAMS = ARENA_BASE + (30 << 20),
     // The mappings above this address belong to a program and go away with it.
     ARENA_PROGRAM = ARENA_BASE + (32 << 20),
     ARENA_IMAGE = ARENA_PROGRAM,

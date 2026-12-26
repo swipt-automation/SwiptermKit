@@ -123,6 +123,9 @@ bool jit_contains(uintptr_t address, size_t size) {
 }
 
 bool jit_is_prepared(uintptr_t address) {
+    if (!arena_data_range(address, 1)) {
+        return false;
+    }
     size_t page = page_of(address);
     return is_set(jit.prepared, page) || is_set(jit.signed_code, page);
 }

@@ -18,6 +18,7 @@ typedef struct {
     uint64_t cache_base;
     uint64_t arena_base;
     uint64_t arena_size;
+    uint64_t file_base;
     uint64_t host_fd_mask;
     pid_t pid;
 } darwin_worker_identity;

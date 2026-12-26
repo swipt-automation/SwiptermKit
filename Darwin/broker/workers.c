@@ -267,6 +267,7 @@ static bool same_layout(const worker *left, const worker *right) {
     return left->identity.cache_base == right->identity.cache_base &&
            left->identity.arena_base == right->identity.arena_base &&
            left->identity.arena_size == right->identity.arena_size &&
+           left->identity.file_base == right->identity.file_base &&
            uuid_compare(left->identity.cache_uuid, right->identity.cache_uuid) == 0;
 }
 

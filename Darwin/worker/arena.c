@@ -15,6 +15,7 @@ extern int fileport_makefd(mach_port_t port);
 
 size_t arena_size;
 uintptr_t arena_data;
+uintptr_t arena_files;
 
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 
@@ -58,10 +59,27 @@ static int map_state(uint64_t address, size_t size) {
                : 0;
 }
 
-int arena_init(size_t size) {
+int arena_init(size_t size, uintptr_t file_base) {
     arena_size = size;
     arena_data = (uintptr_t)arena_data_base(size);
-    return map_state(ARENA_CONTROL, sizeof(worker_state)) ?: map_state(ARENA_STREAMS, sizeof(stdio_state));
+    arena_files = file_base;
+    int error = map_state(ARENA_CONTROL, sizeof(worker_state)) ?: map_state(ARENA_STREAMS, sizeof(stdio_state));
+    if (error) {
+        return error;
+    }
+    worker_control->data = (arena_page_map){
+        .base = arena_data,
+        .page_count = (ARENA_BASE + arena_size - arena_data) / DARWIN_PAGE_SIZE,
+        .pages = worker_control->pages,
+    };
+    if (arena_files) {
+        worker_control->files = (arena_page_map){
+            .base = arena_files,
+            .page_count = ARENA_FILE_SIZE / DARWIN_PAGE_SIZE,
+            .pages = worker_control->file_pages,
+        };
+    }
+    return 0;
 }
 
 void arena_lock(void) {
@@ -86,19 +104,24 @@ static void clear_or_exit(uintptr_t address, size_t size) {
     }
 }
 
-static size_t page_index(uintptr_t address) {
-    return (address - arena_data) / DARWIN_PAGE_SIZE;
-}
-
-static size_t page_count(void) {
-    return (ARENA_BASE + arena_size - arena_data) / DARWIN_PAGE_SIZE;
-}
-
-static void mark(size_t first, size_t count, bool used) {
-    if (used && count && first + count > worker_control->page_high_water) {
-        worker_control->page_high_water = first + count;
+static arena_page_map *map_for(uintptr_t address, size_t size) {
+    if (arena_data_range(address, size)) {
+        return &worker_control->data;
     }
-    uint64_t *pages = worker_control->pages;
+    return arena_file_range(address, size) ? &worker_control->files : nullptr;
+}
+
+static size_t page_index(const arena_page_map *map, uintptr_t address) {
+    return (address - map->base) / DARWIN_PAGE_SIZE;
+}
+
+static void mark(arena_page_map *map, size_t first, size_t count, bool used) {
+    if (used && first + count > map->high_water) {
+        map->high_water = first + count;
+    } else if (!used && first < map->cursor) {
+        map->cursor = first;
+    }
+    uint64_t *pages = map->pages;
     while (count) {
         size_t bit = first % 64;
         size_t bits = count < 64 - bit ? count : 64 - bit;
@@ -113,9 +136,9 @@ static void mark(size_t first, size_t count, bool used) {
     }
 }
 
-static size_t next_page(size_t page, size_t count, bool used) {
+static size_t next_page(const arena_page_map *map, size_t page, size_t count, bool used) {
     while (page < count) {
-        uint64_t word = worker_control->pages[page / 64];
+        uint64_t word = map->pages[page / 64];
         word = (used ? word : ~word) >> (page % 64);
         if (word) {
             page += (size_t)__builtin_ctzll(word);
@@ -126,16 +149,16 @@ static size_t next_page(size_t page, size_t count, bool used) {
     return count;
 }
 
-static bool find(size_t start, size_t end, size_t count, size_t alignment, size_t *found) {
+static bool find(const arena_page_map *map, size_t start, size_t count, size_t alignment, size_t *found) {
     size_t page = start;
     for (;;) {
-        page = next_page(page, end, false);
-        uintptr_t address = arena_data + page * DARWIN_PAGE_SIZE;
+        page = next_page(map, page, map->page_count, false);
+        uintptr_t address = map->base + page * DARWIN_PAGE_SIZE;
         page += (-address & (alignment - 1)) / DARWIN_PAGE_SIZE;
-        if (page + count > end) {
+        if (page + count > map->page_count) {
             return false;
         }
-        size_t used = next_page(page, page + count, true);
+        size_t used = next_page(map, page, page + count, true);
         if (used >= page + count) {
             *found = page;
             return true;
@@ -144,16 +167,16 @@ static bool find(size_t start, size_t end, size_t count, size_t alignment, size_
     }
 }
 
-static uintptr_t allocate(size_t size, size_t alignment) {
+static uintptr_t allocate(arena_page_map *map, size_t size, size_t alignment) {
     size_t count = size / DARWIN_PAGE_SIZE;
     size_t page;
-    if (count > page_count() || (!find(worker_control->page_cursor, page_count(), count, alignment, &page) &&
-                                 !find(0, page_count(), count, alignment, &page))) {
+    if (count > map->page_count ||
+        (!find(map, map->cursor, count, alignment, &page) && !find(map, 0, count, alignment, &page))) {
         return 0;
     }
-    mark(page, count, true);
-    worker_control->page_cursor = page + count;
-    return arena_data + page * DARWIN_PAGE_SIZE;
+    mark(map, page, count, true);
+    map->cursor = page + count;
+    return map->base + page * DARWIN_PAGE_SIZE;
 }
 
 static void forget_code(uintptr_t address, size_t size) {
@@ -539,10 +562,8 @@ void arena_release_image(uintptr_t base, size_t size) {
             uintptr_t exec_end = exec_start + (size_t)exec_ranges[index].size;
             if (exec_start > cursor) {
                 clear_or_exit(cursor, exec_start - cursor);
-                mark(page_index(cursor), (exec_start - cursor) / DARWIN_PAGE_SIZE, false);
-                if (page_index(cursor) < control->page_cursor) {
-                    control->page_cursor = page_index(cursor);
-                }
+                mark(&control->data, page_index(&control->data, cursor), (exec_start - cursor) / DARWIN_PAGE_SIZE,
+                     false);
             }
             if (exec_end > cursor) {
                 cursor = exec_end;
@@ -550,10 +571,7 @@ void arena_release_image(uintptr_t base, size_t size) {
         }
         if (cursor < end) {
             clear_or_exit(cursor, end - cursor);
-            mark(page_index(cursor), (end - cursor) / DARWIN_PAGE_SIZE, false);
-            if (page_index(cursor) < control->page_cursor) {
-                control->page_cursor = page_index(cursor);
-            }
+            mark(&control->data, page_index(&control->data, cursor), (end - cursor) / DARWIN_PAGE_SIZE, false);
         }
     }
     arena_unlock();
@@ -674,15 +692,23 @@ int arena_map_code(void *address, size_t size, int protection, int fd, off_t off
     return error;
 }
 
-static void release(uintptr_t address, size_t size) {
+static void release(arena_page_map *map, uintptr_t address, size_t size) {
     forget_code(address, size);
     if (!clear_range(address, size)) {
         worker_taint();
         return;
     }
-    mark(page_index(address), size / DARWIN_PAGE_SIZE, false);
-    if (page_index(address) < worker_control->page_cursor) {
-        worker_control->page_cursor = page_index(address);
+    mark(map, page_index(map, address), size / DARWIN_PAGE_SIZE, false);
+}
+
+static void reset_map(arena_page_map *map) {
+    if (map->high_water) {
+        size_t size = map->high_water * DARWIN_PAGE_SIZE;
+        forget_code(map->base, size);
+        clear_or_exit(map->base, size);
+        memset(map->pages, 0, ((map->high_water + 63) / 64) * sizeof(*map->pages));
+        map->cursor = 0;
+        map->high_water = 0;
     }
 }
 
@@ -693,14 +719,8 @@ void arena_reset(void) {
         clear_except_exec((uintptr_t)image->base, (size_t)image->size, image->exec_ranges, image->exec_count);
     }
     control->active_image_count = 0;
-    size_t high_water = control->page_high_water;
-    forget_code(arena_data, ARENA_BASE + arena_size - arena_data);
-    clear_or_exit(arena_data, high_water * DARWIN_PAGE_SIZE);
-    if (high_water) {
-        memset(control->pages, 0, ((high_water + 63) / 64) * sizeof(*control->pages));
-    }
-    control->page_cursor = 0;
-    control->page_high_water = 0;
+    reset_map(&control->data);
+    reset_map(&control->files);
 }
 
 bool arena_claim(uintptr_t address, size_t size) {
@@ -717,11 +737,12 @@ bool arena_claim(uintptr_t address, size_t size) {
         worker_taint();
         return false;
     }
-    if (!arena_data_range(start, length)) {
+    arena_page_map *map = map_for(start, length);
+    if (!map) {
         return false;
     }
     arena_lock();
-    mark(page_index(start), length / DARWIN_PAGE_SIZE, true);
+    mark(map, page_index(map, start), length / DARWIN_PAGE_SIZE, true);
     arena_unlock();
     return true;
 }
@@ -734,35 +755,38 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
         return MAP_FAILED;
     }
     bool fixed = (flags & MAP_FIXED) != 0;
-    if (fixed) {
-        if (arena_image_overlaps(address, length)) {
-            worker_taint();
-            if (arena_image_range(address, length)) {
-                return mmap((void *)address, size, protection, flags, fd, offset);
-            }
-            errno = ENOMEM;
-            return MAP_FAILED;
+    if (!fixed) {
+        address &= ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
+    } else if (arena_image_overlaps(address, length)) {
+        worker_taint();
+        if (arena_image_range(address, length)) {
+            return mmap((void *)address, size, protection, flags, fd, offset);
         }
-        if (!arena_data_range(address, length)) {
-            // Such a mapping would be missing in a child.
-            errno = ENOMEM;
-            return MAP_FAILED;
-        }
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
+    arena_page_map *map = map_for(address, length);
+    if (fixed && !map) {
+        errno = ENOMEM;
+        return MAP_FAILED;
     }
     if ((protection & PROT_EXEC) != 0) {
         worker_taint();
     }
     arena_lock();
-    if (fixed) {
-        mark(page_index(address), length / DARWIN_PAGE_SIZE, true);
+    size_t count = length / DARWIN_PAGE_SIZE;
+    size_t page = map ? page_index(map, address) : 0;
+    if (map && (fixed || next_page(map, page, page + count, true) == page + count)) {
+        mark(map, page, count, true);
     } else {
-        address &= ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
-        size_t count = length / DARWIN_PAGE_SIZE;
-        if (address && arena_data_range(address, length) &&
-            next_page(page_index(address), page_index(address) + count, true) >= page_index(address) + count) {
-            mark(page_index(address), count, true);
-        } else {
-            address = allocate(length, DARWIN_PAGE_SIZE);
+        address = 0;
+        if (!(flags & MAP_ANON) && arena_files) {
+            map = &worker_control->files;
+            address = allocate(map, length, DARWIN_PAGE_SIZE);
+        }
+        if (!address) {
+            map = &worker_control->data;
+            address = allocate(map, length, DARWIN_PAGE_SIZE);
         }
     }
     void *result = MAP_FAILED;
@@ -772,7 +796,7 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
         result = mmap((void *)address, size, protection, flags | MAP_FIXED, fd, offset);
         if (result == MAP_FAILED && !fixed) {
             int error = errno;
-            release(address, length);
+            release(map, address, length);
             errno = error;
         }
     }
@@ -786,12 +810,13 @@ void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flag
         worker_taint();
     }
     arena_lock();
-    uintptr_t address = length >= size && length ? allocate(length, alignment) : 0;
+    arena_page_map *map = &worker_control->data;
+    uintptr_t address = length >= size && length ? allocate(map, length, alignment) : 0;
     void *result = MAP_FAILED;
     if (address) {
         result = mmap((void *)address, length, protection, flags | MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
         if (result == MAP_FAILED) {
-            release(address, length);
+            release(map, address, length);
         }
     }
     arena_unlock();
@@ -808,7 +833,7 @@ int arena_munmap(void *start, size_t size) {
         errno = EINVAL;
         return -1;
     }
-    if (!arena_contains(start)) {
+    if (!arena_contains(start) && !arena_file_range(address, 1)) {
         return munmap(start, size);
     }
     if (arena_image_overlaps(address, length)) {
@@ -819,12 +844,13 @@ int arena_munmap(void *start, size_t size) {
         errno = EINVAL;
         return -1;
     }
-    if (!arena_data_range(address, length)) {
+    arena_page_map *map = map_for(address, length);
+    if (!map) {
         errno = EINVAL;
         return -1;
     }
     arena_lock();
-    release(address, length);
+    release(map, address, length);
     arena_unlock();
     return 0;
 }
@@ -865,6 +891,15 @@ static void enumerate(uint64_t start, uint64_t end, void (^visit)(const arena_re
     }
 }
 
+static void enumerate_map(const arena_page_map *map, void (^visit)(const arena_region *)) {
+    size_t end = map->high_water;
+    for (size_t page = next_page(map, 0, end, true); page < end;) {
+        size_t limit = next_page(map, page, end, false);
+        enumerate(map->base + page * DARWIN_PAGE_SIZE, map->base + limit * DARWIN_PAGE_SIZE, visit);
+        page = next_page(map, limit, end, true);
+    }
+}
+
 void arena_enumerate(void (^visit)(const arena_region *region)) {
     enumerate(ARENA_VARIABLES, ARENA_PROGRAM, visit);
     const worker_state *control = worker_control;
@@ -872,10 +907,6 @@ void arena_enumerate(void (^visit)(const arena_region *region)) {
         const arena_active_image *image = &control->active_images[index];
         enumerate(image->base, image->base + image->size, visit);
     }
-    size_t end = control->page_high_water;
-    for (size_t page = next_page(0, end, true); page < end;) {
-        size_t limit = next_page(page, end, false);
-        enumerate(arena_data + page * DARWIN_PAGE_SIZE, arena_data + limit * DARWIN_PAGE_SIZE, visit);
-        page = next_page(limit, end, true);
-    }
+    enumerate_map(&control->data, visit);
+    enumerate_map(&control->files, visit);
 }

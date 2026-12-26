@@ -4,6 +4,7 @@
 #include "runner/runtime.h"
 #include "shared/directory.h"
 #include "shared/log.h"
+#include "shared/mach_vm_compat.h"
 #include "worker/control.h"
 #include "worker/events.h"
 #include "worker/fork.h"
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 darwin_container darwin_runtime;
@@ -91,13 +93,34 @@ static void perform(darwin_assignment *assignment) {
     mach_port_deallocate(mach_task_self(), worker_process.broker);
 }
 
+static uintptr_t reserve_file_arena(void) {
+#if TARGET_OS_IPHONE
+    // In Developer Mode, iOS 27 can grant the calling task a separate VM range above its ordinary address space.
+    unsigned enabled = 1;
+    struct mach_vm_range range;
+    size_t length = sizeof(range);
+    if (sysctlbyname("vm.debug_range_enabled", nullptr, nullptr, &enabled, sizeof(enabled)) ||
+        sysctlbyname("vm.vm_map_user_range_debug", &range, &length, nullptr, 0) ||
+        range.max_address - range.min_address < ARENA_FILE_SIZE) {
+        return 0;
+    }
+    mach_vm_address_t address = range.min_address;
+#else
+    mach_vm_address_t address = 4ULL << 40;
+#endif
+    kern_return_t result = mach_vm_map(mach_task_self(), &address, ARENA_FILE_SIZE, 0, VM_FLAGS_FIXED, MACH_PORT_NULL,
+                                       0, false, VM_PROT_NONE, VM_PROT_DEFAULT, VM_INHERIT_NONE);
+    return result == KERN_SUCCESS ? address : 0;
+}
+
 static int start(size_t size, darwin_worker_identity *identity, char **error_message) {
-    *identity = (darwin_worker_identity){.pid = (getpid)(), .arena_base = ARENA_BASE, .arena_size = size};
+    *identity = (darwin_worker_identity){
+        .pid = (getpid)(), .arena_base = ARENA_BASE, .arena_size = size, .file_base = reserve_file_arena()};
     size_t cache_size;
     identity->cache_base = (uint64_t)_dyld_get_shared_cache_range(&cache_size);
     _dyld_get_shared_cache_uuid(identity->cache_uuid);
     module_init();
-    int error = darwin_error(error_message, "initialize", "the arena", arena_init(size))
+    int error = darwin_error(error_message, "initialize", "the arena", arena_init(size, identity->file_base))
                     ?: darwin_error(error_message, "initialize", "threads", threads_init());
     if (error) {
         return error;
