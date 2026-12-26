@@ -4,12 +4,14 @@
 #include "shared/log.h"
 #include "shared/metadata.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fts.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
@@ -135,69 +137,128 @@ static bool fsctl_unavailable(int error) {
     return error == EPERM || error == EACCES || error == ENOTSUP;
 }
 
-static int tree_size(const char *data_path, int64_t *size_out, char **error_message) {
-    char *const roots[] = {(char *)data_path, nullptr};
-    FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, nullptr);
-    if (tree == nullptr) {
-        return darwin_error(error_message, "read", data_path, errno);
+enum : fsobj_type_t { ENTRY_REGULAR = 1, ENTRY_DIRECTORY = 2, ENTRY_SYMLINK = 5 };
+
+enum {
+    SIZE_BUFFER = 32 * 1024,
+    SIZE_IDENTITY = ATTR_CMN_DEVID | ATTR_CMN_FILEID,
+    SIZE_FILE_ATTRS = ATTR_FILE_LINKCOUNT | ATTR_FILE_DATALENGTH,
+};
+
+typedef struct {
+    uint32_t length;
+    attribute_set_t returned;
+    uint32_t error;
+    attrreference_t name;
+    dev_t device;
+    fsobj_type_t type;
+    ino_t inode;
+
+    union {
+        uint32_t children;
+        uint32_t links;
+    };
+
+    off_t size;
+} __attribute__((packed)) size_entry;
+
+typedef struct {
+    CFMutableSetRef links;
+    int64_t total;
+    char **error_message;
+} size_scan;
+
+static int size_file(size_scan *scan, dev_t device, ino_t inode, uint32_t links, off_t size) {
+    if (links > 1) {
+        uint64_t id[] = {(uint64_t)device, inode};
+        CFDataRef key = CFDataCreate(nullptr, (const UInt8 *)id, sizeof(id));
+        if (key == nullptr) {
+            return ENOMEM;
+        }
+        if (CFSetContainsValue(scan->links, key)) {
+            CFRelease(key);
+            return 0;
+        }
+        CFSetAddValue(scan->links, key);
+        CFRelease(key);
     }
+    scan->total += size;
+    return 0;
+}
 
-    typedef struct {
-        dev_t dev;
-        ino_t ino;
-    } file_id;
-
-    file_id *seen = nullptr;
-    size_t seen_count = 0;
-    size_t seen_capacity = 0;
-    int64_t total = 0;
-    int error = 0;
-    for (;;) {
-        errno = 0;
-        FTSENT *entry = fts_read(tree);
-        if (entry == nullptr) {
-            error = errno;
+static int size_directory(size_scan *scan, int parent, const char *name) {
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return darwin_error(scan->error_message, "open", name, errno);
+    }
+    struct attrlist attrs = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | SIZE_IDENTITY,
+        .dirattr = ATTR_DIR_ENTRYCOUNT,
+        .fileattr = SIZE_FILE_ATTRS,
+    };
+    char *buffer = malloc(SIZE_BUFFER);
+    int error = buffer == nullptr ? ENOMEM : 0;
+    while (error == 0) {
+        int count = getattrlistbulk(fd, &attrs, buffer, SIZE_BUFFER, FSOPT_PACK_INVAL_ATTRS);
+        if (count <= 0) {
+            error = count < 0 ? errno : 0;
             break;
         }
-        if (entry->fts_info == FTS_DNR || entry->fts_info == FTS_ERR || entry->fts_info == FTS_NS) {
-            error = darwin_error(error_message, "read", entry->fts_path, entry->fts_errno);
-            break;
-        }
-        if (entry->fts_info != FTS_F && entry->fts_info != FTS_SL && entry->fts_info != FTS_SLNONE) {
-            continue;
-        }
-        const struct stat *st = entry->fts_statp;
-        if (st->st_nlink > 1) {
-            bool duplicate = false;
-            for (size_t i = 0; i < seen_count; ++i) {
-                if (seen[i].dev == st->st_dev && seen[i].ino == st->st_ino) {
-                    duplicate = true;
-                    break;
-                }
+        const char *cursor = buffer;
+        for (int i = 0; i < count && error == 0; ++i) {
+            const size_entry *entry = (const size_entry *)cursor;
+            cursor += entry->length;
+            if (entry->error || !(entry->returned.commonattr & ATTR_CMN_NAME)) {
+                error = entry->error ? entry->error : EIO;
+                break;
             }
-            if (duplicate) {
+            const char *child = (const char *)entry + offsetof(size_entry, name) + entry->name.attr_dataoffset;
+            if (entry->type == ENTRY_DIRECTORY) {
+                if (!(entry->returned.dirattr & ATTR_DIR_ENTRYCOUNT) || entry->children) {
+                    error = size_directory(scan, fd, child);
+                }
                 continue;
             }
-            if (seen_count == seen_capacity) {
-                size_t next = seen_capacity == 0 ? 64 : seen_capacity * 2;
-                file_id *grown = realloc(seen, next * sizeof(*grown));
-                if (grown == nullptr) {
-                    error = ENOMEM;
-                    break;
+            if (entry->returned.commonattr & ATTR_CMN_OBJTYPE) {
+                if (entry->type != ENTRY_REGULAR && entry->type != ENTRY_SYMLINK) {
+                    continue;
                 }
-                seen = grown;
-                seen_capacity = next;
+                if ((entry->returned.commonattr & SIZE_IDENTITY) == SIZE_IDENTITY &&
+                    entry->returned.fileattr == SIZE_FILE_ATTRS) {
+                    error = size_file(scan, entry->device, entry->inode, entry->links, entry->size);
+                    continue;
+                }
             }
-            seen[seen_count++] = (file_id){.dev = st->st_dev, .ino = st->st_ino};
+            struct stat st;
+            if (fstatat(fd, child, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                error = darwin_error(scan->error_message, "read", child, errno);
+            } else if (S_ISDIR(st.st_mode)) {
+                error = size_directory(scan, fd, child);
+            } else if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
+                error = size_file(scan, st.st_dev, st.st_ino, st.st_nlink, st.st_size);
+            }
         }
-        total += st->st_size;
     }
-    free(seen);
-    fts_close(tree);
+    free(buffer);
+    close(fd);
+    return darwin_error(scan->error_message, "read", name, error);
+}
+
+static int tree_size(const char *data_path, int64_t *size_out, char **error_message) {
+    size_scan scan = {
+        .links = CFSetCreateMutable(nullptr, 0, &kCFTypeSetCallBacks),
+        .error_message = error_message,
+    };
+    if (scan.links == nullptr) {
+        return darwin_error(error_message, "read", data_path, ENOMEM);
+    }
+    int error = size_directory(&scan, AT_FDCWD, data_path);
+    CFRelease(scan.links);
     if (error == 0) {
-        *size_out = total;
+        *size_out = scan.total;
     }
-    return darwin_error(error_message, "read", data_path, error);
+    return error;
 }
 
 // iOS sandboxes deny system-fsctl for APFS directory stats (observed on iPadOS 27.2.1 24B156).
