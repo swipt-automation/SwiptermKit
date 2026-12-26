@@ -9,7 +9,6 @@
 
 extern void native_qos_floor(xpc_connection_t, qos_class_t, int) __asm__("_xpc_connection_set_qos_class_floor");
 extern void native_qos_fallback(xpc_connection_t, qos_class_t) __asm__("_xpc_connection_set_qos_class_fallback");
-extern void dispatch_set_qos_class_fallback(dispatch_object_t object, qos_class_t qos_class);
 
 static void shim_xpc_connection_set_target_uid(xpc_connection_t connection, uid_t uid) {
     darwin_conn *c = darwin_conn_inactive(connection, "Attempt to set target UID on an activated connection.");
@@ -74,9 +73,11 @@ DARWIN_SHIM(xpc_connection_set_instance_binpref)
 
 static void shim_xpc_connection_set_qos_class_floor(xpc_connection_t connection, qos_class_t qos,
                                                     int relative_priority) {
-    darwin_conn *c = darwin_conn_of(connection);
+    darwin_conn *c = darwin_conn_inactive(connection, "Attempt to set QoS class floor on an activated connection.");
     if (c->send_queue) {
-        dispatch_set_qos_class_floor(c->queue, qos, relative_priority);
+        c->qos_floor = qos;
+        c->qos_floor_priority = relative_priority;
+        darwin_conn_retarget(c);
     } else {
         native_qos_floor(connection, qos, relative_priority);
     }
@@ -84,9 +85,10 @@ static void shim_xpc_connection_set_qos_class_floor(xpc_connection_t connection,
 DARWIN_SHIM(xpc_connection_set_qos_class_floor)
 
 static void shim_xpc_connection_set_qos_class_fallback(xpc_connection_t connection, qos_class_t qos) {
-    darwin_conn *c = darwin_conn_of(connection);
+    darwin_conn *c = darwin_conn_inactive(connection, "Attempt to set QoS class fallback on an activated connection.");
     if (c->send_queue) {
-        dispatch_set_qos_class_fallback(c->queue, qos);
+        c->qos_fallback = qos;
+        darwin_conn_retarget(c);
     } else {
         native_qos_fallback(connection, qos);
     }
@@ -115,7 +117,7 @@ static int shim_xpc_connection_set_peer_code_signing_requirement(xpc_connection_
     if (!requirement || !*requirement) {
         return EINVAL;
     }
-    (void)darwin_conn_inactive(connection, "Attempt to set peer requirement on an activated connection.");
+    (void)connection;
     return 0;
 }
 DARWIN_SHIM(xpc_connection_set_peer_code_signing_requirement)
@@ -129,14 +131,14 @@ static int shim_xpc_connection_set_peer_entitlement_matches_value_requirement(xp
     if (!entitlement || !*entitlement || (type != XPC_TYPE_BOOL && type != XPC_TYPE_STRING && type != XPC_TYPE_INT64)) {
         return EINVAL;
     }
-    (void)darwin_conn_inactive(connection, "Attempt to set peer requirement on an activated connection.");
+    (void)connection;
     return 0;
 }
 DARWIN_SHIM(xpc_connection_set_peer_entitlement_matches_value_requirement)
 
 static int shim_xpc_connection_set_peer_team_identity_requirement(xpc_connection_t connection, const char *identifier) {
     (void)identifier;
-    (void)darwin_conn_inactive(connection, "Attempt to set peer requirement on an activated connection.");
+    (void)connection;
     return 0;
 }
 DARWIN_SHIM(xpc_connection_set_peer_team_identity_requirement)
@@ -147,14 +149,14 @@ static int shim_xpc_connection_set_peer_lightweight_code_requirement(xpc_connect
     if (!lwcr || xpc_get_type(lwcr) != XPC_TYPE_DICTIONARY) {
         return EINVAL;
     }
-    (void)darwin_conn_inactive(connection, "Attempt to set peer requirement on an activated connection.");
+    (void)connection;
     return 0;
 }
 DARWIN_SHIM(xpc_connection_set_peer_lightweight_code_requirement)
 
 static void shim_xpc_connection_set_peer_requirement(xpc_connection_t connection, void *requirement) {
     (void)requirement;
-    (void)darwin_conn_inactive(connection, "Attempt to set peer requirement on an activated connection.");
+    (void)connection;
 }
 DARWIN_SHIM(xpc_connection_set_peer_requirement)
 

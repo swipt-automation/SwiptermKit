@@ -1,6 +1,7 @@
 #include "runner/services/jobs.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/process/entitlements.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/namespace.h"
@@ -280,8 +281,14 @@ static xpc_object_t broker_request(xpc_object_t request) {
     return reply;
 }
 
-// Performs a request of the interfaces of launchd. Returns the reply, or NULL after setting errno.
-static xpc_object_t launchd_request(xpc_object_t request) {
+xpc_object_t darwin_launchd_request(xpc_object_t request) {
+    xpc_object_t entitlements = darwin_entitlements(0);
+    xpc_dictionary_set_value(
+        request, "manager",
+        entitlements ? xpc_dictionary_get_value(entitlements, "com.apple.private.xpc.launchd.job-manager") : nullptr);
+    if (entitlements) {
+        xpc_release(entitlements);
+    }
     xpc_object_t reply = broker_request(xpc_retain(request));
     int error = xpc_get_type(reply) == XPC_TYPE_DICTIONARY ? (int)xpc_dictionary_get_int64(reply, "error") : EIO;
     if (error) {
@@ -291,7 +298,7 @@ static xpc_object_t launchd_request(xpc_object_t request) {
     }
     return reply;
 }
-DARWIN_SHIM_AS(swipterm_launchd_request, launchd_request)
+DARWIN_SHIM_AS(swipterm_launchd_request, darwin_launchd_request)
 
 static int shim_launch_activate_socket(const char *name, int **descriptors, size_t *count) {
     *descriptors = nullptr;
@@ -299,7 +306,7 @@ static int shim_launch_activate_socket(const char *name, int **descriptors, size
     xpc_object_t request = xpc_dictionary_create_empty();
     xpc_dictionary_set_string(request, "launchd", "activate");
     xpc_dictionary_set_string(request, "socket", name);
-    xpc_object_t reply = launchd_request(request);
+    xpc_object_t reply = darwin_launchd_request(request);
     xpc_release(request);
     if (!reply) {
         return errno;

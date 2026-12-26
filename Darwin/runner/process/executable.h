@@ -8,7 +8,8 @@ typedef struct {
     char executable[DARWIN_PATH_MAX];
     char candidate[DARWIN_PATH_MAX];
     char script[DARWIN_PATH_MAX];
-    char line[DARWIN_PATH_MAX];
+    // What follows "#!" in the first 512 bytes of a script, the part that XNU reads.
+    char line[511];
     char **arguments;
 } darwin_launch;
 

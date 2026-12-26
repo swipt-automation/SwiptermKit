@@ -617,7 +617,7 @@ static int run_worker(bool broken) {
         }
         darwin_client_assignment_dispose(&assignment);
         CHECK(run);
-        if (darwin_client_ready(guest.broker, &guest.events)) {
+        if (darwin_client_ready(guest.broker, nullptr, &guest.events)) {
             _exit(0);
         }
         pthread_t thread;
@@ -736,7 +736,7 @@ static void open_host(host *host, size_t idle, bool broken) {
     darwin_broker_options options = {
         .idle_workers = idle,
         .callbacks = {worker_launch, worker_kill, worker_ended, process_started, process_ended, process_exited,
-                      pty_changed},
+                      pty_changed, nullptr},
         .sign = sign,
         .process_used = process_used,
         .context = host,

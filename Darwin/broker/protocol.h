@@ -33,7 +33,8 @@ typedef enum : int32_t {
     BROKER_UNWATCH_PROC,
     BROKER_SIGN_PREPARE,
     BROKER_JIT_AVAILABLE,
-    BROKER_ENABLE_JIT,
+    BROKER_USE_JIT,
+    BROKER_PREFERS_JIT,
 
     BROKER_PTY_OPEN_MASTER,
     BROKER_PTY_OPEN_SLAVE,
@@ -59,6 +60,11 @@ typedef struct {
     int32_t status;
     bool clean;
 } broker_exit;
+
+typedef struct {
+    darwin_signal_state signals;
+    darwin_jit_traits jit;
+} broker_executed;
 
 typedef struct {
     pid_t process;

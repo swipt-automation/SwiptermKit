@@ -18,6 +18,7 @@ extern void xpc_connection_set_non_launching(xpc_connection_t, bool);
 extern void xpc_connection_set_instance(xpc_connection_t, const uuid_t);
 extern void xpc_connection_set_target_uid(xpc_connection_t, uid_t);
 extern void xpc_connection_set_privileged(xpc_connection_t);
+extern void dispatch_set_qos_class_fallback(dispatch_object_t object, qos_class_t qos_class);
 extern char *native_invalidation_reason(xpc_connection_t) __asm__("_xpc_connection_copy_invalidation_reason");
 
 #define ERROR_INVALID ((xpc_object_t)XPC_ERROR_CONNECTION_INVALID)
@@ -80,6 +81,9 @@ static void conn_release(void *raw) {
         }
         dispatch_release(c->queue);
         dispatch_release(c->send_queue);
+        if (c->target) {
+            dispatch_release(c->target);
+        }
     }
     free(c->name);
     free(c);
@@ -91,7 +95,7 @@ static void conn_object_gone(void *raw) {
     xpc_connection_t service = c->service;
     c->service = nullptr;
     if (c->send_queue && !c->activated) {
-        dispatch_activate(c->queue);
+        dispatch_resume(c->queue);
         dispatch_activate(c->send_queue);
     }
     pthread_mutex_unlock(&darwin_locks.xpc);
@@ -284,18 +288,54 @@ static xpc_object_t reply_result(darwin_conn *c, xpc_connection_t service, xpc_o
 
 // MARK: - Creation and activation
 
+void darwin_conn_retarget(darwin_conn *c) {
+    if (c->qos_floor == QOS_CLASS_UNSPECIFIED && c->qos_fallback == QOS_CLASS_UNSPECIFIED) {
+        dispatch_set_target_queue(c->queue, c->target);
+        return;
+    }
+    // Only inactive queues take these, and those cannot change their target later.
+    dispatch_queue_t queue =
+        dispatch_queue_create("swipterm.darwin.xpc.qos", dispatch_queue_attr_make_initially_inactive(nullptr));
+    if (c->target) {
+        dispatch_set_target_queue(queue, c->target);
+    }
+    if (c->qos_floor != QOS_CLASS_UNSPECIFIED) {
+        dispatch_set_qos_class_floor(queue, c->qos_floor, c->qos_floor_priority);
+    }
+    if (c->qos_fallback != QOS_CLASS_UNSPECIFIED) {
+        dispatch_set_qos_class_fallback(queue, c->qos_fallback);
+    }
+    dispatch_activate(queue);
+    dispatch_set_target_queue(c->queue, queue);
+    dispatch_release(queue);
+}
+
+static void set_target(darwin_conn *c, dispatch_queue_t queue) {
+    if (queue) {
+        dispatch_retain(queue);
+    }
+    dispatch_queue_t previous = c->target;
+    c->target = queue;
+    darwin_conn_retarget(c);
+    if (previous) {
+        dispatch_release(previous);
+    }
+}
+
 static xpc_connection_t named_client(const char *name, dispatch_queue_t target, bool bundle, uint64_t flags) {
     xpc_connection_t object = darwin_xpc_broker();
     darwin_conn *c = configure(object, DARWIN_CONN_CLIENT, name);
     objc_storeWeak(&c->client, (id)object);
     c->bundle = bundle;
     c->flags = flags;
-    dispatch_queue_attr_t inactive = dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL);
-    c->queue = dispatch_queue_create("swipterm.darwin.xpc", inactive);
+    // The target of a connection can change after its activation, unlike that of a queue made inactive.
+    c->queue = dispatch_queue_create("swipterm.darwin.xpc", DISPATCH_QUEUE_SERIAL);
+    dispatch_suspend(c->queue);
     if (target) {
-        dispatch_set_target_queue(c->queue, target);
+        set_target(c, target);
     }
-    c->send_queue = dispatch_queue_create("swipterm.darwin.xpc.send", inactive);
+    c->send_queue = dispatch_queue_create("swipterm.darwin.xpc.send",
+                                          dispatch_queue_attr_make_initially_inactive(DISPATCH_QUEUE_SERIAL));
     return object;
 }
 
@@ -334,9 +374,9 @@ static xpc_connection_t shim_xpc_connection_create_bs_service_listener(const cha
 DARWIN_SHIM(xpc_connection_create_bs_service_listener)
 
 static void shim_xpc_connection_set_target_queue(xpc_connection_t connection, dispatch_queue_t queue) {
-    darwin_conn *c = darwin_conn_inactive(connection, "Attempt to set the target queue of an activated connection.");
+    darwin_conn *c = darwin_conn_of(connection);
     if (c->send_queue) {
-        dispatch_set_target_queue(c->queue, queue);
+        set_target(c, queue);
     } else {
         xpc_connection_set_target_queue(connection, queue);
     }
@@ -416,7 +456,7 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
                 xpc_release(connection);
             });
         }
-        dispatch_activate(c->queue);
+        dispatch_resume(c->queue);
         dispatch_activate(c->send_queue);
     } else if (c->role == DARWIN_CONN_LISTENER && c->name) {
         xpc_connection_t registration = register_service(c->name, connection);
@@ -586,7 +626,7 @@ static void shim_xpc_connection_cancel(xpc_connection_t connection) {
         // Balance libxpc's initial suspension without publishing or launching a service.
         xpc_connection_activate(connection);
         if (c->send_queue) {
-            dispatch_activate(c->queue);
+            dispatch_resume(c->queue);
             dispatch_activate(c->send_queue);
         }
     }

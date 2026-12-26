@@ -135,30 +135,19 @@ DARWIN_SHIM(xpc_connection_get_audit_token)
 
 static xpc_object_t shim_xpc_connection_copy_entitlement_value(xpc_connection_t connection, const char *entitlement) {
     darwin_conn_identity remote = remote_of(connection);
-    darwin_program program;
-    if (remote_program(&remote, &program) != 0) {
+    const darwin_slot *slot = darwin_member(darwin_runtime.registry, remote.pid);
+    if (slot == nullptr || slot->unique_id != remote.serial) {
         return nullptr;
     }
-    xpc_object_t value = nullptr;
-    int fd = darwin_namespace_open(&darwin_runtime, program.path, O_RDONLY | O_CLOEXEC);
-    darwin_image image = {};
-    if (fd >= 0 && darwin_image_read(&image, fd) == 0) {
-        xpc_object_t entitlements = darwin_image_entitlements(&image);
-        if (entitlements != nullptr) {
-            value = xpc_dictionary_get_value(entitlements, entitlement);
-            if (value != nullptr) {
-                xpc_retain(value);
-            }
-            xpc_release(entitlements);
-        }
+    xpc_object_t entitlements = darwin_entitlements(remote.pid);
+    if (entitlements == nullptr) {
+        return nullptr;
     }
-    if (image.file != nullptr) {
-        munmap(image.file, image.file_size);
+    xpc_object_t value = xpc_dictionary_get_value(entitlements, entitlement);
+    if (value != nullptr) {
+        xpc_retain(value);
     }
-    if (fd >= 0) {
-        close(fd);
-    }
-    darwin_program_free(&program);
+    xpc_release(entitlements);
     return value;
 }
 DARWIN_SHIM(xpc_connection_copy_entitlement_value)

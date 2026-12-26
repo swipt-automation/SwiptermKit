@@ -13,6 +13,8 @@ typedef struct {
     xpc_object_t message;
     xpc_object_t reply;
     uid_t uid;
+    // The value of the entitlement by which any user submits jobs to any domain and controls them, or NULL.
+    const char *manager;
     launch_domain *domain;
     launch_job *job;
 } launch_request;
@@ -25,6 +27,8 @@ typedef struct {
     int (*handle)(launch_request *request);
     bool modifies;
     bool job;
+    // About the job that the caller is the process of.
+    bool own;
 } launch_verb;
 
 static void defer(launch_request *request) {
@@ -44,6 +48,7 @@ static int bootstrap(launch_request *request) {
     int error = launch_job_load(request->domain, xpc_dictionary_get_string(request->message, "path"), plist,
                                 xpc_dictionary_get_bool(request->message, "force"), &job);
     if (!error) {
+        job->manager = request->manager ? strdup(request->manager) : nullptr;
         launch_job_activate(job);
     }
     return error;
@@ -120,6 +125,9 @@ static int describe_job(launch_request *request) {
     if (job->path) {
         xpc_dictionary_set_string(reply, "path", job->path);
     }
+    if (job->manager) {
+        xpc_dictionary_set_string(reply, "manager", job->manager);
+    }
     if (job->reason) {
         xpc_dictionary_set_string(reply, "reason", job->reason);
     }
@@ -166,27 +174,55 @@ static int set_environment(launch_request *request) {
     return 0;
 }
 
-static int activate(launch_request *request) {
-    const char *name = xpc_dictionary_get_string(request->message, "socket");
-    for (service_process *process = request->server->processes; name && process; process = process->next) {
+static launch_job *own_job(const launch_request *request) {
+    for (service_process *process = request->server->processes; process; process = process->next) {
         if (process->pid == request->pid && process->job) {
-            xpc_object_t descriptors = xpc_array_create_empty();
-            int error = launch_sockets_activate(process->job, name, descriptors);
-            xpc_dictionary_set_value(request->reply, "descriptors", descriptors);
-            xpc_release(descriptors);
-            return error;
+            return process->job;
         }
     }
-    return name ? ESRCH : EINVAL;
+    return nullptr;
+}
+
+static int activate(launch_request *request) {
+    const char *name = xpc_dictionary_get_string(request->message, "socket");
+    if (!name) {
+        return EINVAL;
+    }
+    launch_job *job = own_job(request);
+    if (!job) {
+        return ESRCH;
+    }
+    xpc_object_t descriptors = xpc_array_create_empty();
+    int error = launch_sockets_activate(job, name, descriptors);
+    xpc_dictionary_set_value(request->reply, "descriptors", descriptors);
+    xpc_release(descriptors);
+    return error;
+}
+
+static int check_in(launch_request *request) {
+    launch_job *job = own_job(request);
+    if (!job) {
+        return ESRCH;
+    }
+    xpc_object_t sockets = xpc_dictionary_create_empty();
+    int error = launch_sockets_activate_all(job, sockets);
+    if (!error) {
+        describe(job, request->reply);
+        xpc_dictionary_set_value(request->reply, "definition", job->plist);
+        xpc_dictionary_set_value(request->reply, "sockets", sockets);
+    }
+    xpc_release(sockets);
+    return error;
 }
 
 static int perform(launch_request *request, const launch_verb *verb) {
-    if (verb->handle == activate) {
-        return activate(request);
+    if (verb->own) {
+        return verb->handle(request);
     }
     const darwin_cred *cred = request->cred;
     bool permitted = !cred->uid || cred->uid == request->uid;
-    if (verb->modifies && !permitted) {
+    bool manages = request->manager && (verb->job || verb->handle == bootstrap);
+    if (verb->modifies && !permitted && !manages) {
         return EPERM;
     }
     request->domain = launch_domain_find(request->server, request->uid);
@@ -203,6 +239,10 @@ static int perform(launch_request *request, const launch_verb *verb) {
         request->job = label ? launch_job_find(request->domain, label) : nullptr;
         if (!request->job) {
             return LAUNCH_ERROR_NOT_FOUND;
+        }
+        const char *manager = request->job->manager;
+        if (verb->modifies && !permitted && (!manager || strcmp(manager, request->manager))) {
+            return EPERM;
         }
     }
     return verb->handle(request);
@@ -223,7 +263,8 @@ bool darwin_launch_request(darwin_services *server, pid_t pid, const darwin_cred
         {.name = "disabled", .handle = describe_disabled},
         {.name = "environment", .handle = describe_environment},
         {.name = "setenv", .handle = set_environment, .modifies = true},
-        {.name = "activate", .handle = activate},
+        {.name = "activate", .handle = activate, .own = true},
+        {.name = "checkin", .handle = check_in, .own = true},
     };
     const char *name = xpc_dictionary_get_string(message, "launchd");
     launch_request request = {
@@ -234,6 +275,7 @@ bool darwin_launch_request(darwin_services *server, pid_t pid, const darwin_cred
         .message = message,
         .reply = reply,
         .uid = (uid_t)xpc_dictionary_get_int64(message, "domain"),
+        .manager = xpc_dictionary_get_string(message, "manager"),
     };
     int error = ENOTSUP;
     for (size_t i = 0; i < sizeof(verbs) / sizeof(*verbs); ++i) {

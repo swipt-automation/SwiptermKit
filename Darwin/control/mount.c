@@ -241,8 +241,10 @@ int darwin_mount_add(darwin_container *container, const char *host_path, const c
     if (error == 0) {
         mount->guest = strdup(guest);
         mount->guest_length = strlen(guest);
-        mount->volume = options->root_volume ? darwin_mount_covering(atomic_load(&container->vfs.mounts), "") : mount;
-        mount->device = options->root_volume ? mount->volume->device :
+        mount->volume = options->volume == nullptr
+                            ? mount
+                            : darwin_mount_covering(atomic_load(&container->vfs.mounts), options->volume);
+        mount->device = mount->volume != mount ? mount->volume->device :
                         options->device ?: mount_device_base + container->vfs.next_device++;
         bool busy = options->device != 0 &&
                     strcmp(darwin_mount_covering(atomic_load(&container->vfs.mounts), guest)->guest, guest) == 0;

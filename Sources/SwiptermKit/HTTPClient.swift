@@ -28,6 +28,45 @@ public enum HTTPClient {
         size: Int64? = nil,
         progress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
     ) async throws -> HTTPURLResponse {
+        try await receive(request) { response in
+            try await response.download(destination.path, digest ?? "", size ?? -1, DownloadHandler(onProgress: progress))
+        }
+    }
+
+    /// Continues a download that failed before. The content received so far stays in a `partial` file next to `destination`.
+    ///
+    /// Reconnects by itself for as long as every connection receives some content.
+    public static func resumeDownload(
+        for request: URLRequest,
+        to destination: URL,
+        digest: String,
+        size: Int64,
+        progress: @escaping @Sendable (_ bytesWritten: Int64, _ totalBytes: Int64?) -> Void
+    ) async throws -> HTTPURLResponse {
+        let partial = destination.appendingPathExtension("partial")
+        var request = request
+        while true {
+            let received = Self.size(of: partial)
+            // A range has at least one byte, so a complete file receives its last one again.
+            request.setValue("bytes=\(min(received, size - 1))-", forHTTPHeaderField: "Range")
+            do {
+                return try await receive(request) { response in
+                    try await response.resume(partial.path, destination.path, digest, size, DownloadHandler(onProgress: progress))
+                }
+            } catch where (error is LibSwiptermError || error is URLError) && Self.size(of: partial) > received {
+                continue
+            }
+        }
+    }
+
+    private static func size(of file: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
+    }
+
+    private static func receive(
+        _ request: URLRequest,
+        _ transfer: (HTTPResponse) async throws -> Void
+    ) async throws -> HTTPURLResponse {
         let (response, httpResponse) = try await execute(request)
         defer { response.close() }
         guard (200 ..< 300).contains(httpResponse.statusCode) else {
@@ -35,7 +74,7 @@ public enum HTTPClient {
         }
         do {
             try await mappingTimeout {
-                try await response.download(destination.path, digest ?? "", size ?? -1, DownloadHandler(onProgress: progress))
+                try await transfer(response)
             }
         } catch let error as LibSwiptermError {
             guard let code = POSIXErrorCode(rawValue: response.errorNumber()) else {

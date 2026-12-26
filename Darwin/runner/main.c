@@ -8,6 +8,7 @@
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
+#include "runner/system/environment.h"
 #include "runner/system/ports.h"
 #include "shared/directory.h"
 #include "shared/log.h"
@@ -28,6 +29,7 @@ darwin_container darwin_runtime;
 darwin_slot *darwin_self;
 darwin_program darwin_guest;
 char **darwin_host_env;
+char darwin_host_temporary[PATH_MAX];
 
 static bool self_test(void) {
     void *page = mmap(nullptr, DARWIN_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -151,7 +153,9 @@ int main(int argc, char **argv) {
         }
     }
     darwin_host_env = *_NSGetEnviron();
+    darwin_host_temporary_init();
     *_NSGetEnviron() = darwin_guest.envp;
+    darwin_environment();
     set_locale_path();
     *_NSGetArgc() = count;
     *_NSGetArgv() = darwin_guest.argv;

@@ -24,7 +24,6 @@ var (
 	}}
 )
 
-// Tag names the release holding this artifact, derived from the git index entries of its inputs.
 func (a Artifact) Tag() (string, error) {
 	files, err := tool.Output(exec.Command("git", append([]string{"ls-files", "-s", "--"}, a.Inputs...)...))
 	if err != nil {

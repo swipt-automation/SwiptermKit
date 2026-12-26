@@ -2,6 +2,7 @@
 
 #include "runner/loader/dyld_process.h"
 #include "runner/loader/fixups.h"
+#include "runner/loader/load.h"
 #include "runner/loader/sections.h"
 #include "runner/runtime.h"
 #include "runner/services/jobs.h"
@@ -123,6 +124,9 @@ static bool link_image(darwin_image *image, darwin_image **order, size_t *count,
 }
 
 int darwin_link_images(size_t first, char **error_message) {
+    if (first == 0 && !darwin_interpose(error_message)) {
+        return ENOEXEC;
+    }
     size_t end = darwin_images.count;
     darwin_image *order[end - first];
     size_t linked = 0;
@@ -223,6 +227,13 @@ void darwin_initialize(darwin_image *image) {
         initialize_bottom_up(upward.items[index], &upward);
     }
     free(upward.items);
+}
+
+void darwin_initialize_program(void) {
+    for (size_t index = 0; index < darwin_inserted_images.count; ++index) {
+        darwin_initialize(darwin_inserted_images.items[index]);
+    }
+    darwin_initialize(darwin_main_image);
 }
 
 void darwin_notify_removed(darwin_image *image) {

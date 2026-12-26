@@ -122,11 +122,13 @@ static void take_memory(snapshot *snapshot) {
                                                .size = region->size});
             return;
         }
-        // The child gets it as data and makes it executable once it writes there.
-        bool jit = (region->protection & VM_PROT_EXECUTE) && jit_is_prepared(region->address);
+        // The child gets it as data.
+        bool jit = (region->protection & VM_PROT_EXECUTE) &&
+                   (jit_is_prepared(region->address) || jit_contains(region->address, 1));
         vm_prot_t protection = region->protection & VM_PROT_WRITE ? VM_PROT_DEFAULT : VM_PROT_READ;
         bool upgradable = protection == VM_PROT_READ && !jit && (region->max_protection & VM_PROT_WRITE);
-        if (run.address + run.size != region->address || run.protection != protection || run.upgradable != upgradable) {
+        if (run.address + run.size != region->address || run.protection != protection ||
+            run.upgradable != upgradable || run.executable != jit) {
             add_memory(snapshot, run);
             if (snapshot->error) {
                 return;
@@ -134,6 +136,7 @@ static void take_memory(snapshot *snapshot) {
             run = (fork_region){.kind = FORK_REGION_COPY,
                                 .protection = protection,
                                 .upgradable = upgradable,
+                                .executable = jit,
                                 .address = region->address};
         }
         if (region->protection == VM_PROT_NONE) {
@@ -276,6 +279,7 @@ static int copy_process(fork_context *context, const sigset_t *mask, pid_t *proc
         stdio_capture();
         threads_capture();
         take_memory(&snapshot);
+        launch.jit = jit_is_used();
         arena_unlock();
         heap_unlock();
         jit_unlock();
@@ -455,6 +459,23 @@ static int map_memory(const fork_region *regions, size_t count, mach_port_t *por
     return 0;
 }
 
+static bool inherit_jit(const fork_region *regions, size_t count) {
+    struct mach_vm_range *memory = calloc(count, sizeof(*memory));
+    if (!memory) {
+        return false;
+    }
+    size_t executable = 0;
+    for (size_t index = 0; index < count; ++index) {
+        if (regions[index].kind == FORK_REGION_COPY && regions[index].executable) {
+            memory[executable++] =
+                (struct mach_vm_range){regions[index].address, regions[index].address + regions[index].size};
+        }
+    }
+    bool inherited = jit_inherit(memory, executable);
+    free(memory);
+    return inherited;
+}
+
 int fork_restore(darwin_assignment *assignment, char **error_message) {
     const launch_fork *launch = assignment->data;
     const launch_fd *fds = (const launch_fd *)(launch + 1);
@@ -480,6 +501,9 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     libc_restored();
     guest_thread *thread = (guest_thread *)launch->thread;
     threads_restored(thread);
+    if (!inherit_jit(regions, launch->region_count)) {
+        return darwin_error(error_message, "restore", "JIT memory", EAGAIN);
+    }
     signals_restored();
     if (thread->alternate.ss_size && !(thread->alternate.ss_flags & SS_DISABLE)) {
         stack_t stack = {.ss_sp = thread->alternate.ss_sp, .ss_size = thread->alternate.ss_size};
@@ -495,7 +519,7 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     }
     payload_apply_state(&launch->state);
     mach_port_t events;
-    error = darwin_client_ready(worker_process.broker, &events);
+    error = darwin_client_ready(worker_process.broker, nullptr, &events);
     if (error) {
         // The parent was told already, or is gone.
         _exit(0);

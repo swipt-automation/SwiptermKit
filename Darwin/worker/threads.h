@@ -43,6 +43,7 @@ typedef struct guest_thread {
     size_t line_size;
     pthread_t pthread;
     mach_port_t port;
+    uint64_t id;
     void *(*entry)(void *);
     void *argument;
     bool exiting;

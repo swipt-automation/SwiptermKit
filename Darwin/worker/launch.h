@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/common.h"
+#include "shared/jit_traits.h"
 
 #include <signal.h>
 #include <sys/resource.h>
@@ -30,6 +31,8 @@ typedef struct {
 // DARWIN_ASSIGNMENT_SPAWN and DARWIN_ASSIGNMENT_EXEC. The program is in the file that belongs to the slot.
 typedef struct {
     launch_state state;
+    // All zero when the host starts the program, which does not look at the executable.
+    darwin_jit_traits jit;
     sigset_t ignored;
     // Blocked signals that execve(2) keeps for the program.
     sigset_t pending;
@@ -57,6 +60,8 @@ typedef struct {
     int32_t protection;
     // Whether memory that FORK_REGION_COPY brings without write access may gain it.
     bool upgradable;
+    // Whether FORK_REGION_COPY brings what the parent could execute, which jit_inherit makes executable again.
+    bool executable;
     uint64_t address;
     uint64_t size;
     uint64_t offset;
@@ -73,6 +78,8 @@ typedef struct {
     uint32_t region_count;
     uint32_t loader_depth;
     bool tainted;
+    // Whether jit_inherit has code to make executable.
+    bool jit;
     uint64_t context;
     uint64_t thread;
 } launch_fork;

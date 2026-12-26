@@ -79,13 +79,14 @@ static int send_program(const darwin_slot *slot, const darwin_spawn_files *files
 }
 
 int worker_spawn(const darwin_slot *slot, const darwin_spawn_files *files, const posix_spawnattr_t *attributes,
-                 pid_t *process) {
+                 const darwin_jit_traits *jit, pid_t *process) {
     spawn_options options;
     int error = read_options(attributes, &options);
     if (error) {
         return error;
     }
     launch_program *launch = calloc(1, sizeof(*launch) + files->file_count * sizeof(launch_fd));
+    launch->jit = *jit;
     payload_ports ports = {};
     error = send_program(slot, files, &options, &ports, launch, process);
     payload_ports_free(&ports);
@@ -120,7 +121,8 @@ static int replace_files(const darwin_spawn_files *files, short flags) {
     return error;
 }
 
-int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_t *attributes) {
+int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_t *attributes,
+                         const darwin_jit_traits *jit) {
     spawn_options options;
     int error = read_options(attributes, &options);
     if (!error && (options.flags & SPAWN_SETSID) && guest_setsid() < 0) {
@@ -132,12 +134,14 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
     if (error) {
         return error;
     }
-    if (worker_tainted || !threads_all_exited() || program_has_guarded_files()) {
+    if (worker_tainted || !threads_all_exited() || program_has_guarded_files() ||
+        darwin_client_prefers_jit(worker_process.broker, jit)) {
         worker_taint();
         sigset_t mask;
         signals_block(&mask);
         signals_settle();
         launch_program launch = {
+            .jit = *jit,
             .ignored = signals_ignored() & ~options.defaults,
             .suspended = (options.flags & POSIX_SPAWN_START_SUSPENDED) != 0,
         };
@@ -172,5 +176,5 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
         }
     }
     guest_sigmask(SIG_SETMASK, &options.mask, nullptr);
-    return worker_exec();
+    return worker_exec(jit);
 }

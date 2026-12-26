@@ -19,9 +19,11 @@ extern TAILQ_HEAD(darwin_host_libraries, darwin_host_library) darwin_mapped_host
 
 void darwin_host_library_path(const char *name, char *out, size_t size);
 bool darwin_host_library_exists(const char *name);
+uint32_t darwin_host_library_version(const char *name);
 bool darwin_is_host_name(const char *name);
 
 darwin_host_library *darwin_host_library_open(const char *name);
+bool darwin_host_library_is_mapped(const char *host_executable);
 darwin_host_library *darwin_host_library_named(const char *name);
 darwin_host_library *darwin_host_library_for_handle(const void *handle);
 void *darwin_host_library_handle(darwin_host_library *library);

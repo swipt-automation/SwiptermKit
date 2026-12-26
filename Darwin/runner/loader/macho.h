@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runner/loader/image.h"
+#include "shared/jit_traits.h"
 #ifdef DARWIN_WORKER
 #include "worker/arena.h"
 #endif
@@ -26,11 +27,12 @@ static inline bool darwin_next_command(darwin_commands *commands) {
 }
 
 const char *darwin_install_name(const struct mach_header_64 *header);
+uint32_t darwin_library_version(const struct mach_header_64 *header);
 
 uint64_t darwin_read_uleb(const uint8_t **cursor, const uint8_t *end);
 int64_t darwin_read_sleb(const uint8_t **cursor, const uint8_t *end);
 
-int darwin_check_executable(int fd, void *page, size_t length, size_t file_size);
+int darwin_check_executable(int fd, void *page, size_t length, size_t file_size, darwin_jit_traits *jit);
 int darwin_image_read(darwin_image *image, int fd);
 bool darwin_image_parse(darwin_image *image, char **error_message);
 int darwin_image_map(darwin_image *image, int fd, char **error_message);

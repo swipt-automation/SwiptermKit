@@ -523,7 +523,7 @@ static bool load_program(void) {
         darwin_log("dyld: %s\n", message);
         return false;
     }
-    darwin_initialize(darwin_main_image);
+    darwin_initialize_program();
     darwin_dyld_main();
     calls->entry = (void *)(darwin_main_image->base + darwin_main_image->entry_offset);
     calls->arguments[0] = (uintptr_t)*_NSGetArgc();
@@ -537,7 +537,7 @@ static bool load_program(void) {
 
 static void announce_ready(void) {
     mach_port_t events;
-    if (darwin_client_ready(worker_process.broker, &events) != 0) {
+    if (darwin_client_ready(worker_process.broker, &darwin_guest.jit, &events) != 0) {
         _exit(0);
     }
     signals_attach(events);

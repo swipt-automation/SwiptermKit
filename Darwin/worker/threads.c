@@ -175,6 +175,7 @@ static void adopt(guest_thread *thread) {
     pthread_setspecific(self_key, thread);
     thread->pthread = pthread_self();
     thread->port = pthread_mach_thread_np(thread->pthread);
+    pthread_threadid_np(thread->pthread, &thread->id);
     pthread_setspecific(record_key, thread);
 }
 

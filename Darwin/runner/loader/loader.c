@@ -33,7 +33,7 @@ int darwin_loader_run(int argc, char **argv, char **envp) {
         free(message);
         return 126;
     }
-    darwin_initialize(darwin_main_image);
+    darwin_initialize_program();
     darwin_dyld_main();
     int (*entry)(int, char **, char **, char **) = (void *)(darwin_main_image->base + darwin_main_image->entry_offset);
     return entry(argc, argv, envp, apple);

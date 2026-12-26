@@ -30,3 +30,5 @@ DIR *shim_opendir(const char *path);
 struct dirent *shim_readdir(DIR *dir);
 int shim_setxattr(const char *path, const char *name, const void *value, size_t size, uint32_t position, int options);
 int shim_removexattr(const char *path, const char *name, int options);
+int shim_fsetxattr(int fd, const char *name, const void *value, size_t size, uint32_t position, int options);
+int shim_fremovexattr(int fd, const char *name, int options);

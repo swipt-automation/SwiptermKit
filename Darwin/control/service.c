@@ -240,10 +240,17 @@ static int service_spawn(darwin_container *container, const service_options *opt
         .working_directory = directory,
         .stdio = {options->socket, options->socket, options->socket},
     };
-    static const char *const keys[] = {"StandardInPath", "StandardOutPath", "StandardErrorPath"};
+    static const char *const descriptors[] = {"_StandardInFd", "_StandardOutFd", "_StandardErrorFd"};
+    static const char *const files[] = {"StandardInPath", "StandardOutPath", "StandardErrorPath"};
     int error = 0;
     for (int i = 0; !error && i < 3; ++i) {
-        const char *file = plist_string(plist, keys[i]);
+        int fd = xpc_dictionary_dup_fd(plist, descriptors[i]);
+        if (fd >= 0) {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            spawn.stdio[i] = fd;
+            continue;
+        }
+        const char *file = plist_string(plist, files[i]);
         if (!file) {
             continue;
         }

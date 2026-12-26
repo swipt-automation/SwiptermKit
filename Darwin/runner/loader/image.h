@@ -45,6 +45,8 @@ struct darwin_image {
     size_t xml_entitlements_size;
     uint8_t *der_entitlements;
     size_t der_entitlements_size;
+    char *identifier;
+    char *team_identifier;
     struct section_64 *sections;
     uint32_t section_count;
     uint64_t vm_base;
@@ -76,6 +78,7 @@ struct darwin_image {
     bool exports_owned;
     bool has_objc;
     bool visiting;
+    bool fixed;
     bool linked;
     bool initialized;
     bool pinned;

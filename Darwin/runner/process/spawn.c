@@ -4,6 +4,7 @@
 #include "runner/process/executable.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
+#include "runner/system/environment.h"
 #include "shared/usage.h"
 
 #include <crt_externs.h>
@@ -38,6 +39,8 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
         darwin_usage_count(darwin_runtime.registry, getpid());
 #endif
     }
+    // The variables of the request can be those of this program.
+    darwin_environment();
     int error = darwin_program_write(&darwin_runtime, slot, &request->program);
     if (!error) {
         if (replace) {
@@ -65,7 +68,8 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
             }
 #ifdef DARWIN_WORKER
             pthread_mutex_unlock(&darwin_locks.fd);
-            error = replace ? worker_spawn_replace(files, attributes) : worker_spawn(slot, files, attributes, &child);
+            error = replace ? worker_spawn_replace(files, attributes, &request->program.jit)
+                            : worker_spawn(slot, files, attributes, &request->program.jit, &child);
             pthread_mutex_lock(&darwin_locks.fd);
 #else
             error = posix_spawn(&child, argv[0], files->actions ? &files->actions : nullptr, attributes, argv,
@@ -86,7 +90,7 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
         } else {
 #ifdef DARWIN_WORKER
             pthread_mutex_unlock(&darwin_locks.fd);
-            error = worker_exec();
+            error = worker_exec(&request->program.jit);
 #else
             execve(argv[0], argv, darwin_host_env);
             error = errno;

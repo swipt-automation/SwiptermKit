@@ -82,3 +82,13 @@ static int shim__qtn_file_apply_to_path(const quarantine *state, const char *pat
     return shim_setxattr(path, attribute, data, size, 0, XATTR_NOFOLLOW) == 0 ? 0 : errno;
 }
 DARWIN_SHIM(_qtn_file_apply_to_path)
+
+static int shim__qtn_file_apply_to_fd(const quarantine *state, int fd) {
+    if (!state) {
+        return shim_fremovexattr(fd, attribute, 0) == 0 || errno == ENOATTR ? 0 : errno;
+    }
+    char data[512];
+    size_t size = quarantine_data(state->flags, data);
+    return shim_fsetxattr(fd, attribute, data, size, 0, 0) == 0 ? 0 : errno;
+}
+DARWIN_SHIM(_qtn_file_apply_to_fd)

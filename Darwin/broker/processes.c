@@ -91,6 +91,10 @@ void process_send_group(process *process) {
     }
 }
 
+void worker_send_event(const worker *worker, const darwin_event *event) {
+    send_event(worker->events, event);
+}
+
 static bool is_stop_signal(int signal) {
     return signal == SIGSTOP || signal == SIGTSTP || signal == SIGTTIN || signal == SIGTTOU;
 }
@@ -384,21 +388,24 @@ void waiters_drop(darwin_broker *broker, const process *process) {
     }
 }
 
+static bool waiter_run(darwin_broker *broker, waiter *item) {
+    if (item->process->state == PROCESS_STOPPED ||
+        !(item->kind == WAITER_CHILD ? child_waiter_run(broker, item) : pty_waiter_run(broker, item))) {
+        return false;
+    }
+    TAILQ_REMOVE(&broker->waiters, item, entry);
+    broker_right_release(&item->request.reply);
+    free(item);
+    return true;
+}
+
 void waiters_run(darwin_broker *broker) {
     bool changed;
     do {
         changed = false;
         waiter *item, *next;
         TAILQ_FOREACH_SAFE(item, &broker->waiters, entry, next) {
-            if (item->process->state == PROCESS_STOPPED) {
-                continue;
-            }
-            if (item->kind == WAITER_CHILD ? child_waiter_run(broker, item) : pty_waiter_run(broker, item)) {
-                TAILQ_REMOVE(&broker->waiters, item, entry);
-                broker_right_release(&item->request.reply);
-                free(item);
-                changed = true;
-            }
+            changed |= waiter_run(broker, item);
         }
     } while (changed);
 }
@@ -555,6 +562,10 @@ uint64_t timers_run(darwin_broker *broker, uint64_t now) {
     if (trim_next < next) {
         next = trim_next;
     }
+    uint64_t jit_next = jit_run(broker, now);
+    if (jit_next < next) {
+        next = jit_next;
+    }
     return next;
 }
 
@@ -688,28 +699,6 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
     });
 }
 
-static void enable_jit(darwin_broker *broker, const worker *requester, const broker_message *message, request request) {
-    typeof(broker->options.enable_jit) enable = broker->options.enable_jit;
-    if (!enable) {
-        broker_reply(&request, ENOTSUP, nullptr, 0);
-        return;
-    }
-    void *context = broker->options.context;
-    pid_t pid = requester->identity.pid;
-    size_t count = message->size / sizeof(struct mach_vm_range);
-    struct mach_vm_range *memory = calloc(count, sizeof(*memory));
-    memcpy(memory, message->data, count * sizeof(*memory));
-    dispatch_group_async(broker->requests, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        struct request reply = request;
-        char *text = nullptr;
-        broker_message answer = {.error = enable(context, pid, memory, count, &text)};
-        broker_message_add_text(&answer, text);
-        broker_reply_message(&reply, answer, 0);
-        free(text);
-        free(memory);
-    });
-}
-
 void process_message(darwin_broker *broker, worker *requester, process *process, broker_message *message) {
     request request = {message->reply, message->request};
     message->reply = MACH_PORT_NULL;
@@ -724,16 +713,14 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         claim_commit(broker, process, &request);
         return;
     case BROKER_EXECUTED: {
-        char *name = broker_message_copy_text(message, sizeof(process->signals));
+        const broker_executed *executed = message->data;
+        char *name = broker_message_copy_text(message, sizeof(*executed));
         worker_count_usage(broker, process->worker);
         strlcpy(process->name, name ?: "", sizeof(process->name));
         free(name);
         process->executed = true;
-        if (message->size >= sizeof(process->signals)) {
-            memcpy(&process->signals, message->data, sizeof(process->signals));
-        } else {
-            process->signals.caught = 0;
-        }
+        process->signals = executed->signals;
+        jit_started(broker, process->worker, &executed->jit);
         broker_reply(&request, 0, nullptr, 0);
         watches_fire(broker, process, NOTE_EXEC, 0);
         return;
@@ -751,9 +738,12 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         waiter *item;
         TAILQ_FOREACH(item, &broker->waiters, entry) {
             if (item->process == process && item->request.id == message->request) {
-                broker_reply(&item->request, EINTR, nullptr, 0);
-                TAILQ_REMOVE(&broker->waiters, item, entry);
-                free(item);
+                // It can arrive together with the request, and a signal only interrupts a request that has to wait.
+                if (!waiter_run(broker, item)) {
+                    broker_reply(&item->request, EINTR, nullptr, 0);
+                    TAILQ_REMOVE(&broker->waiters, item, entry);
+                    free(item);
+                }
                 return;
             }
         }
@@ -822,13 +812,18 @@ void process_message(darwin_broker *broker, worker *requester, process *process,
         sign(broker, requester, message, request);
         return;
     case BROKER_JIT_AVAILABLE: {
-        bool available = broker->options.jit_available && broker->options.jit_available(broker->options.context);
+        bool available = jit_available(broker);
         broker_reply(&request, 0, &available, sizeof(available));
         return;
     }
-    case BROKER_ENABLE_JIT:
-        enable_jit(broker, requester, message, request);
+    case BROKER_USE_JIT:
+        jit_use(broker, requester, *(const bool *)message->data, request);
         return;
+    case BROKER_PREFERS_JIT: {
+        bool better = jit_finds_better(broker, requester, message->data);
+        broker_reply(&request, 0, &better, sizeof(better));
+        return;
+    }
     default:
         message->reply = request.reply;
         pty_message(broker, process, message);

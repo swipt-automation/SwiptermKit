@@ -84,6 +84,8 @@ struct launch_job {
     char *label;
     // NULL when a program submitted the job.
     char *path;
+    // What the program that submitted the job calls itself as a manager of jobs, or NULL.
+    char *manager;
     xpc_object_t plist;
     service_process *process;
     // Whether conditions other than a message may start it.
@@ -159,3 +161,5 @@ void launch_sockets_close(launch_job *job);
 void launch_sockets_resume(launch_job *job);
 void launch_sockets_suspend(launch_job *job);
 int launch_sockets_activate(launch_job *job, const char *name, xpc_object_t descriptors);
+// Adds an array with the descriptors of each name to `sockets`.
+int launch_sockets_activate_all(launch_job *job, xpc_object_t sockets);

@@ -130,7 +130,11 @@ public struct DarwinCommandError: LocalizedError {
     let executablePath: String
 
     public var errorDescription: String? {
-        diagnostics.isEmpty ? "\(executablePath): \(termination)" : diagnostics
+        if case .exited = termination, !diagnostics.isEmpty {
+            return diagnostics
+        }
+        let summary = "\(executablePath): \(termination)"
+        return diagnostics.isEmpty ? summary : "\(diagnostics)\n\(summary)"
     }
 }
 

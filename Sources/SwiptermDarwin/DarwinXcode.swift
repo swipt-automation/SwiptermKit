@@ -1,51 +1,64 @@
 import Foundation
 import SwiptermSupport
 
+public enum DarwinXcodeInstallationProgress: Sendable {
+    case extracting(Double)
+    case installingPackages
+}
+
 public extension DarwinRuntime {
-    /// Installs the Xcode of an archive from Apple as /Applications/Xcode.app in place of the one that is there, along
-    /// with the components it needs, and returns its version. The app belongs to `user`. The container keeps nothing of an
-    /// installation that fails or is cancelled.
+    /// Installs the Xcode of an archive from Apple in /Applications next to those that are there, along with the
+    /// components it needs, and returns its path. Replaces an Xcode of the same build. The app belongs to `user`. The
+    /// container keeps nothing of an installation that fails or is cancelled.
     func installXcode(
         from archive: FileHandle,
         as user: String,
-        progress: @escaping @Sendable (Double) -> Void
+        progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void
     ) async throws -> String {
         try await withXcodeInstallation {
             let directory = "/Applications/.Xcode.installing"
             let staging = try await fileSystem.hostURL(for: directory, writable: true, followingLast: false)
-            let target = try await fileSystem.hostURL(for: "/Applications/Xcode.app", writable: true, followingLast: false)
             try await blocking {
                 try Self.removeIfPresent(staging)
                 try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             }
             let result: Result<String, any Error>
             do {
-                try await expandXcode(archive, in: directory, as: user) { progress($0 * 0.95) }
-                let (name, version) = try await blocking { try Self.expandedXcode(in: staging) }
-                let developer = "\(directory)/\(name)/Contents/Developer"
-                let environment = ["DEVELOPER_DIR": developer, "HOME": "/var/root", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-                _ = try await run(
-                    "\(developer)/usr/bin/xcodebuild",
-                    arguments: ["-license", "accept"],
-                    as: "root",
-                    environment: environment
-                )
-                _ = try await run(
-                    "\(developer)/usr/bin/xcodebuild",
-                    arguments: ["-runFirstLaunch"],
-                    as: "root",
-                    environment: environment
-                )
-                try await blocking { try Self.replace(target, with: staging.appendingPathComponent(name)) }
-                result = .success(version)
+                try await expandXcode(archive, in: directory, as: user) { progress(.extracting($0)) }
+                let (name, bundle) = try await blocking { try Self.expandedXcode(in: staging) }
+                progress(.installingPackages)
+                try await prepareXcode(at: "\(directory)/\(name)/Contents/Developer")
+                let path = try await installationPath(for: bundle)
+                let target = try await fileSystem.hostURL(for: path, writable: true, followingLast: false)
+                let source = staging.appendingPathComponent(name)
+                try await blocking { try Self.replace(target, with: source) }
+                do {
+                    try await updateDefaultXcode(keepingManualSelection: true, prepared: path)
+                } catch {
+                    try await blocking { try Self.replace(source, with: target) }
+                    throw error
+                }
+                result = .success(path)
             } catch {
                 result = .failure(error)
             }
             try? await blocking { try Self.removeIfPresent(staging) }
-            let version = try result.get()
-            progress(1)
-            return version
+            return try result.get()
         }
+    }
+
+    private func installationPath(for bundle: XcodeBundle) async throws -> String {
+        if let installed = try await installedXcodes().first(where: { $0.build == bundle.build }) {
+            return installed.path
+        }
+        for path in ["/Applications/Xcode.app", "/Applications/Xcode-\(bundle.version).app"] {
+            let target = try await fileSystem.hostURL(for: path, writable: true, followingLast: false)
+            var info = stat()
+            if lstat(target.path, &info) != 0 {
+                return path
+            }
+        }
+        return "/Applications/Xcode-\(bundle.version)-\(bundle.build).app"
     }
 
     private func expandXcode(
@@ -74,19 +87,60 @@ public extension DarwinRuntime {
         )
     }
 
-    private static func expandedXcode(in staging: URL) throws -> (name: String, version: String) {
+    /// Xcode 16 and earlier build for a device only with a simulator runtime of its platform, unless told to ignore that,
+    /// and compile asset catalogs in a simulator. With the default of later versions they do so without one, but need the
+    /// directory of its replacement libraries. An empty one makes them use those of the system.
+    private static let simulatorReplacements = #"""
+    set -e
+    defaults write /Library/Preferences/com.apple.dt.Xcode IDEPlatformCoordinatorIgnoreSimulatorStatus -bool YES
+    defaults write /Library/Preferences/com.apple.ibtool IBICLightweightAssetRuntimeMode ENABLED
+    for platform in "$DEVELOPER_DIR"/Platforms/*.platform; do
+        library="$platform/Developer/Library"
+        case "$platform" in *Simulator.platform) continue ;; esac
+        if [ -d "$library" ] && [ ! -e "$platform/System/AssetRuntime" ] && [ ! -e "$library/AssetRuntime" ]; then
+            install -d -o "$(stat -f %u "$library")" -g "$(stat -f %g "$library")" "$library/AssetRuntime"
+        fi
+    done
+    """#
+
+    /// Accepts the license and installs the components that the Xcode at `developer` needs.
+    internal func prepareXcode(at developer: String) async throws {
+        let xcodebuild = "\(developer)/usr/bin/xcodebuild"
+        var environment = ["DEVELOPER_DIR": developer, "HOME": "/var/root", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        _ = try await run(xcodebuild, arguments: ["-license", "accept"], as: "root", environment: environment)
+        _ = try await run("/bin/sh", arguments: ["-c", Self.simulatorReplacements], as: "root", environment: environment)
+        // xcodebuild only logs why the first launch fails. This makes the logging system copy its messages to standard
+        // error.
+        environment["OS_ACTIVITY_DT_MODE"] = "1"
+        do {
+            _ = try await run(xcodebuild, arguments: ["-runFirstLaunch"], as: "root", environment: environment)
+        } catch let error as DarwinCommandError {
+            throw DarwinCommandError(
+                termination: error.termination,
+                diagnostics: Self.lastFirstLaunchMessage(in: error.diagnostics),
+                executablePath: error.executablePath
+            )
+        }
+    }
+
+    /// xcodebuild gives up right after it logged the reason, in a line like
+    /// `2025-05-13 18:36:09.123456+0000 xcodebuild[42:1234] [XcodebuildPreIDEHandler] Packages failed to install: …`.
+    private static func lastFirstLaunchMessage(in log: String) -> String {
+        guard let start = log.range(of: "XcodebuildPreIDEHandler] ", options: .backwards)?.upperBound else {
+            return log
+        }
+        let nextLine = log.range(
+            of: #"\n\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\."#, options: .regularExpression, range: start ..< log.endIndex
+        )
+        return String(log[start ..< (nextLine?.lowerBound ?? log.endIndex)])
+    }
+
+    private static func expandedXcode(in staging: URL) throws -> (name: String, bundle: XcodeBundle) {
         let names = try FileManager.default.contentsOfDirectory(atPath: staging.path)
-        guard names.count == 1,
-              let info = try PropertyListSerialization.propertyList(
-                  from: Data(contentsOf: staging.appendingPathComponent("\(names[0])/Contents/Info.plist")),
-                  format: nil
-              ) as? [String: Any],
-              info["CFBundleIdentifier"] as? String == "com.apple.dt.Xcode",
-              let version = info["CFBundleShortVersionString"] as? String
-        else {
+        guard names.count == 1, let bundle = XcodeBundle(at: staging.appendingPathComponent(names[0])) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return (names[0], version)
+        return (names[0], bundle)
     }
 
     private static func replace(_ target: URL, with source: URL) throws {
@@ -97,10 +151,26 @@ public extension DarwinRuntime {
         }
     }
 
-    private static func removeIfPresent(_ url: URL) throws {
+    internal static func removeIfPresent(_ url: URL) throws {
         do {
             try FileManager.default.removeItem(at: url)
         } catch CocoaError.fileNoSuchFile {}
+    }
+
+    private static let downloadSession = (service: "io.nekohasekai.swipterm.xcode-download", account: "developer.apple.com")
+
+    func xcodeDownloadSession(as user: String) async throws -> Data? {
+        try await readKeychainItems([Self.downloadSession], accessGroup: nil, for: requireAccount(named: user))[0]
+    }
+
+    func setXcodeDownloadSession(_ data: Data?, as user: String) async throws {
+        let account = try await requireAccount(named: user)
+        let key = Self.downloadSession
+        if let data {
+            try await writeKeychainItems([(key.service, key.account, data)], accessGroup: nil, for: account)
+        } else {
+            try await deleteKeychainItems([key], accessGroup: nil, for: account)
+        }
     }
 
     func xcodeAccounts(as user: String) async throws -> [String] {
@@ -315,6 +385,7 @@ public extension DarwinRuntime {
 
     private func readKeychainItems(
         _ items: [(service: String, account: String)],
+        accessGroup: String? = XcodeAccountStore.keychainAccessGroup,
         for account: DarwinAccount
     ) async throws -> [Data?] {
         let request: [String: Any] = [
@@ -322,8 +393,8 @@ public extension DarwinRuntime {
             "items": items.map { [
                 "service": $0.service,
                 "account": $0.account,
-                "accessGroup": XcodeAccountStore.keychainAccessGroup,
-            ] },
+                "accessGroup": accessGroup,
+            ].compactMapValues { $0 } },
         ]
         let output = try await runKeychainHelper(request, for: account)
         guard let list = try PropertyListSerialization.propertyList(from: Data(output.utf8), format: nil) as? [[String: Any]],
@@ -336,22 +407,23 @@ public extension DarwinRuntime {
 
     private func writeKeychainItems(
         _ items: [(service: String, account: String, data: Data)],
+        accessGroup: String? = XcodeAccountStore.keychainAccessGroup,
         for account: DarwinAccount
     ) async throws {
         let request: [String: Any] = [
             "action": "set",
-            "items": items.map { [
-                "service": $0.service,
-                "account": $0.account,
-                "accessGroup": XcodeAccountStore.keychainAccessGroup,
-                "data": $0.data,
-            ] },
+            "items": items.map { item in
+                var attributes: [String: Any] = ["service": item.service, "account": item.account, "data": item.data]
+                attributes["accessGroup"] = accessGroup
+                return attributes
+            },
         ]
         _ = try await runKeychainHelper(request, for: account)
     }
 
     private func deleteKeychainItems(
         _ items: [(service: String, account: String)],
+        accessGroup: String? = XcodeAccountStore.keychainAccessGroup,
         for account: DarwinAccount
     ) async throws {
         let request: [String: Any] = [
@@ -359,8 +431,8 @@ public extension DarwinRuntime {
             "items": items.map { [
                 "service": $0.service,
                 "account": $0.account,
-                "accessGroup": XcodeAccountStore.keychainAccessGroup,
-            ] },
+                "accessGroup": accessGroup,
+            ].compactMapValues { $0 } },
         ]
         _ = try await runKeychainHelper(request, for: account)
     }
@@ -374,6 +446,7 @@ public extension DarwinRuntime {
         }
         unlink(template)
         let input = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? input.close() }
         try input.write(contentsOf: payload)
         try input.seek(toOffset: 0)
         return try await runHelper("swipterm-keychain", for: account, standardInput: .fileDescriptor(input.fileDescriptor))

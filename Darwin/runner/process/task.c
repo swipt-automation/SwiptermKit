@@ -251,7 +251,13 @@ int shim_kpersona_pidinfo(pid_t pid, void *info) {
 }
 DARWIN_SHIM(kpersona_pidinfo)
 
-enum { CS_OPS_STATUS = 0, CS_OPS_ENTITLEMENTS_BLOB = 7, CS_OPS_DER_ENTITLEMENTS_BLOB = 16 };
+enum {
+    CS_OPS_STATUS = 0,
+    CS_OPS_ENTITLEMENTS_BLOB = 7,
+    CS_OPS_IDENTITY = 11,
+    CS_OPS_TEAMID = 14,
+    CS_OPS_DER_ENTITLEMENTS_BLOB = 16,
+};
 
 enum { CS_INSTALLER = 0x00000008 };
 
@@ -262,7 +268,7 @@ static int guest_csops_result(pid_t pid, unsigned int operation, void *buffer, i
     uint32_t status;
     memcpy(&status, buffer, sizeof(status));
     if ((status & CS_INSTALLER) != 0) {
-        xpc_object_t values = darwin_image_entitlements(darwin_main_image);
+        xpc_object_t values = darwin_entitlements(0);
         if (!values || (!xpc_dictionary_get_bool(values, "com.apple.rootless.install") &&
                         !xpc_dictionary_get_bool(values, "com.apple.rootless.install.heritable"))) {
             status &= ~CS_INSTALLER;
@@ -275,19 +281,31 @@ static int guest_csops_result(pid_t pid, unsigned int operation, void *buffer, i
     return result;
 }
 
-static bool self_entitlement_query(pid_t pid, unsigned int operation) {
-    return (pid == 0 || pid == getpid()) &&
-           (operation == CS_OPS_ENTITLEMENTS_BLOB || operation == CS_OPS_DER_ENTITLEMENTS_BLOB);
+// Answers what the kernel would tell of the runner instead of the program.
+static bool program_query(pid_t pid, unsigned int operation, void *buffer, size_t size, int *result) {
+    switch (operation) {
+    case CS_OPS_ENTITLEMENTS_BLOB:
+    case CS_OPS_DER_ENTITLEMENTS_BLOB:
+        *result = darwin_entitlements_blob(pid, operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
+        return true;
+    case CS_OPS_IDENTITY:
+    case CS_OPS_TEAMID:
+        *result = darwin_identifier_blob(pid, operation == CS_OPS_TEAMID, buffer, size);
+        return true;
+    default:
+        return false;
+    }
 }
 
 int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
-    if (self_entitlement_query(pid, operation)) {
-        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
-    }
     if (!self_or_member(pid)) {
         return shim_fail(ESRCH);
     }
-    int result = csops(pid, operation, buffer, size);
+    int result;
+    if (program_query(pid, operation, buffer, size, &result)) {
+        return result;
+    }
+    result = csops(pid, operation, buffer, size);
     return guest_csops_result(pid, operation, buffer, result);
 }
 DARWIN_SHIM(csops)
@@ -344,19 +362,14 @@ kern_return_t shim_pid_for_task(mach_port_name_t task, pid_t *pid) {
 DARWIN_SHIM(pid_for_task)
 
 static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer, size_t size, audit_token_t *token) {
-    if (self_entitlement_query(pid, operation)) {
-        audit_token_t current;
-        mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
-        if (!token || task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&current, &count) != KERN_SUCCESS ||
-            memcmp(&current, token, sizeof(current))) {
-            return shim_fail(ESRCH);
-        }
-        return darwin_self_entitlements(operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
-    }
-    if (!self_or_member(pid)) {
+    if (!self_or_member(pid) || !token || (pid != 0 && token->val[5] != (unsigned)pid)) {
         return shim_fail(ESRCH);
     }
-    int result = csops_audittoken(pid, operation, buffer, size, token);
+    int result;
+    if (program_query(pid, operation, buffer, size, &result)) {
+        return result;
+    }
+    result = csops_audittoken(pid, operation, buffer, size, token);
     return guest_csops_result(pid, operation, buffer, result);
 }
 DARWIN_SHIM(csops_audittoken)

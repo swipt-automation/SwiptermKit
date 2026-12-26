@@ -31,6 +31,8 @@ void darwin_load_chain_release(darwin_load_chain *link);
 #define DARWIN_LOAD_CHAIN_SCOPED(name) darwin_load_chain name __attribute__((cleanup(darwin_load_chain_release)))
 
 void darwin_search_init(void);
+// The value of DYLD_INSERT_LIBRARIES, or NULL.
+const char *darwin_inserted_libraries(void);
 
 darwin_library_location darwin_library_find(darwin_load_chain *chain, const char *name, darwin_library_file *file);
 darwin_library_location darwin_library_locate(darwin_library_file *file);

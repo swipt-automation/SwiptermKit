@@ -50,6 +50,9 @@ typedef struct {
     xpc_connection_t registration;
 
     dispatch_queue_t send_queue;
+    dispatch_queue_t target;
+    qos_class_t qos_floor, qos_fallback;
+    int qos_floor_priority;
     dispatch_queue_t queue;
     xpc_handler_t handler;
     void *context;
@@ -62,6 +65,8 @@ typedef struct {
 } darwin_conn;
 
 darwin_conn *darwin_conn_of(xpc_connection_t object);
+// Applies the target queue and the QoS classes of a client to its queue.
+void darwin_conn_retarget(darwin_conn *c);
 darwin_conn *darwin_conn_inactive(xpc_connection_t connection, const char *message);
 [[noreturn]] void darwin_conn_bug(const char *message);
 darwin_conn_identity darwin_conn_identify(pid_t pid);

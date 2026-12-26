@@ -1,6 +1,8 @@
 #ifndef DARWIN_BROKER_H
 #define DARWIN_BROKER_H
 
+#include "shared/jit_traits.h"
+
 #include <mach/mach.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -34,6 +36,12 @@ typedef enum : uint32_t {
     DARWIN_PTY_EVENT_EOF = 1 << 2,
 } darwin_pty_event;
 
+typedef enum : uint32_t {
+    // Nothing waits for it yet, so an attempt must not bother anyone.
+    DARWIN_DEBUG_AHEAD,
+    DARWIN_DEBUG_REQUIRED,
+} darwin_debug_reason;
+
 // Called in order on a thread of the broker, without its lock held.
 typedef struct {
     // Starts a worker and hands it `bootstrap`. The callee owns this send right.
@@ -47,6 +55,9 @@ typedef struct {
     // A process of darwin_broker_spawn ended.
     void (*process_exited)(void *context, pid_t process, int status);
     void (*pty_changed)(void *context, uint32_t pty, darwin_pty_event events);
+    // Attaches a debugger that serves the JIT requests of the worker with the process identifier `pid`, and reports to
+    // darwin_broker_worker_debugged. NULL without support for JIT.
+    void (*worker_debug)(void *context, uint64_t worker, pid_t pid, darwin_debug_reason reason);
 } darwin_broker_callbacks;
 
 typedef struct {
@@ -58,11 +69,10 @@ typedef struct {
     // files as they are.
     int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
-    // Whether enable_jit may succeed. Called with the lock of the broker held. NULL when it cannot.
+    // Whether worker_debug may succeed. Called with the lock of the broker held. NULL when it cannot.
     bool (*jit_available)(void *context);
-    // Has a debugger attach to a worker, write to every page of the memory and detach, on any thread and possibly at
-    // the same time as others. The broker frees the description of an error.
-    int (*enable_jit)(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count, char **error_message);
+    // The file that remembers which programs generate code, which brokers may share, or NULL.
+    const char *jit_history;
     // Reports what a process with this name used since the last call, in the unit of mach_absolute_time and in
     // nanojoules. Called with the lock of the broker held.
     void (*process_used)(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy);
@@ -79,6 +89,8 @@ int darwin_broker_create(const darwin_broker_options *options, darwin_broker **b
 void darwin_broker_destroy(darwin_broker *broker);
 // Reports that a worker could not be launched or that its process ended, for a `reason` that may be NULL.
 void darwin_broker_worker_ended(darwin_broker *broker, uint64_t worker, const char *reason);
+// Reports that a debugger attached, that it detached, or with an `error_message` that it could not attach or was lost.
+void darwin_broker_worker_debugged(darwin_broker *broker, uint64_t worker, bool attached, const char *error_message);
 void darwin_broker_trim_idle(darwin_broker *broker, size_t keep);
 int darwin_broker_ended_slot(darwin_broker *broker);
 // Starts a session leader. `pty` becomes its controlling terminal unless it is 0.
@@ -136,6 +148,8 @@ typedef enum : uint32_t {
     DARWIN_EVENT_SIGNAL,
     DARWIN_EVENT_GROUP,
     DARWIN_EVENT_WATCH,
+    // The program did not use the debugger that is attached.
+    DARWIN_EVENT_DETACH_DEBUGGER,
 } darwin_event_kind;
 
 typedef struct {
@@ -178,8 +192,8 @@ int darwin_client_start_failed(mach_port_t bootstrap, int error, const char *mes
 int darwin_client_receive_assignment(mach_port_t control, darwin_assignment *assignment);
 void darwin_client_assignment_dispose(darwin_assignment *assignment);
 // Reports that the image of an assignment is in place and waits until it may run. `events_out` receives the port whose
-// events darwin_client_receive_event returns.
-int darwin_client_ready(mach_port_t broker, mach_port_t *events_out);
+// events darwin_client_receive_event returns. `jit` is NULL for a fork.
+int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_port_t *events_out);
 // Reports that an assignment failed. The worker returns to the pool when `recycle_out` is set and must exit otherwise.
 int darwin_client_fail(mach_port_t broker, int error, const char *message, bool clean, bool *recycle_out);
 int darwin_client_receive_event(mach_port_t events, darwin_event *event);
@@ -190,7 +204,8 @@ int darwin_client_spawn(mach_port_t broker, const darwin_payload *payload, pid_t
 int darwin_client_exec_prepare(mach_port_t broker, const darwin_payload *payload);
 int darwin_client_exec_commit(mach_port_t broker);
 // Reports that the worker replaced its program with the one called `name`.
-int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const char *name);
+int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const darwin_jit_traits *jit,
+                           const char *name);
 int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out);
 
 // Returns EINTR when a signal handler ran before a child was reported. `process_out` is 0 when WNOHANG found none.
@@ -221,8 +236,10 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, off_t slice_of
                                darwin_prepared_image *out, char **error_message);
 
 bool darwin_client_jit_available(mach_port_t broker);
-// Makes nothing but system calls. `message` receives the description of an error, or an empty string.
-int darwin_client_enable_jit(mach_port_t broker, const struct mach_vm_range *memory, size_t count, char *message,
-                             size_t capacity);
+// Has a debugger attached to the worker, unless one is already, and keeps it until the program ends. Makes nothing but
+// system calls. `message` receives the description of an error, or an empty string.
+int darwin_client_use_jit(mach_port_t broker, bool traced, char *message, size_t capacity);
+// Whether another worker suits a program with these traits better than this one.
+bool darwin_client_prefers_jit(mach_port_t broker, const darwin_jit_traits *jit);
 
 #endif

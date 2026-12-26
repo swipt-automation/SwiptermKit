@@ -1,4 +1,5 @@
 #include "runner/loader/objc.h"
+#include "runner/filesystem/nodes.h"
 
 #include "runner/loader/classes.h"
 #include "runner/loader/image.h"
@@ -118,7 +119,11 @@ static int make_replacement_directory(const char *directory, char path[PATH_MAX]
     if (snprintf(path, PATH_MAX, "%s/.swipterm-replace.XXXXXX", resolved) >= PATH_MAX) {
         return ENAMETOOLONG;
     }
-    return (mkdtemp)(path) ? 0 : errno;
+    if ((mkdtemp)(path) == nullptr) {
+        return errno;
+    }
+    darwin_host_created(path);
+    return 0;
 }
 
 static NSString *foundation_constant(const char *name) {

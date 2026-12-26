@@ -26,7 +26,8 @@ typedef struct {
     code_mapping code[CONTROL_CODE_MAPPINGS];
     size_t code_count;
 
-    bool jit_used;
+    uintptr_t jit_shared;
+    uint64_t jit_starts[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
     uint64_t jit_pages[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
 
     arena_active_image active_images[ARENA_ACTIVE_IMAGES];

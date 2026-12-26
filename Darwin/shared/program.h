@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/jit_traits.h"
 #include "shared/registry.h"
 
 #include <sys/resource.h>
@@ -26,6 +27,7 @@ typedef struct {
     bool session;
     bool proxy;
     bool prepared;
+    darwin_jit_traits jit;
     darwin_program_attributes attributes;
 } darwin_program;
 

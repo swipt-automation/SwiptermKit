@@ -27,6 +27,72 @@ typedef struct {
     int64_t addend;
 } bind_target;
 
+// MARK: - Interposing
+
+typedef struct {
+    uintptr_t replacement;
+    uintptr_t replacee;
+} interposition;
+
+static interposition *interpositions;
+static size_t interposition_count;
+
+static uintptr_t strip_pointer(uintptr_t pointer) {
+    register uintptr_t link __asm__("x30") = pointer;
+    __asm__("hint #7" : "+r"(link));
+    return link;
+}
+
+static uintptr_t interposed(uintptr_t address) {
+    for (size_t index = 0; index < interposition_count; ++index) {
+        if (interpositions[index].replacee == address) {
+            return interpositions[index].replacement;
+        }
+    }
+    return address;
+}
+
+static const struct section_64 *interpose_section(const darwin_image *image) {
+    for (uint32_t index = 0; index < image->section_count; ++index) {
+        const struct section_64 *section = &image->sections[index];
+        if ((section->flags & SECTION_TYPE) == S_INTERPOSING || strncmp(section->sectname, "__interpose", 16) == 0) {
+            return section;
+        }
+    }
+    return nullptr;
+}
+
+// A library that interposes binds before there is anything to interpose, so its replacements reach the originals.
+bool darwin_interpose(char **error_message) {
+    interposition *collected = nullptr;
+    size_t count = 0;
+    for (size_t index = 0; index < darwin_images.count; ++index) {
+        darwin_image *image = darwin_images.items[index];
+        const struct section_64 *section = interpose_section(image);
+        if (section == nullptr || image == darwin_main_image) {
+            continue;
+        }
+        if (!darwin_fixups_apply(image, error_message)) {
+            free(collected);
+            return false;
+        }
+        const interposition *entries = (const void *)darwin_section_address(image, section);
+        size_t added = section->size / sizeof(*entries);
+        collected = realloc(collected, (count + added) * sizeof(*collected));
+        for (size_t entry = 0; entry < added; ++entry) {
+            if (entries[entry].replacee != 0) {
+                collected[count++] =
+                    (interposition){strip_pointer(entries[entry].replacement), strip_pointer(entries[entry].replacee)};
+            }
+        }
+    }
+    interpositions = collected;
+    interposition_count = count;
+    return true;
+}
+
+// MARK: - Binding
+
 static void resolve_bind(darwin_image *image, int64_t ordinal, const char *name, bool weak_import,
                          bind_target *target) {
     uintptr_t address = 0;
@@ -45,7 +111,7 @@ static void resolve_bind(darwin_image *image, int64_t ordinal, const char *name,
     } else {
         found = darwin_flat_lookup(image, name, &address);
     }
-    target->address = address;
+    target->address = found ? interposed(address) : address;
     if (found || weak_import) {
         return;
     }
@@ -407,7 +473,7 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
             if (kind == BIND_WEAK) {
                 uintptr_t target;
                 if (!strong_definition && darwin_flat_lookup(image, name, &target)) {
-                    *(uint64_t *)(image->base + location) = target + (uint64_t)addend;
+                    *(uint64_t *)(image->base + location) = interposed(target) + (uint64_t)addend;
                 }
             } else {
                 bind_target target = {};
@@ -433,6 +499,10 @@ static int run_binds(darwin_image *image, char **error_message) {
 }
 
 bool darwin_fixups_apply(darwin_image *image, char **error_message) {
+    if (image->fixed) {
+        return true;
+    }
+    image->fixed = true;
     if (image->chained_fixups != nullptr) {
         return apply_chained_fixups(image, error_message);
     }

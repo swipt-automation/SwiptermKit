@@ -14,50 +14,45 @@
 #include <string.h>
 #include <unistd.h>
 
-static int script_arguments(darwin_launch *request, const char *path, bool shebang) {
-    char *argument = nullptr;
-    char *interpreter = "/bin/sh";
-    if (shebang) {
-        char *line = request->line + 2;
-        line[strcspn(line, "\r\n")] = 0;
-        interpreter = line + strspn(line, " \t");
-        if (!*interpreter) {
-            return ENOEXEC;
-        }
-        char *end = interpreter + strcspn(interpreter, " \t");
-        if (*end) {
-            *end++ = 0;
-            end += strspn(end, " \t");
-            size_t n = strlen(end);
-            while (n && (end[n - 1] == ' ' || end[n - 1] == '\t')) {
-                end[--n] = 0;
-            }
-            if (n) {
-                argument = end;
-            }
-        }
-    }
+static int interpret(darwin_launch *request, const char *path, char *const words[], size_t word_count) {
     char **argv = request->program.argv;
     size_t count = 0;
     while (argv && argv[count]) {
         count++;
     }
-    char **args = calloc(count + 4, sizeof(char *));
+    char **args = calloc(word_count + count + 2, sizeof(char *));
     if (!args) {
         return ENOMEM;
     }
-    size_t i = 0;
-    args[i++] = interpreter;
-    if (argument) {
-        args[i++] = argument;
-    }
+    memcpy(args, words, word_count * sizeof(char *));
     strlcpy(request->script, path, sizeof(request->script));
-    args[i++] = request->script;
+    args[word_count] = request->script;
     if (count > 1) {
-        memcpy(&args[i], &argv[1], (count - 1) * sizeof(char *));
+        memcpy(&args[word_count + 1], &argv[1], (count - 1) * sizeof(char *));
     }
     request->arguments = request->program.argv = args;
     return 0;
+}
+
+// Like XNU, ends the line at a number sign as well and passes each word on as an argument.
+static int interpret_line(darwin_launch *request, const char *path, const char *page, size_t length) {
+    size_t size = length - 2 < sizeof(request->line) ? length - 2 : sizeof(request->line) - 1;
+    memcpy(request->line, page + 2, size);
+    request->line[size] = 0;
+    char *line = request->line;
+    char *end = strpbrk(line, "#\n");
+    if (!end) {
+        return ENOEXEC;
+    }
+    *end = 0;
+    char *words[sizeof(request->line) / 2 + 1];
+    size_t count = 0;
+    for (char *word; (word = strsep(&line, " \t"));) {
+        if (*word) {
+            words[count++] = word;
+        }
+    }
+    return count ? interpret(request, path, words, count) : ENOEXEC;
 }
 
 static int executable_at(darwin_launch *request, int dirfd, const char *path, bool shell) {
@@ -97,17 +92,15 @@ static int executable_at(darwin_launch *request, int dirfd, const char *path, bo
                 close(fd);
                 return error;
             }
-            bool shebang = !request->arguments && length >= 2 && page[0] == '#' && page[1] == '!';
-            error = shebang ? 0 : darwin_check_executable(fd, page, length, status.st_size);
+            bool nested = request->arguments;
+            error = !nested && length > 2 && page[0] == '#' && page[1] == '!'
+                        ? interpret_line(request, path, page, (size_t)length)
+                        : darwin_check_executable(fd, page, length, status.st_size, &request->program.jit);
             close(fd);
-            if (shebang || (shell && !request->arguments && error == ENOEXEC && !memchr(page, 0, length))) {
-                size_t size = (size_t)length < sizeof(request->line) ? (size_t)length : sizeof(request->line) - 1;
-                memcpy(request->line, page, size);
-                request->line[size] = 0;
-                error = script_arguments(request, path, shebang);
-                if (error) {
-                    return error;
-                }
+            if (error == ENOEXEC && shell && !nested && !memchr(page, 0, length)) {
+                error = interpret(request, path, (char *[]){"/bin/sh"}, 1);
+            }
+            if (!nested && request->arguments) {
                 path = request->arguments[0];
                 continue;
             }

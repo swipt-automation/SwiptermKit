@@ -1,6 +1,14 @@
 .text
 .p2align 2
 
+// uint64_t jit_request(struct mach_vm_range first, struct mach_vm_range second)
+.globl _jit_request
+_jit_request:
+    ldr x16, =0x54494a7470697753
+    brk #0
+    ret
+.ltorg
+
 // void jit_perform(uint64_t registers[32], const void *vectors, const void *stub)
 .globl _jit_perform
 _jit_perform:

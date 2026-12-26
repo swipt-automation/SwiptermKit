@@ -6,16 +6,21 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/sagernet/sing v0.9.7-0.20261221041315-4600cb2a55be
 	github.com/sagernet/sing-tun v0.9.7-0.20261224151349-44768507daec
+	github.com/swipt-automation/libcoredevice v0.0.0-20261226060937-dd620f6cb3b8
 	golang.org/x/crypto v0.59.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 )
 
 require (
+	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
+	github.com/libp2p/go-buffer-pool v0.0.2 // indirect
+	github.com/libp2p/go-yamux/v5 v5.1.0 // indirect
 	github.com/sagernet/sing-ffi v0.1.0-beta.5 // indirect
 	github.com/spf13/cobra v1.10.2 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
+	howett.net/plist v1.0.1 // indirect
 )
 
 require (

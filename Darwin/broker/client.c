@@ -206,7 +206,7 @@ void darwin_client_assignment_dispose(darwin_assignment *assignment) {
     assignment->port_count = 0;
 }
 
-int darwin_client_ready(mach_port_t broker, mach_port_t *events_out) {
+int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_port_t *events_out) {
     mach_port_t events;
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &events) != KERN_SUCCESS) {
         return ENOMEM;
@@ -218,7 +218,8 @@ int darwin_client_ready(mach_port_t broker, mach_port_t *events_out) {
     // Events may arrive before the reply does.
     *events_out = events;
     broker_packet packet;
-    broker_message message = {.kind = BROKER_READY, .ports = &events, .port_count = 1};
+    broker_message message = {
+        .kind = BROKER_READY, .data = jit, .size = jit ? sizeof(*jit) : 0, .ports = &events, .port_count = 1};
     int error = call_message(broker, &message, false, &packet);
     broker_packet_dispose(&packet);
     mach_port_deallocate(mach_task_self(), events);
@@ -274,8 +275,10 @@ int darwin_client_exec_commit(mach_port_t broker) {
     return call(broker, BROKER_EXEC_COMMIT, nullptr, 0, nullptr, 0);
 }
 
-int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const char *name) {
-    return call_text(broker, BROKER_EXECUTED, state, sizeof(*state), name, nullptr, 0);
+int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const darwin_jit_traits *jit,
+                           const char *name) {
+    broker_executed executed = {.signals = *state, .jit = *jit};
+    return call_text(broker, BROKER_EXECUTED, &executed, sizeof(executed), name, nullptr, 0);
 }
 
 int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle_out) {
@@ -415,9 +418,13 @@ bool darwin_client_jit_available(mach_port_t broker) {
     return call(broker, BROKER_JIT_AVAILABLE, nullptr, 0, &available, sizeof(available)) == 0 && available;
 }
 
-int darwin_client_enable_jit(mach_port_t broker, const struct mach_vm_range *memory, size_t count, char *message,
-                             size_t capacity) {
-    broker_message request = {.kind = BROKER_ENABLE_JIT, .data = memory, .size = count * sizeof(*memory)};
+bool darwin_client_prefers_jit(mach_port_t broker, const darwin_jit_traits *jit) {
+    bool preferred = false;
+    return call(broker, BROKER_PREFERS_JIT, jit, sizeof(*jit), &preferred, sizeof(preferred)) == 0 && preferred;
+}
+
+int darwin_client_use_jit(mach_port_t broker, bool traced, char *message, size_t capacity) {
+    broker_message request = {.kind = BROKER_USE_JIT, .data = &traced, .size = sizeof(traced)};
     broker_packet packet;
     int error = call_message(broker, &request, false, &packet);
     size_t size = MIN(packet.message.size, capacity - 1);

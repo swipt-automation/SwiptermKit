@@ -281,6 +281,35 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
     return true;
 }
 
+// The mount that shows the part of the data volume which `host` is in, or nullptr when only the volume itself does.
+static const darwin_mount *firmlink(const darwin_mounts *mounts, const darwin_mount *volume, const char *host) {
+    for (size_t index = 0; index < mounts->count; ++index) {
+        const darwin_mount *mount = mounts->entries[index];
+        if (mount != volume && mount->volume == volume && path_within(host, mount->host, mount->host_length)) {
+            return mount;
+        }
+    }
+    return nullptr;
+}
+
+// XNU leaves the data volume where a firmlink leads into it.
+static bool cross_firmlink(const darwin_mounts *mounts, darwin_node *node) {
+    const darwin_mount *volume = node->mount;
+    if (strcmp(volume->guest, DARWIN_DATA_VOLUME) != 0) {
+        return false;
+    }
+    char host[PATH_MAX];
+    if (snprintf(host, sizeof(host), "%s%s", volume->host, node->guest + volume->guest_length) >= (int)sizeof(host)) {
+        return false;
+    }
+    const darwin_mount *mount = firmlink(mounts, volume, host);
+    if (mount == nullptr) {
+        return false;
+    }
+    strcpy(node->guest, mount->guest);
+    return true;
+}
+
 static bool append_component(char *guest, const char *component, size_t length) {
     size_t used = strlen(guest);
     if (used + 1 + length >= DARWIN_PATH_MAX) {
@@ -470,7 +499,7 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
             continue;
         }
         if (!append_component(node->guest, cursor - component_length, component_length) ||
-            !classify(mounts, node, node->mount, !last, walk)) {
+            !classify(mounts, node, cross_firmlink(mounts, node) ? nullptr : node->mount, !last, walk)) {
             return false;
         }
         node->has_parent = true;
@@ -614,7 +643,8 @@ bool darwin_guest_in_mount(const darwin_mount *mount, const char *host, char gue
     return true;
 }
 
-darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host, char guest[DARWIN_PATH_MAX]) {
+static darwin_mount *mount_of_host(const darwin_mounts *mounts, const char *host, bool covered,
+                                   char guest[DARWIN_PATH_MAX]) {
     if (terminal_slave(host)) {
         return strlcpy(guest, host, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? darwin_mount_covering(mounts, "/dev/tty")
                                                                        : nullptr;
@@ -624,7 +654,9 @@ darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host
     for (size_t index = 0; index < mounts->count; ++index) {
         darwin_mount *mount = mounts->entries[index];
         if ((best != nullptr && mount->host_length <= best->host_length) ||
-            !darwin_guest_in_mount(mount, host, candidate) || darwin_mount_covering(mounts, candidate) != mount) {
+            !darwin_guest_in_mount(mount, host, candidate) ||
+            (!covered && darwin_mount_covering(mounts, candidate) != mount) ||
+            (strcmp(mount->guest, DARWIN_DATA_VOLUME) == 0 && firmlink(mounts, mount, host) != nullptr)) {
             continue;
         }
         best = mount;
@@ -633,15 +665,23 @@ darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host
     return best;
 }
 
+darwin_mount *darwin_mount_of_host(const darwin_mounts *mounts, const char *host, char guest[DARWIN_PATH_MAX]) {
+    return mount_of_host(mounts, host, false, guest);
+}
+
 bool darwin_guest_path_from_host(darwin_container *container, const char *host, char guest[DARWIN_PATH_MAX]) {
-    darwin_mounts *mounts = darwin_mounts_acquire(container);
-    bool found = darwin_mount_of_host(mounts, host, guest) != nullptr;
     // File URLs and the dynamic loader can return /var while the mount's canonical path starts with /private/var.
-    if (!found && strncmp(host, "/var/", 5) == 0) {
-        char canonical[PATH_MAX];
-        if (snprintf(canonical, sizeof(canonical), "/private%s", host) < (int)sizeof(canonical)) {
-            found = darwin_mount_of_host(mounts, canonical, guest) != nullptr;
-        }
+    char canonical[PATH_MAX] = "";
+    if (strncmp(host, "/var/", 5) == 0 &&
+        snprintf(canonical, sizeof(canonical), "/private%s", host) >= (int)sizeof(canonical)) {
+        *canonical = '\0';
+    }
+    darwin_mounts *mounts = darwin_mounts_acquire(container);
+    bool found = false;
+    // A path keeps its name when something mounts over it, such as that of a mount point.
+    for (int covered = 0; covered < 2 && !found; ++covered) {
+        found = mount_of_host(mounts, host, covered, guest) != nullptr ||
+                (*canonical != '\0' && mount_of_host(mounts, canonical, covered, guest) != nullptr);
     }
     darwin_mounts_release(mounts);
     return found;

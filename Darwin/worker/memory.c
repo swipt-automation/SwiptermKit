@@ -222,7 +222,9 @@ static kern_return_t shim_mach_vm_remap(vm_map_t task, mach_vm_address_t *addres
                                         vm_prot_t *maximum, vm_inherit_t inheritance) {
     if (task == mach_task_self() && source == task && !(flags & VM_FLAGS_ANYWHERE) && jit_contains(*address, size)) {
         *protection = *maximum = VM_PROT_READ | VM_PROT_EXECUTE;
-        return jit_write(*address, (const void *)source_address, size) ? KERN_SUCCESS : KERN_PROTECTION_FAILURE;
+        bool ready = !cannot_execute(source_address, size) && jit_map_signed_code(*address, source_address, size);
+        return ready || jit_write(*address, (const void *)source_address, size) ? KERN_SUCCESS
+                                                                                : KERN_PROTECTION_FAILURE;
     }
     if (task == mach_task_self() && size && !(flags & VM_FLAGS_ANYWHERE) &&
         arena_image_overlaps(*address, (size_t)size)) {

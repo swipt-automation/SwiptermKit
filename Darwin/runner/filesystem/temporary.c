@@ -2,6 +2,7 @@
 
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "runner/system/environment.h"
 #include "shared/files.h"
 
 #include <errno.h>
@@ -111,6 +112,7 @@ static char *shim_tempnam(const char *directory, const char *prefix) {
         return nullptr;
     }
     prefix = prefix == nullptr ? "tmp." : prefix;
+    darwin_environment();
     const char *candidates[] = {directory, P_tmpdir, getenv("TMPDIR"), _PATH_TMP};
     for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); ++index) {
         const char *candidate = candidates[index];

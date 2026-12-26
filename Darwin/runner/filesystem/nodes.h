@@ -24,3 +24,5 @@ bool darwin_fd_writable(int fd, const char *operation, darwin_node *node);
 int darwin_node_stat(const darwin_node *node, struct stat *info);
 int darwin_node_access(const darwin_node *node, int mode, bool effective);
 void darwin_node_created(const darwin_node *node, mode_t mode);
+// Gives the file at the host path `host`, which host code created, to the current user.
+void darwin_host_created(const char *host);

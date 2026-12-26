@@ -25,6 +25,9 @@ static_assert((int)SWIPTERM_DARWIN_TERMINAL_OUTPUT == (int)DARWIN_PTY_EVENT_OUTP
               (int)SWIPTERM_DARWIN_TERMINAL_WRITABLE == (int)DARWIN_PTY_EVENT_WRITABLE &&
               (int)SWIPTERM_DARWIN_TERMINAL_EOF == (int)DARWIN_PTY_EVENT_EOF);
 
+static_assert((int)SWIPTERM_DARWIN_DEBUG_AHEAD == (int)DARWIN_DEBUG_AHEAD &&
+              (int)SWIPTERM_DARWIN_DEBUG_REQUIRED == (int)DARWIN_DEBUG_REQUIRED);
+
 extern int fileport_makeport(int fd, mach_port_t *port);
 
 // A process that swipterm_darwin_spawn started.
@@ -189,10 +192,9 @@ static bool jit_available(void *context) {
     return options->jit_available(options->context);
 }
 
-static int enable_jit(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count,
-                      char **error_message) {
+static void worker_debug(void *context, uint64_t worker, pid_t pid, darwin_debug_reason reason) {
     const swipterm_darwin_workers *options = &((workers *)context)->options;
-    return options->enable_jit(options->context, pid, memory, count, error_message);
+    options->worker_debug(options->context, worker, pid, (swipterm_darwin_debug_reason)reason);
 }
 
 static void process_used(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy) {
@@ -440,10 +442,11 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .process_started = process_started,
                       .process_ended = process_ended,
                       .process_exited = process_exited,
-                      .pty_changed = terminal_changed},
+                      .pty_changed = terminal_changed,
+                      .worker_debug = callbacks->worker_debug ? worker_debug : nullptr},
         .sign = callbacks->sign ? sign : nullptr,
         .jit_available = callbacks->jit_available ? jit_available : nullptr,
-        .enable_jit = callbacks->enable_jit ? enable_jit : nullptr,
+        .jit_history = callbacks->jit_history,
         .process_used = process_used,
         .context = workers,
         .worker_data = container->run_path,
@@ -464,6 +467,11 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
 
 void swipterm_darwin_worker_ended(darwin_container *container, uint64_t worker, const char *reason) {
     darwin_broker_worker_ended(workers_of(container)->broker, worker, reason);
+}
+
+void swipterm_darwin_worker_debugged(darwin_container *container, uint64_t worker, bool attached,
+                                     const char *error_message) {
+    darwin_broker_worker_debugged(workers_of(container)->broker, worker, attached, error_message);
 }
 
 void swipterm_darwin_trim_idle_workers(darwin_container *container, size_t keep) {

@@ -104,6 +104,17 @@ typedef enum {
     WORKER_LEAVING,
 } worker_state;
 
+typedef enum {
+    DEBUGGER_NONE,
+    DEBUGGER_ATTACHING,
+    DEBUGGER_ATTACHED,
+} debugger_state;
+
+typedef struct request {
+    mach_port_t reply;
+    uint64_t id;
+} request;
+
 struct worker {
     TAILQ_ENTRY(worker) entry;
     uint64_t id;
@@ -120,17 +131,22 @@ struct worker {
     uint64_t *slot_refs;
     size_t slot_ref_count;
     size_t slot_ref_capacity;
+    debugger_state debugger;
+    darwin_debug_reason debugger_reason;
     // The rest lasts for one assignment.
     mach_port_t port;
     mach_port_t events;
     process *process;
     claim *claim;
+    darwin_jit_traits jit;
+    uint64_t jit_started;
+    // When to give up on the debugger, or 0.
+    uint64_t jit_deadline;
+    bool jit_used;
+    bool jit_missed;
+    // Waits until a debugger is attached.
+    request jit_request;
 };
-
-typedef struct request {
-    mach_port_t reply;
-    uint64_t id;
-} request;
 
 typedef enum {
     CLAIM_QUEUED,
@@ -146,6 +162,7 @@ struct claim {
     process *requester;
     process *process;
     char name[DARWIN_PROCESS_NAME_SIZE];
+    bool wants_jit;
     worker *worker;
     request request;
     // The new worker of an exec, held until the commit.
@@ -236,6 +253,7 @@ typedef enum {
     CALLBACK_PROCESS_ENDED,
     CALLBACK_EXITED,
     CALLBACK_PTY,
+    CALLBACK_DEBUG,
 } callback_kind;
 
 typedef struct callback {
@@ -243,6 +261,7 @@ typedef struct callback {
     callback_kind kind;
     uint64_t id;
     int value;
+    pid_t pid;
     mach_port_t port;
     char *message;
 } callback;
@@ -325,6 +344,10 @@ struct darwin_broker {
     bool stopping;
     // Set by a launch that failed, until the next process or worker.
     bool launch_paused;
+    // Set by an attempt to attach to an idle worker that failed, until the next process.
+    bool debugger_paused;
+    int jit_history;
+    broker_map jit_records;
     uint32_t dirty;
     uint64_t next_worker;
     uint64_t next_image_id;
@@ -413,6 +436,20 @@ void process_send_group(process *process);
 void watches_fire(darwin_broker *broker, process *process, uint32_t flags, int64_t data);
 void watches_drop(darwin_broker *broker, const process *owner, mach_port_t port);
 uint64_t timers_run(darwin_broker *broker, uint64_t now);
+
+bool jit_available(const darwin_broker *broker);
+void jit_records_load(darwin_broker *broker);
+void jit_records_free(darwin_broker *broker);
+bool jit_prefers(darwin_broker *broker, const darwin_jit_traits *traits);
+bool jit_finds_better(darwin_broker *broker, const worker *current, const darwin_jit_traits *traits);
+// `traits` may be NULL.
+void jit_started(darwin_broker *broker, worker *worker, const darwin_jit_traits *traits);
+void jit_use(darwin_broker *broker, worker *worker, bool traced, request request);
+void jit_ended(worker *worker);
+// Keeps a debugger attached to one of the idle workers.
+void jit_attach_idle(darwin_broker *broker);
+uint64_t jit_run(darwin_broker *broker, uint64_t now);
+void worker_send_event(const worker *worker, const darwin_event *event);
 
 waiter *waiter_add(darwin_broker *broker, process *process, waiter_kind kind, request request);
 void waiters_drop(darwin_broker *broker, const process *process);

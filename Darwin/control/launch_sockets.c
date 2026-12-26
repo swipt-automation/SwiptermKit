@@ -314,6 +314,16 @@ void launch_sockets_suspend(launch_job *job) {
     }
 }
 
+static int append_descriptor(xpc_object_t descriptors, const launch_socket *socket) {
+    xpc_object_t descriptor = xpc_fd_create(socket->fd);
+    if (!descriptor) {
+        return errno;
+    }
+    xpc_array_append_value(descriptors, descriptor);
+    xpc_release(descriptor);
+    return 0;
+}
+
 int launch_sockets_activate(launch_job *job, const char *name, xpc_object_t descriptors) {
     int error = ENOENT;
     for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
@@ -323,16 +333,32 @@ int launch_sockets_activate(launch_job *job, const char *name, xpc_object_t desc
         if (socket->activated) {
             return EALREADY;
         }
-        xpc_object_t descriptor = xpc_fd_create(socket->fd);
-        if (!descriptor) {
-            return errno;
+        error = append_descriptor(descriptors, socket);
+        if (error) {
+            return error;
         }
-        xpc_array_append_value(descriptors, descriptor);
-        xpc_release(descriptor);
-        error = 0;
     }
     for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
         socket->activated |= !strcmp(socket->name, name);
     }
     return error;
+}
+
+int launch_sockets_activate_all(launch_job *job, xpc_object_t sockets) {
+    for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
+        xpc_object_t descriptors = xpc_dictionary_get_array(sockets, socket->name);
+        if (!descriptors) {
+            descriptors = xpc_array_create_empty();
+            xpc_dictionary_set_value(sockets, socket->name, descriptors);
+            xpc_release(descriptors);
+        }
+        int error = append_descriptor(descriptors, socket);
+        if (error) {
+            return error;
+        }
+    }
+    for (launch_socket *socket = job->sockets; socket; socket = socket->next) {
+        socket->activated = true;
+    }
+    return 0;
 }

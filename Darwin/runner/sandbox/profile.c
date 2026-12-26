@@ -476,7 +476,7 @@ static bool operation_relevant(const char *rule_operation) {
 }
 
 // (allow|deny operation... filter... (with modifier...)): several filters match a path that matches any of them.
-static bool parse_rule(parser *parser, darwin_profile *profile, const node *form, bool allow) {
+static void parse_rule(parser *parser, darwin_profile *profile, const node *form, bool allow) {
     size_t index = 1;
     size_t first_operation = index;
     bool relevant = false;
@@ -486,10 +486,10 @@ static bool parse_rule(parser *parser, darwin_profile *profile, const node *form
     }
     if (index == first_operation) {
         parse_fail(parser, "%s needs an operation", allow ? "allow" : "deny");
-        return false;
+        return;
     }
     if (!relevant) {
-        return true;
+        return;
     }
     size_t operation_end = index;
     filter *filters = filter_create(FILTER_ANY);
@@ -501,7 +501,7 @@ static bool parse_rule(parser *parser, darwin_profile *profile, const node *form
         filter *child = parse_filter(parser, item);
         if (child == nullptr) {
             filter_free(filters);
-            return false;
+            return;
         }
         filter_add(filters, child);
     }
@@ -514,33 +514,45 @@ static bool parse_rule(parser *parser, darwin_profile *profile, const node *form
             rule_add(profile, allow, form->items[index]->text, filters);
         }
     }
-    return true;
+}
+
+static void parse_forms(parser *parser, darwin_profile *profile);
+
+// The writes that the system.sb of macOS allows. Profiles that deny everything else import it.
+static const char system_profile[] =
+    "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (subpath \"/dev/fd\"))";
+
+static void parse_import(darwin_profile *profile, const node *form) {
+    if (form->count == 2 && form->items[1]->kind == NODE_STRING && strcmp(form->items[1]->text, "system.sb") == 0) {
+        parse_forms(&(parser){.cursor = system_profile}, profile);
+    }
+}
+
+static void parse_forms(parser *parser, darwin_profile *profile) {
+    while (parser->error == nullptr) {
+        skip_space(parser);
+        if (*parser->cursor == '\0') {
+            break;
+        }
+        node *form = parse_node(parser);
+        if (form == nullptr) {
+            break;
+        }
+        if (list_headed(form, "allow") || list_headed(form, "deny")) {
+            parse_rule(parser, profile, form, node_is(form->items[0], "allow"));
+        } else if (list_headed(form, "import")) {
+            parse_import(profile, form);
+        } else if (form->kind != NODE_LIST) {
+            parse_fail(parser, "expected a form");
+        }
+        node_free(form);
+    }
 }
 
 darwin_profile *darwin_profile_compile(const char *source, const char *const *parameters, char **error) {
     parser parser = {.cursor = source, .parameters = parameters};
     darwin_profile *profile = calloc(1, sizeof(*profile));
-    for (;;) {
-        skip_space(&parser);
-        if (*parser.cursor == '\0') {
-            break;
-        }
-        node *form = parse_node(&parser);
-        if (form == nullptr) {
-            break;
-        }
-        bool parsed = true;
-        if (list_headed(form, "allow") || list_headed(form, "deny")) {
-            parsed = parse_rule(&parser, profile, form, node_is(form->items[0], "allow"));
-        } else if (form->kind != NODE_LIST) {
-            parse_fail(&parser, "expected a form");
-            parsed = false;
-        }
-        node_free(form);
-        if (!parsed) {
-            break;
-        }
-    }
+    parse_forms(&parser, profile);
     if (parser.error != nullptr) {
         darwin_profile_free(profile);
         *error = parser.error;

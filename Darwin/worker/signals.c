@@ -84,6 +84,7 @@ static struct {
     size_t suspended_count;
     _Atomic uint32_t stops;
     _Atomic bool restoring;
+    _Atomic int sending;
 } proxy;
 
 enum : uint32_t {
@@ -147,7 +148,9 @@ static void resume_guest(void) {
 static void send_signal(int number) {
     sigset_t set = sigmask(number);
     pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    proxy.sending = number;
     (kill)((getpid)(), number);
+    proxy.sending = 0;
     pthread_sigmask(SIG_BLOCK, &set, nullptr);
 }
 
@@ -189,6 +192,9 @@ static void receive_event(const darwin_event *event) {
         worker_process.group = event->group.group;
         worker_process.session = event->group.session;
         worker_process.pty = event->group.pty;
+        break;
+    case DARWIN_EVENT_DETACH_DEBUGGER:
+        jit_detach();
         break;
     case EVENT_STOP:
         ++proxy.stops;
@@ -383,7 +389,7 @@ int signals_publish_executed(void) {
     darwin_signal_state next = current_signal_state();
     published_signals = next;
     worker_process.signals_published = true;
-    int error = darwin_client_executed(worker_process.broker, &next, darwin_self->name);
+    int error = darwin_client_executed(worker_process.broker, &next, &darwin_guest.jit, darwin_self->name);
     os_unfair_lock_unlock(&publish_lock);
     return error;
 }
@@ -512,7 +518,13 @@ static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context)
 
 static bool was_sent(int number, const siginfo_t *info) {
     // The kernel names no sender for a SIGCHLD that is not about a child of this process.
-    return number == SIGCHLD || info->si_pid == (getpid)();
+    if (number == SIGCHLD || info->si_pid == (getpid)()) {
+        return true;
+    }
+    // Nor does it for any signal while a debugger is attached (xnu-12377.1.9, bsd/kern/kern_sig.c, psignal_internal).
+    const sigset_t raised = sigmask(SIGILL) | sigmask(SIGTRAP) | sigmask(SIGFPE) | sigmask(SIGBUS) | sigmask(SIGSEGV) |
+                            sigmask(SIGSYS) | sigmask(SIGPIPE) | sigmask(SIGPROF) | sigmask(SIGVTALRM);
+    return !info->si_pid && !(raised & sigmask(number));
 }
 
 static void describe(int number, siginfo_t *info) {
@@ -531,7 +543,11 @@ static void describe(int number, siginfo_t *info) {
 
 bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *frame) {
     ucontext_t *interrupted = context;
-    if (!thread_self() && was_sent(number, info)) {
+    // A debugger that detached sent it.
+    if (number == SIGCONT && !was_sent(number, info)) {
+        return false;
+    }
+    if (!thread_self() && (proxy.sending == number || was_sent(number, info))) {
         guest_thread *thread = pick_thread(number);
         if (thread) {
             __pthread_kill(thread->port, number);

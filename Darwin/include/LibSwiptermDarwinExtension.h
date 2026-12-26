@@ -13,6 +13,12 @@ typedef enum : uint32_t {
     SWIPTERM_DARWIN_TERMINAL_EOF = 1 << 2,
 } swipterm_darwin_terminal_event;
 
+typedef enum : uint32_t {
+    // Nothing waits for it yet, so an attempt must not bother anyone.
+    SWIPTERM_DARWIN_DEBUG_AHEAD,
+    SWIPTERM_DARWIN_DEBUG_REQUIRED,
+} swipterm_darwin_debug_reason;
+
 typedef struct {
     // How many extensions to keep ready. Up to twice as many wait for new processes after old ones ended.
     size_t idle_workers;
@@ -34,11 +40,13 @@ typedef struct {
     // thread. NULL when the kernel accepts the files of containers as they are.
     int (*sign)(void *context, int source_fd, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
-    // Whether enable_jit may succeed. Must not block. NULL without support for JIT.
+    // Whether worker_debug may succeed. Must not block. NULL without support for JIT.
     bool (*jit_available)(void *context);
-    // Has a debugger attach to the process of an extension, write to every page of the memory and detach, or returns an
-    // errno value and a description that the caller frees. Called on any thread.
-    int (*enable_jit)(void *context, pid_t pid, const struct mach_vm_range *memory, size_t count, char **error_message);
+    // Attaches a debugger that serves the JIT requests of the extension with the process identifier `pid`, and reports
+    // to swipterm_darwin_worker_debugged without waiting for it here. NULL without support for JIT.
+    void (*worker_debug)(void *context, uint64_t worker, pid_t pid, swipterm_darwin_debug_reason reason);
+    // The file that remembers which programs generate code, which containers may share, or NULL.
+    const char *jit_history;
     void *context;
 } swipterm_darwin_workers;
 
@@ -48,6 +56,9 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options, 
                                         swipterm_darwin_container **container_out, char **error_message);
 // Reports that an extension could not be started or that its process ended, for a `reason` that may be NULL.
 void swipterm_darwin_worker_ended(swipterm_darwin_container *container, uint64_t worker, const char *reason);
+// Reports that a debugger attached, that it detached, or with an `error_message` that it could not attach or was lost.
+void swipterm_darwin_worker_debugged(swipterm_darwin_container *container, uint64_t worker, bool attached,
+                                     const char *error_message);
 void swipterm_darwin_trim_idle_workers(swipterm_darwin_container *container, size_t keep);
 int swipterm_darwin_kill(swipterm_darwin_container *container, pid_t process, int signal);
 

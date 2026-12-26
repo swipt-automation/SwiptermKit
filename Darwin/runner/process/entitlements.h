@@ -4,5 +4,8 @@
 
 #include <xpc/xpc.h>
 
-xpc_object_t darwin_image_entitlements(const darwin_image *image) XPC_RETURNS_RETAINED;
-int darwin_self_entitlements(bool der, void *buffer, size_t size);
+// The entitlements of a process of the container, 0 being the current one.
+xpc_object_t darwin_entitlements(pid_t pid) XPC_RETURNS_RETAINED;
+// These answer csops.
+int darwin_entitlements_blob(pid_t pid, bool der, void *buffer, size_t size);
+int darwin_identifier_blob(pid_t pid, bool team, void *buffer, size_t size);

@@ -1,9 +1,13 @@
+#include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/resolve.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/environment.h"
 #include "runner/system/users.h"
 #include "shared/metadata.h"
 #include "shared/namespace.h"
 
+#include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -109,3 +113,23 @@ static size_t shim_confstr(int name, char *buffer, size_t size) {
     return (size_t)snprintf(buffer, size, "%s/", path) + 1;
 }
 DARWIN_SHIM(confstr)
+
+// The first call of _dirhelper decides for the process: it takes TMPDIR, or the home directory of the host.
+void darwin_host_temporary_init(void) {
+    if (darwin_host_temporary[0]) {
+        return;
+    }
+    char ***environment = _NSGetEnviron(), **previous = *environment;
+    char path[DARWIN_PATH_MAX], host[PATH_MAX], variable[PATH_MAX + sizeof("TMPDIR=")];
+    char *variables[] = {variable, nullptr};
+    DARWIN_NODE(node);
+    shim_confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
+    if (darwin_node_resolve_at(AT_FDCWD, path, true, &node) && node.exists && darwin_node_host_path(&node, host) == 0) {
+        snprintf(variable, sizeof(variable), "TMPDIR=%s", host);
+        *environment = variables;
+    } else {
+        *environment = darwin_host_env;
+    }
+    confstr(_CS_DARWIN_USER_TEMP_DIR, darwin_host_temporary, PATH_MAX);
+    *environment = previous;
+}

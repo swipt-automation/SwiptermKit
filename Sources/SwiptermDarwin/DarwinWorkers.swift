@@ -7,19 +7,23 @@ public struct DarwinWorkers: Sendable {
     let launcher: any DarwinWorkerLauncher
     let signer: DarwinSigner?
     let jit: (any DarwinJITDebugger)?
+    let jitHistory: URL?
     let idle: Int
 
     /// Keeps `idle` extensions ready for new processes. Without a `signer`, the kernel must accept the files of the
-    /// container as they are. Without `jit`, programs cannot run code that they generate.
+    /// container as they are. Without `jit`, programs cannot run code that they generate. Containers may share
+    /// `jitHistory`, a file that remembers which programs do.
     public init(
         launcher: any DarwinWorkerLauncher,
         signer: DarwinSigner?,
         jit: (any DarwinJITDebugger)?,
+        jitHistory: URL? = nil,
         idle: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 6), 8)
     ) {
         self.launcher = launcher
         self.signer = signer
         self.jit = jit
+        self.jitHistory = jitHistory
         self.idle = idle
     }
 }
@@ -36,12 +40,22 @@ public protocol DarwinWorker: Sendable {
     func kill()
 }
 
+public enum DarwinDebugReason: Sendable {
+    /// No program waits for it yet, so an attempt must neither ask nor tell the person anything.
+    case ahead
+    case required
+}
+
 /// Debugs the extensions whose programs generate code.
 public protocol DarwinJITDebugger: Sendable {
-    /// Whether `enableJIT` may succeed. Must not block.
+    /// Whether `serveJIT` may succeed. Must not block.
     var isAvailable: Bool { get }
 
-    func enableJIT(for process: pid_t, in memory: [Range<UInt64>]) async throws
+    /// Serves the JIT requests of `process` as its debugger, and returns once it no longer is. Throws after `attached`
+    /// when the debugger was lost. The task is canceled when the process ends.
+    func serveJIT(
+        for process: pid_t, reason: DarwinDebugReason, attached: @escaping @Sendable () -> Void
+    ) async throws
 }
 
 /// Signs the code of containers with a development certificate. Containers may share it.
@@ -98,6 +112,7 @@ final class WorkerPool: @unchecked Sendable {
     private let container: ContainerHandle
     private let lock = NSLock()
     private var workers: [UInt64: any DarwinWorker] = [:]
+    private var debuggers: [UInt64: Task<Void, Never>] = [:]
     private var processes: [pid_t: TerminationState] = [:]
     private var terminals: [UInt32: WeakTerminal] = [:]
     private var memoryPressure: (any DispatchSourceMemoryPressure)?
@@ -113,6 +128,8 @@ final class WorkerPool: @unchecked Sendable {
         _ handle: UnsafeMutablePointer<OpaquePointer?>,
         _ message: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>
     ) -> Int32 {
+        let history = self.options.jitHistory.map { strdup($0.path) }
+        defer { free(history ?? nil) }
         var callbacks = swipterm_darwin_workers(
             idle_workers: self.options.idle,
             worker_launch: { context, id, bootstrap in
@@ -124,7 +141,11 @@ final class WorkerPool: @unchecked Sendable {
             },
             worker_ended: { context, id in
                 let pool = WorkerPool.from(context)
-                _ = pool.lock.withLock { pool.workers.removeValue(forKey: id) }
+                let debugger = pool.lock.withLock {
+                    pool.workers.removeValue(forKey: id)
+                    return pool.debuggers.removeValue(forKey: id)
+                }
+                debugger?.cancel()
             },
             process_exited: { context, id, status in
                 WorkerPool.from(context).termination(of: id).exit(ProcessTermination(status: status))
@@ -140,17 +161,11 @@ final class WorkerPool: @unchecked Sendable {
             jit_available: self.options.jit == nil ? nil : { context in
                 WorkerPool.from(context).options.jit!.isAvailable
             },
-            enable_jit: self.options.jit == nil ? nil : { context, process, memory, count, message in
-                let memory = UnsafeBufferPointer(start: memory, count: count).map { $0.min_address ..< $0.max_address }
-                let debugger = WorkerPool.from(context).options.jit!
-                do {
-                    try waiting { try await debugger.enableJIT(for: process, in: memory) }
-                    return 0
-                } catch {
-                    message?.pointee = strdup(error.localizedDescription)
-                    return EPERM
-                }
+            worker_debug: self.options.jit == nil ? nil : { context, id, process, reason in
+                let debugReason: DarwinDebugReason = reason == SWIPTERM_DARWIN_DEBUG_REQUIRED ? .required : .ahead
+                WorkerPool.from(context).debug(id, process: process, reason: debugReason)
             },
+            jit_history: history.map { UnsafePointer($0!) },
             context: Unmanaged.passRetained(self).toOpaque()
         )
         let code = swipterm_darwin_create_with_workers(options, &callbacks, handle, message)
@@ -185,6 +200,10 @@ final class WorkerPool: @unchecked Sendable {
     func stop() {
         let (terminals, memoryPressure) = lock.withLock {
             workers.removeAll()
+            for debugger in debuggers.values {
+                debugger.cancel()
+            }
+            debuggers.removeAll()
             let source = self.memoryPressure
             self.memoryPressure = nil
             return (self.terminals.values.compactMap(\.value), source)
@@ -209,6 +228,22 @@ final class WorkerPool: @unchecked Sendable {
             try? container.use { swipterm_darwin_worker_ended($0, id, nil) }
         }
         lock.withLock { workers[id] = worker }
+    }
+
+    private func debug(_ id: UInt64, process: pid_t, reason: DarwinDebugReason) {
+        let debugger = options.jit!
+        let task = Task { [container] in
+            var message: String?
+            do {
+                try await debugger.serveJIT(for: process, reason: reason) {
+                    try? container.use { swipterm_darwin_worker_debugged($0, id, true, nil) }
+                }
+            } catch {
+                message = error.localizedDescription
+            }
+            try? container.use { swipterm_darwin_worker_debugged($0, id, false, message) }
+        }
+        lock.withLock { debuggers[id] = task }
     }
 
     /// The process may exit before the one that started it asks for this, so whoever comes second takes the state.

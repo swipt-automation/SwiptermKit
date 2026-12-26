@@ -128,7 +128,7 @@ static int mount_root(darwin_container *container, int root, const char *root_pa
                 .flags = MNT_RDONLY,
                 .metadata = DARWIN_METADATA_MANIFEST,
                 .manifest_prefix = name,
-                .root_volume = true,
+                .volume = "",
             };
             code = darwin_mount_add(container, host, guest, &options, error_message);
         }
@@ -165,11 +165,16 @@ static int mount_firmlinks(darwin_container *container, char **error_message) {
         *relative++ = '\0';
         relative[strcspn(relative, "\n")] = '\0';
         char path[PATH_MAX];
-        if (snprintf(path, sizeof(path), "%s/%s", container->data_path, relative) >= PATH_MAX) {
+        if (snprintf(path, sizeof(path), "%s%s%s", container->data_path, *relative == '\0' ? "" : "/", relative) >=
+            PATH_MAX) {
             code = darwin_error(error_message, "mount", path, ENAMETOOLONG);
             break;
         }
         code = darwin_mount_add(container, path, line, &options, error_message);
+        // The list starts with the volume.
+        if (strcmp(line, DARWIN_DATA_VOLUME) == 0) {
+            options.volume = DARWIN_DATA_VOLUME;
+        }
     }
     if (code == 0 && ferror(file)) {
         code = EIO;
@@ -187,7 +192,7 @@ static int mount_identity(darwin_container *container, char **error_message) {
     darwin_mount_options options = {
         .flags = MNT_RDONLY,
         .metadata = DARWIN_METADATA_NONE,
-        .root_volume = true,
+        .volume = "",
     };
     char digest[DARWIN_SYSTEM_DIGEST_SIZE];
     int code = darwin_error(error_message, "read the digest of", container->system_path,
@@ -220,7 +225,7 @@ static int mount_sounds(darwin_container *container, char **error_message) {
     darwin_mount_options options = {
         .flags = MNT_RDONLY,
         .metadata = DARWIN_METADATA_NONE,
-        .root_volume = true,
+        .volume = "",
     };
     return darwin_mount_add(container, path, path, &options, error_message);
 }

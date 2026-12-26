@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
+#include "runner/system/environment.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 
@@ -27,16 +28,6 @@ static libc_state *state(void) {
 
 // MARK: - Environment
 
-static char **find_variable(const char *name, size_t length) {
-    char **variable = *_NSGetEnviron();
-    for (; variable && *variable; ++variable) {
-        if (strncmp(*variable, name, length) == 0 && (*variable)[length] == '=') {
-            return variable;
-        }
-    }
-    return nullptr;
-}
-
 static bool valid_name(const char *name, size_t length) {
     if (!name || !length || name[length]) {
         errno = EINVAL;
@@ -47,8 +38,11 @@ static bool valid_name(const char *name, size_t length) {
 
 char *guest_getenv(const char *name) {
     size_t length = strcspn(name, "=");
+    if (strcmp(name, "TMPDIR") == 0) {
+        darwin_environment();
+    }
     os_unfair_lock_lock(&state()->lock);
-    char **variable = find_variable(name, length);
+    char **variable = darwin_environment_find(name, length);
     char *value = variable ? *variable + length + 1 : nullptr;
     os_unfair_lock_unlock(&state()->lock);
     return value;
@@ -89,7 +83,7 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
     }
     int result = 0;
     os_unfair_lock_lock(&state()->lock);
-    char **variable = find_variable(name, length);
+    char **variable = darwin_environment_find(name, length);
     if (!variable || overwrite) {
         size_t size = strlen(value) + 1;
         if (variable && strlen(*variable + length + 1) + 1 >= size) {
@@ -111,6 +105,7 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
         }
     }
     os_unfair_lock_unlock(&state()->lock);
+    darwin_environment();
     return result;
 }
 WORKER_SHIM(setenv)
@@ -122,12 +117,13 @@ static int shim_unsetenv(const char *name) {
     }
     os_unfair_lock_lock(&state()->lock);
     char **variable;
-    while ((variable = find_variable(name, length))) {
+    while ((variable = darwin_environment_find(name, length))) {
         do {
             variable[0] = variable[1];
         } while (*variable++);
     }
     os_unfair_lock_unlock(&state()->lock);
+    darwin_environment();
     return 0;
 }
 WORKER_SHIM(unsetenv)
@@ -140,13 +136,14 @@ static int shim_putenv(char *entry) {
     }
     int result = 0;
     os_unfair_lock_lock(&state()->lock);
-    char **variable = find_variable(entry, length);
+    char **variable = darwin_environment_find(entry, length);
     if (variable) {
         *variable = entry;
     } else {
         result = append_variable(entry);
     }
     os_unfair_lock_unlock(&state()->lock);
+    darwin_environment();
     return result;
 }
 WORKER_SHIM(putenv)
@@ -276,7 +273,9 @@ static void replay_expressions(void) {
 
 void libc_start(char **environment) {
     static char *none[] = {nullptr};
+    darwin_host_temporary_init();
     *_NSGetEnviron() = environment ?: none;
+    darwin_environment();
     const char *locale = setlocale(LC_ALL, nullptr);
     if (!locale || strcmp(locale, "C") != 0) {
         setlocale(LC_ALL, "C");
@@ -365,6 +364,7 @@ void libc_restored(void) {
     *_NSGetArgc() = libc->argc;
     *_NSGetArgv() = libc->argv;
     *_NSGetProgname() = libc->progname;
+    darwin_host_temporary_init();
     *_NSGetEnviron() = libc->environment;
     optind = libc->getopt.option_index;
     opterr = libc->getopt.option_errors;

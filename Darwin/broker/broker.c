@@ -166,9 +166,9 @@ static void port_died(darwin_broker *broker, mach_port_t port) {
 
 // What a worker needs while it puts the image of a process in place.
 static bool allowed_early(mach_msg_id_t kind) {
-    return kind == BROKER_SIGN_PREPARE || kind == BROKER_JIT_AVAILABLE || kind == BROKER_SET_GROUP ||
-           kind == BROKER_SET_SESSION || kind == BROKER_PROCESS_INFO || kind == BROKER_PTY_IDENTIFY ||
-           kind == BROKER_PTY_MODE;
+    return kind == BROKER_SIGN_PREPARE || kind == BROKER_JIT_AVAILABLE || kind == BROKER_USE_JIT ||
+           kind == BROKER_SET_GROUP || kind == BROKER_SET_SESSION || kind == BROKER_PROCESS_INFO ||
+           kind == BROKER_PTY_IDENTIFY || kind == BROKER_PTY_MODE;
 }
 
 static void receive(darwin_broker *broker, broker_packet *packet) {
@@ -249,6 +249,9 @@ static void run_callback(darwin_broker *broker, callback *item) {
     case CALLBACK_PTY:
         callbacks->pty_changed(context, (uint32_t)item->id, (darwin_pty_event)item->value);
         break;
+    case CALLBACK_DEBUG:
+        callbacks->worker_debug(context, item->id, item->pid, (darwin_debug_reason)item->value);
+        break;
     }
 }
 
@@ -328,6 +331,7 @@ static void destroy(darwin_broker *broker) {
     free(broker->slots_by_key);
     broker_map_free(&broker->ptys_by_id);
     broker_map_free(&broker->endpoints_by_id);
+    jit_records_free(broker);
     free(broker->endpoints_by_stat);
     dispatch_release(broker->requests);
     pthread_mutex_destroy(&broker->lock);
@@ -358,6 +362,7 @@ int darwin_broker_create(const darwin_broker_options *options, darwin_broker **b
     broker->idle_target = options->idle_workers;
     broker->ended_slot = -1;
     broker->queue = -1;
+    jit_records_load(broker);
     int error = 0;
     if (MACH_PORT_VALID(options->service_port)) {
         if (mach_port_mod_refs(mach_task_self(), options->service_port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS) {

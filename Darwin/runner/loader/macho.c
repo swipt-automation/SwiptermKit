@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
+#include "runner/loader/signature.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/log.h"
@@ -48,15 +49,44 @@ int64_t darwin_read_sleb(const uint8_t **cursor, const uint8_t *end) {
     return result;
 }
 
-const char *darwin_install_name(const struct mach_header_64 *header) {
+static const struct dylib_command *identification(const struct mach_header_64 *header) {
     for (darwin_commands commands = darwin_image_commands(header); darwin_next_command(&commands);) {
         const struct dylib_command *dylib = (const void *)commands.command;
         if (dylib->cmd == LC_ID_DYLIB && dylib->cmdsize >= sizeof(*dylib)) {
-            uint32_t offset = dylib->dylib.name.offset;
-            return offset < dylib->cmdsize ? (const char *)dylib + offset : nullptr;
+            return dylib;
         }
     }
     return nullptr;
+}
+
+const char *darwin_install_name(const struct mach_header_64 *header) {
+    const struct dylib_command *dylib = identification(header);
+    return dylib != nullptr && dylib->dylib.name.offset < dylib->cmdsize
+               ? (const char *)dylib + dylib->dylib.name.offset
+               : nullptr;
+}
+
+uint32_t darwin_library_version(const struct mach_header_64 *header) {
+    const struct dylib_command *dylib = identification(header);
+    return dylib != nullptr ? dylib->dylib.current_version : 0;
+}
+
+// The DYLIB_USE_ flags of a command that loads a library.
+static uint32_t library_use(const struct load_command *command) {
+    const struct dylib_use_command *use = (const void *)command;
+    if (use->cmdsize >= sizeof(*use) && use->marker == DYLIB_USE_MARKER && use->nameoff == sizeof(*use)) {
+        return use->flags;
+    }
+    switch (command->cmd) {
+    case LC_LOAD_WEAK_DYLIB:
+        return DYLIB_USE_WEAK_LINK;
+    case LC_REEXPORT_DYLIB:
+        return DYLIB_USE_REEXPORT;
+    case LC_LOAD_UPWARD_DYLIB:
+        return DYLIB_USE_UPWARD;
+    default:
+        return 0;
+    }
 }
 
 // MARK: - Universal files
@@ -223,7 +253,7 @@ static int parse_header(darwin_image *image, size_t available) {
     return 0;
 }
 
-int darwin_check_executable(int fd, void *page, size_t length, size_t file_size) {
+int darwin_check_executable(int fd, void *page, size_t length, size_t file_size, darwin_jit_traits *jit) {
     darwin_image image = {.slice = page};
     size_t offset;
     int error = darwin_select_slice(page, length, file_size, &offset, &image.slice_size);
@@ -237,8 +267,26 @@ int darwin_check_executable(int fd, void *page, size_t length, size_t file_size)
         }
         length = (size_t)n;
     }
-    error = parse_header(&image, length < image.slice_size ? length : image.slice_size);
-    return error ? error : image.header->filetype == MH_EXECUTE ? 0 : ENOEXEC;
+    size_t available = length < image.slice_size ? length : image.slice_size;
+    error = parse_header(&image, available);
+    if (error || image.header->filetype != MH_EXECUTE) {
+        return error ?: ENOEXEC;
+    }
+    *jit = (darwin_jit_traits){};
+#ifdef DARWIN_WORKER
+    if (image.header->sizeofcmds <= available - sizeof(*image.header)) {
+        for (darwin_commands commands = darwin_image_commands(image.header); darwin_next_command(&commands);) {
+            const struct uuid_command *uuid = (const void *)commands.command;
+            if (uuid->cmd == LC_UUID && uuid->cmdsize >= sizeof(*uuid)) {
+                uuid_copy(jit->build, uuid->uuid);
+            }
+        }
+        if (image.signature != nullptr) {
+            darwin_signature_read_jit(fd, (off_t)(offset + image.signature->dataoff), image.signature->datasize, jit);
+        }
+    }
+#endif
+    return 0;
 }
 
 int darwin_image_read(darwin_image *image, int fd) {
@@ -295,9 +343,10 @@ bool darwin_image_parse(darwin_image *image, char **error_message) {
             const struct dylib_command *dylib = (const void *)command;
             darwin_dep *dep = &image->deps[image->dep_count++];
             dep->name = (const char *)command + dylib->dylib.name.offset;
-            dep->weak = command->cmd == LC_LOAD_WEAK_DYLIB;
-            dep->reexport = command->cmd == LC_REEXPORT_DYLIB;
-            dep->upward = command->cmd == LC_LOAD_UPWARD_DYLIB;
+            uint32_t use = library_use(command);
+            dep->weak = use & DYLIB_USE_WEAK_LINK;
+            dep->reexport = use & DYLIB_USE_REEXPORT;
+            dep->upward = use & DYLIB_USE_UPWARD;
             break;
         }
         case LC_ID_DYLIB: {

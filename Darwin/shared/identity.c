@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 
 static darwin_identity identity;
@@ -14,23 +15,13 @@ static void sysctl_string(const char *name, char *out, size_t size) {
     }
 }
 
-// Darwin release numbering of macOS: 11 to 15 are Darwin 20 to 24, 26 is Darwin 25, and from 27 on the numbers
-// match.
-static int kernel_major(int major) {
-    if (major <= 15) {
-        return major + 9;
-    }
-    return major == 26 ? 25 : major;
-}
-
-// The macOS release of the host: iOS 17 and 18 correspond to macOS 14 and 15, and from 26 on the numbers match.
+// The macOS release of the host: iOS 15 to 18 correspond to macOS 12 to 15, and from 26 on the numbers match. macOS 12
+// and 13 were one minor version behind, except for the last ones, 12.7 and 13.7.
 static void identity_init(void) {
     char host_version[32];
     char host_build[32];
-    char host_kernel[256];
     sysctl_string("kern.osproductversion", host_version, sizeof(host_version));
     sysctl_string("kern.osversion", host_build, sizeof(host_build));
-    sysctl_string("kern.version", host_kernel, sizeof(host_kernel));
     int major = 0;
     int minor = 0;
     int patch = 0;
@@ -39,6 +30,9 @@ static void identity_init(void) {
     strlcpy(identity.ios_support_version, host_version, sizeof(identity.ios_support_version));
     if (major <= 18) {
         major -= 3;
+    }
+    if (major <= 13) {
+        minor = minor >= 7 ? 7 : MAX(minor - 1, 0);
     }
 #else
     sysctl_string("kern.iossupportversion", identity.ios_support_version, sizeof(identity.ios_support_version));
@@ -50,15 +44,11 @@ static void identity_init(void) {
     } else {
         snprintf(identity.product_version, sizeof(identity.product_version), "%d.%d", major, minor);
     }
-    // Builds are numbered by Darwin release and minor version; the build number itself comes from the host.
-    const char *number = host_build + strspn(host_build, "0123456789");
-    number += *number != '\0';
-    snprintf(identity.build_version, sizeof(identity.build_version), "%d%c%s", kernel_major(major), 'A' + minor,
-             number);
-    snprintf(identity.kernel_release, sizeof(identity.kernel_release), "%d.%d.0", kernel_major(major), minor);
-    const char *details = strchr(host_kernel, ':');
-    snprintf(identity.kernel_version, sizeof(identity.kernel_version), "Darwin Kernel Version %s%s",
-             identity.kernel_release, details == nullptr ? "" : details);
+    // The builds of macOS 11 to 15 start with 20 to 24, those of macOS 26 with 25. The rest is the same as on iOS.
+    snprintf(identity.build_version, sizeof(identity.build_version), "%d%s", major <= 15 ? major + 9 : major - 1,
+             host_build + strspn(host_build, "0123456789"));
+    sysctl_string("kern.osrelease", identity.kernel_release, sizeof(identity.kernel_release));
+    sysctl_string("kern.version", identity.kernel_version, sizeof(identity.kernel_version));
     strcpy(identity.machine, "arm64");
     sysctl_string("hw.product", identity.model, sizeof(identity.model));
 }

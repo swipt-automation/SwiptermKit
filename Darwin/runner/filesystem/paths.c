@@ -318,10 +318,80 @@ int shim_truncate(const char *path, off_t length) {
 }
 DARWIN_SHIM(truncate)
 
+static void realpath_result(darwin_node *node, char resolved[PATH_MAX]) {
+    darwin_root_strip(node->guest);
+    strlcpy(resolved, guest_display(node->guest), PATH_MAX);
+}
+
+// macOS leaves the resolved path of the component that failed in the buffer, and programs use it for files that they
+// are about to create.
+static void realpath_failure(const char *path, char resolved[PATH_MAX]) {
+    char rest[PATH_MAX], target[PATH_MAX];
+    if (strlcpy(rest, path, sizeof(rest)) >= sizeof(rest)) {
+        return;
+    }
+    int links = 0;
+    for (char *end = rest; *end != '\0';) {
+        end += strspn(end, "/");
+        end += strcspn(end, "/");
+        char next = *end;
+        *end = '\0';
+        DARWIN_NODE(node);
+        bool found = darwin_node_resolve_at(AT_FDCWD, rest, true, &node);
+        if (!found && errno == ENOTDIR) {
+            return;
+        }
+        if (found) {
+            realpath_result(&node, resolved);
+            if (!node.exists) {
+                return;
+            }
+            *end = next;
+            continue;
+        }
+        bool looped = errno == ELOOP;
+        if (!darwin_node_resolve_at(AT_FDCWD, rest, false, &node)) {
+            return;
+        }
+        ssize_t length = node.exists ? readlinkat(node.mount->fd, node.rel, target, sizeof(target) - 1) : -1;
+        realpath_result(&node, resolved);
+        if (looped || length < 0 || ++links > MAXSYMLINKS) {
+            return;
+        }
+        // The target of this link has the component that failed.
+        target[length] = '\0';
+        *rest = '\0';
+        if (*target != '/') {
+            strlcpy(rest, resolved, sizeof(rest));
+            *(strrchr(rest, '/') + 1) = '\0';
+        }
+        if (strlcat(rest, target, sizeof(rest)) >= sizeof(rest)) {
+            return;
+        }
+        end = rest;
+    }
+}
+
 char *shim_realpath(const char *path, char *resolved) {
     DARWIN_NODE(node);
+    // Unlike other functions, it takes files with slashes at the end.
+    char trimmed[PATH_MAX];
+    size_t length = path == nullptr ? 0 : strnlen(path, PATH_MAX);
+    if (length > 1 && length < PATH_MAX && path[length - 1] == '/') {
+        while (length > 1 && path[length - 1] == '/') {
+            --length;
+        }
+        memcpy(trimmed, path, length);
+        trimmed[length] = '\0';
+        path = trimmed;
+    }
     struct stat info;
     if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_stat(&node, &info) != 0) {
+        if (path != nullptr && resolved != nullptr) {
+            int saved = errno;
+            realpath_failure(path, resolved);
+            errno = saved;
+        }
         return nullptr;
     }
     darwin_root_strip(node.guest);

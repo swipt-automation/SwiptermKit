@@ -1,5 +1,6 @@
 #include "runner/loader/host.h"
 
+#include "runner/loader/macho.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
@@ -9,6 +10,21 @@
 #include <mach-o/dyld.h>
 #include <stdlib.h>
 #include <string.h>
+#include <uuid/uuid.h>
+
+// From <mach-o/dyld_priv.h>
+typedef struct {
+    uint64_t version;
+    uint64_t address;
+    uint64_t text_size;
+    uuid_t uuid;
+    const char *path;
+    uint64_t offset;
+} cache_library;
+
+extern int dyld_shared_cache_iterate_text(const uuid_t cache, void (^callback)(const cache_library *library));
+extern const void *_dyld_get_shared_cache_range(size_t *size);
+extern bool _dyld_get_shared_cache_uuid(uuid_t uuid);
 
 struct darwin_host_libraries darwin_mapped_hosts = TAILQ_HEAD_INITIALIZER(darwin_mapped_hosts);
 
@@ -53,6 +69,23 @@ bool darwin_host_library_exists(const char *name) {
 }
 DARWIN_SHIM_AS(_dyld_shared_cache_contains_path, darwin_host_library_exists)
 
+uint32_t darwin_host_library_version(const char *name) {
+    char buffer[DARWIN_PATH_MAX];
+    darwin_host_library_path(name, buffer, sizeof(buffer));
+    const char *path = buffer;
+    size_t size;
+    const char *cache = _dyld_get_shared_cache_range(&size);
+    uuid_t uuid;
+    _dyld_get_shared_cache_uuid(uuid);
+    __block uint32_t version = 0;
+    dyld_shared_cache_iterate_text(uuid, ^(const cache_library *library) {
+        if (strcmp(library->path, path) == 0) {
+            version = darwin_library_version((const void *)(cache + library->offset));
+        }
+    });
+    return version;
+}
+
 bool darwin_is_host_name(const char *name) {
     return strncmp(name, "@host/", 6) == 0;
 }
@@ -75,7 +108,7 @@ darwin_host_library *darwin_host_library_named(const char *name) {
     return library;
 }
 
-static bool shim_swipterm_host_library_is_mapped(const char *host_executable) {
+bool darwin_host_library_is_mapped(const char *host_executable) {
     if (!host_executable) {
         return false;
     }
@@ -85,7 +118,7 @@ static bool shim_swipterm_host_library_is_mapped(const char *host_executable) {
     darwin_loader_unlock();
     return mapped;
 }
-DARWIN_SHIM(swipterm_host_library_is_mapped)
+DARWIN_SHIM_AS(swipterm_host_library_is_mapped, darwin_host_library_is_mapped)
 
 darwin_host_library *darwin_host_library_open(const char *name) {
     darwin_host_library *library = darwin_host_library_named(name);

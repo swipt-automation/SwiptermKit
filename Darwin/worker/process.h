@@ -33,7 +33,7 @@ void process_refresh(void);
 void worker_reset_locks(void);
 
 // Replaces the program with the one that the slot describes. Returns an errno value on failure.
-int worker_exec(void);
+int worker_exec(const darwin_jit_traits *jit);
 
 pid_t guest_getpid(void);
 pid_t guest_getppid(void);

@@ -106,6 +106,59 @@ int darwin_load_dependencies(darwin_image *image, darwin_load_chain *previous, c
     return 0;
 }
 
+darwin_image_list darwin_inserted_images;
+
+static int insert_library(const char *name, char **error_message) {
+    DARWIN_LOAD_CHAIN_SCOPED(chain) = {.image = darwin_main_image};
+    DARWIN_LIBRARY_FILE_SCOPED(file);
+    char *cause = nullptr;
+    int error = ENOENT;
+    switch (darwin_library_find(&chain, name, &file)) {
+    case DARWIN_LIBRARY_FILE: {
+        darwin_image *image;
+        error = darwin_library_open_file(&file, &image, &cause);
+        if (error == 0) {
+            image->pinned = true;
+            darwin_image_list_add(&darwin_inserted_images, image);
+        }
+        break;
+    }
+    case DARWIN_LIBRARY_HOST: {
+        darwin_host_library *library = darwin_host_library_open(file.path);
+        if (library != nullptr) {
+            darwin_host_library_map(library, false);
+            error = 0;
+        }
+        break;
+    }
+    case DARWIN_LIBRARY_NONE:
+        break;
+    }
+    if (error != 0) {
+        darwin_set_error(error_message, "terminating because inserted dylib '%s' could not be loaded: %s", name,
+                         cause != nullptr ? cause : strerror(error));
+        free(cause);
+    }
+    return error;
+}
+
+// As with dyld, the inserted libraries precede the ones that the main executable needs.
+static int load_inserted_libraries(char **error_message) {
+    const char *value = darwin_inserted_libraries();
+    if (value == nullptr) {
+        return 0;
+    }
+    char *names = strdup(value);
+    int error = 0;
+    for (char *rest = names, *name; error == 0 && (name = strsep(&rest, ":")) != nullptr;) {
+        if (name[0] != '\0') {
+            error = insert_library(name, error_message);
+        }
+    }
+    free(names);
+    return error;
+}
+
 bool darwin_load_program(void) {
     const char *path = darwin_guest.path;
     DARWIN_LIBRARY_FILE_SCOPED(file);
@@ -119,7 +172,13 @@ bool darwin_load_program(void) {
     if (error == 0) {
         darwin_main_image->pinned = true;
         darwin_search_init();
-        error = darwin_load_dependencies(darwin_main_image, nullptr, &message);
+        error = load_inserted_libraries(&message);
+        if (error == 0) {
+            error = darwin_load_dependencies(darwin_main_image, nullptr, &message);
+        }
+        for (size_t index = 0; index < darwin_inserted_images.count && error == 0; ++index) {
+            error = darwin_load_dependencies(darwin_inserted_images.items[index], nullptr, &message);
+        }
     }
     if (error != 0) {
         darwin_log("dyld: %s\n", message != nullptr ? message : strerror(error));

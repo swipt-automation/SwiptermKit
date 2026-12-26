@@ -63,6 +63,7 @@ static void end_assignment(darwin_broker *broker, worker *worker) {
     }
     broker_port_destroy(&worker->port);
     broker_right_release(&worker->events);
+    jit_ended(worker);
 }
 
 void worker_count_usage(darwin_broker *broker, worker *worker) {
@@ -269,6 +270,14 @@ static bool same_layout(const worker *left, const worker *right) {
            uuid_compare(left->identity.cache_uuid, right->identity.cache_uuid) == 0;
 }
 
+// Lower is better. A program that does not generate code runs without a debugger, which every signal goes through.
+static unsigned rank(const worker *worker, const claim *claim) {
+    static const unsigned with_jit[] = {[DEBUGGER_ATTACHED] = 0, [DEBUGGER_ATTACHING] = 1, [DEBUGGER_NONE] = 2};
+    static const unsigned without_jit[] = {[DEBUGGER_NONE] = 0, [DEBUGGER_ATTACHED] = 1, [DEBUGGER_ATTACHING] = 2};
+    bool conflict = worker->identity.host_fd_mask & claim->fd_mask;
+    return conflict * 3 + (claim->wants_jit ? with_jit : without_jit)[worker->debugger];
+}
+
 void workers_replenish(darwin_broker *broker) {
     if (broker->stopping) {
         return;
@@ -280,7 +289,6 @@ void workers_replenish(darwin_broker *broker) {
             continue;
         }
         worker *candidate = nullptr;
-        worker *fallback = nullptr;
         bool incompatible = false;
         worker *item;
         TAILQ_FOREACH(item, &broker->workers, entry) {
@@ -292,16 +300,9 @@ void workers_replenish(darwin_broker *broker) {
                 incompatible = true;
                 continue;
             }
-            if ((item->identity.host_fd_mask & claim->fd_mask) == 0) {
+            if (!candidate || rank(item, claim) < rank(candidate, claim)) {
                 candidate = item;
-                break;
             }
-            if (!fallback) {
-                fallback = item;
-            }
-        }
-        if (!candidate) {
-            candidate = fallback;
         }
         if (candidate) {
             assign(broker, claim, candidate);
@@ -318,6 +319,7 @@ void workers_replenish(darwin_broker *broker) {
             break;
         }
     }
+    jit_attach_idle(broker);
 }
 
 uint64_t workers_trim(darwin_broker *broker, uint64_t now) {
@@ -326,19 +328,22 @@ uint64_t workers_trim(darwin_broker *broker, uint64_t now) {
         return UINT64_MAX;
     }
     uint64_t next = UINT64_MAX;
-    worker *item;
-    TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
-        if (broker->idle_workers_count <= target) {
-            break;
-        }
-        if (item->state != WORKER_IDLE || item->killed || !item->idle_since) {
-            continue;
-        }
-        uint64_t expiry = item->idle_since + WORKER_IDLE_TIMEOUT_NS;
-        if (expiry <= now) {
-            worker_kill(broker, item);
-        } else if (expiry < next) {
-            next = expiry;
+    for (int attached = 0; attached <= 1; ++attached) {
+        worker *item;
+        TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
+            if (broker->idle_workers_count <= target) {
+                break;
+            }
+            if (item->state != WORKER_IDLE || item->killed || !item->idle_since ||
+                (item->debugger != DEBUGGER_NONE) != attached) {
+                continue;
+            }
+            uint64_t expiry = item->idle_since + WORKER_IDLE_TIMEOUT_NS;
+            if (expiry <= now) {
+                worker_kill(broker, item);
+            } else if (expiry < next) {
+                next = expiry;
+            }
         }
     }
     return broker->idle_workers_count > target ? next : UINT64_MAX;
@@ -354,16 +359,18 @@ void darwin_broker_trim_idle(darwin_broker *broker, size_t keep) {
             broker->idle_target = keep;
         }
         bool killed = false;
-        worker *item;
-        TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
-            if (broker->idle_workers_count <= keep) {
-                break;
+        for (int attached = 0; attached <= 1; ++attached) {
+            worker *item;
+            TAILQ_FOREACH_REVERSE(item, &broker->workers, worker_list, entry) {
+                if (broker->idle_workers_count <= keep) {
+                    break;
+                }
+                if (item->state != WORKER_IDLE || item->killed || (item->debugger != DEBUGGER_NONE) != attached) {
+                    continue;
+                }
+                worker_kill(broker, item);
+                killed = true;
             }
-            if (item->state != WORKER_IDLE || item->killed) {
-                continue;
-            }
-            worker_kill(broker, item);
-            killed = true;
         }
         if (killed) {
             broker_wake(broker);
@@ -373,7 +380,7 @@ void darwin_broker_trim_idle(darwin_broker *broker, size_t keep) {
 }
 
 static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size_t size, uint32_t *slot_out,
-                             char name_out[DARWIN_PROCESS_NAME_SIZE]) {
+                             char name_out[DARWIN_PROCESS_NAME_SIZE], darwin_jit_traits *jit_out, bool *has_jit_out) {
     const launch_fd *fds = nullptr;
     uint32_t fd_count = 0;
     *slot_out = 0;
@@ -397,6 +404,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
             *slot_out = launch.state.slot + 1;
         }
         strlcpy(name_out, launch.state.name, DARWIN_PROCESS_NAME_SIZE);
+        *has_jit_out = launch.jit;
         fds = (const launch_fd *)((const uint8_t *)data + sizeof(launch));
         fd_count = launch.state.fd_count;
     } else {
@@ -415,6 +423,7 @@ static uint64_t parse_launch(darwin_assignment_kind kind, const void *data, size
             *slot_out = launch.state.slot + 1;
         }
         strlcpy(name_out, launch.state.name, DARWIN_PROCESS_NAME_SIZE);
+        *jit_out = launch.jit;
         fds = (const launch_fd *)((const uint8_t *)data + offsetof(launch_program, fds));
         fd_count = launch.state.fd_count;
     }
@@ -448,7 +457,9 @@ void claim_create(darwin_broker *broker, darwin_assignment_kind kind, process *r
         item->ports[index + 1] = ports[index];
     }
     uint32_t registry_slot = 0;
-    item->fd_mask = parse_launch(kind, data, size, &registry_slot, item->name);
+    darwin_jit_traits jit = {};
+    item->fd_mask = parse_launch(kind, data, size, &registry_slot, item->name, &jit, &item->wants_jit);
+    item->wants_jit |= jit_prefers(broker, &jit);
     if (kind != DARWIN_ASSIGNMENT_EXEC) {
         memcpy(process->name, item->name, sizeof(process->name));
         if (registry_slot) {
@@ -461,6 +472,7 @@ void claim_create(darwin_broker *broker, darwin_assignment_kind kind, process *r
     TAILQ_INSERT_TAIL(&broker->claims, item, entry);
     broker->idle_target = broker->options.idle_workers;
     broker->launch_paused = false;
+    broker->debugger_paused = false;
     broker->dirty |= BROKER_DIRTY_WORKERS;
 }
 
@@ -543,6 +555,7 @@ void claim_ready(darwin_broker *broker, worker *worker, broker_message *message)
     message->ports[0] = MACH_PORT_NULL;
     broker_map_put(&broker->workers_by_port, worker->events, worker);
     broker_watch_death(broker, worker->events);
+    jit_started(broker, worker, message->size ? message->data : nullptr);
     if (claim->kind == DARWIN_ASSIGNMENT_EXEC) {
         claim->state = CLAIM_PREPARED;
         claim->ready = ready;

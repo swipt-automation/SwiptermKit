@@ -215,6 +215,7 @@ static void job_free(launch_job *job) {
     waiters_answer(job);
     xpc_release(job->plist);
     free(job->label);
+    free(job->manager);
     free(job->path);
     free(job);
 }
@@ -488,6 +489,7 @@ void swipterm_darwin_start_services(darwin_container *container, const char *use
         }
         directory_load(domain, "/Library/LaunchAgents");
         directory_load(domain, "/System/Library/LaunchAgents");
+        directory_load(domain, "/Library/Apple/System/Library/LaunchAgents");
         domain_activate(domain);
     });
 }
@@ -513,6 +515,7 @@ void darwin_launchd_start(darwin_services *server) {
     launch_domain *domain = launch_domain_open(server, LAUNCH_SYSTEM);
     directory_load(domain, "/Library/LaunchDaemons");
     directory_load(domain, "/System/Library/LaunchDaemons");
+    directory_load(domain, "/Library/Apple/System/Library/LaunchDaemons");
 }
 
 void darwin_launchd_stop(darwin_services *server) {

@@ -203,6 +203,8 @@ void darwin_image_discard(darwin_image *image) {
     }
     free(image->xml_entitlements);
     free(image->der_entitlements);
+    free(image->identifier);
+    free(image->team_identifier);
     if (image->base != 0) {
 #ifdef DARWIN_WORKER
         arena_release_image(image->base, image->size);

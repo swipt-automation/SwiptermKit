@@ -11,6 +11,8 @@ typedef struct darwin_mounts darwin_mounts;
 typedef struct darwin_mount darwin_mount;
 typedef struct darwin_manifest darwin_manifest;
 
+#define DARWIN_DATA_VOLUME "/System/Volumes/Data"
+
 typedef enum {
     DARWIN_METADATA_XATTR,
     DARWIN_METADATA_NONE,
@@ -30,7 +32,8 @@ typedef struct {
     gid_t group;
     const char *manifest_prefix;
     bool mount_points;
-    bool root_volume;
+    // The mount point of the volume the mount shows a part of, or nullptr for a volume of its own.
+    const char *volume;
     bool removable;
     dev_t device;
 } darwin_mount_options;

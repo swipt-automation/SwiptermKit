@@ -26,6 +26,7 @@ darwin_container darwin_runtime;
 darwin_slot *darwin_self;
 __attribute__((section("__GUEST,__bss"))) darwin_program darwin_guest;
 char **darwin_host_env;
+char darwin_host_temporary[PATH_MAX];
 
 static const struct darwin_locks unlocked = {
     .host_library = PTHREAD_MUTEX_INITIALIZER,
@@ -125,9 +126,6 @@ void worker_reset_locks(void) {
 static int open_container(char *path, char **error_message) {
     darwin_registry_virtual = true;
     darwin_host_env = *_NSGetEnviron();
-    // Prime libsystem_coreservices's dispatch_once dirhelper cache while host TMPDIR is still in environ.
-    char temp[PATH_MAX];
-    confstr(_CS_DARWIN_USER_TEMP_DIR, temp, sizeof(temp));
     darwin_runtime.run_path = path;
     return darwin_registry_map(&darwin_runtime, false, error_message) ?: program_init(error_message);
 }
@@ -237,8 +235,8 @@ int worker_exec_move(const launch_program *launch, const launch_fd *fds, const p
     return error;
 }
 
-int worker_exec(void) {
-    if (!worker_tainted && threads_all_exited()) {
+int worker_exec(const darwin_jit_traits *jit) {
+    if (!worker_tainted && threads_all_exited() && !darwin_client_prefers_jit(worker_process.broker, jit)) {
         sigset_t mask;
         signals_block(&mask);
         signals_pause();
@@ -255,7 +253,7 @@ int worker_exec(void) {
     sigset_t mask;
     signals_block(&mask);
     signals_settle();
-    launch_program launch = {.ignored = signals_ignored()};
+    launch_program launch = {.jit = *jit, .ignored = signals_ignored()};
     sigpending(&launch.pending);
     launch_fd *fds = nullptr;
     payload_ports ports = {};
