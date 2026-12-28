@@ -340,7 +340,7 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
         } else if (walk->has_base_fd) {
             at = (darwin_at){.fd = walk->base_fd, .name = node->rel + walk->base_offset};
         }
-        if (mount->options.metadata == DARWIN_METADATA_XATTR) {
+        if (mount->options.metadata == DARWIN_METADATA_XATTR || mount->options.metadata == DARWIN_METADATA_NONE) {
             if (intermediate) {
                 status = directory_stat_cached(mounts, node, at, name, walk, &opened);
             } else {
