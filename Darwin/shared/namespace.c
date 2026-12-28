@@ -49,6 +49,7 @@ typedef struct {
     size_t base_offset;
     bool has_base_fd;
     bool link;
+    bool kept_parent;
     char target[DARWIN_PATH_MAX];
 } lookup_walk;
 
@@ -88,6 +89,7 @@ static int directory_stat_cached(darwin_mounts *mounts, darwin_node *node, darwi
                 entry->used = ++bucket->clock;
                 if (entry->target[0] != '\0') {
                     strcpy(walk->target, entry->target);
+                    walk->kept_parent = true;
                     atomic_store_explicit(&bucket->busy, false, memory_order_release);
                     return 0;
                 }
@@ -156,6 +158,7 @@ static int directory_stat_cached(darwin_mounts *mounts, darwin_node *node, darwi
             ssize_t length = readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1);
             if (length > 0) {
                 walk->target[length] = '\0';
+                walk->kept_parent = true;
                 strcpy(oldest->target, walk->target);
             } else {
                 walk->target[0] = '\0';
@@ -179,6 +182,73 @@ static int descriptor_number(const char *name) {
     return *end == '\0' && fd <= INT_MAX ? (int)fd : -1;
 }
 
+static bool manifest_symlink_lookup(darwin_mounts *mounts, const darwin_mount *mount, const char *rel,
+                                    char target[DARWIN_PATH_MAX]) {
+    manifest_symlink_cache *cache = &mounts->manifest_symlinks;
+    if (atomic_load_explicit(&cache->count, memory_order_acquire) == 0) {
+        return false;
+    }
+    if (atomic_exchange_explicit(&cache->busy, true, memory_order_acquire)) {
+        return false;
+    }
+    for (size_t i = 0; i < MANIFEST_SYMLINK_SLOTS; ++i) {
+        manifest_symlink_entry *entry = &cache->entries[i];
+        if (entry->valid && entry->mount == mount && strcmp(entry->rel, rel) == 0) {
+            entry->used = ++cache->clock;
+            strcpy(target, entry->target);
+            atomic_store_explicit(&cache->busy, false, memory_order_release);
+            return true;
+        }
+    }
+    atomic_store_explicit(&cache->busy, false, memory_order_release);
+    return false;
+}
+
+static bool manifest_symlink_resolve(darwin_mounts *mounts, const darwin_mount *mount, const char *rel,
+                                     char target[DARWIN_PATH_MAX]) {
+    int saved = errno;
+    size_t rel_len = strlen(rel);
+    manifest_symlink_cache *cache = &mounts->manifest_symlinks;
+    ssize_t length = readlinkat(mount->fd, rel, target, DARWIN_PATH_MAX - 1);
+    if (length <= 0) {
+        errno = saved;
+        return false;
+    }
+    target[length] = '\0';
+
+    if (rel_len < sizeof(cache->entries[0].rel) && (size_t)length < sizeof(cache->entries[0].target) &&
+        !atomic_exchange_explicit(&cache->busy, true, memory_order_acquire)) {
+        manifest_symlink_entry *slot = nullptr;
+        for (size_t i = 0; i < MANIFEST_SYMLINK_SLOTS; ++i) {
+            manifest_symlink_entry *entry = &cache->entries[i];
+            if (entry->valid && entry->mount == mount && strcmp(entry->rel, rel) == 0) {
+                entry->used = ++cache->clock;
+                slot = nullptr;
+                break;
+            }
+            if (!entry->valid) {
+                slot = entry;
+            } else if (slot == nullptr || (slot->valid && entry->used < slot->used)) {
+                slot = entry;
+            }
+        }
+        if (slot != nullptr) {
+            bool was_empty = !slot->valid;
+            slot->mount = mount;
+            slot->used = ++cache->clock;
+            memcpy(slot->rel, rel, rel_len + 1);
+            memcpy(slot->target, target, (size_t)length + 1);
+            slot->valid = true;
+            if (was_empty) {
+                atomic_fetch_add_explicit(&cache->count, 1, memory_order_release);
+            }
+        }
+        atomic_store_explicit(&cache->busy, false, memory_order_release);
+    }
+    errno = saved;
+    return true;
+}
+
 static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *parent, bool intermediate,
                      lookup_walk *walk) {
     const char *guest = node->guest;
@@ -186,7 +256,21 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
     node->has_base_fd = false;
     walk->manifest.mode = 0;
     walk->link = false;
+    walk->kept_parent = false;
     walk->target[0] = '\0';
+    // Fast path for the container root "/": O(1) without scanning mount table or manifest binary search.
+    if (intermediate && guest[0] == '\0' && mounts->has_root_attr && mounts->root_mount != nullptr) {
+        node->mount = mounts->root_mount;
+        strcpy(node->rel, mounts->root_mount->leaf);
+        walk->manifest = (darwin_attr){
+            .uid = mounts->root_uid,
+            .gid = mounts->root_gid,
+            .mode = mounts->root_mode,
+        };
+        walk_set_directory(walk, nullptr);
+        walk->has_base_fd = false;
+        return true;
+    }
     darwin_mount *mount = parent;
     if (terminal_slave(guest)) {
         mount = darwin_mount_covering(mounts, "/dev/tty");
@@ -222,10 +306,27 @@ static bool classify(darwin_mounts *mounts, darwin_node *node, darwin_mount *par
     }
 #endif
     if (intermediate && mount->options.metadata == DARWIN_METADATA_MANIFEST &&
-        (mount->options.flags & MNT_RDONLY) != 0 && (!mount->options.mount_points || guest[0] == '\0') &&
-        darwin_manifest_attr(mount, node->rel, &walk->manifest) && S_ISDIR(walk->manifest.mode)) {
-        walk_set_directory(walk, nullptr);
-        return true;
+        (mount->options.flags & MNT_RDONLY) != 0) {
+        if (manifest_symlink_lookup(mounts, mount, node->rel, walk->target)) {
+            walk_set_directory(walk, nullptr);
+            walk->has_base_fd = false;
+            walk->link = true;
+            return true;
+        }
+        darwin_attr attr;
+        if (darwin_manifest_attr(mount, node->rel, &attr)) {
+            if ((!mount->options.mount_points || guest[0] == '\0') && S_ISDIR(attr.mode)) {
+                walk->manifest = attr;
+                walk_set_directory(walk, nullptr);
+                return true;
+            }
+            if (S_ISLNK(attr.mode) && manifest_symlink_resolve(mounts, mount, node->rel, walk->target)) {
+                walk_set_directory(walk, nullptr);
+                walk->has_base_fd = false;
+                walk->link = true;
+                return true;
+            }
+        }
     }
     int saved = errno;
     darwin_at at = {.fd = node->mount->fd, .name = node->rel};
@@ -520,8 +621,9 @@ static bool resolve_with(darwin_mounts *mounts, uint64_t mount_generation, const
             errno = ELOOP;
             return false;
         }
-        bool kept_parent = walk->target[0] != '\0';
-        if (!kept_parent) {
+        bool has_target = walk->target[0] != '\0';
+        bool kept_parent = walk->kept_parent;
+        if (!has_target) {
             darwin_at at = darwin_node_location(node);
             ssize_t target_length = readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1);
             if (target_length <= 0) {

@@ -84,7 +84,22 @@ typedef struct {
     size_t manifest_size;
 } darwin_vfs;
 
-enum { DIRECTORY_BUCKETS = 32, DIRECTORY_WAYS = 4 };
+enum { DIRECTORY_BUCKETS = 32, DIRECTORY_WAYS = 4, MANIFEST_SYMLINK_SLOTS = 32 };
+
+typedef struct {
+    const darwin_mount *mount;
+    uint64_t used;
+    char rel[256];
+    char target[256];
+    bool valid;
+} manifest_symlink_entry;
+
+typedef struct {
+    _Atomic bool busy;
+    _Atomic size_t count;
+    uint64_t clock;
+    manifest_symlink_entry entries[MANIFEST_SYMLINK_SLOTS];
+} manifest_symlink_cache;
 
 typedef struct {
     dev_t device;
@@ -127,7 +142,13 @@ struct darwin_mounts {
     _Atomic uint32_t refs;
     size_t count;
     uint64_t path_lengths;
+    darwin_mount *root_mount;
+    bool has_root_attr;
+    uid_t root_uid;
+    gid_t root_gid;
+    mode_t root_mode;
     directory_bucket directories[DIRECTORY_BUCKETS];
+    manifest_symlink_cache manifest_symlinks;
     cwd_cache cwd;
     darwin_mount *entries[];
 };

@@ -41,8 +41,21 @@ bool darwin_manifest_attr(const darwin_mount *mount, const char *rel, darwin_att
     const char *prefix = mount->options.manifest_prefix;
     char path[PATH_MAX];
     if (prefix != nullptr && prefix[0] != '\0') {
-        snprintf(path, sizeof(path), strcmp(rel, mount->leaf) == 0 ? "%s" : "%s/%s", prefix, rel);
-        rel = path;
+        if (mount->leaf != nullptr && strcmp(rel, mount->leaf) == 0) {
+            rel = prefix;
+        } else if (strcmp(rel, ".") == 0) {
+            rel = prefix;
+        } else {
+            size_t prefix_len = strlen(prefix);
+            size_t rel_len = strlen(rel);
+            if (prefix_len + 1 + rel_len >= sizeof(path)) {
+                return false;
+            }
+            memcpy(path, prefix, prefix_len);
+            path[prefix_len] = '/';
+            memcpy(path + prefix_len + 1, rel, rel_len + 1);
+            rel = path;
+        }
     }
     const char *key = strcmp(rel, ".") == 0 ? "" : rel;
     uint32_t low = 0;
@@ -69,10 +82,12 @@ bool darwin_manifest_attr(const darwin_mount *mount, const char *rel, darwin_att
 static uid_t host_uid;
 static gid_t host_gid;
 static pthread_once_t host_once = PTHREAD_ONCE_INIT;
+static _Atomic bool host_ids_ready;
 
 static void host_ids_load(void) {
     host_uid = getuid();
     host_gid = getgid();
+    atomic_store_explicit(&host_ids_ready, true, memory_order_release);
 }
 
 static bool host_path(const darwin_mount *mount, const char *rel, char path[PATH_MAX]) {
@@ -86,7 +101,9 @@ static bool host_path(const darwin_mount *mount, const char *rel, char path[PATH
 }
 
 static void default_attr(const darwin_mount *mount, const struct stat *info, darwin_attr *attr) {
-    pthread_once(&host_once, host_ids_load);
+    if (!atomic_load_explicit(&host_ids_ready, memory_order_acquire)) {
+        pthread_once(&host_once, host_ids_load);
+    }
     *attr = (darwin_attr){
         .uid = info->st_uid == host_uid ? mount->options.owner : info->st_uid,
         .gid = info->st_gid == host_gid ? mount->options.group : info->st_gid,
@@ -94,7 +111,7 @@ static void default_attr(const darwin_mount *mount, const struct stat *info, dar
     };
 }
 
-enum { METADATA_BUCKETS = 128 };
+enum { METADATA_BUCKETS = 512 };
 
 typedef struct {
     dev_t device;
@@ -242,7 +259,6 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
         return;
     }
     case DARWIN_METADATA_XATTR: {
-        default_attr(mount, info, attr);
         metadata_record record;
         if ((info->st_flags & METADATA_MARKER) != 0 && read_record(mount, fd, rel, info, &record)) {
             *attr = (darwin_attr){
@@ -250,6 +266,8 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
                 .gid = record.gid,
                 .mode = (info->st_mode & S_IFMT) | (record.mode & ~S_IFMT),
             };
+        } else {
+            default_attr(mount, info, attr);
         }
         return;
     }

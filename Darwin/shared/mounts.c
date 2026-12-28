@@ -83,6 +83,22 @@ darwin_mounts *darwin_mounts_create(size_t capacity) {
 void darwin_mounts_insert(darwin_mounts *mounts, darwin_mount *mount) {
     mounts->entries[mounts->count++] = mount;
     mounts->path_lengths |= UINT64_C(1) << (mount->guest_length % 64);
+    if (mount->guest_length == 0) {
+        mounts->root_mount = mount;
+        mounts->has_root_attr = false;
+        // runner/filesystem/mounts.c inserts before darwin_mount_open sets mount->leaf, so fall back to ".".
+        const char *root_rel = mount->leaf != nullptr ? mount->leaf : ".";
+        if (mount->directory && mount->manifest != nullptr && mount->options.metadata == DARWIN_METADATA_MANIFEST &&
+            (mount->options.flags & MNT_RDONLY) != 0) {
+            darwin_attr attr;
+            if (darwin_manifest_attr(mount, root_rel, &attr) && S_ISDIR(attr.mode)) {
+                mounts->root_uid = attr.uid;
+                mounts->root_gid = attr.gid;
+                mounts->root_mode = attr.mode;
+                mounts->has_root_attr = true;
+            }
+        }
+    }
 }
 
 void darwin_mounts_swap(darwin_vfs *vfs, darwin_mounts *mounts) {
