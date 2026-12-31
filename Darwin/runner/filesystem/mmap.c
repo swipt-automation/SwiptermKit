@@ -358,33 +358,49 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
     struct {
         dev_t device;
         apfs_ino_t ino;
-    } files[16];
+    } stack_files[16], *files = stack_files;
 
+    size_t capacity = sizeof(stack_files) / sizeof(*stack_files);
     size_t count = 0;
     os_unfair_lock_lock(&mmap_lock);
     vfd_mmap_entry *entry;
-    for (size_t i = 0; count < 16 && (entry = entry_at_locked(i)) != nullptr; ++i) {
+    for (size_t i = 0; (entry = entry_at_locked(i)) != nullptr; ++i) {
         const vfd_mapping *mapping = entry->mapping;
-        if (mapping != nullptr && mapping->leased && entry->start < end && entry->start + entry->length > start) {
-            files[count].device = mapping->device;
-            files[count++].ino = mapping->ino;
+        if (mapping == nullptr || !mapping->leased || entry->start >= end || entry->start + entry->length <= start) {
+            continue;
         }
+        if (count == capacity) {
+            bool on_stack = files == stack_files;
+            capacity *= 2;
+            files = reallocf(on_stack ? nullptr : files, capacity * sizeof(*files));
+            if (files == nullptr) {
+                break;
+            }
+            if (on_stack) {
+                memcpy(files, stack_files, sizeof(stack_files));
+            }
+        }
+        files[count].device = mapping->device;
+        files[count++].ino = mapping->ino;
     }
     os_unfair_lock_unlock(&mmap_lock);
     if (count == 0) {
         return false;
     }
-    int res = msync(address, size, flags);
-    if (res == 0) {
+    int error = files == nullptr ? ENOMEM : 0;
+    if (error == 0 && msync(address, size, flags) != 0) {
+        error = errno;
+    }
+    if (error == 0) {
         for (size_t i = 0; i < count; ++i) {
             int err = fs_client_materialized_sync(fs_client_of(files[i].device), files[i].ino);
-            if (err != 0) {
-                errno = -err;
-                res = -1;
-                break;
-            }
+            error = error ?: -err;
         }
     }
+    if (files != stack_files) {
+        free(files);
+    }
+    int res = error != 0 ? shim_fail(error) : 0;
     if (result_out) {
         *result_out = res;
     }
