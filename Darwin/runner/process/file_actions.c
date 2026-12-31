@@ -92,7 +92,7 @@ int shim_posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t *actions, i
 }
 DARWIN_SHIM(posix_spawn_file_actions_adddup2)
 
-static int shim_posix_spawn_file_actions_addinherit_np(posix_spawn_file_actions_t *actions, int fd) {
+int shim_posix_spawn_file_actions_addinherit_np(posix_spawn_file_actions_t *actions, int fd) {
     return append_action(actions, (spawn_action){.kind = ACTION_INHERIT, .fd = fd});
 }
 DARWIN_SHIM(posix_spawn_file_actions_addinherit_np)
@@ -138,8 +138,30 @@ static void remove_file(darwin_spawn_files *files, int fd) {
     }
 }
 
+static void copy_file(darwin_spawn_files *files, darwin_spawn_file *file, int target) {
+    if (file->target == target) {
+        file->untouched = false;
+    } else {
+        set_file(files, target, file->source);
+    }
+}
+
+static void add_open_file(darwin_spawn_files *files, int fd, int fd_flags, short flags) {
+    if (fd_flags < 0 || ((fd_flags & FD_CLOFORK) && !(flags & POSIX_SPAWN_SETEXEC))) {
+        return;
+    }
+    set_file(files, fd, fd);
+    *find_file(files, fd) = (darwin_spawn_file){
+        .target = fd,
+        .source = fd,
+        .close_on_exec = (fd_flags & FD_CLOEXEC) != 0,
+        .close_on_fork = (fd_flags & FD_CLOFORK) != 0,
+        .untouched = true,
+    };
+}
+
 #ifdef DARWIN_WORKER
-static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
+static int apply_action(darwin_spawn_files *files, const spawn_action *action, short flags) {
     darwin_spawn_file *file = find_file(files, action->fd);
     switch (action->kind) {
     case ACTION_CLOSE:
@@ -152,7 +174,7 @@ static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
         if (!file) {
             return EBADF;
         }
-        set_file(files, action->other, file->source);
+        copy_file(files, file, action->other);
         return 0;
     case ACTION_INHERIT:
         if (!file) {
@@ -161,6 +183,11 @@ static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
         file->close_on_exec = file->untouched = false;
         return 0;
     case ACTION_FCHDIR:
+        // XNU looks for the directory in the calling process, whatever the actions before did to the new one.
+        if (!(flags & POSIX_SPAWN_SETEXEC)) {
+            files->dirfd = action->fd;
+            return shim_fcntl(action->fd, F_GETFD) < 0 ? EBADF : 0;
+        }
         if (!file) {
             return EBADF;
         }
@@ -169,8 +196,8 @@ static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
     case ACTION_CHDIR:
     case ACTION_OPEN: {
         bool directory = action->kind == ACTION_CHDIR;
-        int flags = directory ? O_SEARCH : action->flags;
-        int fd = darwin_open_at(files->dirfd, action->path, flags | O_CLOEXEC, action->mode);
+        int open_flags = directory ? O_SEARCH : action->flags;
+        int fd = darwin_open_at(files->dirfd, action->path, open_flags | O_CLOEXEC, action->mode);
         if (fd < 0) {
             return errno;
         }
@@ -185,7 +212,7 @@ static int apply_action(darwin_spawn_files *files, const spawn_action *action) {
     }
 }
 
-int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spawn_files *files) {
+int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags, darwin_spawn_files *files) {
     const spawn_actions *list = guest != nullptr ? *guest : nullptr;
     size_t actions = list ? list->count : 0;
     *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
@@ -197,20 +224,12 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
     files->files = malloc(((size_t)count + actions) * sizeof(*files->files));
     files->temporary = malloc(actions * sizeof(int));
     for (int i = 0; i < count; ++i) {
-        int flags = shim_fcntl(open[i].fd, F_GETFD);
-        if (flags >= 0) {
-            set_file(files, open[i].fd, open[i].fd);
-            *find_file(files, open[i].fd) = (darwin_spawn_file){.target = open[i].fd,
-                                                                .source = open[i].fd,
-                                                                .close_on_exec = (flags & FD_CLOEXEC) != 0,
-                                                                .close_on_fork = (flags & FD_CLOFORK) != 0,
-                                                                .untouched = true};
-        }
+        add_open_file(files, open[i].fd, shim_fcntl(open[i].fd, F_GETFD), flags);
     }
     free(open);
     int error = 0;
     for (size_t i = 0; i < actions && !error; ++i) {
-        error = apply_action(files, &list->items[i]);
+        error = apply_action(files, &list->items[i], flags);
     }
     return error;
 }
@@ -228,14 +247,14 @@ static int temporary_fd(const spawn_actions *list, int fd) {
         if (i == list->count) {
             return fd;
         }
-        int next = fcntl(fd, F_DUPFD_CLOEXEC, fd + 1);
-        close(fd);
+        int next = darwin_fd_duplicate(fd, fd + 1, FD_CLOEXEC);
+        darwin_close_keep_errno(fd);
         fd = next;
     }
     return -1;
 }
 
-int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spawn_files *files) {
+int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags, darwin_spawn_files *files) {
     const spawn_actions *list = guest != nullptr ? *guest : nullptr;
     size_t action_count = list ? list->count : 0;
     *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
@@ -261,26 +280,11 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
         }
     }
     for (uint32_t i = 0; i < known_count; ++i) {
-        set_file(files, known[i].fd, known[i].fd);
-        *find_file(files, known[i].fd) = (darwin_spawn_file){
-            .target = known[i].fd,
-            .source = known[i].fd,
-            .close_on_exec = (known[i].fd_flags & FD_CLOEXEC) != 0,
-            .untouched = true,
-        };
+        add_open_file(files, known[i].fd, known[i].fd_flags, flags);
     }
     free(known);
     for (int i = 0; i < virtual_count; ++i) {
-        int flags = darwin_vfd_get_fd_flags(virtual_fds[i]);
-        if (flags >= 0) {
-            set_file(files, virtual_fds[i], virtual_fds[i]);
-            *find_file(files, virtual_fds[i]) = (darwin_spawn_file){
-                .target = virtual_fds[i],
-                .source = virtual_fds[i],
-                .close_on_exec = (flags & FD_CLOEXEC) != 0,
-                .untouched = true,
-            };
-        }
+        add_open_file(files, virtual_fds[i], darwin_vfd_get_fd_flags(virtual_fds[i]), flags);
     }
     free(virtual_fds);
     if (!list || !list->count) {
@@ -308,7 +312,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
         case ACTION_DUP2: {
             darwin_spawn_file *af = find_file(files, action->fd);
             if (af) {
-                set_file(files, action->other, af->source);
+                copy_file(files, af, action->other);
             } else {
                 remove_file(files, action->other);
             }
@@ -324,9 +328,10 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
             break;
         }
         case ACTION_FCHDIR: {
-            darwin_spawn_file *af = find_file(files, action->fd);
-            if (af && darwin_vfd_is_virtual(af->source)) {
-                files->dirfd = af->source;
+            const darwin_spawn_file *af = find_file(files, action->fd);
+            int source = !(flags & POSIX_SPAWN_SETEXEC) ? action->fd : af ? af->source : -1;
+            if (darwin_vfd_is_virtual(source)) {
+                files->dirfd = source;
             } else {
                 files->dirfd = action->fd;
                 error = spawn_addfchdir(&files->actions, action->fd);
@@ -336,32 +341,26 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
         case ACTION_CHDIR:
         case ACTION_OPEN: {
             bool directory = action->kind == ACTION_CHDIR;
-            int flags = directory ? O_SEARCH : action->flags;
-            int fd = darwin_open_at(files->dirfd, action->path, flags | O_CLOEXEC, action->mode);
-            if (fd < 0) {
-                return errno;
-            }
-            if (darwin_vfd_is_virtual(fd)) {
-                files->temporary[files->count++] = fd;
-                if (directory) {
-                    files->dirfd = fd;
-                } else {
-                    set_file(files, action->fd, fd);
-                    if (action->fd > STDERR_FILENO && fcntl(action->fd, F_GETFD) >= 0) {
-                        error = posix_spawn_file_actions_addclose(&files->actions, action->fd);
-                    }
-                }
-                break;
-            }
-            if ((fd = temporary_fd(list, fd)) < 0) {
+            int open_flags = directory ? O_SEARCH : action->flags;
+            // The new process opens the file only after it lost what is close-on-fork.
+            int fd = darwin_open_at(files->dirfd, action->path, (open_flags | O_CLOEXEC) & ~O_CLOFORK, action->mode);
+            if (fd < 0 || (fd = temporary_fd(list, fd)) < 0) {
                 return errno;
             }
             files->temporary[files->count++] = fd;
+            bool virtual = darwin_vfd_is_virtual(fd);
             if (directory) {
                 files->dirfd = fd;
+                if (virtual) {
+                    break;
+                }
                 error = spawn_addfchdir(&files->actions, fd);
             } else {
-                remove_file(files, action->fd);
+                if (virtual) {
+                    set_file(files, action->fd, fd);
+                } else {
+                    remove_file(files, action->fd);
+                }
                 error = posix_spawn_file_actions_adddup2(&files->actions, fd, action->fd);
             }
             if (!error) {

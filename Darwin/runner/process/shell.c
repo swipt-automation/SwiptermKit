@@ -4,6 +4,7 @@
 #include "runner/process/process.h"
 #include "runner/shim.h"
 #include "runner/system/environment.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -69,6 +70,12 @@ typedef struct shell_stream {
 
 static shell_stream *shell_streams;
 
+static int pass_file(posix_spawn_file_actions_t *actions, int fd, int target) {
+    // A copy to the same number would stay close-on-exec.
+    return fd == target ? shim_posix_spawn_file_actions_addinherit_np(actions, fd)
+                        : shim_posix_spawn_file_actions_adddup2(actions, fd, target);
+}
+
 static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet, pid_t *pid) {
     int pair[2];
     if ((duplex ? shim_socketpair(AF_UNIX, SOCK_STREAM, 0, pair) : shim_pipe(pair)) < 0) {
@@ -80,10 +87,10 @@ static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet,
     posix_spawn_file_actions_t actions;
     int error = shim_posix_spawn_file_actions_init(&actions);
     if (!error && (reading || duplex)) {
-        error = shim_posix_spawn_file_actions_adddup2(&actions, child, STDOUT_FILENO);
+        error = pass_file(&actions, child, STDOUT_FILENO);
     }
     if (!error && (!reading || duplex)) {
-        error = shim_posix_spawn_file_actions_adddup2(&actions, child, STDIN_FILENO);
+        error = pass_file(&actions, child, STDIN_FILENO);
     }
     if (!error && quiet) {
         error = shim_posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
@@ -131,16 +138,16 @@ static FILE *shim_popen(const char *command, const char *mode) {
         errno = error;
         return nullptr;
     }
-    pthread_mutex_lock(&darwin_locks.popen);
+    darwin_mutex_lock(&darwin_locks.popen);
     entry->next = shell_streams;
     shell_streams = entry;
-    pthread_mutex_unlock(&darwin_locks.popen);
+    darwin_mutex_unlock(&darwin_locks.popen);
     return entry->stream;
 }
 DARWIN_SHIM(popen)
 
 static int shim_pclose(FILE *stream) {
-    pthread_mutex_lock(&darwin_locks.popen);
+    darwin_mutex_lock(&darwin_locks.popen);
     shell_stream **link = &shell_streams;
     while (*link && (*link)->stream != stream) {
         link = &(*link)->next;
@@ -149,7 +156,7 @@ static int shim_pclose(FILE *stream) {
     if (entry) {
         *link = entry->next;
     }
-    pthread_mutex_unlock(&darwin_locks.popen);
+    darwin_mutex_unlock(&darwin_locks.popen);
     if (!entry) {
         errno = ECHILD;
         return -1;
