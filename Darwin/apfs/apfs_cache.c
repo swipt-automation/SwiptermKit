@@ -552,7 +552,8 @@ int apfs_cache_get_data(apfs_volume *vol, uint64_t paddr, uint64_t max_contig_bl
     }
 
     if (c->read_only) {
-        uint32_t n = max_contig_blocks > APFS_CACHE_RO_RA_BLOCKS ? APFS_CACHE_RO_RA_BLOCKS : (uint32_t)max_contig_blocks;
+        uint32_t n =
+            max_contig_blocks > APFS_CACHE_RO_RA_BLOCKS ? APFS_CACHE_RO_RA_BLOCKS : (uint32_t)max_contig_blocks;
         uint8_t local_ra[APFS_CACHE_RO_RA_BLOCKS * APFS_BLOCK_SIZE];
         int err = pread_full(c->fd, local_ra, (size_t)n * APFS_BLOCK_SIZE, (off_t)(paddr * APFS_BLOCK_SIZE));
         if (err != 0) {
@@ -708,6 +709,7 @@ void apfs_cache_undo_begin(apfs_cache *c) {
 
 void apfs_cache_undo_end(apfs_cache *c) {
     enum { KEPT_PAGES = 128u };
+
     for (size_t i = KEPT_PAGES; i < c->undo.len; i++) {
         free(c->undo.items[i].page);
         c->undo.items[i].page = nullptr;

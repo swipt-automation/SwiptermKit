@@ -8,8 +8,8 @@
 struct darwin_node {
     darwin_mounts *mounts;
     darwin_mount *mount;
-    // How to reach the directory of the file with host files. The name of the file starts at `base_offset` in `rel`, and
-    // is empty for the directory of `base_fd` itself.
+    // How to reach the directory of the file with host files. The name of the file starts at `base_offset` in `rel`,
+    // and is empty for the directory of `base_fd` itself.
     directory_entry *directory;
     int base_fd;
     size_t base_offset;

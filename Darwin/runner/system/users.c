@@ -181,9 +181,9 @@ static size_t group_strings(const group_entry *group) {
 
 static int group_fill(const group_entry *group, struct group *out, char *buffer, size_t size) {
     size_t offset = group_strings(group);
-    return offset >= size ? ERANGE
-                          : group_out(group, out, (char **)(buffer + offset), (size - offset) / sizeof(char *), buffer,
-                                      offset);
+    return offset >= size
+               ? ERANGE
+               : group_out(group, out, (char **)(buffer + offset), (size - offset) / sizeof(char *), buffer, offset);
 }
 
 static int group_keep(const group_entry *group) {

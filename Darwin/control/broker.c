@@ -96,20 +96,21 @@ static service_process *start_bundled(darwin_services *server, broker_peer *peer
     }
     uid_t uid = (uid_t)xpc_dictionary_get_int64(service, "uid");
     launch_domain *domain = launch_domain_find(server, uid);
-    return darwin_service_start(server, &(service_options){
-                                            .key = key,
-                                            .label = label,
-                                            .version = xpc_dictionary_get_string(service, "version"),
-                                            .instance = instance,
-                                            .uid = uid,
-                                            .plist = definition,
-                                            .environment = domain ? domain->environment : nullptr,
-                                            .config = uid == LAUNCH_SYSTEM ? server->system_config : server->user_config,
-                                            .limits = server->limits,
-                                            .limits_set = server->limits_set,
-                                            .owner_pid = strncmp(key, "pid/", 4) ? 0 : peer->pid,
-                                            .socket = -1,
-                                        });
+    return darwin_service_start(server,
+                                &(service_options){
+                                    .key = key,
+                                    .label = label,
+                                    .version = xpc_dictionary_get_string(service, "version"),
+                                    .instance = instance,
+                                    .uid = uid,
+                                    .plist = definition,
+                                    .environment = domain ? domain->environment : nullptr,
+                                    .config = uid == LAUNCH_SYSTEM ? server->system_config : server->user_config,
+                                    .limits = server->limits,
+                                    .limits_set = server->limits_set,
+                                    .owner_pid = strncmp(key, "pid/", 4) ? 0 : peer->pid,
+                                    .socket = -1,
+                                });
 }
 
 static service_process *running(darwin_services *server, const char *key, launch_job *job, const char *instance) {

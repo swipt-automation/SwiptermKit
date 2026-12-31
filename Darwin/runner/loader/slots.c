@@ -19,6 +19,7 @@
 extern const void *_dyld_get_shared_cache_range(size_t *size);
 
 enum : uintptr_t { ADDRESS_MASK = 0x00007fffffffffffULL };
+
 enum : size_t {
     TABLE_GAP = 8,
     CALL_SEARCH = 0x10000,
@@ -107,7 +108,8 @@ static bool query_region(uintptr_t target, uintptr_t *start_out, uintptr_t *end_
     for (;;) {
         vm_region_submap_short_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_info_t)&info, &count);
+        kern_return_t kr =
+            vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_info_t)&info, &count);
         if (kr != KERN_SUCCESS || size == 0 || addr > (vm_address_t)target) {
             return false;
         }
@@ -135,7 +137,8 @@ static void scan_cache_regions(void) {
         vm_size_t size = 0;
         vm_region_submap_short_info_data_64_t info;
         mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-        kern_return_t kr = vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_info_t)&info, &count);
+        kern_return_t kr =
+            vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_info_t)&info, &count);
         if (kr != KERN_SUCCESS || size == 0 || addr >= cache_end) {
             break;
         }
@@ -374,6 +377,7 @@ static void library_added(const struct mach_header *header, intptr_t slide) {
         return;
     }
     const struct mach_header_64 *mh = (const void *)header;
+
     static const struct {
         const char *segment;
         const char *section;
@@ -383,6 +387,7 @@ static void library_added(const struct mach_header *header, intptr_t slide) {
         {"__DATA_CONST", "__got", false},
         {"__DATA", "__la_symbol_ptr", false},
     };
+
     for (size_t i = 0; i < sizeof(got_sections) / sizeof(got_sections[0]); ++i) {
         unsigned long size = 0;
         const uint8_t *data = getsectiondata(mh, got_sections[i].segment, got_sections[i].section, &size);

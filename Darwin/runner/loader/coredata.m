@@ -123,8 +123,8 @@ static void *init_guest_external_data(void *receiver, SEL selector, void *locati
 
 static void prepare_store(void) {
     Class store = object_getClass(objc_lookUpClass("NSSQLCore"));
-    initialize_store = (store_initializer)class_replaceMethod(store, @selector(initialize), (IMP)initialize_guest_store,
-                                                              nullptr);
+    initialize_store =
+        (store_initializer)class_replaceMethod(store, @selector(initialize), (IMP)initialize_guest_store, nullptr);
     Class data = objc_lookUpClass("_PFExternalReferenceData");
     if (data != Nil) {
         SEL selector = sel_registerName("initForExternalLocation:safeguardLocation:data:protectionLevel:");

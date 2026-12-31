@@ -695,6 +695,7 @@ static size_t next_span(const heap_chunk *chunk, size_t index) {
 
 static void enumerate_small(const heap_span *span, void *context, vm_range_recorder_t recorder) {
     enum : size_t { OBJECTS = HEAP_SPAN_SIZE / ALIGNMENT };
+
     uint64_t freed[OBJECTS / 64] = {};
     vm_range_t ranges[64];
     unsigned count = 0;

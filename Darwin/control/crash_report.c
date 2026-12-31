@@ -176,6 +176,7 @@ typedef struct {
 
 static exception exception_of(const crash_header *header) {
     enum : uint64_t { ALIGNMENT_FAULT = 0x21, FAULT_STATUS = 0x3F };
+
     if (header->fault) {
         switch (header->signal) {
         case SIGSEGV:
@@ -220,6 +221,7 @@ static void write_exception(const report *report) {
 
 static void describe_syndrome(uint64_t syndrome, char *out, size_t size) {
     enum : uint64_t { INSTRUCTION_ABORT = 0x20, DATA_ABORT = 0x24, BREAKPOINT = 0x3C, WRITE = 1 << 6 };
+
     static const char *const faults[] = {"Address size fault", "Translation fault", "Access flag fault",
                                          "Permission fault"};
     uint64_t status = syndrome & 0x3F;
@@ -371,7 +373,8 @@ static void write_body(const report *report) {
             identity->product_name, identity->product_version, identity->build_version);
     write_member(file, "captureTime", format_time(&report->time, true, time));
     write_member(file, "incident", report->incident);
-    fprintf(file, "\"pid\":%d,\"translated\":false,\"cpuType\":\"ARM-64\",\"roots_installed\":0,\"bug_type\":\"309\",\n",
+    fprintf(file,
+            "\"pid\":%d,\"translated\":false,\"cpuType\":\"ARM-64\",\"roots_installed\":0,\"bug_type\":\"309\",\n",
             report->pid);
     write_member(file, "procName", report->name);
     write_member(file, "procPath", report->path);
@@ -412,6 +415,7 @@ static xpc_object_t bundle_info(darwin_container *container, const char *path) {
 
 static int store(const report *report, const void *data, size_t size) {
     enum : uid_t { FIRST_USER = 500 };
+
     darwin_container *container = report->container;
     char home[DARWIN_PATH_MAX] = "", directory[DARWIN_PATH_MAX], path[DARWIN_PATH_MAX], date[32];
     bool user = report->cred.uid >= FIRST_USER && darwin_users_home(container, report->cred.uid, home, nullptr) == 0;

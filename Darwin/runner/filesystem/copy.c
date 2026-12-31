@@ -323,7 +323,7 @@ static off_t copy_skip_hole(int input, int output, off_t position) {
     }
     off_t hole = data < 0 ? -1 : darwin_fd_seek(input, data, SEEK_HOLE);
     return hole < 0 || darwin_fd_seek(input, data, SEEK_SET) < 0 || darwin_fd_seek(output, data, SEEK_SET) < 0 ? -1
-                                                                                                                : hole;
+                                                                                                               : hole;
 }
 
 static bool copy_can_skip(int input, int output, const copy_job *job) {

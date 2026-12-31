@@ -79,8 +79,7 @@ int darwin_node_copy(const darwin_node *from, const darwin_node *to, int (^copie
     }
     int error = 0;
     off_t offset = 0;
-    for (ssize_t length;
-         error == 0 && (length = darwin_node_ops(from)->read_at(from, buffer, COPY_SIZE, offset)) != 0;
+    for (ssize_t length; error == 0 && (length = darwin_node_ops(from)->read_at(from, buffer, COPY_SIZE, offset)) != 0;
          offset += length) {
         if (length < 0) {
             error = errno;

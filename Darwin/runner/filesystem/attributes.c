@@ -286,15 +286,13 @@ static void attributes_set_owner(const struct attrlist *request, uint32_t option
                       ? (uint32_t)mode
                       : 0;
     }
+
     const struct {
         attrgroup_t attribute;
         uint32_t value;
     } values[] = {
-        {ATTR_CMN_OWNERID, info.st_uid},
-        {ATTR_CMN_GRPID, info.st_gid},
-        {ATTR_CMN_ACCESSMASK, info.st_mode},
-        {ATTR_CMN_FLAGS, info.st_flags},
-        {ATTR_CMN_USERACCESS, access},
+        {ATTR_CMN_OWNERID, info.st_uid}, {ATTR_CMN_GRPID, info.st_gid}, {ATTR_CMN_ACCESSMASK, info.st_mode},
+        {ATTR_CMN_FLAGS, info.st_flags}, {ATTR_CMN_USERACCESS, access},
     };
 
     for (size_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
@@ -377,11 +375,10 @@ int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned in
                      (request->dirattr & ATTR_DIR_MOUNTSTATUS) != 0 ||
                      (extended && (request->forkattr & (ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_NOFIRMLINKPATH)) != 0);
     bool need_mount =
-        need_path ||
-        (!darwin_vfd_is_virtual(fd) &&
-         ((request->commonattr & (ATTR_CMN_DEVID | ATTR_CMN_FSID | ATTR_CMN_OWNERID | ATTR_CMN_GRPID |
-                                  ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_USERACCESS)) != 0 ||
-          (extended && (request->forkattr & (ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID)) != 0)));
+        need_path || (!darwin_vfd_is_virtual(fd) &&
+                      ((request->commonattr & (ATTR_CMN_DEVID | ATTR_CMN_FSID | ATTR_CMN_OWNERID | ATTR_CMN_GRPID |
+                                               ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_USERACCESS)) != 0 ||
+                       (extended && (request->forkattr & (ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID)) != 0)));
     if (!darwin_fd_find(fd, &node, need_mount) ||
         darwin_node_ops(&node)->get_attributes(&node, fd, list, buffer, size, options) != 0) {
         return -1;
@@ -772,8 +769,7 @@ static int apply_filesec(const darwin_node *node, int fd, filesec_t security, bo
     bool has_group_uuid = filesec_get_property(security, FILESEC_GRPUUID, &group_uuid) == 0;
     bool has_acl = filesec_get_property(security, FILESEC_ACL, &acl) == 0;
     int result = 0;
-    if ((uid != keep_id || gid != (gid_t)keep_id || has_mode) &&
-        attr_change(node, fd, has_mode, mode, uid, gid) != 0) {
+    if ((uid != keep_id || gid != (gid_t)keep_id || has_mode) && attr_change(node, fd, has_mode, mode, uid, gid) != 0) {
         result = -1;
     }
     if (result == 0 && (has_acl || has_owner_uuid || has_group_uuid)) {
@@ -1058,9 +1054,8 @@ static int set_flags(const darwin_node *node, int fd, uint32_t flags) {
 
 int shim_fchflags(int fd, unsigned int flags) {
     DARWIN_NODE(node);
-    return darwin_fd_writable(fd, "file-write-flags", &node) && owner_permitted(&node, fd)
-               ? set_flags(&node, fd, flags)
-               : -1;
+    return darwin_fd_writable(fd, "file-write-flags", &node) && owner_permitted(&node, fd) ? set_flags(&node, fd, flags)
+                                                                                           : -1;
 }
 DARWIN_SHIM(fchflags)
 

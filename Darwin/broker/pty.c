@@ -1024,9 +1024,7 @@ static void message_open_slave(darwin_broker *broker, process *process, const br
     pty *pty = pty_find(broker, options->pty ? options->pty : process->pty);
     int fd;
     endpoint *endpoint;
-    int error = !pty                                           ? ENXIO
-                : pty->exclusive && !options->privileged ? EBUSY
-                                                               : open_slave(broker, pty, &fd, &endpoint);
+    int error = !pty ? ENXIO : pty->exclusive && !options->privileged ? EBUSY : open_slave(broker, pty, &fd, &endpoint);
     if (error) {
         broker_reply(request, error, nullptr, 0);
         return;

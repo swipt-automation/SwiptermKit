@@ -119,7 +119,8 @@ static int image_set_times(const darwin_node *node, int, const struct timespec t
 }
 
 static int image_set_flags(const darwin_node *node, int, uint32_t flags) {
-    return change(node, APFS_SETATTR_BSD_FLAGS, &(apfs_stat){.bsd_flags = flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS)});
+    return change(node, APFS_SETATTR_BSD_FLAGS,
+                  &(apfs_stat){.bsd_flags = flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS)});
 }
 
 typedef struct {
@@ -178,13 +179,13 @@ static const attrgroup_t common_attributes =
     ATTR_CMN_OBJID | ATTR_CMN_OBJPERMANENTID | ATTR_CMN_PAROBJID | ATTR_CMN_SCRIPT | ATTR_CMN_CRTIME |
     ATTR_CMN_MODTIME | ATTR_CMN_CHGTIME | ATTR_CMN_ACCTIME | ATTR_CMN_BKUPTIME | ATTR_CMN_FNDRINFO | ATTR_CMN_OWNERID |
     ATTR_CMN_GRPID | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS | ATTR_CMN_GEN_COUNT | ATTR_CMN_USERACCESS |
-    ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID | ATTR_CMN_FULLPATH | ATTR_CMN_ADDEDTIME |
-    ATTR_CMN_DATA_PROTECT_FLAGS;
+    ATTR_CMN_EXTENDED_SECURITY | ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_FILEID | ATTR_CMN_PARENTID |
+    ATTR_CMN_FULLPATH | ATTR_CMN_ADDEDTIME | ATTR_CMN_DATA_PROTECT_FLAGS;
 // With FSOPT_ATTR_CMN_EXTENDED, which also gives those of a fork this meaning.
 static const attrgroup_t extended_attributes = ATTR_CMN_DOCUMENT_ID;
-static const attrgroup_t more_attributes = ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID | ATTR_CMNEXT_NOFIRMLINKPATH |
-                                           ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID | ATTR_CMNEXT_CLONEID |
-                                           ATTR_CMNEXT_EXT_FLAGS;
+static const attrgroup_t more_attributes = ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_LINKID |
+                                           ATTR_CMNEXT_NOFIRMLINKPATH | ATTR_CMNEXT_REALDEVID | ATTR_CMNEXT_REALFSID |
+                                           ATTR_CMNEXT_CLONEID | ATTR_CMNEXT_EXT_FLAGS;
 static const attrgroup_t directory_attributes = ATTR_DIR_LINKCOUNT | ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS |
                                                 ATTR_DIR_ALLOCSIZE | ATTR_DIR_IOBLOCKSIZE | ATTR_DIR_DATALENGTH;
 static const attrgroup_t file_attributes = ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE | ATTR_FILE_ALLOCSIZE |

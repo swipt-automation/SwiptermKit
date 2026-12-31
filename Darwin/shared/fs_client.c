@@ -1473,8 +1473,7 @@ int fs_client_punch_hole(fs_client *client, apfs_ino_t ino, uint64_t start, uint
     if (err < 0) {
         return err;
     }
-    client->link.ring->slots[idx] =
-        (fs_ring_slot_hdr){.op = FS_OP_PUNCH_HOLE, .arg0 = ino, .arg1 = start, .arg2 = end};
+    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_PUNCH_HOLE, .arg0 = ino, .arg1 = start, .arg2 = end};
     err = submit_slot(client, idx);
     release_slot(client, idx);
     return err;

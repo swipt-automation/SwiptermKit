@@ -258,8 +258,8 @@ static void event_add(launch_job *job, const char *stream, const char *name, xpc
     event->token = NOTIFY_TOKEN_INVALID;
     event->next = job->events;
     job->events = event;
-    int error = !strcmp(stream, NOTIFYD_STREAM) ? watch_notification(job, event)
-                                                : distributed_listen(job->domain->server);
+    int error =
+        !strcmp(stream, NOTIFYD_STREAM) ? watch_notification(job, event) : distributed_listen(job->domain->server);
     if (error) {
         darwin_log("launchd: %s: event %s: %s\n", job->label, name, strerror(error));
     }

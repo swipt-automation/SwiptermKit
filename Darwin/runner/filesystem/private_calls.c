@@ -47,8 +47,8 @@ static int open_protected(int dirfd, const char *path, int flags, mode_t mode, i
     return fd;
 }
 
-static int shim_openat_dprotected_np(int dirfd, const char *path, int flags, int protection_class,
-                                     int protection_flags, ...) {
+static int shim_openat_dprotected_np(int dirfd, const char *path, int flags, int protection_class, int protection_flags,
+                                     ...) {
     return open_protected(dirfd, path, flags, OPEN_MODE(flags, protection_flags), protection_class, protection_flags);
 }
 DARWIN_SHIM(openat_dprotected_np)
@@ -58,8 +58,9 @@ static int shim_openat_authenticated_np(int dirfd, const char *path, int flags, 
         errno = EINVAL;
         return -1;
     }
-    return authority != AUTH_OPEN_NOAUTHFD && shim_fcntl(authority, F_GETFD) < 0 ? -1
-                                                                                 : darwin_open_at(dirfd, path, flags, 0);
+    return authority != AUTH_OPEN_NOAUTHFD && shim_fcntl(authority, F_GETFD) < 0
+               ? -1
+               : darwin_open_at(dirfd, path, flags, 0);
 }
 DARWIN_SHIM(openat_authenticated_np)
 
@@ -69,8 +70,7 @@ static int shim_openbyid_np(fsid_t *fsid, fsobj_id_t *object, int flags) {
         errno = EPERM;
         return -1;
     }
-    return shim_fsgetpath(path, sizeof(path), fsid,
-                          (uint64_t)object->fid_generation << 32 | object->fid_objno) < 0
+    return shim_fsgetpath(path, sizeof(path), fsid, (uint64_t)object->fid_generation << 32 | object->fid_objno) < 0
                ? -1
                : darwin_open_at(AT_FDCWD, path, flags & ~O_CREAT, 0);
 }
@@ -116,8 +116,10 @@ DARWIN_SHIM(guarded_close_np)
 // A descriptor with a guard closes on exec, and one that loses it gets the flags that the caller asks for.
 static int shim_change_fdguard_np(int fd, const void *, unsigned, const void *guard, unsigned, int *fd_flags) {
     int before = shim_fcntl(fd, F_GETFD);
-    if (before < 0 ||
-        shim_fcntl(fd, F_SETFD, guard != nullptr ? FD_CLOEXEC : fd_flags != nullptr ? *fd_flags : before) < 0) {
+    if (before < 0 || shim_fcntl(fd, F_SETFD,
+                                 guard != nullptr      ? FD_CLOEXEC
+                                 : fd_flags != nullptr ? *fd_flags
+                                                       : before) < 0) {
         return -1;
     }
     if (fd_flags != nullptr) {

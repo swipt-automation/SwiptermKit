@@ -382,7 +382,8 @@ static NSString *package_type_for_name(const char *name) {
     const char *ext = dot + 1;
     NSString *ext_str = ns_string(ext);
     if (ext_str != nil) {
-        NSDictionary *registered = objc_getAssociatedObject(fc.NSURL, sel_registerName("swiptermRegisteredPackageTypes"));
+        NSDictionary *registered =
+            objc_getAssociatedObject(fc.NSURL, sel_registerName("swiptermRegisteredPackageTypes"));
         NSString *custom = registered[ext_str.lowercaseString];
         if (custom != nil) {
             return custom;
@@ -2884,9 +2885,8 @@ static BOOL url_reachable(NSURL *self, SEL _cmd, NSError *__autoreleasing *error
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
         NSError *orig_err = nil;
-        BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))orig_url_reachable)(self, _cmd,
-                                                                                      error != nullptr ? &orig_err
-                                                                                                       : nullptr);
+        BOOL ok = ((BOOL (*)(id, SEL, NSError *__autoreleasing *))orig_url_reachable)(
+            self, _cmd, error != nullptr ? &orig_err : nullptr);
         if (ok) {
             return YES;
         }
@@ -2953,12 +2953,12 @@ static id remap_host_type_value(NSURL *url, NSString *key, id value) {
         return value;
     }
     if (S_ISDIR(lst.st_mode)) {
-        NSString *cur_id = want_uti ? ([value isKindOfClass:fc.NSString] ? (NSString *)value : nil)
-                                    : ([value respondsToSelector:@selector(identifier)] ? [(UTType *)value identifier] : nil);
+        NSString *cur_id =
+            want_uti ? ([value isKindOfClass:fc.NSString] ? (NSString *)value : nil)
+                     : ([value respondsToSelector:@selector(identifier)] ? [(UTType *)value identifier] : nil);
         const char *raw = cur_id != nil ? cur_id.UTF8String : nullptr;
-        if (raw == nullptr ||
-            (strncmp(raw, "dyn.", 4) != 0 && strcmp(raw, "public.folder") != 0 &&
-             strcmp(raw, "public.directory") != 0 && strcmp(raw, "com.apple.package") != 0)) {
+        if (raw == nullptr || (strncmp(raw, "dyn.", 4) != 0 && strcmp(raw, "public.folder") != 0 &&
+                               strcmp(raw, "public.directory") != 0 && strcmp(raw, "com.apple.package") != 0)) {
             return value;
         }
         char scratch[DARWIN_PATH_MAX];
@@ -2984,8 +2984,9 @@ static BOOL url_get_resource(NSURL *self, SEL _cmd, id __autoreleasing *value, N
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
         NSError *orig_err = nil;
-        BOOL ok = ((BOOL (*)(id, SEL, id __autoreleasing *, NSString *, NSError *__autoreleasing *))orig_url_get_resource)(
-            self, _cmd, value, key, error != nullptr ? &orig_err : nullptr);
+        BOOL ok =
+            ((BOOL (*)(id, SEL, id __autoreleasing *, NSString *, NSError *__autoreleasing *))orig_url_get_resource)(
+                self, _cmd, value, key, error != nullptr ? &orig_err : nullptr);
         if (ok) {
             if (value != nullptr && *value != nil) {
                 *value = remap_host_type_value(self, key, *value);
@@ -3028,8 +3029,9 @@ static NSDictionary *url_resource_values(NSURL *self, SEL _cmd, NSArray *keys, N
     const char *guest = alias_from_url(self, buf);
     if (guest == nullptr) {
         NSError *orig_err = nil;
-        NSDictionary *orig_vals = ((NSDictionary * (*)(id, SEL, NSArray *, NSError * __autoreleasing *))
-                                       orig_url_resource_values)(self, _cmd, keys, error != nullptr ? &orig_err : nullptr);
+        NSDictionary *orig_vals =
+            ((NSDictionary * (*)(id, SEL, NSArray *, NSError * __autoreleasing *))
+                 orig_url_resource_values)(self, _cmd, keys, error != nullptr ? &orig_err : nullptr);
         if (orig_vals != nil) {
             NSMutableDictionary *mapped = nil;
             for (NSString *key in orig_vals) {
@@ -3412,14 +3414,16 @@ static NSData *url_bookmark_data(NSURL *self, SEL _cmd, NSURLBookmarkCreationOpt
     return create_synthetic_bookmark(self, guest, &lst, keys, relativeURL);
 }
 
-typedef id __attribute__((ns_returns_retained)) (*url_init_bookmark_imp)(
-    id __attribute__((ns_consumed)), SEL, NSData *, NSURLBookmarkResolutionOptions, NSURL *, BOOL *,
-    NSError *__autoreleasing *);
+typedef id __attribute__((ns_returns_retained)) (*url_init_bookmark_imp)(id __attribute__((ns_consumed)), SEL, NSData *,
+                                                                         NSURLBookmarkResolutionOptions, NSURL *,
+                                                                         BOOL *, NSError *__autoreleasing *);
 static url_init_bookmark_imp orig_url_init_resolving_bookmark;
 
-static id __attribute__((ns_returns_retained)) url_init_resolving_bookmark(
-    id __attribute__((ns_consumed)) self, SEL _cmd, NSData *bookmarkData, NSURLBookmarkResolutionOptions options,
-    NSURL *relativeURL, BOOL *isStale, NSError *__autoreleasing *error) {
+static id __attribute__((ns_returns_retained)) url_init_resolving_bookmark(id __attribute__((ns_consumed)) self,
+                                                                           SEL _cmd, NSData *bookmarkData,
+                                                                           NSURLBookmarkResolutionOptions options,
+                                                                           NSURL *relativeURL, BOOL *isStale,
+                                                                           NSError *__autoreleasing *error) {
     if (!vfs_ready() || !is_synthetic_bookmark(bookmarkData)) {
         return orig_url_init_resolving_bookmark(self, _cmd, bookmarkData, options, relativeURL, isStale, error);
     }
@@ -3485,8 +3489,8 @@ static NSURL *url_by_resolving_bookmark(Class self, SEL _cmd, NSData *bookmarkDa
                                         NSError *__autoreleasing *error) {
     if (!vfs_ready() || !is_synthetic_bookmark(bookmarkData)) {
         return ((NSURL * (*)(Class, SEL, NSData *, NSURLBookmarkResolutionOptions, NSURL *, BOOL *,
-                             NSError * __autoreleasing *)) orig_url_by_resolving_bookmark)(
-            self, _cmd, bookmarkData, options, relativeURL, isStale, error);
+                             NSError * __autoreleasing *))
+                    orig_url_by_resolving_bookmark)(self, _cmd, bookmarkData, options, relativeURL, isStale, error);
     }
     return [[self alloc] initByResolvingBookmarkData:bookmarkData
                                              options:options

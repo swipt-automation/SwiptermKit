@@ -82,8 +82,12 @@ int apfs_btree_keycmp(const apfs_btree_ctx *bctx, const void *a, uint16_t alen, 
             }
             size_t la = nlha & APFS_J_DREC_LEN_MASK;
             size_t lb = nlhb & APFS_J_DREC_LEN_MASK;
-            if (12u + la > alen) la = alen - 12u;
-            if (12u + lb > blen) lb = blen - 12u;
+            if (12u + la > alen) {
+                la = alen - 12u;
+            }
+            if (12u + lb > blen) {
+                lb = blen - 12u;
+            }
             if (la > 0 && ((const uint8_t *)a)[12 + la - 1] == '\0') {
                 la--;
             }
@@ -106,8 +110,12 @@ int apfs_btree_keycmp(const apfs_btree_ctx *bctx, const void *a, uint16_t alen, 
             uint16_t la = 0, lb = 0;
             memcpy(&la, (const uint8_t *)a + 8, sizeof(la));
             memcpy(&lb, (const uint8_t *)b + 8, sizeof(lb));
-            if (10u + la > alen) la = (uint16_t)(alen - 10u);
-            if (10u + lb > blen) lb = (uint16_t)(blen - 10u);
+            if (10u + la > alen) {
+                la = (uint16_t)(alen - 10u);
+            }
+            if (10u + lb > blen) {
+                lb = (uint16_t)(blen - 10u);
+            }
             if (la > 0 && ((const uint8_t *)a)[10 + la - 1] == '\0') {
                 la--;
             }
@@ -1391,8 +1399,8 @@ int apfs_btree_flush_cached_info(apfs_volume *vol) {
     return 0;
 }
 
-static int refind_path_to_oid(apfs_volume *vol, const apfs_btree_ctx *bctx, const void *search_key, uint16_t search_klen,
-                              uint64_t target_oid, btree_path *out) {
+static int refind_path_to_oid(apfs_volume *vol, const apfs_btree_ctx *bctx, const void *search_key,
+                              uint16_t search_klen, uint64_t target_oid, btree_path *out) {
     out->depth = 0;
     uint64_t cur_oid = bctx->root_oid;
     for (int d = 0; d < BTREE_MAX_DEPTH; d++) {
@@ -1588,9 +1596,8 @@ static int update_parent_min_key(apfs_volume *vol, apfs_btree_ctx *bctx, btree_p
         return err;
     }
     uint8_t lbuf[APFS_BLOCK_SIZE];
-    nb_pack(&nb, 0, mid, lbuf, left_node_oid, vol->tx_xid,
-            btree_storage_flag(bctx) | APFS_OBJECT_TYPE_BTREE_NODE, btree_subtype(bctx), level, false, bctx->fixed_kv,
-            bctx->kind, nullptr);
+    nb_pack(&nb, 0, mid, lbuf, left_node_oid, vol->tx_xid, btree_storage_flag(bctx) | APFS_OBJECT_TYPE_BTREE_NODE,
+            btree_subtype(bctx), level, false, bctx->fixed_kv, bctx->kind, nullptr);
     apfs_cache_begin_write(&vol->cache, slot);
     memcpy(page, lbuf, APFS_BLOCK_SIZE);
     apfs_cache_end_write(&vol->cache, slot, true, true, vol->tx_xid);
@@ -1606,8 +1613,8 @@ static int update_parent_min_key(apfs_volume *vol, apfs_btree_ctx *bctx, btree_p
         if (err != 0) {
             return err;
         }
-        return insert_into_parent(vol, bctx, &fresh, fresh.depth - 2, nb.kbuf + nb.k_off[mid], nb.k_len[mid],
-                                  right_oid, is_vol_tree, btinfo);
+        return insert_into_parent(vol, bctx, &fresh, fresh.depth - 2, nb.kbuf + nb.k_off[mid], nb.k_len[mid], right_oid,
+                                  is_vol_tree, btinfo);
     }
     return insert_into_parent(vol, bctx, path, level_idx - 1, nb.kbuf + nb.k_off[mid], nb.k_len[mid], right_oid,
                               is_vol_tree, btinfo);
@@ -1993,8 +2000,8 @@ static int btree_put_impl(apfs_volume *vol, apfs_btree_ctx *bctx, const void *ke
     return store_btinfo(vol, bctx, bt_cache, &btinfo, false);
 }
 
-static int remove_from_parent(apfs_volume *vol, apfs_btree_ctx *bctx, btree_path *path, int level_idx,
-                              bool is_vol_tree, apfs_btree_info_t *btinfo) {
+static int remove_from_parent(apfs_volume *vol, apfs_btree_ctx *bctx, btree_path *path, int level_idx, bool is_vol_tree,
+                              apfs_btree_info_t *btinfo) {
     uint8_t *page = nullptr;
     uint32_t slot = 0;
     int err = apfs_cache_get(vol, path->entries[level_idx].paddr, true, &page, &slot);
@@ -2309,15 +2316,15 @@ static int btree_del_impl(apfs_volume *vol, apfs_btree_ctx *bctx, const void *ke
 
 int apfs_btree_put(apfs_volume *vol, apfs_btree_ctx *bctx, const void *key, uint16_t klen, const void *val,
                    uint16_t vlen) {
-    bool is_vol = bctx->kind == APFS_BTREE_FSROOT || bctx->kind == APFS_BTREE_EXTENTREF ||
-                  bctx->kind == APFS_BTREE_SNAPMETA;
+    bool is_vol =
+        bctx->kind == APFS_BTREE_FSROOT || bctx->kind == APFS_BTREE_EXTENTREF || bctx->kind == APFS_BTREE_SNAPMETA;
     return btree_put_impl(vol, bctx, key, klen, val, vlen, is_vol);
 }
 
 int apfs_btree_del(apfs_volume *vol, apfs_btree_ctx *bctx, const void *key, uint16_t klen, void *old_val,
                    uint16_t *io_old_vlen) {
-    bool is_vol = bctx->kind == APFS_BTREE_FSROOT || bctx->kind == APFS_BTREE_EXTENTREF ||
-                  bctx->kind == APFS_BTREE_SNAPMETA;
+    bool is_vol =
+        bctx->kind == APFS_BTREE_FSROOT || bctx->kind == APFS_BTREE_EXTENTREF || bctx->kind == APFS_BTREE_SNAPMETA;
     return btree_del_impl(vol, bctx, key, klen, old_val, io_old_vlen, is_vol);
 }
 

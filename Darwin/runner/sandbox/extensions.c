@@ -38,8 +38,8 @@ static int shim_sandbox_query_approval_policy_for_path(const char *operation, co
         if (category) {
             *category = nullptr;
         }
-        bool allowed = operation == nullptr ||
-                       darwin_sandbox_permits(operation, &node, node.exists ? node.host.st_mode : 0);
+        bool allowed =
+            operation == nullptr || darwin_sandbox_permits(operation, &node, node.exists ? node.host.st_mode : 0);
         errno = saved;
         return allowed ? 0 : 1;
     }

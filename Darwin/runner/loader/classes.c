@@ -115,9 +115,9 @@ static const class_record *class_definition(const char *library, const char *nam
         int fd = darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC);
         struct stat info;
         void *data = MAP_FAILED;
-        int error = fd < 0 ? errno
-                           : (darwin_vfd_is_virtual(fd) ? darwin_vfd_fstat(fd, &info) : fstat(fd, &info)) != 0 ? errno
-                                                                                                               : 0;
+        int error = fd < 0                                                                              ? errno
+                    : (darwin_vfd_is_virtual(fd) ? darwin_vfd_fstat(fd, &info) : fstat(fd, &info)) != 0 ? errno
+                                                                                                        : 0;
         if (error == 0) {
             data = info.st_size > 0 ? darwin_fd_map(fd, (size_t)info.st_size) : MAP_FAILED;
             error = data == MAP_FAILED ? (errno ?: EINVAL) : 0;

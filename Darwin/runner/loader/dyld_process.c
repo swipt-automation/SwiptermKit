@@ -630,6 +630,7 @@ static void broadcast(event_message *message, const image_info *images, size_t c
                 mach_msg_header_t header;
                 mach_msg_max_trailer_t trailer;
             } answer;
+
             mach_msg(&answer.header, MACH_RCV_MSG, 0, sizeof(answer), reply, 0, MACH_PORT_NULL);
         }
     }
@@ -689,6 +690,7 @@ static bool deliver(subscription *sub) {
         event_message message;
         mach_msg_max_trailer_t trailer;
     } buffer;
+
     event_message *message = &buffer.message;
     mach_msg_header_t *header = &message->header;
     if (mach_msg(header, MACH_RCV_MSG, 0, sizeof(buffer), sub->port, 0, MACH_PORT_NULL) != MACH_MSG_SUCCESS) {

@@ -282,8 +282,7 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
     sm->chunk_punch_hi = calloc(sm->chunk_count, sizeof(*sm->chunk_punch_hi));
     sm->chunk_tx_data = calloc(sm->chunk_count, sizeof(*sm->chunk_tx_data));
     if (!sm->ip_bitmap || !sm->cib_paddrs || !sm->cib_dirty || !sm->cib_xids || !sm->chunks || !sm->chunk_bitmaps ||
-        !sm->chunk_bm_dirty || !sm->chunk_bm_xids || !sm->chunk_punch_lo || !sm->chunk_punch_hi ||
-        !sm->chunk_tx_data) {
+        !sm->chunk_bm_dirty || !sm->chunk_bm_xids || !sm->chunk_punch_lo || !sm->chunk_punch_hi || !sm->chunk_tx_data) {
         apfs_sm_destroy(vol);
         return -ENOMEM;
     }
@@ -342,6 +341,7 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
         uint64_t oid;
         apfs_sfq_list *list;
     } queues[] = {{sm->sfq_ip_oid, &sm->sfq_ip}, {sm->sfq_main_oid, &sm->sfq_main}};
+
     for (size_t i = 0; i < sizeof(queues) / sizeof(queues[0]); i++) {
         uint64_t paddr = apfs_mapping_find(mappings, queues[i].oid);
         err = paddr != 0 ? load_sfq_node(vol, paddr, mappings, queues[i].list) : 0;
@@ -754,8 +754,8 @@ int apfs_sm_grow(apfs_volume *vol, uint64_t new_total) {
     for (uint32_t c = old_chunks - 1u; c < chunks; c++) {
         apfs_chunk_info_t *chunk = &sm->chunks[c];
         uint64_t start = (uint64_t)c * APFS_BLOCKS_PER_CHUNK;
-        uint32_t blocks = new_total - start < APFS_BLOCKS_PER_CHUNK ? (uint32_t)(new_total - start)
-                                                                    : APFS_BLOCKS_PER_CHUNK;
+        uint32_t blocks =
+            new_total - start < APFS_BLOCKS_PER_CHUNK ? (uint32_t)(new_total - start) : APFS_BLOCKS_PER_CHUNK;
         if (c >= old_chunks) {
             *chunk = (apfs_chunk_info_t){.ci_xid = vol->tx_xid, .ci_addr = start};
             sm->chunk_punch_lo[c] = UINT32_MAX;
@@ -922,7 +922,9 @@ static int write_sfq_node(apfs_volume *vol, uint32_t *io_data_idx, uint64_t oid,
     if (err != 0) {
         return err;
     }
+
     enum { TOC_LEN = 576u };
+
     apfs_btree_node_phys_t *node = (apfs_btree_node_phys_t *)page;
     node->btn_flags =
         (root_info ? APFS_BTNODE_ROOT : 0u) | (level == 0 ? APFS_BTNODE_LEAF : 0u) | APFS_BTNODE_FIXED_KV_SIZE;
@@ -991,12 +993,13 @@ static int write_sfq_tree(apfs_volume *vol, uint64_t root_oid, const apfs_sfq_li
     }
     if (err == 0) {
         apfs_btree_info_t info = {
-            .bt_fixed = {
-                .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_ALLOW_GHOSTS | APFS_BTREE_EPHEMERAL,
-                .bt_node_size = APFS_BLOCK_SIZE,
-                .bt_key_size = sizeof(apfs_sfq_key_t),
-                .bt_val_size = sizeof(uint64_t),
-            },
+            .bt_fixed =
+                {
+                    .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_ALLOW_GHOSTS | APFS_BTREE_EPHEMERAL,
+                    .bt_node_size = APFS_BLOCK_SIZE,
+                    .bt_key_size = sizeof(apfs_sfq_key_t),
+                    .bt_val_size = sizeof(uint64_t),
+                },
             .bt_longest_key = sizeof(apfs_sfq_key_t),
             .bt_longest_val = sizeof(uint64_t),
             .bt_key_count = q->len,
@@ -1233,8 +1236,8 @@ int apfs_sm_emit_ephemeral(apfs_volume *vol, uint32_t *io_data_idx, apfs_mapping
     memcpy(page + main_addr_off, sm->cib_paddrs, sm->cib_count * sizeof(uint64_t));
     apfs_cache_end_write(&vol->cache, slot, true, true, vol->tx_xid);
 
-    err = begin_ephemeral(vol, io_data_idx, vol->nx.nx_reaper_oid, APFS_OBJECT_TYPE_NX_REAPER, 0, mappings, &page,
-                          &slot);
+    err =
+        begin_ephemeral(vol, io_data_idx, vol->nx.nx_reaper_oid, APFS_OBJECT_TYPE_NX_REAPER, 0, mappings, &page, &slot);
     if (err != 0) {
         return err;
     }
@@ -1452,8 +1455,7 @@ void apfs_sm_post_commit(apfs_volume *vol) {
         sm->chunk_punch_lo[c] = UINT32_MAX;
         sm->chunk_punch_hi[c] = 0;
         punch_chunk_free_16k(vol, c, lo, hi);
-        if (c >= first_data && c < sm->data_cursor_chunk &&
-            sm->chunks[c].ci_free_count >= APFS_BLOCKS_PER_CHUNK / 4u) {
+        if (c >= first_data && c < sm->data_cursor_chunk && sm->chunks[c].ci_free_count >= APFS_BLOCKS_PER_CHUNK / 4u) {
             sm->data_cursor_chunk = c;
             sm->data_cursor_bit = 0;
         }

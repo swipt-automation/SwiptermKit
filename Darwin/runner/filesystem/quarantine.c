@@ -410,16 +410,13 @@ static int file_read(file_quarantine *state, ssize_t (^get)(void *value, size_t 
 }
 
 static int shim__qtn_file_init_with_path(file_quarantine *state, const char *path) {
-    return file_read(state, ^(void *value, size_t size) {
-        return shim_getxattr(path, attribute, value, size, 0, XATTR_NOFOLLOW);
-    });
+    return file_read(
+        state, ^(void *value, size_t size) { return shim_getxattr(path, attribute, value, size, 0, XATTR_NOFOLLOW); });
 }
 DARWIN_SHIM(_qtn_file_init_with_path)
 
 static int shim__qtn_file_init_with_fd(file_quarantine *state, int fd) {
-    return file_read(state, ^(void *value, size_t size) {
-        return shim_fgetxattr(fd, attribute, value, size, 0, 0);
-    });
+    return file_read(state, ^(void *value, size_t size) { return shim_fgetxattr(fd, attribute, value, size, 0, 0); });
 }
 DARWIN_SHIM(_qtn_file_init_with_fd)
 
@@ -502,24 +499,15 @@ static int file_apply(const file_quarantine *state, int (^set)(const char *value
 static int shim__qtn_file_apply_to_path(const file_quarantine *state, const char *path) {
     return file_apply(
         state,
-        ^(const char *value, size_t size) {
-            return shim_setxattr(path, attribute, value, size, 0, XATTR_NOFOLLOW);
-        },
-        ^{
-            return shim_removexattr(path, attribute, XATTR_NOFOLLOW);
-        });
+        ^(const char *value, size_t size) { return shim_setxattr(path, attribute, value, size, 0, XATTR_NOFOLLOW); },
+        ^{ return shim_removexattr(path, attribute, XATTR_NOFOLLOW); });
 }
 DARWIN_SHIM(_qtn_file_apply_to_path)
 
 static int shim__qtn_file_apply_to_fd(const file_quarantine *state, int fd) {
     return file_apply(
-        state,
-        ^(const char *value, size_t size) {
-            return shim_fsetxattr(fd, attribute, value, size, 0, 0);
-        },
-        ^{
-            return shim_fremovexattr(fd, attribute, 0);
-        });
+        state, ^(const char *value, size_t size) { return shim_fsetxattr(fd, attribute, value, size, 0, 0); },
+        ^{ return shim_fremovexattr(fd, attribute, 0); });
 }
 DARWIN_SHIM(_qtn_file_apply_to_fd)
 

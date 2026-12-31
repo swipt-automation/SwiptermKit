@@ -142,8 +142,8 @@ static xpc_object_t apply_debug(xpc_object_t base, xpc_object_t overrides) {
         xpc_dictionary_set_value(merged, key, value);
         return true;
     });
-    static const char *const keys[] = {"Program",          "ProgramArguments", "WaitForDebugger",
-                                       "StandardInPath",   "StandardOutPath",  "StandardErrorPath"};
+    static const char *const keys[] = {"Program",        "ProgramArguments", "WaitForDebugger",
+                                       "StandardInPath", "StandardOutPath",  "StandardErrorPath"};
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
         xpc_object_t value = xpc_dictionary_get_value(overrides, keys[i]);
         if (value) {
@@ -537,15 +537,9 @@ static const struct {
     const char *name;
     int resource;
 } launch_limits[] = {
-    {"cpu", RLIMIT_CPU},
-    {"filesize", RLIMIT_FSIZE},
-    {"data", RLIMIT_DATA},
-    {"stack", RLIMIT_STACK},
-    {"core", RLIMIT_CORE},
-    {"rss", RLIMIT_RSS},
-    {"memlock", RLIMIT_MEMLOCK},
-    {"maxproc", RLIMIT_NPROC},
-    {"maxfiles", RLIMIT_NOFILE},
+    {"cpu", RLIMIT_CPU},         {"filesize", RLIMIT_FSIZE}, {"data", RLIMIT_DATA},
+    {"stack", RLIMIT_STACK},     {"core", RLIMIT_CORE},      {"rss", RLIMIT_RSS},
+    {"memlock", RLIMIT_MEMLOCK}, {"maxproc", RLIMIT_NPROC},  {"maxfiles", RLIMIT_NOFILE},
 };
 
 void launch_limits_describe(const darwin_services *server, xpc_object_t reply) {
@@ -627,8 +621,7 @@ int launch_config_set(darwin_services *server, bool system, const char *paramete
     } else {
         return EINVAL;
     }
-    const char *path =
-        system ? LAUNCH_STATE_PATH "/config/system.plist" : LAUNCH_STATE_PATH "/config/user.plist";
+    const char *path = system ? LAUNCH_STATE_PATH "/config/system.plist" : LAUNCH_STATE_PATH "/config/user.plist";
     return plist_write(server->container, LAUNCH_STATE_PATH "/config", path, config);
 }
 
@@ -675,11 +668,11 @@ static bool hardware_listed(const char *key, xpc_object_t values) {
 static bool loads_on_hardware(xpc_object_t plist) {
     xpc_object_t only = xpc_dictionary_get_dictionary(plist, "LimitLoadToHardware");
     xpc_object_t except = xpc_dictionary_get_dictionary(plist, "LimitLoadFromHardware");
-    return (!only || xpc_dictionary_apply(only, ^bool(const char *key, xpc_object_t values) {
-        return hardware_listed(key, values);
-    })) && (!except || xpc_dictionary_apply(except, ^bool(const char *key, xpc_object_t values) {
-        return !hardware_listed(key, values);
-    }));
+    return (!only || xpc_dictionary_apply(
+                         only, ^bool(const char *key, xpc_object_t values) { return hardware_listed(key, values); })) &&
+           (!except || xpc_dictionary_apply(except, ^bool(const char *key, xpc_object_t values) {
+               return !hardware_listed(key, values);
+           }));
 }
 
 int launch_job_load(launch_domain *domain, const char *path, xpc_object_t plist, bool force, launch_job **out) {

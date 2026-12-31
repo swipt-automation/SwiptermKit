@@ -1442,7 +1442,8 @@ int darwin_fs_create(darwin_fs_volume *v, apfs_ino_t dir, const char *name, size
         return length == 0 ? -EINVAL : -ENAMETOOLONG;
     }
     apfs_stat made = {};
-    int err = check_flags(v, dir, true) ?: apfs_create(v->image, dir, name, length, (uint16_t)(S_IFREG | (mode & ALLPERMS)), uid, gid, &made);
+    int err = check_flags(v, dir, true)
+                  ?: apfs_create(v->image, dir, name, length, (uint16_t)(S_IFREG | (mode & ALLPERMS)), uid, gid, &made);
     if (err == 0) {
         published_new(v, dir, name, length, &made, stat);
     }
@@ -1455,7 +1456,8 @@ int darwin_fs_mkdir(darwin_fs_volume *v, apfs_ino_t dir, const char *name, size_
         return length == 0 ? -EINVAL : -ENAMETOOLONG;
     }
     apfs_stat made = {};
-    int err = check_flags(v, dir, true) ?: apfs_mkdir(v->image, dir, name, length, (uint16_t)(S_IFDIR | (mode & ALLPERMS)), uid, gid, &made);
+    int err = check_flags(v, dir, true)
+                  ?: apfs_mkdir(v->image, dir, name, length, (uint16_t)(S_IFDIR | (mode & ALLPERMS)), uid, gid, &made);
     if (err == 0) {
         published_new(v, dir, name, length, &made, stat);
     }
@@ -1472,7 +1474,8 @@ int darwin_fs_mknod(darwin_fs_volume *v, apfs_ino_t dir, const char *name, size_
         return length == 0 ? -EINVAL : -ENAMETOOLONG;
     }
     apfs_stat made = {};
-    int err = check_flags(v, dir, true) ?: apfs_mknod(v->image, dir, name, length, (uint16_t)mode, uid, gid, (uint32_t)device, &made);
+    int err = check_flags(v, dir, true)
+                  ?: apfs_mknod(v->image, dir, name, length, (uint16_t)mode, uid, gid, (uint32_t)device, &made);
     if (err == 0) {
         published_new(v, dir, name, length, &made, stat);
     }
@@ -1485,8 +1488,9 @@ int darwin_fs_symlink(darwin_fs_volume *v, apfs_ino_t dir, const char *name, siz
         return length == 0 ? -EINVAL : -ENAMETOOLONG;
     }
     apfs_stat made = {};
-    int err = check_flags(v, dir, true) ?: apfs_symlink(v->image, dir, name, length, target, target_length, (uint16_t)(S_IFLNK | (mode & ALLPERMS)),
-                           uid, gid, &made);
+    int err = check_flags(v, dir, true)
+                  ?: apfs_symlink(v->image, dir, name, length, target, target_length,
+                                  (uint16_t)(S_IFLNK | (mode & ALLPERMS)), uid, gid, &made);
     if (err == 0) {
         published_new(v, dir, name, length, &made, stat);
     }
@@ -1497,9 +1501,7 @@ int darwin_fs_link(darwin_fs_volume *v, apfs_ino_t ino, apfs_ino_t dir, const ch
     if (!name_valid(length)) {
         return length == 0 ? -EINVAL : -ENAMETOOLONG;
     }
-    int err = check_flags(v, ino, false)
-                  ?: check_flags(v, dir, true)
-                  ?: apfs_link(v->image, ino, dir, name, length);
+    int err = check_flags(v, ino, false) ?: check_flags(v, dir, true) ?: apfs_link(v->image, ino, dir, name, length);
     apfs_stat linked;
     if (err == 0 && stat_effective(v, ino, &linked) == 0) {
         published_new(v, dir, name, length, &linked, nullptr);
@@ -1523,7 +1525,8 @@ static int remove_tree(darwin_fs_volume *v, apfs_ino_t dir, const char *name, si
         }
     }
     free(entry);
-    return err ?: directory ? apfs_rmdir(v->image, dir, name, length)
+    return err
+               ?: directory ? apfs_rmdir(v->image, dir, name, length)
                             : apfs_unlink(v->image, dir, name, length, nullptr);
 }
 
@@ -1810,8 +1813,8 @@ int darwin_fs_punch_hole(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, ui
     const materialized *copy = find_copy(v, ino);
     int err = copy_leads(copy) ? 0 : apfs_punch_hole(v->image, ino, start, end);
     if (err == 0 && copy != nullptr &&
-        fcntl(copy->fd, F_PUNCHHOLE,
-              &(fpunchhole_t){.fp_offset = (off_t)start, .fp_length = (off_t)(end - start)}) != 0) {
+        fcntl(copy->fd, F_PUNCHHOLE, &(fpunchhole_t){.fp_offset = (off_t)start, .fp_length = (off_t)(end - start)}) !=
+            0) {
         err = -errno;
     }
     if (err == 0) {

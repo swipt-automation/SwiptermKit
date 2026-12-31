@@ -293,8 +293,8 @@ static int open_address(launch_job *job, const char *name, xpc_object_t options,
     return 0;
 }
 
-static void DNSSD_API announced(DNSServiceRef, DNSServiceFlags, DNSServiceErrorType error, const char *, const char *type,
-                                const char *, void *) {
+static void DNSSD_API announced(DNSServiceRef, DNSServiceFlags, DNSServiceErrorType error, const char *,
+                                const char *type, const char *, void *) {
     if (error) {
         darwin_log("launchd: Bonjour: %s: %d\n", type, error);
     }

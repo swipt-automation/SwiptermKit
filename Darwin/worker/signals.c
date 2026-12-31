@@ -63,12 +63,13 @@ static bool is_fault(int number) {
 
 // MARK: - Critical sections
 
-static const sigset_t synchronous = sigmask(SIGSEGV) | sigmask(SIGBUS) | sigmask(SIGILL) | sigmask(SIGFPE) |
-                                    sigmask(SIGTRAP) | sigmask(SIGSYS);
+static const sigset_t synchronous =
+    sigmask(SIGSEGV) | sigmask(SIGBUS) | sigmask(SIGILL) | sigmask(SIGFPE) | sigmask(SIGTRAP) | sigmask(SIGSYS);
 
 // Thread-specific data of the host, since nothing sets up the thread-local variables of the module.
 typedef union {
     void *value;
+
     struct {
         uint16_t depth;
         // What `depth` is outside of all sections, which is only non-zero for a helper of the runtime.
@@ -687,6 +688,7 @@ static bool was_sent(int number, const siginfo_t *info) {
 // of any earlier exception (xnu-12377.1.9).
 static bool may_be_fault(int number, const siginfo_t *info, const ucontext_t *context) {
     enum { SYSTEM_CALL = 0x15, INSTRUCTION_ABORT = 0x20, DATA_ABORT = 0x24 };
+
     uint32_t class = context->uc_mcontext->__es.__esr >> 26;
     if (!(synchronous & sigmask(number)) || number == SIGSYS || class == SYSTEM_CALL || was_sent(number, info)) {
         return false;
@@ -730,6 +732,7 @@ static bool handle_critical(int number, bool sent, const ucontext_t *context) {
     if (!sent) {
         // Only a fault keeps coming back at once when the thread continues.
         enum { ADDRESS_BITS = 56, FAULT_RETURNS = 8 };
+
         uintptr_t instruction = (uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss);
         uintptr_t suspect = (uintptr_t)pthread_getspecific(suspect_key);
         uintptr_t returns = 0;

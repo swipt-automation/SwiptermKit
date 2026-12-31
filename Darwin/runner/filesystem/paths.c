@@ -103,6 +103,7 @@ static int access_node(const darwin_node *node, int mode, bool effective) {
         EXECUTES = _EXECUTE_OK | _RMFILE_OK,
         OWNS = _WATTR_OK | _WPERM_OK | _CHOWN_OK,
     };
+
     int simple = (mode & (R_OK | W_OK | X_OK)) | ((mode & READS) != 0 ? R_OK : 0) | ((mode & WRITES) != 0 ? W_OK : 0) |
                  ((mode & EXECUTES) != 0 ? X_OK : 0);
     if (darwin_node_access(node, simple, effective) != 0) {

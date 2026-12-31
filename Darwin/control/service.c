@@ -90,8 +90,7 @@ static void add_time_zone(xpc_object_t environment) {
 static const char **service_environment(darwin_container *container, const service_options *options, const char *user,
                                         uid_t uid) {
     xpc_object_t environment = xpc_dictionary_create_empty();
-    const char *default_path =
-        options->config ? plist_string(options->config, "PathEnvironmentVariable") : nullptr;
+    const char *default_path = options->config ? plist_string(options->config, "PathEnvironmentVariable") : nullptr;
     xpc_dictionary_set_string(environment, "PATH", default_path ?: _PATH_STDPATH);
     xpc_dictionary_set_string(environment, "USER", user);
     xpc_dictionary_set_string(environment, "LOGNAME", user);

@@ -43,8 +43,8 @@ static int shim_mkostempsat_np(int dirfd, char *name, int suffix, int flags) {
         errno = EINVAL;
         return -1;
     }
-    return create_unique(
-        name, suffix, ^{ return darwin_open_at(dirfd, name, O_RDWR | O_CREAT | O_EXCL | flags, 0600); });
+    return create_unique(name, suffix,
+                         ^{ return darwin_open_at(dirfd, name, O_RDWR | O_CREAT | O_EXCL | flags, 0600); });
 }
 DARWIN_SHIM(mkostempsat_np)
 

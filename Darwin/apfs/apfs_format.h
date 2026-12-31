@@ -162,6 +162,7 @@ typedef struct APFS_PACKED {
     uint32_t o_type;
     uint32_t o_subtype;
 } apfs_obj_phys_t;
+
 _Static_assert(sizeof(apfs_obj_phys_t) == 32, "obj_phys_t size");
 
 typedef struct APFS_PACKED {
@@ -211,6 +212,7 @@ typedef struct APFS_PACKED {
     uint64_t nx_newest_mounted_version;
     apfs_prange_t nx_mkb_locker;
 } apfs_nx_superblock_t;
+
 _Static_assert(offsetof(apfs_nx_superblock_t, nx_spaceman_oid) == 152, "nx_spaceman_oid offset");
 _Static_assert(offsetof(apfs_nx_superblock_t, nx_fs_oid) == 184, "nx_fs_oid offset");
 _Static_assert(sizeof(apfs_nx_superblock_t) == 1408, "nx_superblock_t size");
@@ -224,6 +226,7 @@ typedef struct APFS_PACKED {
     uint64_t cpm_oid;
     uint64_t cpm_paddr;
 } apfs_checkpoint_mapping_t;
+
 _Static_assert(sizeof(apfs_checkpoint_mapping_t) == 40, "checkpoint_mapping_t size");
 
 typedef struct APFS_PACKED {
@@ -232,6 +235,7 @@ typedef struct APFS_PACKED {
     uint32_t cpm_count;
     apfs_checkpoint_mapping_t cpm_map[];
 } apfs_checkpoint_map_phys_t;
+
 _Static_assert(sizeof(apfs_checkpoint_map_phys_t) == 40, "checkpoint_map_phys_t header size");
 
 typedef struct APFS_PACKED {
@@ -244,6 +248,7 @@ typedef struct APFS_PACKED {
     uint32_t dev_reserved;
     uint64_t dev_reserved2;
 } apfs_spaceman_device_t;
+
 _Static_assert(sizeof(apfs_spaceman_device_t) == 48, "spaceman_device_t size");
 
 typedef struct APFS_PACKED {
@@ -255,6 +260,7 @@ typedef struct APFS_PACKED {
     uint32_t sfq_pad32;
     uint64_t sfq_reserved;
 } apfs_spaceman_free_queue_t;
+
 _Static_assert(sizeof(apfs_spaceman_free_queue_t) == 40, "spaceman_free_queue_t size");
 
 typedef struct APFS_PACKED {
@@ -269,11 +275,13 @@ typedef struct APFS_PACKED {
     uint16_t saz_previous_boundary_index;
     uint32_t saz_reserved;
 } apfs_spaceman_alloczone_info_phys_t;
+
 _Static_assert(sizeof(apfs_spaceman_alloczone_info_phys_t) == 136, "alloczone_info size");
 
 typedef struct APFS_PACKED {
     apfs_spaceman_alloczone_info_phys_t sdz_allocation_zones[APFS_SD_COUNT][APFS_SM_DATAZONE_ALLOCZONE_COUNT];
 } apfs_spaceman_datazone_info_phys_t;
+
 _Static_assert(sizeof(apfs_spaceman_datazone_info_phys_t) == 2176, "datazone_info size");
 
 typedef struct APFS_PACKED {
@@ -302,6 +310,7 @@ typedef struct APFS_PACKED {
     uint32_t sm_struct_size;
     apfs_spaceman_datazone_info_phys_t sm_datazone;
 } apfs_spaceman_phys_t;
+
 _Static_assert(offsetof(apfs_spaceman_phys_t, sm_flags) == 144, "sm_flags offset");
 _Static_assert(offsetof(apfs_spaceman_phys_t, sm_fq) == 200, "sm_fq offset");
 _Static_assert(offsetof(apfs_spaceman_phys_t, sm_ip_bm_free_head) == 320, "sm_ip_bm_free_head offset");
@@ -314,6 +323,7 @@ typedef struct APFS_PACKED {
     uint32_t ci_free_count;
     uint64_t ci_bitmap_addr;
 } apfs_chunk_info_t;
+
 _Static_assert(sizeof(apfs_chunk_info_t) == 32, "chunk_info_t size");
 
 typedef struct APFS_PACKED {
@@ -322,6 +332,7 @@ typedef struct APFS_PACKED {
     uint32_t cib_chunk_info_count;
     apfs_chunk_info_t cib_chunk_info[];
 } apfs_chunk_info_block_t;
+
 _Static_assert(sizeof(apfs_chunk_info_block_t) == 40, "cib header size");
 
 typedef struct APFS_PACKED {
@@ -335,6 +346,7 @@ typedef struct APFS_PACKED {
     uint64_t sfqk_xid;
     int64_t sfqk_paddr;
 } apfs_sfq_key_t;
+
 _Static_assert(sizeof(apfs_sfq_key_t) == 16, "sfq_key size");
 
 typedef struct APFS_PACKED {
@@ -353,6 +365,7 @@ typedef struct APFS_PACKED {
     uint32_t nr_nrle_flags;
     uint32_t nr_state_buffer_size;
 } apfs_nx_reaper_phys_t;
+
 _Static_assert(sizeof(apfs_nx_reaper_phys_t) == 112, "nx_reaper_phys_t size");
 
 typedef struct APFS_PACKED {
@@ -367,6 +380,7 @@ typedef struct APFS_PACKED {
     uint64_t om_pending_revert_min;
     uint64_t om_pending_revert_max;
 } apfs_omap_phys_t;
+
 _Static_assert(sizeof(apfs_omap_phys_t) == 88, "omap_phys_t size");
 
 typedef struct APFS_PACKED {
@@ -379,6 +393,7 @@ typedef struct APFS_PACKED {
     uint32_t ov_size;
     int64_t ov_paddr;
 } apfs_omap_val_t;
+
 _Static_assert(sizeof(apfs_omap_key_t) == 16 && sizeof(apfs_omap_val_t) == 16, "omap kv size");
 
 typedef struct APFS_PACKED {
@@ -407,6 +422,7 @@ typedef struct APFS_PACKED {
     apfs_nloc_t btn_val_free_list;
     uint8_t btn_data[];
 } apfs_btree_node_phys_t;
+
 _Static_assert(sizeof(apfs_btree_node_phys_t) == 56, "btree_node_phys_t size");
 
 typedef struct APFS_PACKED {
@@ -423,6 +439,7 @@ typedef struct APFS_PACKED {
     uint64_t bt_key_count;
     uint64_t bt_node_count;
 } apfs_btree_info_t;
+
 _Static_assert(sizeof(apfs_btree_info_t) == 40, "btree_info_t size");
 
 typedef struct APFS_PACKED {
@@ -434,6 +451,7 @@ typedef struct APFS_PACKED {
     uint16_t key_revision;
     uint16_t unused;
 } apfs_wrapped_meta_crypto_state_t;
+
 _Static_assert(sizeof(apfs_wrapped_meta_crypto_state_t) == 20, "meta_crypto size");
 
 typedef struct APFS_PACKED {
@@ -441,6 +459,7 @@ typedef struct APFS_PACKED {
     uint64_t timestamp;
     uint64_t last_xid;
 } apfs_modified_by_t;
+
 _Static_assert(sizeof(apfs_modified_by_t) == 48, "modified_by size");
 
 typedef struct APFS_PACKED {
@@ -493,6 +512,7 @@ typedef struct APFS_PACKED {
     uint32_t reserved_type;
     uint64_t reserved_oid;
 } apfs_superblock_t;
+
 _Static_assert(offsetof(apfs_superblock_t, apfs_omap_oid) == 128, "apfs_omap_oid offset");
 _Static_assert(offsetof(apfs_superblock_t, apfs_next_obj_id) == 176, "apfs_next_obj_id offset");
 _Static_assert(offsetof(apfs_superblock_t, apfs_fs_flags) == 264, "apfs_fs_flags offset");
@@ -521,6 +541,7 @@ typedef struct APFS_PACKED {
     uint64_t total_bytes_written;
     uint64_t total_bytes_read;
 } apfs_j_dstream_t;
+
 _Static_assert(sizeof(apfs_j_dstream_t) == 40, "j_dstream_t size");
 
 typedef struct APFS_PACKED {
@@ -531,10 +552,12 @@ typedef struct APFS_PACKED {
     uint64_t change_time;
     uint64_t access_time;
     uint64_t internal_flags;
+
     union {
         int32_t nchildren;
         int32_t nlink;
     };
+
     uint32_t default_protection_class;
     uint32_t write_generation_counter;
     uint32_t bsd_flags;
@@ -544,6 +567,7 @@ typedef struct APFS_PACKED {
     uint16_t pad1;
     uint64_t uncompressed_size;
 } apfs_j_inode_val_t;
+
 _Static_assert(sizeof(apfs_j_inode_val_t) == 92, "j_inode_val_t size");
 
 typedef struct APFS_PACKED {
@@ -558,6 +582,7 @@ typedef struct APFS_PACKED {
     uint16_t flags;
     uint8_t xfields[];
 } apfs_j_drec_val_t;
+
 _Static_assert(sizeof(apfs_j_drec_val_t) == 18, "j_drec_val_t size");
 
 typedef struct APFS_PACKED {
@@ -570,6 +595,7 @@ typedef struct APFS_PACKED {
     uint64_t phys_block_num;
     uint64_t crypto_id;
 } apfs_j_file_extent_val_t;
+
 _Static_assert(sizeof(apfs_j_file_extent_val_t) == 24, "j_file_extent_val_t size");
 
 typedef struct APFS_PACKED {
@@ -581,6 +607,7 @@ typedef struct APFS_PACKED {
     uint64_t owning_obj_id;
     int32_t refcnt;
 } apfs_j_phys_ext_val_t;
+
 _Static_assert(sizeof(apfs_j_phys_ext_val_t) == 20, "j_phys_ext_val_t size");
 
 typedef struct APFS_PACKED {
@@ -614,6 +641,7 @@ typedef struct APFS_PACKED {
     uint64_t xattr_obj_id;
     apfs_j_dstream_t dstream;
 } apfs_j_xattr_dstream_t;
+
 _Static_assert(sizeof(apfs_j_xattr_dstream_t) == 48, "j_xattr_dstream_t size");
 
 static inline uint64_t apfs_make_jkey(uint64_t oid, uint32_t jtype) {
@@ -665,8 +693,8 @@ static inline void apfs_fletcher64_accum(const uint32_t *words, size_t count, ui
             uint64_t s1_1 = vgetq_lane_u64(vs1_lo, 1);
             uint64_t s1_2 = vgetq_lane_u64(vs1_hi, 0);
             uint64_t s1_3 = vgetq_lane_u64(vs1_hi, 1);
-            uint64_t s2_all = vgetq_lane_u64(vs2_lo, 0) + vgetq_lane_u64(vs2_lo, 1) +
-                              vgetq_lane_u64(vs2_hi, 0) + vgetq_lane_u64(vs2_hi, 1);
+            uint64_t s2_all = vgetq_lane_u64(vs2_lo, 0) + vgetq_lane_u64(vs2_lo, 1) + vgetq_lane_u64(vs2_hi, 0) +
+                              vgetq_lane_u64(vs2_hi, 1);
             sum2 += 4u * (uint64_t)groups * sum1 + 4u * s2_all - (s1_1 + 2u * s1_2 + 3u * s1_3);
             sum1 += s1_0 + s1_1 + s1_2 + s1_3;
             sum1 = apfs_fletcher_mod(sum1);

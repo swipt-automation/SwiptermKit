@@ -150,12 +150,13 @@ static void init_single_omap_btree(uint8_t *page, uint64_t paddr, uint64_t xid, 
     n->btn_val_free_list.off = APFS_BTOFFSET_INVALID;
 
     apfs_btree_info_t info = {
-        .bt_fixed = {
-            .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_PHYSICAL,
-            .bt_node_size = APFS_BLOCK_SIZE,
-            .bt_key_size = sizeof(apfs_omap_key_t),
-            .bt_val_size = sizeof(apfs_omap_val_t),
-        },
+        .bt_fixed =
+            {
+                .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_PHYSICAL,
+                .bt_node_size = APFS_BLOCK_SIZE,
+                .bt_key_size = sizeof(apfs_omap_key_t),
+                .bt_val_size = sizeof(apfs_omap_val_t),
+            },
         .bt_longest_key = sizeof(apfs_omap_key_t),
         .bt_longest_val = sizeof(apfs_omap_val_t),
         .bt_key_count = 1u,
@@ -233,8 +234,12 @@ static void init_initial_fsroot(uint8_t *page, uint64_t root_oid, uint64_t xid, 
         apfs_kvloc_t kv = {.k = {.off = (uint16_t)kcur, .len = kl}, .v = {.off = (uint16_t)vcur, .len = vl}};
         memcpy(page + sizeof(apfs_btree_node_phys_t) + (size_t)i * sizeof(kv), &kv, sizeof(kv));
         kcur += kl;
-        if (kl > max_k) max_k = kl;
-        if (vl > max_v) max_v = vl;
+        if (kl > max_k) {
+            max_k = kl;
+        }
+        if (vl > max_v) {
+            max_v = vl;
+        }
     }
 
     const char *inames[2] = {"root", "private-dir"};
@@ -251,8 +256,12 @@ static void init_initial_fsroot(uint8_t *page, uint64_t root_oid, uint64_t xid, 
         apfs_kvloc_t kv = {.k = {.off = (uint16_t)kcur, .len = kl}, .v = {.off = (uint16_t)vcur, .len = vl}};
         memcpy(page + sizeof(apfs_btree_node_phys_t) + (size_t)(i + 2) * sizeof(kv), &kv, sizeof(kv));
         kcur += kl;
-        if (kl > max_k) max_k = kl;
-        if (vl > max_v) max_v = vl;
+        if (kl > max_k) {
+            max_k = kl;
+        }
+        if (vl > max_v) {
+            max_v = vl;
+        }
     }
 
     n->btn_free_space.off = (uint16_t)kcur;
@@ -261,12 +270,13 @@ static void init_initial_fsroot(uint8_t *page, uint64_t root_oid, uint64_t xid, 
     n->btn_val_free_list.off = APFS_BTOFFSET_INVALID;
 
     apfs_btree_info_t info = {
-        .bt_fixed = {
-            .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_KV_NONALIGNED,
-            .bt_node_size = APFS_BLOCK_SIZE,
-            .bt_key_size = 0,
-            .bt_val_size = 0,
-        },
+        .bt_fixed =
+            {
+                .bt_flags = APFS_BTREE_SEQUENTIAL_INSERT | APFS_BTREE_KV_NONALIGNED,
+                .bt_node_size = APFS_BLOCK_SIZE,
+                .bt_key_size = 0,
+                .bt_val_size = 0,
+            },
         .bt_longest_key = max_k,
         .bt_longest_val = max_v,
         .bt_key_count = 4u,
@@ -1046,9 +1056,9 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
         vol->omap_locks[i] = OS_UNFAIR_LOCK_INIT;
     }
 
-    err = apfs_cache_init(&vol->cache, fd, opts->cache_shm, opts->cache_shm_size,
-                          opts->cache_slots ? opts->cache_slots : 8192u, vol->committed_xid, vol->tx_xid,
-                          vol->read_only);
+    err =
+        apfs_cache_init(&vol->cache, fd, opts->cache_shm, opts->cache_shm_size,
+                        opts->cache_slots ? opts->cache_slots : 8192u, vol->committed_xid, vol->tx_xid, vol->read_only);
     if (err == 0) {
         err = load_volume(vol, &best_mappings);
     }
@@ -1181,6 +1191,7 @@ static int store_checkpoint(apfs_volume *vol) {
 
     // Apple nx_checkpoint_load_data requires cpm_map[] entries in exact sequential xp_data ring order.
     enum { MAPS_PER_CPM = (APFS_BLOCK_SIZE - sizeof(apfs_checkpoint_map_phys_t)) / sizeof(apfs_checkpoint_mapping_t) };
+
     uint32_t desc_cur = nx.nx_xp_desc_next;
     nx.nx_xp_desc_index = desc_cur;
     nx.nx_xp_desc_len = 1u;

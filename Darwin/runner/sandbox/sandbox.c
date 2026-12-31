@@ -132,7 +132,9 @@ bool darwin_sandbox_permits_network(const char *operation, int fd, const struct 
         .path = path,
         .local = local,
         .remote = remote,
-        .protocol = type == SOCK_STREAM ? IPPROTO_TCP : type == SOCK_DGRAM ? IPPROTO_UDP : 0,
+        .protocol = type == SOCK_STREAM  ? IPPROTO_TCP
+                    : type == SOCK_DGRAM ? IPPROTO_UDP
+                                         : 0,
     };
     errno = saved;
     return darwin_profile_allows(sandbox, operation, &target) || shim_fail(EPERM) == 0;

@@ -160,8 +160,8 @@ static int find_entry(apfs_volume *vol, apfs_ino_t dir_ino, const char *name, si
     uint16_t klen = build_entry_key(key, dir_ino, name, len, vol->case_insensitive, &hash);
     uint8_t buf[128];
     uint16_t vlen = sizeof(buf);
-    int err = apfs_btree_lookup_drec(vol, &ctx, key, klen, dir_ino, hash, name, len, out->key, &out->key_len, buf,
-                                     &vlen);
+    int err =
+        apfs_btree_lookup_drec(vol, &ctx, key, klen, dir_ino, hash, name, len, out->key, &out->key_len, buf, &vlen);
     if (err != 0) {
         return err;
     }
@@ -435,7 +435,6 @@ static void bump_vol_obj_count(apfs_volume *vol, uint16_t mode, int64_t delta) {
     vol->vsb_dirty = true;
 }
 
-
 // An inode in the private directory keeps what is left to delete, so that it is found after a crash.
 static int put_orphan(apfs_volume *vol, apfs_ino_t ino, parsed_inode *in, uint64_t now) {
     char name[32];
@@ -486,13 +485,14 @@ static int delete_stream(apfs_volume *vol, const apfs_stream *stream, bool *out_
     }
     uint64_t now = apfs_now_ns();
     parsed_inode in = {
-        .base = {
-            .create_time = now,
-            .mod_time = now,
-            .access_time = now,
-            .internal_flags = APFS_INODE_NO_RSRC_FORK,
-            .mode = S_IFREG | 0600,
-        },
+        .base =
+            {
+                .create_time = now,
+                .mod_time = now,
+                .access_time = now,
+                .internal_flags = APFS_INODE_NO_RSRC_FORK,
+                .mode = S_IFREG | 0600,
+            },
         .has_stream = true,
         .stream = rest,
     };
@@ -729,7 +729,6 @@ static int collect_xattr_names_cb(const void *key, uint16_t klen, const void *va
     ctx->count++;
     return 0;
 }
-
 
 static int get_xattr_names(apfs_volume *vol, apfs_ino_t ino, xattr_names_ctx *out) {
     *out = (xattr_names_ctx){.ino = ino};
@@ -1088,7 +1087,6 @@ int apfs_readdir(apfs_volume *vol, apfs_ino_t dir_ino, uint64_t *io_cookie, apfs
     return 0;
 }
 
-
 // Checks that a name is free to be created, and loads its directory.
 static int prepare_name(apfs_volume *vol, apfs_ino_t dir_ino, const char *name, size_t len, parsed_inode *out_dir) {
     int err = check_name(name, len);
@@ -1123,18 +1121,19 @@ static int add_node(apfs_volume *vol, apfs_ino_t dir_ino, const char *name, size
     const uint64_t now = apfs_now_ns();
     const apfs_ino_t ino = new_object_id(vol);
     parsed_inode in = {
-        .base = {
-            .parent_id = dir_ino,
-            .create_time = now,
-            .mod_time = now,
-            .change_time = now,
-            .access_time = now,
-            .internal_flags = APFS_INODE_NO_RSRC_FORK,
-            .nlink = S_ISDIR(mode) ? 0 : 1,
-            .owner = opts->uid,
-            .group = opts->gid,
-            .mode = mode,
-        },
+        .base =
+            {
+                .parent_id = dir_ino,
+                .create_time = now,
+                .mod_time = now,
+                .change_time = now,
+                .access_time = now,
+                .internal_flags = APFS_INODE_NO_RSRC_FORK,
+                .nlink = S_ISDIR(mode) ? 0 : 1,
+                .owner = opts->uid,
+                .group = opts->gid,
+                .mode = mode,
+            },
         .stream = {.id = ino},
         .has_rdev = S_ISCHR(mode) || S_ISBLK(mode),
         .rdev = opts->rdev,

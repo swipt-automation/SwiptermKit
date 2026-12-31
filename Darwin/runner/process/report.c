@@ -115,8 +115,8 @@ static loaded_image guest_image(size_t index) {
     darwin_image image;
     struct mach_header_64 header;
     if (!copy_memory((uint64_t)&darwin_images.items[index], &address, sizeof(address)) ||
-        !copy_memory((uint64_t)address, &image, sizeof(image)) ||
-        !copy_memory(image.base, &header, sizeof(header)) || header.magic != MH_MAGIC_64) {
+        !copy_memory((uint64_t)address, &image, sizeof(image)) || !copy_memory(image.base, &header, sizeof(header)) ||
+        header.magic != MH_MAGIC_64) {
         return (loaded_image){};
     }
     return (loaded_image){
@@ -329,8 +329,8 @@ static void append_threads(report *report, const ucontext_t *context) {
         mach_msg_type_number_t size = ARM_THREAD_STATE64_COUNT;
         if (threads[i] != self && report->header.thread_count < MAX_THREADS &&
             thread_suspend(threads[i]) == KERN_SUCCESS) {
-            bool known = thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&state, &size) ==
-                         KERN_SUCCESS;
+            bool known =
+                thread_get_state(threads[i], ARM_THREAD_STATE64, (thread_state_t)&state, &size) == KERN_SUCCESS;
             // The thread may have the lock that the names of symbols need.
             thread_resume(threads[i]);
             if (known) {
