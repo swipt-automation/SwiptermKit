@@ -89,16 +89,14 @@ static bool transfer(int fd, uint8_t *data, size_t size, bool sending) {
     return true;
 }
 
-enum { max_fds = 253 };
-
 bool ipc_send(int fd, const ipc_packet *packet) {
-    if (packet->failed || packet->count > max_fds) {
+    if (packet->failed || packet->count > IPC_MESSAGE_FDS) {
         errno = EMSGSIZE;
         return false;
     }
     struct iovec header = {(void *)&packet->header, sizeof(packet->header)};
     struct msghdr message = {.msg_iov = &header, .msg_iovlen = 1};
-    _Alignas(struct cmsghdr) char control[CMSG_SPACE(max_fds * sizeof(int))];
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(IPC_MESSAGE_FDS * sizeof(int))];
     if (packet->count > 0) {
         size_t size = packet->count * sizeof(int);
         message.msg_control = control;
@@ -119,7 +117,7 @@ bool ipc_send(int fd, const ipc_packet *packet) {
 bool ipc_receive(int fd, ipc_packet *packet) {
     *packet = (ipc_packet){};
     struct iovec header = {&packet->header, sizeof(packet->header)};
-    _Alignas(struct cmsghdr) char control[CMSG_SPACE(max_fds * sizeof(int))];
+    _Alignas(struct cmsghdr) char control[CMSG_SPACE(IPC_MESSAGE_FDS * sizeof(int))];
     struct msghdr message = {
         .msg_iov = &header, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
     ssize_t bytes;
@@ -133,10 +131,7 @@ bool ipc_receive(int fd, ipc_packet *packet) {
         return false;
     }
     for (struct cmsghdr *rights = CMSG_FIRSTHDR(&message); rights; rights = CMSG_NXTHDR(&message, rights)) {
-        if (rights->cmsg_level != SOL_SOCKET || rights->cmsg_type != SCM_RIGHTS) {
-            continue;
-        }
-        size_t count = (rights->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        size_t count = ipc_control_fds(&message, rights);
         const int *fds = (const int *)CMSG_DATA(rights);
         for (size_t index = 0; index < count; ++index) {
             fcntl(fds[index], F_SETFD, FD_CLOEXEC);

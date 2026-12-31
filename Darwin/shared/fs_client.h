@@ -151,7 +151,7 @@ int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out);
 
 // `token_fd` stands for the open file in a message to another process.
 int fs_client_scm_export(fs_client *client, uint32_t ofd_id, int *token_fd_out);
-// Returns -ENOENT for another descriptor.
+// Returns -EFTYPE for another descriptor.
 int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, apfs_ino_t *ino_out,
                   uint32_t *status_flags_out);
 void fs_scm_abort(int token_fd);

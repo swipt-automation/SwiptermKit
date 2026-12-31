@@ -2,8 +2,13 @@
 
 #include "shared/common.h"
 
+#include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+
+// XNU takes no more descriptors in one message, so that a buffer for this many never gets less than all of them
+// (xnu-12377.1.9, bsd/kern/uipc_syscalls.c, sockargs).
+enum : size_t { IPC_MESSAGE_FDS = 254 };
 
 typedef enum : uint32_t {
     IPC_COMMAND,
@@ -54,6 +59,19 @@ typedef struct {
     int64_t offset;
     uint64_t size;
 } ipc_sign_request;
+
+// The length in the header is that of the whole data, of which the buffer can have less.
+static inline size_t ipc_control_size(const struct msghdr *message, const struct cmsghdr *header) {
+    size_t offset = (size_t)((const uint8_t *)header - (const uint8_t *)message->msg_control);
+    return MIN((size_t)header->cmsg_len, message->msg_controllen - offset);
+}
+
+// How many descriptors the buffer has behind the header.
+static inline size_t ipc_control_fds(const struct msghdr *message, const struct cmsghdr *header) {
+    size_t size = ipc_control_size(message, header);
+    bool rights = header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS && size >= CMSG_LEN(0);
+    return rights ? (size - CMSG_LEN(0)) / sizeof(int) : 0;
+}
 
 int ipc_socket(darwin_container *container, const char *name, bool listen);
 int ipc_accept(int listener);

@@ -8,6 +8,7 @@
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
+#include "shared/ipc.h"
 #include "shared/ports.h"
 #include "shared/socket_address.h"
 #include "shared/volume.h"
@@ -400,28 +401,54 @@ static void rewrite_udp_cmsg(struct msghdr *message, const struct sockaddr_stora
     }
     for (struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {
         if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
-            c->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo)) && local->ss_family == AF_INET) {
+            ipc_control_size(message, c) >= CMSG_LEN(sizeof(struct in_pktinfo)) && local->ss_family == AF_INET) {
             struct in_pktinfo *info = (struct in_pktinfo *)CMSG_DATA(c);
             const struct in_addr *addr = &((const struct sockaddr_in *)local)->sin_addr;
             info->ipi_addr = *addr;
             info->ipi_spec_dst = *addr;
         } else if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVDSTADDR &&
-                   c->cmsg_len >= CMSG_LEN(sizeof(struct in_addr)) && local->ss_family == AF_INET) {
+                   ipc_control_size(message, c) >= CMSG_LEN(sizeof(struct in_addr)) && local->ss_family == AF_INET) {
             memcpy(CMSG_DATA(c), &((const struct sockaddr_in *)local)->sin_addr, sizeof(struct in_addr));
         } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
-                   c->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo)) && local->ss_family == AF_INET6) {
+                   ipc_control_size(message, c) >= CMSG_LEN(sizeof(struct in6_pktinfo)) &&
+                   local->ss_family == AF_INET6) {
             struct in6_pktinfo *info = (struct in6_pktinfo *)CMSG_DATA(c);
             info->ipi6_addr = ((const struct sockaddr_in6 *)local)->sin6_addr;
         }
     }
 }
 
+// Gives the program what its buffer takes, as XNU does (xnu-12377.1.9, bsd/kern/uipc_syscalls.c, copyout_control).
+static void copy_control_out(const struct msghdr *received, struct msghdr *message) {
+    message->msg_flags = received->msg_flags;
+    if (message->msg_control == nullptr) {
+        return;
+    }
+    size_t size = MIN(message->msg_controllen, received->msg_controllen);
+    bool cut = size < received->msg_controllen;
+    for (const struct cmsghdr *c = CMSG_FIRSTHDR(received); cut && c != nullptr; c = CMSG_NXTHDR(received, c)) {
+        cut = (const uint8_t *)c - (const uint8_t *)received->msg_control != (ptrdiff_t)size;
+    }
+    if (cut) {
+        message->msg_flags |= MSG_CTRUNC;
+    }
+    memcpy(message->msg_control, received->msg_control, size);
+    message->msg_controllen = (socklen_t)size;
+}
+
 static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
     uint16_t device_port = 0;
     bool private_udp = private_udp_port(fd, &device_port);
+    // XNU opens the descriptors that the buffer of the program does not take as well.
+    _Alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(IPC_MESSAGE_FDS * sizeof(int))];
+    bool short_control = message->msg_control == nullptr || message->msg_controllen < sizeof(control);
     for (;;) {
         struct sockaddr_storage host = {};
         struct msghdr copy = *message;
+        if (short_control) {
+            copy.msg_control = control;
+            copy.msg_controllen = sizeof(control);
+        }
         if (message->msg_name != nullptr || private_udp) {
             copy.msg_name = &host;
             copy.msg_namelen = sizeof(host);
@@ -433,32 +460,34 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
         if (private_udp && copy.msg_namelen > 0 && discard_udp(fd, device_port, &host, flags)) {
             continue;
         }
-        message->msg_controllen = copy.msg_controllen;
-        message->msg_flags = copy.msg_flags;
         struct sockaddr_storage real_local = {};
         socklen_t real_local_len = 0;
         if (private_udp && copy.msg_namelen > 0 &&
             darwin_port_udp_from_relay(&darwin_runtime, device_port, &host, &copy.msg_namelen, &real_local,
                                        &real_local_len)) {
             copy_address_out(&host, copy.msg_namelen, message->msg_name, &message->msg_namelen);
-            rewrite_udp_cmsg(message, &real_local, real_local_len);
+            rewrite_udp_cmsg(&copy, &real_local, real_local_len);
         } else if (message->msg_name != nullptr) {
             address_out(fd, &host, copy.msg_namelen, false, message->msg_name, &message->msg_namelen);
         }
         bool has_rights = false;
-        if (copy.msg_controllen != 0 && message->msg_control != nullptr) {
-            for (struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {
-                if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) {
-                    continue;
-                }
-                has_rights = true;
-                size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        // The kernel only shows zeros for descriptors in a message that stays.
+        if (!(flags & MSG_PEEK)) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&copy); c != nullptr; c = CMSG_NXTHDR(&copy, c)) {
+                size_t n = ipc_control_fds(&copy, c);
+                has_rights |= n > 0;
                 int *fds = (int *)CMSG_DATA(c);
                 for (size_t i = 0; i < n; ++i) {
                     int received = darwin_vfd_receive(fds[i]);
                     fds[i] = received == -ENOENT ? darwin_fd_imported(fds[i]) : received;
                 }
             }
+        }
+        if (short_control) {
+            copy_control_out(&copy, message);
+        } else {
+            message->msg_controllen = copy.msg_controllen;
+            message->msg_flags = copy.msg_flags;
         }
         if (has_rights) {
             darwin_ports_start();
@@ -510,7 +539,7 @@ DARWIN_SHIM(recvmsg_x)
 static void patch_outbound_udp_cmsg(struct msghdr *message, const struct sockaddr_storage *relay) {
     for (struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {
         if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_PKTINFO &&
-            c->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
+            ipc_control_size(message, c) >= CMSG_LEN(sizeof(struct in_pktinfo))) {
             struct in_pktinfo *info = (struct in_pktinfo *)CMSG_DATA(c);
             if (relay->ss_family == AF_INET) {
                 info->ipi_ifindex = 0;
@@ -523,7 +552,8 @@ static void patch_outbound_udp_cmsg(struct msghdr *message, const struct sockadd
                 info->ipi_addr = info->ipi_spec_dst;
             }
         } else if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_PKTINFO &&
-                   c->cmsg_len >= CMSG_LEN(sizeof(struct in6_pktinfo)) && relay->ss_family == AF_INET6) {
+                   ipc_control_size(message, c) >= CMSG_LEN(sizeof(struct in6_pktinfo)) &&
+                   relay->ss_family == AF_INET6) {
             struct in6_pktinfo *info = (struct in6_pktinfo *)CMSG_DATA(c);
             const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)relay;
             info->ipi6_addr = in6->sin6_addr;
@@ -553,12 +583,10 @@ static bool send_rights(struct msghdr *message, sent_rights *rights) {
     bool virtual = false;
     size_t capacity = 0;
     for (const struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
-            size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            capacity += count;
-            for (size_t i = 0; i < count; ++i) {
-                virtual = virtual || darwin_vfd_is_virtual(((const int *)CMSG_DATA(c))[i]);
-            }
+        size_t count = ipc_control_fds(message, c);
+        capacity += count;
+        for (size_t i = 0; i < count; ++i) {
+            virtual = virtual || darwin_vfd_is_virtual(((const int *)CMSG_DATA(c))[i]);
         }
     }
     if (!virtual) {
@@ -569,11 +597,9 @@ static bool send_rights(struct msghdr *message, sent_rights *rights) {
     memcpy(rights->control, message->msg_control, message->msg_controllen);
     message->msg_control = rights->control;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(0)) {
-            continue;
-        }
+        size_t count = ipc_control_fds(message, c);
         int *fds = (int *)CMSG_DATA(c);
-        for (size_t i = 0; i < (c->cmsg_len - CMSG_LEN(0)) / sizeof(int); ++i) {
+        for (size_t i = 0; i < count; ++i) {
             if (!darwin_vfd_is_virtual(fds[i])) {
                 continue;
             }
@@ -670,31 +696,18 @@ DARWIN_SHIM(sendto)
 
 static ssize_t shim_recvfrom(int fd, void *buffer, size_t size, int flags, struct sockaddr *address,
                              socklen_t *length) {
-    uint16_t device_port = 0;
-    bool private_udp = private_udp_port(fd, &device_port);
-    if (address == nullptr && !private_udp) {
-        return recvfrom(fd, buffer, size, flags, nullptr, nullptr);
+    struct iovec vector = {buffer, size};
+    struct msghdr message = {
+        .msg_name = address,
+        .msg_namelen = address != nullptr && length != nullptr ? *length : 0,
+        .msg_iov = &vector,
+        .msg_iovlen = 1,
+    };
+    ssize_t count = shim_recvmsg(fd, &message, flags);
+    if (count >= 0 && address != nullptr && length != nullptr) {
+        *length = message.msg_namelen;
     }
-    for (;;) {
-        struct sockaddr_storage host = {};
-        socklen_t host_length = sizeof(host);
-        ssize_t count = recvfrom(fd, buffer, size, flags, (struct sockaddr *)&host, &host_length);
-        if (count < 0) {
-            return count;
-        }
-        if (private_udp && host_length > 0 && discard_udp(fd, device_port, &host, flags)) {
-            continue;
-        }
-        if (address != nullptr) {
-            if (private_udp && host_length > 0 &&
-                darwin_port_udp_from_relay(&darwin_runtime, device_port, &host, &host_length, nullptr, nullptr)) {
-                copy_address_out(&host, host_length, address, length);
-            } else {
-                address_out(fd, &host, host_length, false, address, length);
-            }
-        }
-        return count;
-    }
+    return count;
 }
 DARWIN_SHIM(recvfrom)
 

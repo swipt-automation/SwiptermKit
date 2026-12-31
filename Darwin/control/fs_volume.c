@@ -255,6 +255,12 @@ static void post(darwin_fs_volume *v, apfs_ino_t ino, uint32_t events) {
         if (watch->ino != ino || (watch->wanted & events) == 0) {
             continue;
         }
+        // XNU tells all that an operation did to those who asked for a part of it (xnu-12377.1.9, bsd/vfs/vfs_vnops.c,
+        // filt_vnode_common), and that a file grew apart from the rest.
+        uint32_t told = watch->wanted & events & NOTE_EXTEND;
+        if ((watch->wanted & events & ~NOTE_EXTEND) != 0) {
+            told |= events & ~NOTE_EXTEND;
+        }
         darwin_fs_watcher *watcher = watch->watcher;
         if (watch->events == 0) {
             if (TAILQ_EMPTY(&watcher->with_events) && watcher->fd >= 0) {
@@ -262,7 +268,7 @@ static void post(darwin_fs_volume *v, apfs_ino_t ino, uint32_t events) {
             }
             TAILQ_INSERT_TAIL(&watcher->with_events, watch, with_events);
         }
-        watch->events |= watch->wanted & events;
+        watch->events |= told;
     }
 }
 
