@@ -17,6 +17,7 @@
 typedef struct {
     uint32_t argc;
     uint32_t envc;
+    uint32_t fd_count;
     bool session;
     bool proxy;
     bool prepared;
@@ -24,6 +25,8 @@ typedef struct {
     darwin_jit_traits jit;
     darwin_program_attributes attributes;
 } program_header;
+
+static_assert(sizeof(program_header) % alignof(launch_fd) == 0);
 
 static void program_path(darwin_container *container, const darwin_slot *slot, char path[PATH_MAX]) {
     snprintf(path, PATH_MAX, "%s/proc/%d", container->run_path, darwin_slot_index(container, slot));
@@ -43,6 +46,10 @@ static size_t serialize_program(const darwin_program *program, program_header *h
     const char *sandbox = program->sandbox ?: "";
     const char *root = program->root ?: "";
     char *cursor = (char *)buffer + sizeof(*header);
+    if (header->fd_count) {
+        memcpy(cursor, program->fds, header->fd_count * sizeof(*program->fds));
+        cursor += header->fd_count * sizeof(*program->fds);
+    }
     cursor = stpcpy(cursor, program->path) + 1;
     cursor = stpcpy(cursor, exec_path) + 1;
     cursor = stpcpy(cursor, sandbox) + 1;
@@ -115,8 +122,9 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
         return ENOMEM;
     }
     char **envp = argv + header->argc + 1;
-    char *name = (char *)(argv + pointers);
-    memcpy(name, header + 1, size - sizeof(*header));
+    launch_fd *fds = (launch_fd *)(argv + pointers);
+    memcpy(fds, header + 1, size - sizeof(*header));
+    char *name = (char *)(fds + header->fd_count);
     char *exec_path = name + strlen(name) + 1;
     char *sandbox = exec_path + strlen(exec_path) + 1;
     char *root = sandbox + strlen(sandbox) + 1;
@@ -140,6 +148,8 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
         .proxy = header->proxy,
         .prepared = header->prepared,
         .transfer = header->transfer,
+        .fds = fds,
+        .fd_count = header->fd_count,
         .jit = header->jit,
         .attributes = header->attributes,
     };
@@ -153,6 +163,7 @@ static void set_name(darwin_slot *slot, const char *path) {
 
 int darwin_program_write(darwin_container *container, darwin_slot *slot, const darwin_program *program) {
     program_header header = {
+        .fd_count = program->fd_count,
         .session = program->session,
         .proxy = program->proxy,
         .prepared = program->prepared,
@@ -165,6 +176,7 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
     const char *root = program->root ?: "";
     size_t size = sizeof(header) + vector_size(program->argv, &header.argc) + vector_size(program->envp, &header.envc);
     size += strlen(program->path) + strlen(exec_path) + strlen(sandbox) + strlen(root) + 4;
+    size += program->fd_count * sizeof(*program->fds);
     darwin_program_slot *entry = &container->registry->programs[darwin_slot_index(container, slot)];
     if (size <= DARWIN_PROGRAM_INLINE_MAX) {
         uint32_t seq = (atomic_load_explicit(&entry->sequence, memory_order_relaxed) + 1) | 1;

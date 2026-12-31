@@ -34,6 +34,8 @@ FILE *shim_freopen(const char *path, const char *mode, FILE *stream);
 int shim_open(const char *path, int flags, ...);
 int shim_close(int fd);
 int shim_dup2(int fd, int target);
+int shim_pipe(int fds[2]);
+int shim_socketpair(int domain, int type, int protocol, int fds[2]);
 int shim_fcntl(int fd, int command, ...);
 int shim_fstat(int fd, struct stat *info);
 int shim_fstatat(int dirfd, const char *path, struct stat *info, int flags);

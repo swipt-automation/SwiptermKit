@@ -229,16 +229,24 @@ bool darwin_shim_lookup(const char *name, uintptr_t *address) {
     if (shim_find(name, address)) {
         return true;
     }
-    static const char prefix[] = "__", suffix[] = "_nocancel";
-    size_t length = strlen(name), affixes = sizeof(prefix) + sizeof(suffix) - 2;
-    // __sigsuspend_nocancel takes the mask itself instead of a pointer to it.
-    if (length <= affixes || strncmp(name, prefix, sizeof(prefix) - 1) != 0 ||
-        strcmp(name + length - (sizeof(suffix) - 1), suffix) != 0 || strcmp(name, "__sigsuspend_nocancel") == 0) {
+    static const char prefix[] = "__", suffixes[][10] = {"_nocancel", "$NOCANCEL"};
+    size_t length = strlen(name), affix = sizeof(suffixes[0]) - 1, start = 0;
+    if (length <= affix) {
+        return false;
+    }
+    const char *end = name + length - affix;
+    if (strcmp(end, suffixes[0]) == 0) {
+        start = sizeof(prefix) - 1;
+        // __sigsuspend_nocancel takes the mask itself instead of a pointer to it.
+        if (length <= affix + start || strncmp(name, prefix, start) != 0 ||
+            strcmp(name, "__sigsuspend_nocancel") == 0) {
+            return false;
+        }
+    } else if (strcmp(end, suffixes[1]) != 0) {
         return false;
     }
     char plain[64];
-    return snprintf(plain, sizeof(plain), "%.*s", (int)(length - affixes), name + sizeof(prefix) - 1) <
-               (int)sizeof(plain) &&
+    return snprintf(plain, sizeof(plain), "%.*s", (int)(length - affix - start), name + start) < (int)sizeof(plain) &&
            shim_find(plain, address);
 }
 

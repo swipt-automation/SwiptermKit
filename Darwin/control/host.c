@@ -11,6 +11,10 @@ int darwin_fd_created(int fd) {
     return fd;
 }
 
+int darwin_fd_imported(int fd) {
+    return fd;
+}
+
 bool darwin_fd_visible(int fd) {
     return fcntl(fd, F_GETFD) >= 0;
 }

@@ -3,13 +3,11 @@
 #include "broker/message.h"
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
-#include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/system/usb.h"
 #include "worker/control.h"
 #include "worker/shim.h"
-#include "worker/stdio.h"
 #include "worker/process.h"
 #include "worker/program.h"
 
@@ -107,12 +105,19 @@ static void retire_terminal(terminal *item) {
     reclaim_retired();
 }
 
-bool terminal_known_fd(int fd) {
-    return (unsigned)fd < TERMINAL_FDS && atomic_load_explicit(&terminals[fd], memory_order_relaxed) != nullptr;
-}
-
 bool terminal_is_non_terminal(int fd) {
-    return (unsigned)fd < TERMINAL_FDS && atomic_load_explicit(&terminals[fd], memory_order_relaxed) == &not_terminal;
+    if ((unsigned)fd >= TERMINAL_FDS) {
+        return false;
+    }
+    const terminal *found = atomic_load_explicit(&terminals[fd], memory_order_relaxed);
+    if (found) {
+        return found == &not_terminal;
+    }
+    int saved = errno;
+    struct stat info;
+    bool excluded = fstat(fd, &info) == 0 && !S_ISSOCK(info.st_mode);
+    errno = saved;
+    return excluded;
 }
 
 void terminal_mark_non_terminal(int fd) {
@@ -136,11 +141,12 @@ static bool enter(int fd, darwin_pty_handle *handle) {
     ++users;
     terminal *found = atomic_load_explicit(&terminals[fd], memory_order_acquire);
     if (!found) {
-        if (program_host_file(fd) || program_guarded_fd(fd)) {
+        int saved = errno;
+        if (!darwin_fd_visible(fd)) {
+            errno = saved;
             --users;
             return false;
         }
-        int saved = errno;
         darwin_pty_handle identified;
         int error = darwin_client_pty_identify(worker_process.broker, fd, &identified);
         errno = saved;
@@ -255,80 +261,27 @@ void terminals_reset(void) {
 }
 
 static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
-    if ((flags & O_NONBLOCK) && fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
-        int saved = errno;
-        close(fd);
-        darwin_pty_handle copy = *handle;
-        darwin_client_pty_release(&copy);
-        errno = saved;
-        return -1;
-    }
-    fcntl(fd, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
-    fd = darwin_fd_lift(fd);
-    if (fd < 0) {
-        int saved = errno;
-        darwin_pty_handle copy = *handle;
-        darwin_client_pty_release(&copy);
-        errno = saved;
-        return -1;
-    }
-    if (fd < TERMINAL_FDS) {
+    int adopted = darwin_fd_imported_with(fd, ^bool(int number) {
+        if ((flags & O_NONBLOCK) && fcntl(number, F_SETFL, O_NONBLOCK) != 0) {
+            return false;
+        }
+        fcntl(number, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
         terminal *item = malloc(sizeof(*item));
         *item = (terminal){.refs = 1, .handle = *handle};
-        terminal *previous = atomic_exchange_explicit(&terminals[fd], item, memory_order_release);
-        record_high_fd(fd);
+        terminal *previous = atomic_exchange_explicit(&terminals[number], item, memory_order_release);
+        record_high_fd(number);
         if (previous && previous != &not_terminal) {
             retire_terminal(previous);
         }
+        return true;
+    });
+    if (adopted < 0) {
+        int saved = errno;
+        darwin_pty_handle copy = *handle;
+        darwin_client_pty_release(&copy);
+        errno = saved;
     }
-    stdio_reopened(fd);
-    return fd;
-}
-
-int guest_close(int fd) {
-    if (darwin_vfd_is_virtual(fd)) {
-        terminal_forget(fd);
-        return darwin_vfd_close(fd);
-    }
-    if (!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) {
-        return shim_fail(EBADF);
-    }
-    terminal_forget(fd);
-    darwin_kqueue_forget(fd);
-    return close(fd);
-}
-
-int guest_dup2(int fd, int target) {
-    bool src_virtual = darwin_vfd_is_virtual(fd);
-    bool dst_virtual = darwin_vfd_is_virtual(target);
-    if (src_virtual || dst_virtual) {
-        if ((!src_virtual &&
-             (!darwin_fd_public(fd) || (!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) ||
-              fcntl(fd, F_GETFD) < 0)) ||
-            (!dst_virtual &&
-             (!darwin_fd_public(target) ||
-              (!terminal_known_fd(target) && (program_host_file(target) || program_guarded_fd(target)))))) {
-            return shim_fail(EBADF);
-        }
-        int vfd_res = darwin_vfd_dup2(fd, target, false);
-        if (vfd_res != -2) {
-            return vfd_res;
-        }
-    }
-    if ((!terminal_known_fd(fd) && (program_host_file(fd) || program_guarded_fd(fd))) ||
-        (!terminal_known_fd(target) && (program_host_file(target) || program_guarded_fd(target)))) {
-        return shim_fail(EBADF);
-    }
-    if (fd != target) {
-        terminal_forget(target);
-    }
-    int result = dup2(fd, target);
-    if (result >= 0 && fd != target) {
-        terminal_forget(target);
-        terminal_inherit(fd, target);
-        stdio_reopened(target);
-    }
-    return result;
+    return adopted;
 }
 
 static bool interrupted(int error, uint64_t before) {
@@ -566,7 +519,7 @@ int guest_openpty(int *master, int *slave, char *name, const struct termios *ter
     int secondary = open_slave(handle.endpoint.pty, O_NOCTTY);
     if (secondary < 0) {
         int saved = errno;
-        guest_close(primary);
+        shim_close(primary);
         errno = saved;
         return -1;
     }
@@ -586,11 +539,10 @@ int guest_login_tty(int fd) {
         return -1;
     }
     for (int target = 0; target < 3; ++target) {
-        darwin_kqueue_forget(target);
-        guest_dup2(fd, target);
+        shim_dup2(fd, target);
     }
     if (fd > STDERR_FILENO) {
-        guest_close(fd);
+        shim_close(fd);
     }
     return 0;
 }
@@ -1102,7 +1054,7 @@ static char *read_passphrase(const char *prompt, char *buffer, size_t size, int 
             guest_sigaction(signals[index], &previous[index], nullptr);
         }
         if (terminal >= 0) {
-            guest_close(terminal);
+            shim_close(terminal);
         }
         bool restart = false;
         for (size_t index = 0; index < SIGNAL_COUNT; ++index) {

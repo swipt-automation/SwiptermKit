@@ -1,10 +1,12 @@
 #include "runner/filesystem/host_files.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "runner/system/ports.h"
 #include "shared/volume.h"
 
 #include <aio.h>
@@ -21,6 +23,7 @@
 #include <xpc/xpc.h>
 
 extern int fileport_makeport(int fd, mach_port_t *port);
+extern int fileport_makefd(mach_port_t port);
 
 // MARK: - Dispatch
 
@@ -206,6 +209,29 @@ static void shim_xpc_dictionary_set_fd(xpc_object_t dictionary, const char *key,
 }
 DARWIN_SHIM(xpc_dictionary_set_fd)
 
+static int import_file(int fd) {
+    fd = darwin_fd_imported(fd);
+    if (fd >= 0) {
+        darwin_ports_start();
+    }
+    return fd;
+}
+
+static int shim_xpc_fd_dup(xpc_object_t descriptor) {
+    return import_file(xpc_fd_dup(descriptor));
+}
+DARWIN_SHIM(xpc_fd_dup)
+
+static int shim_xpc_array_dup_fd(xpc_object_t array, size_t index) {
+    return import_file(xpc_array_dup_fd(array, index));
+}
+DARWIN_SHIM(xpc_array_dup_fd)
+
+static int shim_xpc_dictionary_dup_fd(xpc_object_t dictionary, const char *key) {
+    return import_file(xpc_dictionary_dup_fd(dictionary, key));
+}
+DARWIN_SHIM(xpc_dictionary_dup_fd)
+
 typedef xpc_object_t (*xpc_file_transfer_fd_fn)(int, void (^)(int)) __attribute__((ns_returns_retained));
 typedef xpc_object_t (*xpc_file_transfer_path_fn)(const char *, void (^)(int)) __attribute__((ns_returns_retained));
 
@@ -261,6 +287,11 @@ static int shim_fileport_makeport(int fd, mach_port_t *port) {
     return fileport_makeport(fd, port);
 }
 DARWIN_SHIM(fileport_makeport)
+
+static int shim_fileport_makefd(mach_port_t port) {
+    return import_file(fileport_makefd(port));
+}
+DARWIN_SHIM(fileport_makefd)
 
 static int shim_sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr, int flags) {
     darwin_vfd_use_host(fd);

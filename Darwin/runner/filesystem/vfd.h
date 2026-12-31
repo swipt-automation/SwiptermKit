@@ -53,9 +53,10 @@ void darwin_vfd_sent(int token, bool delivered);
 // Returns the descriptor for one that a message contained, and -ENOENT if that does not stand for another.
 int darwin_vfd_receive(int token);
 
-int darwin_vfd_close(int fd);
-int darwin_vfd_dup(int fd, int minimum, bool cloexec, bool clofork);
-int darwin_vfd_dup2(int fd, int target, bool cloexec);
+// Lets go of the open file, but not of the number, and returns whether the descriptor was virtual.
+bool darwin_vfd_release(int fd, int *error_out);
+// Makes `target`, for which the kernel has the same as for `fd` already, the same open file.
+bool darwin_vfd_share(int fd, int target, uint8_t flags);
 void darwin_vfd_close_all(bool only_close_on_exec);
 
 ssize_t darwin_vfd_read(int fd, void *buffer, size_t size);

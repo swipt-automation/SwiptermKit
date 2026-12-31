@@ -7,7 +7,6 @@
 #include "worker/control.h"
 #include "worker/process.h"
 #include "worker/program.h"
-#include "worker/terminal.h"
 #include "worker/threads.h"
 
 #include <errno.h>
@@ -53,8 +52,10 @@ static int read_options(const posix_spawnattr_t *attributes, spawn_options *opti
     return error;
 }
 
-static bool passes(const darwin_spawn_file *file, short flags) {
-    return !file->close_on_exec && !(file->untouched && (flags & POSIX_SPAWN_CLOEXEC_DEFAULT));
+static launch_fd describe(const darwin_spawn_file *file) {
+    return (launch_fd){.fd = file->target,
+                       .fd_flags = file->close_on_fork ? FD_CLOFORK : 0,
+                       .state = darwin_fd_state_export(file->source)};
 }
 
 static int send_program(const darwin_slot *slot, const darwin_spawn_files *files, const spawn_options *options,
@@ -77,12 +78,9 @@ static int send_program(const darwin_slot *slot, const darwin_spawn_files *files
     for (size_t index = 0; index < files->file_count && !error; ++index) {
         const darwin_spawn_file *file = &files->files[index];
         // The kinds that no other process can have, such as a kqueue, end here.
-        if (passes(file, options->flags) && !darwin_vfd_is_virtual(file->source) &&
+        if (darwin_spawn_file_passes(file, options->flags) && !darwin_vfd_is_virtual(file->source) &&
             payload_add_file(ports, file->source) == 0) {
-            launch->fds[launch->state.fd_count++] = (launch_fd){
-                .fd = file->target,
-                .non_terminal = terminal_is_non_terminal(file->source),
-            };
+            launch->fds[launch->state.fd_count++] = describe(file);
         }
     }
     if (error) {
@@ -122,14 +120,16 @@ static int replace_files(const darwin_spawn_files *files, short flags) {
     int *copies = malloc(files->file_count * sizeof(int));
     darwin_vfd_file *virtual_files = calloc(files->file_count, sizeof(*virtual_files));
     int *virtual_flags = calloc(files->file_count, sizeof(int));
-    size_t count = 0;
-    int error = files->file_count && (!copies || !virtual_files || !virtual_flags) ? ENOMEM : 0;
+    launch_fd *passed = malloc(files->file_count * sizeof(*passed));
+    size_t count = 0, passed_count = 0;
+    int error = files->file_count && (!copies || !virtual_files || !virtual_flags || !passed) ? ENOMEM : 0;
     for (; count < files->file_count && !error; ++count) {
         const darwin_spawn_file *file = &files->files[count];
         copies[count] = -1;
-        if (!passes(file, flags) || darwin_kqueue_contains(file->source)) {
+        if (!darwin_spawn_file_passes(file, flags) || darwin_kqueue_contains(file->source)) {
             continue;
         }
+        passed[passed_count++] = describe(file);
         if (darwin_vfd_is_virtual(file->source)) {
             darwin_vfd_file opened;
             if (!darwin_vfd_get_file(file->source, &opened)) {
@@ -175,14 +175,15 @@ static int replace_files(const darwin_spawn_files *files, short flags) {
     }
     for (size_t index = 0; index < count; ++index) {
         if (copies[index] >= 0) {
-            if (!error && guest_dup2(copies[index], files->files[index].target) < 0) {
+            if (!error && darwin_fd_copy(copies[index], files->files[index].target,
+                                         files->files[index].close_on_fork ? FD_CLOFORK : 0) < 0) {
                 error = errno;
             }
             close(copies[index]);
         } else if (virtual_files[index].client != nullptr) {
             if (!error) {
                 if (darwin_vfd_install_at(files->files[index].target, &virtual_files[index], virtual_flags[index],
-                                          false, false) < 0) {
+                                          false, files->files[index].close_on_fork) < 0) {
                     error = errno;
                     fs_client_close(virtual_files[index].client, virtual_files[index].ofd_id);
                 }
@@ -191,6 +192,10 @@ static int replace_files(const darwin_spawn_files *files, short flags) {
             }
         }
     }
+    if (!error) {
+        darwin_fd_states_import(passed, passed_count);
+    }
+    free(passed);
     free(virtual_flags);
     free(virtual_files);
     free(copies);
@@ -210,8 +215,8 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
     if (error) {
         return error;
     }
-    if (worker_tainted || options.qos_clamp != threads_qos_clamp() || !threads_all_exited() || program_has_guarded_files() ||
-        darwin_client_prefers_jit(worker_process.broker, jit)) {
+    if (worker_tainted || options.qos_clamp != threads_qos_clamp() || !threads_all_exited() ||
+        program_has_guarded_files() || darwin_client_prefers_jit(worker_process.broker, jit)) {
         worker_taint();
         sigset_t mask;
         signals_block_async(&mask);
@@ -236,12 +241,9 @@ int worker_spawn_replace(const darwin_spawn_files *files, const posix_spawnattr_
         }
         for (size_t index = 0; index < files->file_count && !error; ++index) {
             const darwin_spawn_file *file = &files->files[index];
-            if (passes(file, options.flags) && !darwin_vfd_is_virtual(file->source) &&
+            if (darwin_spawn_file_passes(file, options.flags) && !darwin_vfd_is_virtual(file->source) &&
                 payload_add_file(&ports, file->source) == 0) {
-                fds[launch.state.fd_count++] = (launch_fd){
-                    .fd = file->target,
-                    .non_terminal = terminal_is_non_terminal(file->source),
-                };
+                fds[launch.state.fd_count++] = describe(file);
             }
         }
         if (!error) {

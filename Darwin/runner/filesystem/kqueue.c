@@ -137,6 +137,8 @@ static os_unfair_lock queues_lock = OS_UNFAIR_LOCK_INIT;
 static LIST_HEAD(, darwin_kqueue) queues = LIST_HEAD_INITIALIZER(queues);
 static _Atomic(darwin_kqueue *) descriptors[DARWIN_MAX_FILES];
 static _Atomic uint32_t file_watch_count;
+// How many of them each descriptor has.
+static _Atomic uint16_t file_watches[DARWIN_MAX_FILES];
 static uint64_t last_watch_id;
 
 // A handler of a signal can use queues as well.
@@ -220,6 +222,7 @@ static void remove_watch(darwin_kqueue *queue, event_watch *watch) {
     TAILQ_REMOVE(&queue->watches, watch, link);
     if (watch->client) {
         --file_watch_count;
+        --file_watches[(int)watch->ident];
         fs_client_vnode_unwatch(watch->client, watch->ino, watch->id);
     }
 #ifdef DARWIN_WORKER
@@ -267,15 +270,11 @@ static void remove_file_watch(darwin_kqueue *queue, event_watch *watch) {
     }
 }
 
-int darwin_kqueue_created(int fd) {
-    if (fd < 0) {
-        return -1;
-    }
+bool darwin_kqueue_created(int fd) {
     darwin_kqueue *queue = calloc(1, sizeof(*queue));
     if (!queue) {
-        (close)(fd);
         errno = ENOMEM;
-        return -1;
+        return false;
     }
     queue->fd = fd;
     TAILQ_INIT(&queue->watches);
@@ -283,7 +282,7 @@ int darwin_kqueue_created(int fd) {
     LIST_INSERT_HEAD(&queues, queue, link);
     attach_descriptor(queue, fd);
     unlock_queues(previous);
-    return fd;
+    return true;
 }
 
 void darwin_kqueue_copied(int source, int fd) {
@@ -303,7 +302,7 @@ bool darwin_kqueue_contains(int fd) {
 }
 
 void darwin_kqueue_forget(int fd) {
-    if (fd < 0 || (!find_queue(fd) && !file_watch_count)) {
+    if ((unsigned)fd >= DARWIN_MAX_FILES || (!find_queue(fd) && !file_watches[fd])) {
         return;
     }
     sigset_t previous = lock_queues();
@@ -314,7 +313,7 @@ void darwin_kqueue_forget(int fd) {
     LIST_FOREACH(queue, &queues, link) {
         event_watch *watch, *next;
         TAILQ_FOREACH_SAFE(watch, &queue->watches, link, next) {
-            if (watch->client && watch->ident == (uint64_t)fd) {
+            if (watch->client && (int)watch->ident == fd) {
                 remove_file_watch(queue, watch);
             }
         }
@@ -365,6 +364,7 @@ void darwin_kqueue_fork_child(void) {
     LIST_INIT(&queues);
     memset(descriptors, 0, sizeof(descriptors));
     file_watch_count = 0;
+    memset((void *)file_watches, 0, sizeof(file_watches));
 }
 #endif
 
@@ -440,7 +440,10 @@ static int change_watch(const kevent_call *call, const kevent_head *head, uint32
                 .enabled = true,
             };
             TAILQ_INSERT_TAIL(&queue->watches, watch, link);
-            file_watch_count += !process;
+            if (!process) {
+                ++file_watch_count;
+                ++file_watches[(int)watch->ident];
+            }
         }
 #ifdef DARWIN_WORKER
         else if (process) {

@@ -229,15 +229,7 @@ int darwin_member_fds(pid_t pid, darwin_fd_info **out) {
         if (self && darwin_vfd_is_virtual(files[i].fd)) {
             continue;
         }
-#ifdef DARWIN_WORKER
-        bool listed =
-            self ? darwin_fd_public(files[i].fd) &&
-                       (terminal_known_fd(files[i].fd) ||
-                        (!program_host_file(files[i].fd) && !program_guarded_fd_type(files[i].fd, files[i].type)))
-                 : darwin_fd_public(files[i].fd);
-#else
-        bool listed = self ? darwin_fd_visible(files[i].fd) : darwin_fd_public(files[i].fd);
-#endif
+        bool listed = self ? darwin_fd_listed(files[i].fd, files[i].type) : darwin_fd_public(files[i].fd);
         if (listed) {
             files[visible++] = files[i];
         }

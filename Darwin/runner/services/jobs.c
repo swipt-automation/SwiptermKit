@@ -298,7 +298,7 @@ xpc_object_t darwin_launchd_request(xpc_object_t request) {
 DARWIN_SHIM_AS(swipterm_launchd_request, darwin_launchd_request)
 
 int darwin_launch_socket(int fd) {
-    fd = darwin_fd_created(fd);
+    fd = darwin_fd_imported(fd);
     if (fd >= 0 && darwin_port_socket_proto(fd) == DARWIN_PORT_UDP) {
         int reuse = 0;
         socklen_t size = sizeof(reuse);

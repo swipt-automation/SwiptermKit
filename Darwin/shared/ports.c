@@ -1,6 +1,7 @@
 #include "shared/ports.h"
 
 #include "shared/container.h"
+#include "shared/descriptors.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -394,7 +395,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
                                         ? port_of((struct sockaddr *)&own, own_size)
                                         : nullptr;
         if (!own_port || !container->registry->ports.guest[ntohs(*own_port)]) {
-            return connection;
+            return darwin_fd_created(connection);
         }
         const in_port_t *peer_port = port_of((struct sockaddr *)peer, *length);
         if (!peer_port || !darwin_port_is_local((struct sockaddr *)peer)) {
@@ -403,7 +404,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
         }
         uint16_t source_port = ntohs(*peer_port);
         if (source_port < DARWIN_DOORBELL_PORTS || source_port >= DARWIN_DOORBELL_PORTS_END) {
-            return connection;
+            return darwin_fd_created(connection);
         }
         darwin_doorbell_frame frame;
         if (!read_doorbell_frame(connection, &frame)) {
@@ -434,7 +435,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
             memcpy(peer, &claimed_peer, claimed_len);
             *length = claimed_len;
         }
-        return replaced;
+        return darwin_fd_imported(replaced);
     }
 }
 

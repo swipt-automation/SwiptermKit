@@ -1,5 +1,6 @@
 #include "runner/process/process.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/mounts.h"
 #include "runner/filesystem/vfd.h"
@@ -60,9 +61,11 @@ static void fork_prepare(void) {
     if (pipe(fork_barrier) < 0) {
         fork_barrier[0] = -1;
     }
+    darwin_fd_fork_prepare();
 }
 
 static void fork_unlock(bool child) {
+    darwin_fd_fork_done(child);
     if (fork_barrier[0] >= 0) {
         int saved = errno;
         close(fork_barrier[1]);

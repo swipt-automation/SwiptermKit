@@ -1,6 +1,6 @@
+#include "runner/filesystem/descriptors.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "shared/descriptors.h"
 #include "shared/files.h"
 #include "shared/ipc.h"
 
@@ -65,6 +65,9 @@ static uint32_t shim_notify_register_file_descriptor(const char *name, int *fd, 
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_file_descriptor(key, fd, flags, token);
     free(key);
+    if (result == NOTIFY_STATUS_OK && (flags & NOTIFY_REUSE) == 0) {
+        darwin_fd_created_at(*fd);
+    }
     return result;
 }
 DARWIN_SHIM(notify_register_file_descriptor)

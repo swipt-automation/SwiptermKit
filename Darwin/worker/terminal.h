@@ -8,7 +8,6 @@
 // Finds the terminal behind a descriptor. The handle stays valid until terminal_leave.
 bool terminal_enter(int fd, darwin_pty_handle *handle);
 void terminal_leave(void);
-bool terminal_known_fd(int fd);
 bool terminal_is_non_terminal(int fd);
 void terminal_mark_non_terminal(int fd);
 void terminal_inherit(int source, int target);
@@ -27,8 +26,6 @@ bool terminal_slave_path(int fd, char *buffer, size_t size);
 
 ssize_t guest_read(int fd, void *buffer, size_t size);
 ssize_t guest_write(int fd, const void *buffer, size_t size);
-int guest_close(int fd);
-int guest_dup2(int fd, int target);
 int guest_isatty(int fd);
 int guest_ioctl(int fd, unsigned long request, ...);
 int guest_tcgetattr(int fd, struct termios *termios);

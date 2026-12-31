@@ -282,7 +282,7 @@ DARWIN_SHIM(getpeername)
 static int shim_accept(int fd, struct sockaddr *address, socklen_t *length) {
     struct sockaddr_storage host;
     socklen_t size;
-    int result = darwin_fd_created(darwin_port_accept(&darwin_runtime, fd, &host, &size));
+    int result = darwin_port_accept(&darwin_runtime, fd, &host, &size);
     if (result >= 0 && address != nullptr) {
         address_out(result, &host, size, false, address, length);
     }
@@ -456,7 +456,7 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
                 int *fds = (int *)CMSG_DATA(c);
                 for (size_t i = 0; i < n; ++i) {
                     int received = darwin_vfd_receive(fds[i]);
-                    fds[i] = received == -ENOENT ? darwin_fd_created(fds[i]) : received;
+                    fds[i] = received == -ENOENT ? darwin_fd_imported(fds[i]) : received;
                 }
             }
         }
@@ -467,6 +467,45 @@ static ssize_t shim_recvmsg(int fd, struct msghdr *message, int flags) {
     }
 }
 DARWIN_SHIM(recvmsg)
+
+// From bsd/sys/socket_private.h in xnu.
+struct msghdr_x {
+    void *msg_name;
+    socklen_t msg_namelen;
+    struct iovec *msg_iov;
+    int msg_iovlen;
+    void *msg_control;
+    socklen_t msg_controllen;
+    int msg_flags;
+    size_t msg_datalen;
+};
+
+static ssize_t shim_recvmsg_x(int fd, struct msghdr_x *messages, unsigned count, int flags) {
+    unsigned received = 0;
+    ssize_t length = 1;
+    while (received < count && length > 0) {
+        struct msghdr_x *item = &messages[received];
+        struct msghdr message = {
+            .msg_name = item->msg_name,
+            .msg_namelen = item->msg_namelen,
+            .msg_iov = item->msg_iov,
+            .msg_iovlen = item->msg_iovlen,
+            .msg_control = item->msg_control,
+            .msg_controllen = item->msg_controllen,
+        };
+        length = shim_recvmsg(fd, &message, received == 0 ? flags : flags | MSG_DONTWAIT);
+        if (length < 0) {
+            return received == 0 ? -1 : (ssize_t)received;
+        }
+        item->msg_namelen = message.msg_namelen;
+        item->msg_controllen = message.msg_controllen;
+        item->msg_flags = message.msg_flags;
+        item->msg_datalen = (size_t)length;
+        ++received;
+    }
+    return received;
+}
+DARWIN_SHIM(recvmsg_x)
 
 static void patch_outbound_udp_cmsg(struct msghdr *message, const struct sockaddr_storage *relay) {
     for (struct cmsghdr *c = CMSG_FIRSTHDR(message); c != nullptr; c = CMSG_NXTHDR(message, c)) {

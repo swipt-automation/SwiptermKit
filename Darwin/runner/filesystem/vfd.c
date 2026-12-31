@@ -14,7 +14,6 @@
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
 #include "worker/program.h"
-#include "worker/stdio.h"
 #include "worker/terminal.h"
 #endif
 
@@ -121,7 +120,8 @@ static size_t vfd_ext_cap;
 static int vfd_high = -1;
 // Whether the process can have locks that end when it closes any descriptor of their file.
 static _Atomic bool process_locks;
-// The kernel has a duplicate of this descriptor of /dev/null for every virtual one, so that nobody else gets its number.
+// The kernel has a duplicate of this descriptor of /dev/null for every virtual one, so that nobody else gets its
+// number.
 static int null_fd = -1;
 // The standard descriptors that host code uses, whatever becomes of them.
 static uint8_t host_standard;
@@ -286,16 +286,6 @@ static int null_descriptor(void) {
     }
     int fd = null_fd;
     os_unfair_lock_unlock(&vfd_lock);
-    return fd;
-}
-
-// Gives a virtual descriptor a number, with what the kernel has for `source`.
-static int number_take(int source, int minimum, bool cloexec, bool clofork) {
-    int fd = source < 0 ? -1 : fcntl(source, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, minimum);
-    fd = fd < 0 ? -1 : darwin_fd_created_from(fd, source, minimum <= STDERR_FILENO);
-    if (fd >= 0 && clofork) {
-        fcntl(fd, F_SETFD, FD_CLOFORK | (cloexec ? FD_CLOEXEC : 0));
-    }
     return fd;
 }
 
@@ -538,7 +528,7 @@ static fpos_t runner_std_seek(void *cookie, fpos_t off, int whence) {
 static int runner_std_close(void *cookie) {
     FILE *f = cookie;
     if (f->_file >= 0 && darwin_vfd_is_virtual(f->_file)) {
-        return darwin_vfd_close(f->_file);
+        return shim_close(f->_file);
     }
     int idx = std_index(f);
     return idx >= 0 && orig_std_close[idx] ? orig_std_close[idx](cookie) : 0;
@@ -676,7 +666,8 @@ bool darwin_vfd_get_file(int fd, darwin_vfd_file *file) {
     if (s != nullptr) {
         vfd_local_ofd *ofd = ofd_get(s->local_idx);
         if (ofd != nullptr && ofd->in_use) {
-            *file = (darwin_vfd_file){.client = ofd->client, .ino = ofd->ino, .ofd_id = ofd->ofd_id, .device = ofd->device};
+            *file =
+                (darwin_vfd_file){.client = ofd->client, .ino = ofd->ino, .ofd_id = ofd->ofd_id, .device = ofd->device};
             ok = true;
         }
     }
@@ -722,7 +713,7 @@ int darwin_vfd_get_status_flags(int fd) {
 }
 
 // Places an open file at a number that the kernel has reserved.
-static int install(int fd, const darwin_vfd_file *file, uint32_t status_flags, bool locked, uint8_t flags) {
+static bool install(int fd, const darwin_vfd_file *file, uint32_t status_flags, bool locked, uint8_t flags) {
     os_unfair_lock_lock(&vfd_lock);
     bool shared = (status_flags & O_APPEND) != 0;
     bool server_shared = false;
@@ -735,61 +726,59 @@ static int install(int fd, const darwin_vfd_file *file, uint32_t status_flags, b
     }
     os_unfair_lock_unlock(&vfd_lock);
     if (local_idx == 0) {
-        (close)(fd);
         errno = ENOMEM;
-        return -1;
     }
-    return fd;
+    return local_idx != 0;
 }
 
 int darwin_vfd_install(const darwin_vfd_file *file, int open_flags, bool cloexec, bool clofork) {
-    int fd = number_take(null_descriptor(), 0, cloexec, clofork);
-    if (fd < 0) {
-        return -1;
-    }
-    fd = install(fd, file, (uint32_t)open_flags & VFD_STATUS_FLAGS, (open_flags & (O_EXLOCK | O_SHLOCK)) != 0,
-                 slot_flags(cloexec, clofork));
-#ifdef DARWIN_WORKER
-    terminal_mark_non_terminal(fd);
-#endif
-    return fd;
+    int null = null_descriptor();
+    int number = null < 0 ? -1 : fcntl(null, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
+    uint8_t flags = slot_flags(cloexec, clofork);
+    return darwin_fd_created_with(number, ^bool(int fd) {
+        if (clofork) {
+            fcntl(fd, F_SETFD, flags);
+        }
+        return install(fd, file, (uint32_t)open_flags & VFD_STATUS_FLAGS, (open_flags & (O_EXLOCK | O_SHLOCK)) != 0,
+                       flags);
+    });
 }
 
 int darwin_vfd_install_at(int target, const darwin_vfd_file *file, int open_flags, bool cloexec, bool clofork) {
-    if (!darwin_fd_public(target) || (dup2)(null_descriptor(), target) < 0) {
-        errno = EBADF;
-        return -1;
-    }
     uint8_t flags = slot_flags(cloexec, clofork);
-    if (flags != 0) {
-        fcntl(target, F_SETFD, flags);
-    }
-    darwin_vfd_replaced(target);
     uint32_t status_flags = (uint32_t)open_flags;
     fs_client_ofd_info(file->client, file->ofd_id, nullptr, &status_flags, nullptr);
-    if (install(target, file, status_flags & VFD_STATUS_FLAGS, false, flags) < 0) {
-        return -1;
-    }
+    return darwin_fd_placed_with(null_descriptor(), target, flags, ^bool(int fd) {
+        if (!install(fd, file, status_flags & VFD_STATUS_FLAGS, false, flags)) {
+            return false;
+        }
 #ifdef DARWIN_WORKER
-    terminal_mark_non_terminal(target);
-    stdio_reopened(target);
+        terminal_mark_non_terminal(fd);
 #endif
-    use_standard(target);
-    return target;
+        use_standard(fd);
+        return true;
+    });
 }
 
-// Lets go of the open file whose number the kernel gave to something else.
-void darwin_vfd_replaced(int fd) {
+bool darwin_vfd_release(int fd, int *error_out) {
     vfd_close_work work = {};
     os_unfair_lock_lock(&vfd_lock);
+    bool virtual = slot_virtual_locked(fd) != nullptr;
     vfd_slot *slot = slot_get(fd);
     if (slot != nullptr && slot->kind == VFD_KIND_VIRTUAL) {
         ofd_release_locked(slot->local_idx, &work);
         *slot = (vfd_slot){};
     }
     os_unfair_lock_unlock(&vfd_lock);
+    *error_out = -descriptor_finish_close(&work);
+    return virtual;
+}
+
+// Lets go of the open file whose number the kernel gave to something else.
+void darwin_vfd_replaced(int fd) {
     int saved = errno;
-    descriptor_finish_close(&work);
+    int error;
+    darwin_vfd_release(fd, &error);
     errno = saved;
 }
 
@@ -914,87 +903,23 @@ int darwin_vfd_receive(int token) {
     return fd;
 }
 
-int darwin_vfd_close(int fd) {
-    darwin_kqueue_forget(fd);
-    vfd_close_work work = {};
-    os_unfair_lock_lock(&vfd_lock);
-    bool virtual = slot_virtual_locked(fd) != nullptr;
-    vfd_slot *slot = slot_get(fd);
-    if (slot != nullptr && slot->kind == VFD_KIND_VIRTUAL) {
-        ofd_release_locked(slot->local_idx, &work);
-        *slot = (vfd_slot){};
-    }
-    os_unfair_lock_unlock(&vfd_lock);
-    if (virtual) {
-        (close)(fd);
-    }
-    int err = descriptor_finish_close(&work);
-    if (!virtual) {
-        return 1;
-    }
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
-}
-
-// Makes `target`, for which the kernel has the same as for `fd` already, the same open file.
-static int slot_copy(int fd, int target, uint8_t flags) {
+bool darwin_vfd_share(int fd, int target, uint8_t flags) {
     os_unfair_lock_lock(&vfd_lock);
     const vfd_slot *source = slot_virtual_locked(fd);
-    if (source == nullptr || slot_ensure(target) == nullptr) {
-        os_unfair_lock_unlock(&vfd_lock);
-        (close)(target);
-        errno = source == nullptr ? EBADF : ENOMEM;
-        return -1;
+    int error = source == nullptr ? EBADF : slot_ensure(target) == nullptr ? ENOMEM : 0;
+    if (error == 0) {
+        // The slots can have moved.
+        source = slot_get(fd);
+        ofd_get(source->local_idx)->refs++;
+        slot_fill_locked(target, source->local_idx, flags | (source->flags & VFD_FLAG_HOST));
     }
-    ofd_get(source->local_idx)->refs++;
-    slot_fill_locked(target, source->local_idx, flags | (source->flags & VFD_FLAG_HOST));
     os_unfair_lock_unlock(&vfd_lock);
-#ifdef DARWIN_WORKER
-    terminal_mark_non_terminal(target);
-    stdio_reopened(target);
-#endif
+    if (error != 0) {
+        errno = error;
+        return false;
+    }
     use_standard(target);
-    return target;
-}
-
-int darwin_vfd_dup(int fd, int minimum, bool cloexec, bool clofork) {
-    int target = number_take(fd, minimum, cloexec, clofork);
-    return target < 0 ? -1 : slot_copy(fd, target, slot_flags(cloexec, clofork));
-}
-
-int darwin_vfd_dup2(int fd, int target, bool cloexec) {
-    if (!darwin_fd_visible(fd) || !darwin_fd_visible(target)) {
-        errno = EBADF;
-        return -1;
-    }
-    bool virtual = darwin_vfd_is_virtual(fd);
-    if (fd == target) {
-        return virtual ? target : -2;
-    }
-    if (!virtual) {
-        if (darwin_vfd_is_virtual(target)) {
-            if (fcntl(fd, F_GETFD) < 0) {
-                return -1;
-            }
-            darwin_vfd_close(target);
-        }
-        return -2;
-    }
-    darwin_kqueue_forget(target);
-    if ((dup2)(fd, target) < 0) {
-        return -1;
-    }
-    if (cloexec) {
-        fcntl(target, F_SETFD, FD_CLOEXEC);
-    }
-#ifdef DARWIN_WORKER
-    terminal_forget(target);
-#endif
-    darwin_vfd_replaced(target);
-    return slot_copy(fd, target, slot_flags(cloexec, false));
+    return true;
 }
 
 void darwin_vfd_close_all(bool only_close_on_exec) {
@@ -1002,8 +927,11 @@ void darwin_vfd_close_all(bool only_close_on_exec) {
     int high = vfd_high;
     os_unfair_lock_unlock(&vfd_lock);
     for (int fd = 0; fd <= high; ++fd) {
-        if (!only_close_on_exec || (darwin_vfd_get_fd_flags(fd) & FD_CLOEXEC) != 0) {
-            darwin_vfd_close(fd);
+        int flags = darwin_vfd_get_fd_flags(fd);
+        if (flags < 0) {
+            darwin_vfd_host_closed(fd);
+        } else if (!only_close_on_exec || (flags & FD_CLOEXEC) != 0) {
+            darwin_fd_discard(fd);
         }
     }
 }
@@ -1592,8 +1520,7 @@ static int lock_range(vfd_local_ofd *ofd, const struct flock *request, int64_t *
 
 static int vfd_fcntl_lock(int fd, int command, struct flock *request, uint64_t timeout) {
     bool query = command == F_GETLK || command == F_OFD_GETLK;
-    bool of_process =
-        command == F_GETLK || command == F_SETLK || command == F_SETLKW || command == F_SETLKWTIMEOUT;
+    bool of_process = command == F_GETLK || command == F_SETLK || command == F_SETLKW || command == F_SETLKWTIMEOUT;
     fs_lock_kind kind = of_process ? FS_LOCK_PROCESS : FS_LOCK_OPEN_FILE;
     bool exclusive = request->l_type == F_WRLCK;
     uint16_t local_idx = 0;
@@ -1691,11 +1618,11 @@ int darwin_vfd_get_path(const darwin_vfd_file *file, char guest[DARWIN_PATH_MAX]
 int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
     switch (command) {
     case F_DUPFD:
-        return darwin_vfd_dup(fd, (int)argument, false, false);
+        return darwin_fd_duplicate(fd, (int)argument, 0);
     case F_DUPFD_CLOEXEC:
-        return darwin_vfd_dup(fd, (int)argument, true, false);
+        return darwin_fd_duplicate(fd, (int)argument, FD_CLOEXEC);
     case F_DUPFD_CLOFORK:
-        return darwin_vfd_dup(fd, (int)argument, false, true);
+        return darwin_fd_duplicate(fd, (int)argument, FD_CLOFORK);
     case F_GETFD: {
         int flags = darwin_vfd_get_fd_flags(fd);
         if (flags < 0) {
@@ -1721,7 +1648,9 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
             return -1;
         }
         int err = 0;
+
         enum : uint32_t { CHANGEABLE = O_APPEND | O_NONBLOCK | O_SYNC | O_DSYNC };
+
         uint32_t next = (ofd->status_flags & ~CHANGEABLE) | ((uint32_t)argument & CHANGEABLE);
         if ((next & O_APPEND) != 0) {
             err = ensure_shared_ofd_locked(ofd);
@@ -2200,8 +2129,9 @@ int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_tra
     os_unfair_lock_lock(&vfd_lock);
     for (size_t i = 0; err == 0 && i < files->file_count; ++i) {
         const darwin_spawn_file *f = &files->files[i];
-        if (!f->close_on_exec && !(f->untouched && (flags & POSIX_SPAWN_CLOEXEC_DEFAULT)) &&
-            transfer_add_locked(f->source, f->target, 0, &items[count], &clients[count])) {
+        if (darwin_spawn_file_passes(f, flags) &&
+            transfer_add_locked(f->source, f->target, f->close_on_fork ? FD_CLOFORK : 0, &items[count],
+                                &clients[count])) {
             ++count;
         }
     }
@@ -2231,6 +2161,7 @@ int darwin_vfd_import(pid_t pid, fs_transfer_ref transfer) {
                 file = (darwin_vfd_file){.client = client, .ofd_id = fds[i].ofd_id};
                 uint32_t status = 0;
                 fs_client_ofd_info(client, file.ofd_id, &file.ino, &status, nullptr);
+                darwin_fd_claim(fds[i].fd);
                 darwin_vfd_install_at(fds[i].fd, &file, (int)status, (fds[i].fd_flags & FD_CLOEXEC) != 0,
                                       (fds[i].fd_flags & FD_CLOFORK) != 0);
             }
@@ -2321,6 +2252,7 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
     cwd_file = saved->cwd;
     os_unfair_lock_unlock(&vfd_lock);
     for (uint32_t i = 0; i < saved->count; ++i) {
+        darwin_fd_claim(saved->items[i].fd);
         int dup_of = -1;
         for (uint32_t j = 0; j < i; ++j) {
             if (saved->items[j].orig_local_idx == saved->items[i].orig_local_idx) {
@@ -2329,11 +2261,7 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
             }
         }
         if (dup_of >= 0) {
-            uint8_t flags = saved->items[i].fd_flags & FD_CLOFORK;
-            if ((dup2)(dup_of, saved->items[i].fd) >= 0) {
-                fcntl(saved->items[i].fd, F_SETFD, flags);
-                slot_copy(dup_of, saved->items[i].fd, flags);
-            }
+            darwin_fd_copy(dup_of, saved->items[i].fd, saved->items[i].fd_flags & FD_CLOFORK);
             continue;
         }
         int fd = darwin_vfd_install_at(saved->items[i].fd, &saved->items[i].file, (int)saved->items[i].status_flags,

@@ -40,8 +40,6 @@
 #define sigaction(number, action, old) guest_sigaction(number, action, old)
 #define pthread_sigmask(how, set, old) guest_sigmask(how, set, old)
 
-#define close(fd) guest_close(fd)
-#define dup2(fd, target) guest_dup2(fd, target)
 #define read(fd, buffer, size) guest_read(fd, buffer, size)
 #define write(fd, buffer, size) guest_write(fd, buffer, size)
 #define isatty(fd) guest_isatty(fd)

@@ -294,7 +294,7 @@ static int directory_free(DIR *dir, bool keep) {
     }
     free(found->base.__dd_buf);
     free(found);
-    return keep ? fd : darwin_vfd_close(fd);
+    return keep ? fd : shim_close(fd);
 }
 
 int darwin_closedir(DIR *dir) {

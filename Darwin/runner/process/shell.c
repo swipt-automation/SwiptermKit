@@ -1,6 +1,6 @@
 #include "runner/process/spawn.h"
 
-#include "runner/filesystem/vfd.h"
+#include "runner/filesystem/filesystem.h"
 #include "runner/process/process.h"
 #include "runner/shim.h"
 #include "runner/system/environment.h"
@@ -71,7 +71,7 @@ static shell_stream *shell_streams;
 
 static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet, pid_t *pid) {
     int pair[2];
-    if ((duplex ? socketpair(AF_UNIX, SOCK_STREAM, 0, pair) : pipe(pair)) < 0) {
+    if ((duplex ? shim_socketpair(AF_UNIX, SOCK_STREAM, 0, pair) : shim_pipe(pair)) < 0) {
         return -1;
     }
     int parent = pair[reading ? 0 : 1], child = pair[reading ? 1 : 0];
@@ -96,9 +96,9 @@ static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet,
     if (actions) {
         shim_posix_spawn_file_actions_destroy(&actions);
     }
-    close(child);
+    shim_close(child);
     if (error) {
-        close(parent);
+        shim_close(parent);
         errno = error;
         return -1;
     }
@@ -125,7 +125,7 @@ static FILE *shim_popen(const char *command, const char *mode) {
     entry->stream = fdopen(fd, duplex ? "r+" : reading ? "r" : "w");
     if (!entry->stream) {
         int error = errno;
-        close(fd);
+        shim_close(fd);
         shell_wait(entry->pid);
         free(entry);
         errno = error;
@@ -273,7 +273,7 @@ static int shim_wordexp(const char *words, wordexp_t *result, int flags) {
             break;
         }
     }
-    close(fd);
+    shim_close(fd);
     int status = shell_wait(pid);
     if (error || !WIFEXITED(status) || WEXITSTATUS(status)) {
         free(output);

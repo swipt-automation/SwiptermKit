@@ -414,9 +414,9 @@ int fork_parent(fork_context *context) {
     }
     if (context->kind == FORK_TERMINAL) {
         int error = errno;
-        guest_close((int)context->state[1]);
+        shim_close((int)context->state[1]);
         if (process < 0) {
-            guest_close((int)context->state[0]);
+            shim_close((int)context->state[0]);
         } else {
             int master = (int)context->state[0];
             *(int *)context->arguments[0] = master;
@@ -550,6 +550,7 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     heap_restored();
     // It is still the state of the other process.
     darwin_vfd_post_fork_reset();
+    darwin_fd_state_reset();
     darwin_fd_unlimited_restored();
     error = payload_take_files(ports, fds, launch->state.fd_count, launch->state.has_virtual_cwd, error_message);
     if (!error) {
@@ -623,15 +624,15 @@ int fork_child(fork_context *context) {
         if (result == 0 && !keep_descriptors) {
             int fd = shim_open("/dev/null", O_RDWR);
             for (int target = 0; fd >= 0 && target <= STDERR_FILENO; ++target) {
-                guest_dup2(fd, target);
+                shim_dup2(fd, target);
             }
             if (fd > STDERR_FILENO) {
-                guest_close(fd);
+                shim_close(fd);
             }
             result = fd < 0 ? -1 : 0;
         }
     } else if (context->kind == FORK_TERMINAL) {
-        guest_close((int)context->state[0]);
+        shim_close((int)context->state[0]);
         guest_login_tty((int)context->state[1]);
     }
     return result;

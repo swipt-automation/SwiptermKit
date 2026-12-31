@@ -74,6 +74,13 @@ bool program_host_file(int fd) {
     return (unsigned)fd < FD_SETSIZE && FD_ISSET(fd, &host_files);
 }
 
+void program_host_file_closed(int fd) {
+    if (program_host_file(fd)) {
+        __atomic_fetch_and(&host_files.fds_bits[fd / __DARWIN_NFDBITS], ~(1U << (fd % __DARWIN_NFDBITS)),
+                           __ATOMIC_RELAXED);
+    }
+}
+
 static uint64_t host_files_mask_64(void) {
     uint64_t mask = 0;
     for (int fd = 0; fd < 64; ++fd) {
@@ -238,8 +245,7 @@ bool program_has_guarded_files(void) {
     bool found = false;
     for (int index = 0; index < count; ++index) {
         int fd = files[index].fd;
-        if (darwin_fd_public(fd) && !terminal_known_fd(fd) && !program_host_file(fd) &&
-            program_guarded_fd_type(fd, files[index].type)) {
+        if (darwin_fd_public(fd) && !program_host_file(fd) && !darwin_fd_listed(fd, files[index].type)) {
             found = true;
             break;
         }
@@ -262,8 +268,7 @@ bool program_prepare_replace(void) {
     }
     for (int index = 0; index < count; ++index) {
         int fd = files[index].fd;
-        if (darwin_fd_public(fd) && !terminal_known_fd(fd) && !program_host_file(fd) &&
-            program_guarded_fd_type(fd, files[index].type)) {
+        if (darwin_fd_public(fd) && !program_host_file(fd) && !darwin_fd_listed(fd, files[index].type)) {
             if (files != stack_files) {
                 free(files);
             }
@@ -278,9 +283,7 @@ bool program_prepare_replace(void) {
         }
         int flags = fcntl(fd, F_GETFD);
         if (flags >= 0 && (flags & FD_CLOEXEC)) {
-            terminal_forget(fd);
-            darwin_kqueue_forget(fd);
-            close(fd);
+            darwin_fd_discard(fd);
         }
     }
     darwin_vfd_close_all(true);
@@ -352,8 +355,8 @@ int payload_open_files(payload_ports *ports, launch_fd **fds_out, uint32_t *coun
         if (payload_add_file(ports, fd) == 0) {
             fds[used++] = (launch_fd){
                 .fd = fd,
-                .close_on_exec = (flags & FD_CLOEXEC) != 0,
-                .non_terminal = files[index].type != XNU_PROX_FDTYPE_SOCKET || terminal_is_non_terminal(fd),
+                .fd_flags = (uint8_t)(flags & (FD_CLOEXEC | FD_CLOFORK)),
+                .state = darwin_fd_state_export(fd),
             };
         }
     }
@@ -382,10 +385,7 @@ static int take_file(mach_port_t port, const launch_fd *file) {
         }
         close(fd);
     }
-    fcntl(file->fd, F_SETFD, file->close_on_exec ? FD_CLOEXEC : 0);
-    if (file->non_terminal) {
-        terminal_mark_non_terminal(file->fd);
-    }
+    fcntl(file->fd, F_SETFD, file->fd_flags);
     return 0;
 }
 
@@ -408,6 +408,7 @@ int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t co
             return darwin_error(error_message, "receive", name, error);
         }
     }
+    darwin_fd_states_import(fds, count);
     return 0;
 }
 
@@ -676,10 +677,13 @@ int program_launch(darwin_assignment *assignment, char **error_message) {
 }
 
 void program_replace(void) {
+    static launch_fd files[DARWIN_MAX_FILES];
+    uint32_t count = darwin_fd_states_collect(files);
     sigset_t mask = thread_self()->mask, ignored = signals_ignored();
     darwin_vfd_saved *saved = darwin_vfd_save_for_replace();
     program_discard();
     darwin_vfd_restore_after_replace(saved);
+    darwin_fd_states_import(files, count);
     int status = enter_program(mask, ignored, true);
     signals_resume();
     worker_exit(status);
@@ -700,7 +704,7 @@ void program_close_files(bool only_close_on_exec) {
             if (!darwin_fd_public(fd) || program_host_file(fd) || darwin_vfd_is_virtual(fd)) {
                 continue;
             }
-            if (!terminal_known_fd(fd) && program_guarded_fd_type(fd, files[index].type)) {
+            if (!darwin_fd_listed(fd, files[index].type)) {
                 worker_taint();
                 if ((unsigned)fd < 64) {
                     mask |= 1ULL << fd;
@@ -709,9 +713,7 @@ void program_close_files(bool only_close_on_exec) {
             }
             int flags = only_close_on_exec ? fcntl(fd, F_GETFD) : FD_CLOEXEC;
             if (flags >= 0 && (flags & FD_CLOEXEC)) {
-                terminal_forget(fd);
-                darwin_kqueue_forget(fd);
-                close(fd);
+                darwin_fd_discard(fd);
                 found |= size == sizeof(files);
             }
         }

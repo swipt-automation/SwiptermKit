@@ -38,6 +38,7 @@ void program_record_files(void);
 uint64_t program_host_fd_mask(void);
 uint64_t program_idle_fd_mask(void);
 bool program_host_file(int fd);
+void program_host_file_closed(int fd);
 bool program_guarded_fd_type(int fd, uint32_t type);
 bool program_guarded_fd(int fd);
 bool program_has_guarded_files(void);

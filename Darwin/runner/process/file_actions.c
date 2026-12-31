@@ -203,6 +203,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
             *find_file(files, open[i].fd) = (darwin_spawn_file){.target = open[i].fd,
                                                                 .source = open[i].fd,
                                                                 .close_on_exec = (flags & FD_CLOEXEC) != 0,
+                                                                .close_on_fork = (flags & FD_CLOFORK) != 0,
                                                                 .untouched = true};
         }
     }
@@ -244,14 +245,31 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
     if (virtual_count < 0) {
         return ENOMEM;
     }
-    size_t file_cap = (size_t)virtual_count + action_count;
+    launch_fd *known = malloc(DARWIN_MAX_FILES * sizeof(*known));
+    if (!known) {
+        free(virtual_fds);
+        return ENOMEM;
+    }
+    uint32_t known_count = darwin_fd_states_collect(known);
+    size_t file_cap = (size_t)virtual_count + known_count + action_count;
     if (file_cap > 0) {
         files->files = calloc(file_cap, sizeof(*files->files));
         if (!files->files) {
+            free(known);
             free(virtual_fds);
             return ENOMEM;
         }
     }
+    for (uint32_t i = 0; i < known_count; ++i) {
+        set_file(files, known[i].fd, known[i].fd);
+        *find_file(files, known[i].fd) = (darwin_spawn_file){
+            .target = known[i].fd,
+            .source = known[i].fd,
+            .close_on_exec = (known[i].fd_flags & FD_CLOEXEC) != 0,
+            .untouched = true,
+        };
+    }
+    free(known);
     for (int i = 0; i < virtual_count; ++i) {
         int flags = darwin_vfd_get_fd_flags(virtual_fds[i]);
         if (flags >= 0) {
@@ -307,7 +325,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, darwin_spaw
         }
         case ACTION_FCHDIR: {
             darwin_spawn_file *af = find_file(files, action->fd);
-            if (af) {
+            if (af && darwin_vfd_is_virtual(af->source)) {
                 files->dirfd = af->source;
             } else {
                 files->dirfd = action->fd;

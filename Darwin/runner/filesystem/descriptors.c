@@ -7,14 +7,16 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
-#include "shared/files.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <os/lock.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -23,6 +25,7 @@
 #include "worker/control.h"
 #include "worker/process.h"
 #include "worker/program.h"
+#include "worker/signals.h"
 #include "worker/terminal.h"
 
 enum : int { GUEST_FD_FLOOR = 64 };
@@ -38,6 +41,53 @@ static size_t main_stack_size;
 
 static _Atomic uint8_t udp_flags[DARWIN_MAX_FILES];
 static uint16_t udp_next[DARWIN_MAX_FILES];
+static os_unfair_lock udp_lock = OS_UNFAIR_LOCK_INIT;
+#ifdef DARWIN_WORKER
+// The descriptors that belong to the program. Host code can close one and use its number again without notice, so that
+// this can be wrong, and nothing is remembered about the others.
+static _Atomic bool claimed[DARWIN_MAX_FILES];
+#endif
+
+// A handler of a signal can close descriptors and start programs as well.
+static sigset_t lock_udp(void) {
+    sigset_t previous;
+#ifdef DARWIN_WORKER
+    signals_block_async(&previous);
+#else
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+#endif
+    os_unfair_lock_lock(&udp_lock);
+    return previous;
+}
+
+static void unlock_udp(sigset_t previous) {
+    os_unfair_lock_unlock(&udp_lock);
+#ifdef DARWIN_WORKER
+    signals_unblock_async(&previous);
+#else
+    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+#endif
+}
+
+#ifndef DARWIN_WORKER
+static sigset_t fork_mask;
+
+void darwin_fd_fork_prepare(void) {
+    fork_mask = lock_udp();
+}
+
+void darwin_fd_fork_done(bool child) {
+    if (child) {
+        // Its owner is a thread of the parent.
+        udp_lock = OS_UNFAIR_LOCK_INIT;
+        pthread_sigmask(SIG_SETMASK, &fork_mask, nullptr);
+    } else {
+        unlock_udp(fork_mask);
+    }
+}
+#endif
 
 uint8_t darwin_udp_flags(int fd) {
     return (unsigned)fd < DARWIN_MAX_FILES ? atomic_load_explicit(&udp_flags[fd], memory_order_relaxed) : 0;
@@ -47,20 +97,20 @@ void darwin_udp_mark(int fd, uint8_t flags) {
     if ((unsigned)fd >= DARWIN_MAX_FILES || (darwin_udp_flags(fd) & flags) == flags) {
         return;
     }
-    pthread_mutex_lock(&darwin_locks.ports);
+    sigset_t mask = lock_udp();
     int current = fd;
     do {
         udp_flags[current] |= flags;
         current = udp_next[current] - 1;
     } while (current >= 0 && current != fd);
-    pthread_mutex_unlock(&darwin_locks.ports);
+    unlock_udp(mask);
 }
 
 static void udp_replace(int fd, int source) {
     if ((unsigned)fd >= DARWIN_MAX_FILES || fd == source || (!darwin_udp_flags(fd) && !darwin_udp_flags(source))) {
         return;
     }
-    pthread_mutex_lock(&darwin_locks.ports);
+    sigset_t mask = lock_udp();
     if (udp_next[fd]) {
         int previous = udp_next[fd] - 1;
         while (udp_next[previous] != fd + 1) {
@@ -74,7 +124,73 @@ static void udp_replace(int fd, int source) {
         udp_next[fd] = udp_next[source] ?: source + 1;
         udp_next[source] = fd + 1;
     }
-    pthread_mutex_unlock(&darwin_locks.ports);
+    unlock_udp(mask);
+}
+
+darwin_fd_state darwin_fd_state_export(int fd) {
+    darwin_fd_state state = {};
+#ifdef DARWIN_WORKER
+    state.non_terminal = terminal_is_non_terminal(fd);
+#endif
+    if (!darwin_udp_flags(fd)) {
+        return state;
+    }
+    sigset_t mask = lock_udp();
+    int first = fd;
+    for (int next = udp_next[fd] - 1; next >= 0 && next != fd; next = udp_next[next] - 1) {
+        first = MIN(first, next);
+    }
+    state.udp_socket = (uint16_t)first;
+    state.udp_flags = udp_flags[fd];
+    unlock_udp(mask);
+    return state;
+}
+
+uint32_t darwin_fd_states_collect(launch_fd fds[]) {
+    uint32_t count = 0;
+    for (int fd = 0; fd < DARWIN_MAX_FILES; ++fd) {
+        if ((!darwin_udp_flags(fd) && !darwin_fd_claimed(fd)) || darwin_vfd_is_virtual(fd) ||
+            darwin_kqueue_contains(fd)) {
+            continue;
+        }
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) {
+            fds[count++] = (launch_fd){.fd = fd,
+                                       .fd_flags = (uint8_t)(flags & (FD_CLOEXEC | FD_CLOFORK)),
+                                       .state = darwin_fd_state_export(fd)};
+        }
+    }
+    return count;
+}
+
+void darwin_fd_states_import(const launch_fd *fds, size_t count) {
+    for (size_t index = 0; index < count; ++index) {
+        int fd = fds[index].fd;
+        const darwin_fd_state *state = &fds[index].state;
+        int shared_with = -1;
+        for (size_t earlier = 0; state->udp_flags && shared_with < 0 && earlier < index; ++earlier) {
+            if (fds[earlier].state.udp_flags && fds[earlier].state.udp_socket == state->udp_socket) {
+                shared_with = fds[earlier].fd;
+            }
+        }
+        udp_replace(fd, shared_with);
+        darwin_udp_mark(fd, state->udp_flags);
+#ifdef DARWIN_WORKER
+        darwin_fd_claim(fd);
+        if (state->non_terminal) {
+            terminal_mark_non_terminal(fd);
+        }
+#endif
+    }
+}
+
+void darwin_fd_state_reset(void) {
+    udp_lock = OS_UNFAIR_LOCK_INIT;
+    memset((void *)udp_flags, 0, sizeof(udp_flags));
+    memset(udp_next, 0, sizeof(udp_next));
+#ifdef DARWIN_WORKER
+    memset((void *)claimed, 0, sizeof(claimed));
+#endif
 }
 
 int darwin_fd_init(void) {
@@ -255,57 +371,276 @@ static int lift_fd(int fd) {
     return fd;
 }
 
-int darwin_fd_lift(int fd) {
-    if (fd < 0) {
-        return -1;
-    }
-    fd = lift_fd(fd);
-    if (fd >= soft_limit) {
-        (close)(fd);
-        errno = EMFILE;
-        return -1;
-    }
-    return fd;
+// MARK: - Ownership
+
+bool darwin_fd_claimed(int fd) {
+#ifdef DARWIN_WORKER
+    return (unsigned)fd < DARWIN_MAX_FILES && atomic_load_explicit(&claimed[fd], memory_order_relaxed);
+#else
+    (void)fd;
+    return false;
+#endif
 }
 
-int darwin_fd_created(int fd) {
-    fd = darwin_fd_lift(fd);
-    if (fd < 0) {
-        return -1;
+void darwin_fd_claim(int fd) {
+#ifdef DARWIN_WORKER
+    if ((unsigned)fd < DARWIN_MAX_FILES) {
+        atomic_store_explicit(&claimed[fd], true, memory_order_relaxed);
+        program_host_file_closed(fd);
     }
+#else
+    (void)fd;
+#endif
+}
+
+#ifdef DARWIN_WORKER
+static void disclaim(int fd) {
+    if ((unsigned)fd < DARWIN_MAX_FILES) {
+        atomic_store_explicit(&claimed[fd], false, memory_order_relaxed);
+    }
+}
+#endif
+
+bool darwin_fd_visible(int fd) {
+    bool visible = darwin_fd_public(fd);
+#ifdef DARWIN_WORKER
+    visible = visible && (darwin_fd_claimed(fd) || darwin_vfd_is_virtual(fd) ||
+                          (!program_host_file(fd) && !program_guarded_fd(fd)));
+#endif
+    if (!visible) {
+        errno = EBADF;
+    }
+    return visible;
+}
+
+bool darwin_fd_listed(int fd, uint32_t type) {
+    if (!darwin_fd_public(fd)) {
+        return false;
+    }
+#ifdef DARWIN_WORKER
+    if (!darwin_fd_claimed(fd)) {
+        return !program_host_file(fd) && !program_guarded_fd_type(fd, type);
+    }
+    // Nothing of the program has a guard.
+    if (program_guarded_fd(fd)) {
+        disclaim(fd);
+        return false;
+    }
+#else
+    (void)type;
+#endif
+    return true;
+}
+
+// MARK: - Beginning and end
+
+static void forget_state(int fd) {
+    darwin_kqueue_forget(fd);
     darwin_vfd_replaced(fd);
     udp_replace(fd, -1);
 #ifdef DARWIN_WORKER
-    terminal_mark_non_terminal(fd);
+    disclaim(fd);
+    terminal_forget(fd);
+#endif
+}
+
+// Until here nobody else learns about the descriptor.
+static int publish_fd(int fd) {
+    darwin_fd_claim(fd);
+#ifdef DARWIN_WORKER
     stdio_reopened(fd);
 #endif
     return fd;
 }
 
-int darwin_fd_created_from(int fd, int source, bool allow_lift) {
+static int end_fd(int fd) {
+    darwin_kqueue_forget(fd);
+    udp_replace(fd, -1);
+#ifdef DARWIN_WORKER
+    disclaim(fd);
+    terminal_forget(fd);
+#endif
+    int error;
+    bool virtual = darwin_vfd_release(fd, &error);
+    int result = (close)(fd);
+    if (!virtual) {
+        return result;
+    }
+    return error ? shim_fail(error) : 0;
+}
+
+static int admit_fd(int fd, bool allow_lift) {
     if (fd < 0) {
         return -1;
     }
     if (allow_lift) {
         fd = lift_fd(fd);
     }
-    if (fd < 0) {
-        return -1;
-    }
-    darwin_vfd_replaced(fd);
+    forget_state(fd);
     if (fd >= soft_limit) {
         (close)(fd);
         errno = EMFILE;
         return -1;
     }
+    return fd;
+}
+
+static bool set_up(int fd, darwin_fd_setup setup) {
+    if (setup(fd)) {
+        return true;
+    }
+    int saved = errno;
+    end_fd(fd);
+    errno = saved;
+    return false;
+}
+
+int darwin_fd_created_with(int fd, darwin_fd_setup setup) {
+    fd = admit_fd(fd, true);
+    if (fd < 0 || (setup && !set_up(fd, setup))) {
+        return -1;
+    }
+#ifdef DARWIN_WORKER
+    terminal_mark_non_terminal(fd);
+#endif
+    return publish_fd(fd);
+}
+
+int darwin_fd_created(int fd) {
+    return darwin_fd_created_with(fd, nullptr);
+}
+
+void darwin_fd_created_at(int fd) {
+    forget_state(fd);
+#ifdef DARWIN_WORKER
+    terminal_mark_non_terminal(fd);
+#endif
+    publish_fd(fd);
+}
+
+int darwin_fd_imported_with(int fd, darwin_fd_setup setup) {
+    fd = admit_fd(fd, true);
+    return fd < 0 || (setup && !set_up(fd, setup)) ? -1 : publish_fd(fd);
+}
+
+int darwin_fd_imported(int fd) {
+    return darwin_fd_imported_with(fd, nullptr);
+}
+
+int shim_close(int fd) {
+    if (!darwin_fd_visible(fd)) {
+        return -1;
+    }
+    bool listener = darwin_ports_tracked(fd);
+    int result = end_fd(fd);
+    if (listener) {
+        darwin_ports_update();
+    }
+    return result;
+}
+DARWIN_SHIM(close)
+
+void darwin_fd_discard(int fd) {
+    end_fd(fd);
+}
+
+// MARK: - Copies
+
+static bool inherit_state(int source, int fd, int fd_flags) {
+    if (!darwin_fd_public(source)) {
+        return true;
+    }
+    if (darwin_vfd_is_virtual(source)) {
+        if (!darwin_vfd_share(source, fd, (uint8_t)fd_flags)) {
+            return false;
+        }
+#ifdef DARWIN_WORKER
+        terminal_mark_non_terminal(fd);
+#endif
+        return true;
+    }
     udp_replace(fd, source);
     darwin_kqueue_copied(source, fd);
 #ifdef DARWIN_WORKER
     terminal_inherit(source, fd);
-    stdio_reopened(fd);
 #endif
-    return fd;
+    return true;
 }
+
+int darwin_fd_duplicate(int source, int minimum, int fd_flags) {
+    bool virtual = darwin_vfd_is_virtual(source);
+    int command = (fd_flags & FD_CLOEXEC)               ? F_DUPFD_CLOEXEC
+                  : (fd_flags & FD_CLOFORK) && !virtual ? F_DUPFD_CLOFORK
+                                                        : F_DUPFD;
+    pthread_mutex_lock(&darwin_locks.fd);
+    int fd = fcntl(source, command, minimum);
+    pthread_mutex_unlock(&darwin_locks.fd);
+    fd = admit_fd(fd, minimum <= STDERR_FILENO);
+    if (fd < 0) {
+        return -1;
+    }
+    if (virtual && (fd_flags & FD_CLOFORK)) {
+        fcntl(fd, F_SETFD, fd_flags);
+    }
+    return set_up(fd, ^bool(int copy) { return inherit_state(source, copy, fd_flags); }) ? publish_fd(fd) : -1;
+}
+
+int darwin_fd_placed_with(int source, int target, int fd_flags, darwin_fd_setup setup) {
+    if (!darwin_fd_visible(target) || fcntl(source, F_GETFD) < 0) {
+        return -1;
+    }
+    bool listener = darwin_ports_tracked(target);
+    darwin_kqueue_forget(target);
+    pthread_mutex_lock(&darwin_locks.fd);
+    int error = (dup2)(source, target) < 0 ? errno : 0;
+    if (error) {
+        pthread_mutex_unlock(&darwin_locks.fd);
+        return shim_fail(error);
+    }
+    // This only fails after another thread closed the target.
+    error = fd_flags && fcntl(target, F_SETFD, fd_flags) < 0 ? errno : 0;
+    pthread_mutex_unlock(&darwin_locks.fd);
+    forget_state(target);
+    if (!error && !set_up(target, setup)) {
+        error = errno;
+    }
+    if (!error) {
+        publish_fd(target);
+    }
+    if (listener) {
+        darwin_ports_update();
+    }
+    return error ? shim_fail(error) : target;
+}
+
+int darwin_fd_copy(int source, int target, int fd_flags) {
+    if (source == target) {
+        return darwin_fd_visible(target) && fcntl(target, F_GETFD) >= 0 ? target : -1;
+    }
+    return darwin_fd_placed_with(source, target, fd_flags,
+                                 ^bool(int fd) { return inherit_state(source, fd, fd_flags); });
+}
+
+int shim_dup(int fd) {
+    return darwin_fd_visible(fd) ? darwin_fd_duplicate(fd, 0, 0) : -1;
+}
+DARWIN_SHIM(dup)
+
+int shim_dup2(int fd, int target) {
+    return darwin_fd_visible(fd) ? darwin_fd_copy(fd, target, 0) : -1;
+}
+DARWIN_SHIM(dup2)
+
+static int shim_dup3(int source, int target, int flags) {
+    if (source == target || (flags & ~O_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return darwin_fd_visible(source) ? darwin_fd_copy(source, target, flags & O_CLOEXEC ? FD_CLOEXEC : 0) : -1;
+}
+DARWIN_SHIM(dup3)
+
+// MARK: - New descriptors
 
 static int finish_fd_pair(const int pair[2], int out[2]) {
     int first = darwin_fd_created(pair[0]);
@@ -317,9 +652,7 @@ static int finish_fd_pair(const int pair[2], int out[2]) {
     }
     int second = darwin_fd_created(pair[1]);
     if (second < 0) {
-        int saved = errno;
-        close(first);
-        errno = saved;
+        darwin_close_keep_errno(first);
         return -1;
     }
     out[0] = first;
@@ -327,100 +660,7 @@ static int finish_fd_pair(const int pair[2], int out[2]) {
     return 0;
 }
 
-bool darwin_fd_visible(int fd) {
-    if (darwin_fd_public(fd) && darwin_vfd_is_virtual(fd)) {
-        return true;
-    }
-    bool visible = darwin_fd_public(fd);
-#ifdef DARWIN_WORKER
-    visible = visible && (terminal_known_fd(fd) || (!program_host_file(fd) && !program_guarded_fd(fd)));
-#endif
-    if (!visible) {
-        errno = EBADF;
-    }
-    return visible;
-}
-
-int shim_close(int fd) {
-    bool listener = darwin_ports_tracked(fd);
-    udp_replace(fd, -1);
-#ifdef DARWIN_WORKER
-    int result = darwin_fd_public(fd) ? guest_close(fd) : shim_fail(EBADF);
-#else
-    int result = 1;
-    if (darwin_fd_public(fd)) {
-        result = darwin_vfd_close(fd);
-    }
-    if (result == 1) {
-        result = darwin_fd_visible(fd) ? close(fd) : -1;
-    }
-#endif
-    if (listener) {
-        darwin_ports_update();
-    }
-    return result;
-}
-DARWIN_SHIM(close)
-
-int shim_dup(int fd) {
-    if (!darwin_fd_visible(fd)) {
-        return -1;
-    }
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_dup(fd, 0, false, false);
-    }
-    return darwin_fd_created_from(dup(fd), fd, true);
-}
-DARWIN_SHIM(dup)
-
-static int duplicate(int source, int target, bool cloexec) {
-    bool listener = source != target && darwin_ports_tracked(target);
-    if (!darwin_fd_visible(source) || !darwin_fd_visible(target)) {
-        return -1;
-    }
-    int result = darwin_vfd_dup2(source, target, cloexec);
-    if (result == -2) {
-        if (source != target) {
-            if (fcntl(source, F_GETFD) < 0) {
-                return -1;
-            }
-            darwin_kqueue_forget(target);
-        }
-        pthread_mutex_lock(&darwin_locks.fd);
-        result = dup2(source, target);
-        if (result >= 0 && cloexec && fcntl(target, F_SETFD, FD_CLOEXEC) < 0) {
-            darwin_close(target);
-            result = -1;
-        }
-        pthread_mutex_unlock(&darwin_locks.fd);
-        if (result >= 0) {
-            darwin_kqueue_copied(source, target);
-        }
-    }
-    if (result >= 0) {
-        udp_replace(target, source);
-    }
-    if (listener) {
-        darwin_ports_update();
-    }
-    return result;
-}
-
-int shim_dup2(int fd, int target) {
-    return duplicate(fd, target, false);
-}
-DARWIN_SHIM(dup2)
-
-static int shim_dup3(int source, int target, int flags) {
-    if (source == target || (flags & ~O_CLOEXEC)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return duplicate(source, target, flags & O_CLOEXEC);
-}
-DARWIN_SHIM(dup3)
-
-static int shim_pipe(int fds[2]) {
+int shim_pipe(int fds[2]) {
     int pair[2];
     pthread_mutex_lock(&darwin_locks.fd);
     int result = pipe(pair);
@@ -456,15 +696,15 @@ static int shim_pipe2(int fds[2], int flags) {
 DARWIN_SHIM(pipe2)
 
 static int shim_socket(int domain, int type, int protocol) {
-    int fd = darwin_fd_created(socket(domain, type, protocol));
-    if ((domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM) {
-        darwin_udp_mark(fd, DARWIN_UDP_SOCKET);
-    }
-    return fd;
+    bool udp = (domain == AF_INET || domain == AF_INET6) && type == SOCK_DGRAM;
+    return darwin_fd_created_with(socket(domain, type, protocol), ^bool(int fd) {
+        darwin_udp_mark(fd, udp ? DARWIN_UDP_SOCKET : 0);
+        return true;
+    });
 }
 DARWIN_SHIM(socket)
 
-static int shim_socketpair(int domain, int type, int protocol, int fds[2]) {
+int shim_socketpair(int domain, int type, int protocol, int fds[2]) {
     int pair[2];
     if (socketpair(domain, type, protocol, pair) != 0) {
         return -1;
@@ -474,7 +714,7 @@ static int shim_socketpair(int domain, int type, int protocol, int fds[2]) {
 DARWIN_SHIM(socketpair)
 
 int shim_kqueue(void) {
-    return darwin_kqueue_created(darwin_fd_created(kqueue()));
+    return darwin_fd_created_with(kqueue(), ^bool(int fd) { return darwin_kqueue_created(fd); });
 }
 DARWIN_SHIM(kqueue)
 
@@ -553,7 +793,7 @@ void shim_closefrom(int first) {
     int count = darwin_fd_list(&files);
     for (int i = 0; i < count; ++i) {
         if (files[i].fd >= first) {
-            shim_close(files[i].fd);
+            darwin_fd_discard(files[i].fd);
         }
     }
     free(files);
@@ -574,14 +814,11 @@ int shim_fcntl(int fd, int command, ...) {
     }
     switch (command) {
     case F_DUPFD:
+        return darwin_fd_duplicate(fd, (int)argument, 0);
     case F_DUPFD_CLOEXEC:
-    case F_DUPFD_CLOFORK: {
-        int minimum = (int)argument;
-        pthread_mutex_lock(&darwin_locks.fd);
-        int copy = fcntl(fd, command, minimum);
-        pthread_mutex_unlock(&darwin_locks.fd);
-        return darwin_fd_created_from(copy, fd, minimum <= STDERR_FILENO);
-    }
+        return darwin_fd_duplicate(fd, (int)argument, FD_CLOEXEC);
+    case F_DUPFD_CLOFORK:
+        return darwin_fd_duplicate(fd, (int)argument, FD_CLOFORK);
     case F_GETPATH:
     case F_GETPATH_MTMINFO:
     case F_GETPATH_NOFIRMLINK: {

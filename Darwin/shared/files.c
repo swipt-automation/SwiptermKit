@@ -39,9 +39,3 @@ int darwin_write_all(int fd, const void *bytes, size_t length) {
     }
     return 0;
 }
-
-void darwin_close(int fd) {
-    int saved = errno;
-    close(fd);
-    errno = saved;
-}

@@ -67,7 +67,7 @@ static fpos_t stream_seek(void *cookie, fpos_t offset, int whence) {
 }
 
 static int stream_close(void *cookie) {
-    return guest_close(((FILE *)cookie)->_file);
+    return shim_close(((FILE *)cookie)->_file);
 }
 
 int stdio_init(void) {

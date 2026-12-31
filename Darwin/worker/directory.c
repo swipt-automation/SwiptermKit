@@ -109,7 +109,7 @@ static int directory_free(DIR *directory) {
 
 int guest_closedir(DIR *directory) {
     int fd = directory_free(directory);
-    return fd < 0 ? -1 : guest_close(fd);
+    return fd < 0 ? -1 : shim_close(fd);
 }
 WORKER_SHIM_AS(closedir, guest_closedir)
 WORKER_SHIM_AS(fdclosedir, directory_free)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/common.h"
+#include "shared/descriptors.h"
 #include "shared/fs_protocol.h"
 #include "shared/jit_traits.h"
 
@@ -11,12 +12,6 @@
 
 // The contents of an assignment. The file port of the working directory comes first among its ports, followed by those
 // of the descriptors.
-
-typedef struct {
-    int32_t fd;
-    bool close_on_exec;
-    bool non_terminal;
-} launch_fd;
 
 typedef struct {
     // The place of the process in the registry of the container.
@@ -80,6 +75,8 @@ typedef struct {
     uint64_t slot_base;
     uint64_t slot_size;
 } fork_region;
+
+static_assert(sizeof(launch_fd) % alignof(fork_region) == 0);
 
 // DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region that is neither FORK_REGION_PROTECT
 // nor FORK_REGION_ABSENT has a port.

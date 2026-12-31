@@ -9,9 +9,14 @@ typedef struct {
     // The descriptor of this process that the new one gets as `target`.
     int source;
     bool close_on_exec;
+    bool close_on_fork;
     // No action mentioned it.
     bool untouched;
 } darwin_spawn_file;
+
+static inline bool darwin_spawn_file_passes(const darwin_spawn_file *file, short flags) {
+    return !file->close_on_exec && !(file->untouched && (flags & POSIX_SPAWN_CLOEXEC_DEFAULT));
+}
 
 typedef struct darwin_spawn_files {
     darwin_spawn_file *files;

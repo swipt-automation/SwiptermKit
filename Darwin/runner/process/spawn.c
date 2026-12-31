@@ -1,5 +1,6 @@
 #include "runner/process/spawn.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/process/executable.h"
@@ -22,6 +23,36 @@
 #ifdef DARWIN_WORKER
 #include "worker/process.h"
 #include "worker/spawn.h"
+#endif
+
+#ifndef DARWIN_WORKER
+static int export_states(const darwin_spawn_files *files, short flags, darwin_program *program) {
+    size_t capacity = files ? files->file_count : DARWIN_MAX_FILES;
+    if (!capacity) {
+        return 0;
+    }
+    program->fds = malloc(capacity * sizeof(*program->fds));
+    if (!program->fds) {
+        return ENOMEM;
+    }
+    if (!files) {
+        uint32_t count = darwin_fd_states_collect(program->fds);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(program->fds[i].fd_flags & FD_CLOEXEC)) {
+                program->fds[program->fd_count++] = program->fds[i];
+            }
+        }
+        return 0;
+    }
+    for (size_t i = 0; i < files->file_count; ++i) {
+        const darwin_spawn_file *file = &files->files[i];
+        if (darwin_spawn_file_passes(file, flags) && !darwin_vfd_is_virtual(file->source)) {
+            program->fds[program->fd_count++] =
+                (launch_fd){.fd = file->target, .state = darwin_fd_state_export(file->source)};
+        }
+    }
+    return 0;
+}
 #endif
 
 static int run_program(const darwin_launch *request, bool replace, bool spawn, pid_t *pid,
@@ -48,17 +79,17 @@ static int run_program(const darwin_launch *request, bool replace, bool spawn, p
     }
     darwin_program program = request->program;
 #ifndef DARWIN_WORKER
-    int error;
-    if (spawn) {
-        short spawn_flags = 0;
-        if (attributes) {
-            posix_spawnattr_getflags(attributes, &spawn_flags);
-        }
-        error = darwin_vfd_export_spawn(files, spawn_flags, &program.transfer);
-    } else {
-        error = darwin_vfd_export_transfer(false, &program.transfer);
+    short spawn_flags = 0;
+    if (attributes) {
+        posix_spawnattr_getflags(attributes, &spawn_flags);
     }
-    error = error ?: darwin_program_write(&darwin_runtime, slot, &program);
+    int error = spawn ? darwin_vfd_export_spawn(files, spawn_flags, &program.transfer)
+                      : darwin_vfd_export_transfer(false, &program.transfer);
+    program.fds = nullptr;
+    program.fd_count = 0;
+    error = error ?: export_states(files, spawn_flags, &program)
+                  ?: darwin_program_write(&darwin_runtime, slot, &program);
+    free(program.fds);
 #else
     int error = darwin_program_write(&darwin_runtime, slot, &program);
 #endif
