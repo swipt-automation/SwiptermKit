@@ -14,6 +14,7 @@
 #include "runner/state.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sqlite3.h>
@@ -55,21 +56,27 @@ enum : char { SEPARATOR = '\x1f' };
 static char root[PATH_MAX];
 static size_t root_length;
 
-static void name_of_guest(const char *guest, char name[PATH_MAX]) {
+static bool name_of_guest(const char *guest, char *name, size_t size) {
+    if (root_length + strlen(guest) >= MIN(size, PATH_MAX)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
     memcpy(name, root, root_length);
     char *target = name + root_length;
-    const char *end = name + PATH_MAX - 1;
-    for (; *guest != '\0' && target < end; ++guest) {
+    for (; *guest != '\0'; ++guest) {
         *target++ = *guest == '/' ? SEPARATOR : *guest;
     }
     *target = '\0';
+    return true;
 }
 
 bool darwin_sqlite_path_to_guest(const char *name, char guest[DARWIN_PATH_MAX]) {
     if (root_length == 0 || strncmp(name, root, root_length) != 0) {
         return false;
     }
-    strlcpy(guest, name + root_length, DARWIN_PATH_MAX);
+    if (strlcpy(guest, name + root_length, DARWIN_PATH_MAX) >= DARWIN_PATH_MAX) {
+        return false;
+    }
     for (char *separator = guest; (separator = strchr(separator, SEPARATOR)) != nullptr;) {
         *separator = '/';
     }
@@ -337,7 +344,11 @@ static int file_sync(sqlite3_file *file, int flags) {
     return darwin_vfd_fsync(state->fd, (flags & 0xf) == SQLITE_SYNC_FULL) == 0 ? SQLITE_OK : SQLITE_IOERR_FSYNC;
 }
 
-static sqlite3_filename inner_filename(const char *name, int flags) {
+static int inner_filename(const char *name, int flags, sqlite3_filename *filename) {
+    char inner[PATH_MAX];
+    if (!name_of_guest(name, inner, sizeof(inner))) {
+        return SQLITE_CANTOPEN;
+    }
     const char *parameters[64];
     int count = 0;
     if ((flags & SQLITE_OPEN_URI) != 0) {
@@ -346,17 +357,19 @@ static sqlite3_filename inner_filename(const char *name, int flags) {
             parameters[count * 2 + 1] = host.uri_parameter(name, key);
         }
     }
-    char inner[PATH_MAX];
-    name_of_guest(name, inner);
-    return host.create_filename(inner, "", "", count, parameters);
+    *filename = host.create_filename(inner, "", "", count, parameters);
+    return *filename == nullptr ? SQLITE_NOMEM : SQLITE_OK;
 }
 
 static int vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int flags, int *flags_out) {
     const volume_vfs *volume = (volume_vfs *)vfs;
-    sqlite3_filename made = volume->guest && name != nullptr ? inner_filename(name, flags) : nullptr;
-    if (volume->guest && name != nullptr && made == nullptr) {
-        file->pMethods = nullptr;
-        return SQLITE_NOMEM;
+    sqlite3_filename made = nullptr;
+    if (volume->guest && name != nullptr) {
+        int result = inner_filename(name, flags, &made);
+        if (result != SQLITE_OK) {
+            file->pMethods = nullptr;
+            return result;
+        }
     }
     int *last_opened = last_opened_state();
     *last_opened = -1;
@@ -378,7 +391,9 @@ static int vfs_delete(sqlite3_vfs *vfs, const char *name, int sync) {
     const volume_vfs *volume = (volume_vfs *)vfs;
     char inner[PATH_MAX];
     if (volume->guest) {
-        name_of_guest(name, inner);
+        if (!name_of_guest(name, inner, sizeof(inner))) {
+            return SQLITE_IOERR_DELETE;
+        }
         name = inner;
     }
     return volume->base->xDelete(volume->base, name, sync);
@@ -388,7 +403,9 @@ static int vfs_access(sqlite3_vfs *vfs, const char *name, int flags, int *result
     const volume_vfs *volume = (volume_vfs *)vfs;
     char inner[PATH_MAX];
     if (volume->guest) {
-        name_of_guest(name, inner);
+        if (!name_of_guest(name, inner, sizeof(inner))) {
+            return SQLITE_IOERR_ACCESS;
+        }
         name = inner;
     }
     return volume->base->xAccess(volume->base, name, flags, result);
@@ -397,11 +414,12 @@ static int vfs_access(sqlite3_vfs *vfs, const char *name, int flags, int *result
 static int vfs_full_path(sqlite3_vfs *vfs, const char *name, int size, char *path) {
     const volume_vfs *volume = (volume_vfs *)vfs;
     char guest[DARWIN_PATH_MAX];
-    if (!darwin_sqlite_path_to_guest(name, guest) && !darwin_path_to_guest(name, guest)) {
-        if (!volume->guest) {
-            return volume->base->xFullPathname(volume->base, name, size, path);
-        }
-        strlcpy(guest, name, sizeof(guest));
+    if (!darwin_path_to_guest(name, guest) && !volume->guest) {
+        return volume->base->xFullPathname(volume->base, name, size, path);
+    }
+    if (strnlen(name, sizeof(guest)) == sizeof(guest)) {
+        errno = ENAMETOOLONG;
+        return SQLITE_CANTOPEN;
     }
     struct stat info;
     bool link = shim_lstat(guest, &info) == 0 && S_ISLNK(info.st_mode);
@@ -410,13 +428,8 @@ static int vfs_full_path(sqlite3_vfs *vfs, const char *name, int size, char *pat
         strlcpy(guest, node.guest, sizeof(guest));
         darwin_root_strip(guest);
     }
-    char full[PATH_MAX];
-    if (volume->guest) {
-        strlcpy(full, guest, sizeof(full));
-    } else {
-        name_of_guest(guest, full);
-    }
-    if (strlcpy(path, full, (size_t)size) >= (size_t)size) {
+    if (volume->guest ? strlcpy(path, guest, (size_t)size) >= (size_t)size
+                      : !name_of_guest(guest, path, (size_t)size)) {
         return SQLITE_CANTOPEN;
     }
     return link ? SQLITE_OK_SYMLINK : SQLITE_OK;
@@ -432,6 +445,9 @@ static volume_vfs *make_vfs(sqlite3_vfs *base, bool guest) {
     snprintf(made->name, sizeof(made->name), "%s%s", guest ? "container-" : "", base->zName);
     made->vfs.zName = made->name;
     made->vfs.pNext = nullptr;
+    if (guest) {
+        made->vfs.mxPathname = MIN(base->mxPathname, PATH_MAX - 1) - (int)root_length;
+    }
     made->vfs.szOsFile = (int)(base_file_offset + sizeof(file_state));
     made->vfs.xOpen = vfs_open;
     made->vfs.xDelete = vfs_delete;
@@ -511,9 +527,17 @@ static int guest_open(const char *filename, sqlite3 **database) {
 
 static int guest_open16(const void *filename, sqlite3 **database) {
     const uint16_t *source = filename;
-    char name[DARWIN_PATH_MAX];
+    size_t units = 0;
+    while (source[units] != 0) {
+        ++units;
+    }
+    char *name = malloc(3 * units + 1);
+    if (name == nullptr) {
+        *database = nullptr;
+        return SQLITE_NOMEM;
+    }
     size_t length = 0;
-    for (; *source != 0 && length + 4 < sizeof(name); ++source) {
+    for (; *source != 0; ++source) {
         uint32_t character = *source;
         if (character >= 0xd800 && character < 0xdc00 && source[1] >= 0xdc00 && source[1] < 0xe000) {
             character = 0x10000 + ((character - 0xd800) << 10) + (*++source - 0xdc00);
@@ -536,6 +560,7 @@ static int guest_open16(const void *filename, sqlite3 **database) {
     }
     name[length] = '\0';
     int result = guest_open(name, database);
+    free(name);
     if (result == SQLITE_OK) {
         // Applies to a new database only, as the function does.
         host.exec(*database, "PRAGMA encoding = 'UTF-16'", nullptr, nullptr, nullptr);
