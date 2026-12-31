@@ -275,6 +275,7 @@ bool vfs_dir_remove(vfs_node_t *dir, const char *name, size_t name_len);
 
 typedef struct ext4_writer ext4_writer_t;
 
+int ext4_xattr_footprint(const vfs_xattr_t *xattrs);
 int ext4_writer_create(int fd, uint64_t disk_size, ext4_writer_t **writer_out);
 int ext4_writer_write(ext4_writer_t *w, vfs_node_t *file, uint64_t offset, const void *data, size_t length);
 int ext4_writer_end_file(ext4_writer_t *w, vfs_node_t *file, uint64_t size);

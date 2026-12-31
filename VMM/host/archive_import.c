@@ -506,10 +506,10 @@ static uint8_t xattr_index_for(const char *name, const char **suffix_out) {
     return 0;
 }
 
-static bool node_set_xattr(vfs_node_t *node, uint8_t index, const char *suffix, size_t suffix_len,
-                           const void *value, size_t value_len) {
+static int node_set_xattr(vfs_node_t *node, uint8_t index, const char *suffix, size_t suffix_len,
+                          const void *value, size_t value_len) {
     if (suffix_len > VFS_MAX_NAME_LEN || value_len > VFS_MAX_XATTR_VALUE) {
-        return true;
+        return -E2BIG;
     }
     for (vfs_xattr_t **pp = &node->xattrs; *pp; pp = &(*pp)->next) {
         vfs_xattr_t *x = *pp;
@@ -521,7 +521,7 @@ static bool node_set_xattr(vfs_node_t *node, uint8_t index, const char *suffix, 
     }
     vfs_xattr_t *x = malloc(sizeof(*x) + suffix_len + value_len);
     if (!x) {
-        return false;
+        return -ENOMEM;
     }
     x->index = index;
     x->name_len = (uint8_t)suffix_len;
@@ -532,7 +532,7 @@ static bool node_set_xattr(vfs_node_t *node, uint8_t index, const char *suffix, 
     }
     x->next = node->xattrs;
     node->xattrs = x;
-    return true;
+    return 0;
 }
 
 typedef struct acl_entry {
@@ -578,37 +578,37 @@ static size_t encode_ext4_acl(acl_entry_t *entries, size_t count, uint8_t *out, 
     return len;
 }
 
-static bool store_acl(vfs_node_t *node, uint8_t index, acl_entry_t *entries, size_t count) {
+static int store_acl(vfs_node_t *node, uint8_t index, acl_entry_t *entries, size_t count) {
     uint8_t *encoded = malloc(4 + count * 8);
     if (!encoded) {
-        return false;
+        return -ENOMEM;
     }
     int mask = -1;
     size_t len = count > 0 ? encode_ext4_acl(entries, count, encoded, &mask) : 0;
-    bool ok = len == 0 || node_set_xattr(node, index, "", 0, encoded, len);
-    if (ok && len > 0 && index == EXT4_XATTR_INDEX_POSIX_ACL_ACCESS && mask >= 0) {
+    int rc = len == 0 ? 0 : node_set_xattr(node, index, "", 0, encoded, len);
+    if (rc == 0 && len > 0 && index == EXT4_XATTR_INDEX_POSIX_ACL_ACCESS && mask >= 0) {
         node->mode = (node->mode & ~070U) | ((uint32_t)mask << 3);
     }
     free(encoded);
-    return ok;
+    return rc;
 }
 
-static bool set_posix_acl_xattr(vfs_node_t *node, uint8_t index, const uint8_t *value, size_t size) {
+static int set_posix_acl_xattr(vfs_node_t *node, uint8_t index, const uint8_t *value, size_t size) {
     if (size < 4 || get_le32(value) != POSIX_ACL_XATTR_VERSION || (size - 4) % 8 != 0) {
-        return true;
+        return 0;
     }
     size_t count = (size - 4) / 8;
     acl_entry_t *entries = malloc((count > 0 ? count : 1) * sizeof(*entries));
     if (!entries) {
-        return false;
+        return -ENOMEM;
     }
     for (size_t i = 0; i < count; i++) {
         const uint8_t *e = value + 4 + i * 8;
         entries[i] = (acl_entry_t){.tag = get_le16(e), .perm = get_le16(e + 2), .id = get_le32(e + 4)};
     }
-    bool ok = store_acl(node, index, entries, count);
+    int rc = store_acl(node, index, entries, count);
     free(entries);
-    return ok;
+    return rc;
 }
 
 static uint16_t acl_tag_from_archive(int tag) {
@@ -623,14 +623,14 @@ static uint16_t acl_tag_from_archive(int tag) {
     }
 }
 
-static bool capture_archive_acl(struct archive_entry *entry, vfs_node_t *node, int type, uint8_t index) {
+static int capture_archive_acl(struct archive_entry *entry, vfs_node_t *node, int type, uint8_t index) {
     int count = archive_entry_acl_reset(entry, type);
     if (count <= 0) {
-        return true;
+        return 0;
     }
     acl_entry_t *entries = malloc((size_t)count * sizeof(*entries));
     if (!entries) {
-        return false;
+        return -ENOMEM;
     }
     size_t n = 0;
     int entry_type = 0;
@@ -648,34 +648,44 @@ static bool capture_archive_acl(struct archive_entry *entry, vfs_node_t *node, i
             entries[n++] = (acl_entry_t){.tag = ext4_tag, .perm = perm, .id = (uint32_t)qual};
         }
     }
-    bool ok = store_acl(node, index, entries, n);
+    int rc = store_acl(node, index, entries, n);
     free(entries);
-    return ok;
+    return rc;
 }
 
-static bool capture_entry_xattrs(struct archive_entry *entry, vfs_node_t *node) {
+static bool capture_entry_xattrs(struct archive_entry *entry, vfs_node_t *node, char **error_message) {
     vfs_node_free_xattrs(node);
+    int rc = 0;
     if (archive_entry_xattr_count(entry) > 0) {
         archive_entry_xattr_reset(entry);
         const char *name = NULL;
         const void *value = NULL;
         size_t size = 0;
-        while (archive_entry_xattr_next(entry, &name, &value, &size) == ARCHIVE_OK) {
+        while (rc == 0 && archive_entry_xattr_next(entry, &name, &value, &size) == ARCHIVE_OK) {
             const char *suffix = NULL;
             uint8_t index = name ? xattr_index_for(name, &suffix) : 0;
-            bool ok = true;
             if (index == EXT4_XATTR_INDEX_POSIX_ACL_ACCESS || index == EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT) {
-                ok = set_posix_acl_xattr(node, index, value, size);
+                rc = set_posix_acl_xattr(node, index, value, size);
             } else if (index != 0) {
-                ok = node_set_xattr(node, index, suffix, strlen(suffix), value, size);
-            }
-            if (!ok) {
-                return false;
+                rc = node_set_xattr(node, index, suffix, strlen(suffix), value, size);
             }
         }
     }
-    return capture_archive_acl(entry, node, ARCHIVE_ENTRY_ACL_TYPE_ACCESS, EXT4_XATTR_INDEX_POSIX_ACL_ACCESS) &&
-           capture_archive_acl(entry, node, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT);
+    if (rc == 0) {
+        rc = capture_archive_acl(entry, node, ARCHIVE_ENTRY_ACL_TYPE_ACCESS, EXT4_XATTR_INDEX_POSIX_ACL_ACCESS);
+    }
+    if (rc == 0) {
+        rc = capture_archive_acl(entry, node, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, EXT4_XATTR_INDEX_POSIX_ACL_DEFAULT);
+    }
+    if (rc == 0) {
+        rc = ext4_xattr_footprint(node->xattrs);
+    }
+    if (rc < 0) {
+        set_error_detail(error_message, rc == -E2BIG ? "xattrs too large for ext4" : "out of memory reading xattrs",
+                         archive_entry_pathname(entry));
+        return false;
+    }
+    return true;
 }
 
 static void set_node_attrs(vfs_node_t *node, struct archive_entry *entry, uint32_t mode) {
@@ -1039,10 +1049,7 @@ static bool import_entries(const import_job_t *job, struct archive *a, bool requ
         if (!parent) {
             if (!package) {
                 set_node_attrs(root, entry, (mode & 07777U) | S_IFDIR);
-                if (!capture_entry_xattrs(entry, root)) {
-                    set_error(error_message, "out of memory reading root xattrs");
-                    ok = false;
-                }
+                ok = capture_entry_xattrs(entry, root, error_message);
             }
             continue;
         }
@@ -1133,10 +1140,7 @@ static bool import_entries(const import_job_t *job, struct archive *a, bool requ
         }
         if (!keeps_attributes) {
             set_node_attrs(node, entry, mode);
-            ok = capture_entry_xattrs(entry, node);
-            if (!ok) {
-                set_error(error_message, "out of memory reading xattrs");
-            }
+            ok = capture_entry_xattrs(entry, node, error_message);
         }
         if (!ok) {
         } else if (S_ISREG(mode)) {

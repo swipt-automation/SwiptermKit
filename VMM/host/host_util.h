@@ -104,9 +104,10 @@ static inline void set_error(char **error_message, const char *message) {
 }
 
 static inline void set_error_detail(char **error_message, const char *what, const char *detail) {
-    char buf[512];
-    snprintf(buf, sizeof(buf), "%s: %s", what, detail && detail[0] ? detail : "unknown error");
-    set_error(error_message, buf);
+    if (error_message && !*error_message &&
+        asprintf(error_message, "%s: %s", what, detail && detail[0] ? detail : "unknown error") < 0) {
+        *error_message = NULL;
+    }
 }
 
 static inline size_t module_suffix_len(const char *name, size_t len) {

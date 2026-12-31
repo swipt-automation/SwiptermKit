@@ -1033,12 +1033,15 @@ static int compare_xattrs(const void *a, const void *b) {
     return memcmp(x->payload, y->payload, x->name_len);
 }
 
-static size_t xattr_footprint(const vfs_xattr_t *const *xattrs, size_t count) {
+int ext4_xattr_footprint(const vfs_xattr_t *xattrs) {
     size_t total = 4;
-    for (size_t i = 0; i < count; i++) {
-        total += align4(EXT4_XATTR_ENTRY_SIZE + xattrs[i]->name_len) + align4(xattrs[i]->value_len);
+    for (const vfs_xattr_t *x = xattrs; x; x = x->next) {
+        total += align4(EXT4_XATTR_ENTRY_SIZE + x->name_len) + align4(x->value_len);
+        if (EXT4_XATTR_BLOCK_HEADER_SIZE + total > BLOCK_SIZE) {
+            return -E2BIG;
+        }
     }
-    return total;
+    return xattrs ? (int)total : 0;
 }
 
 static uint32_t xattr_emit(uint8_t *base, size_t entries_off, size_t end, const vfs_xattr_t *const *xattrs,
@@ -1076,12 +1079,13 @@ static uint32_t xattr_emit(uint8_t *base, size_t entries_off, size_t end, const 
 
 static int place_xattrs(ext4_writer_t *w, const vfs_node_t *node, uint8_t *raw, uint64_t *xattr_block_out) {
     *xattr_block_out = 0;
+    int footprint = ext4_xattr_footprint(node->xattrs);
+    if (footprint <= 0) {
+        return footprint;
+    }
     size_t count = 0;
     for (const vfs_xattr_t *x = node->xattrs; x; x = x->next) {
         count++;
-    }
-    if (count == 0) {
-        return 0;
     }
     const vfs_xattr_t **list = malloc(count * sizeof(*list));
     if (!list) {
@@ -1093,20 +1097,10 @@ static int place_xattrs(ext4_writer_t *w, const vfs_node_t *node, uint8_t *raw, 
     }
     qsort(list, count, sizeof(*list), compare_xattrs);
     int rc = 0;
-    if (xattr_footprint(list, count) <= XATTR_IBODY_SPACE) {
+    if ((size_t)footprint <= XATTR_IBODY_SPACE) {
         put_le32(raw + XATTR_IBODY_OFFSET, EXT4_XATTR_MAGIC);
         xattr_emit(raw + XATTR_IBODY_OFFSET + 4, 0, XATTR_IBODY_SPACE, list, count);
     } else {
-        while (count > 0 && EXT4_XATTR_BLOCK_HEADER_SIZE + xattr_footprint(list, count) > BLOCK_SIZE) {
-            size_t largest = 0;
-            for (size_t k = 1; k < count; k++) {
-                if (list[k]->value_len > list[largest]->value_len) {
-                    largest = k;
-                }
-            }
-            memmove(list + largest, list + largest + 1, (count - largest - 1) * sizeof(*list));
-            count--;
-        }
         uint8_t *block = calloc(1, BLOCK_SIZE);
         uint64_t phys = 0;
         uint32_t got = 0;
