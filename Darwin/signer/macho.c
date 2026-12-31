@@ -502,13 +502,11 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
 }
 
 #if TARGET_OS_IPHONE
-static void trust_adhoc_file(int fd) {
+static int trust_adhoc_file(int fd) {
     static dispatch_once_t once;
-    static int (*trust_file)(int, void *);
+    static int (*trust_file)(int, void *, bool);
     dispatch_once(&once, ^{ trust_file = dlsym(RTLD_DEFAULT, "jbclient_trust_file"); });
-    if (trust_file != nullptr) {
-        trust_file(fd, nullptr);
-    }
+    return trust_file == nullptr ? 0 : trust_file(fd, nullptr, false);
 }
 #endif
 
@@ -525,19 +523,27 @@ int darwin_macho_register(int fd, bool adhoc, char **error_message) {
         darwin_set_error(error_message, "the signature extends past the end of the file");
     }
     if (error == 0) {
+        int trust_status = 0;
 #if TARGET_OS_IPHONE
         if (adhoc) {
             // Jailbreaks that do not intercept fcntl(F_ADDFILESIGS*) require registering the CDHash in the trust cache
             // before the kernel validates the vnode signature.
-            trust_adhoc_file(fd);
+            trust_status = trust_adhoc_file(fd);
         }
 #endif
         fsignatures_t request = {.fs_blob_start = (void *)(uintptr_t)file.signature->dataoff,
                                  .fs_blob_size = file.signature->datasize};
         if (fcntl(fd, F_ADDFILESIGS_RETURN, &request) != 0) {
             error = errno;
-            darwin_set_error(error_message, "the kernel rejected the signature (F_ADDFILESIGS_RETURN): %s",
-                             strerror(error));
+            if (trust_status != 0) {
+                darwin_set_error(error_message,
+                                 "the kernel rejected the signature (F_ADDFILESIGS_RETURN): %s (jbclient_trust_file "
+                                 "returned %d)",
+                                 strerror(error), trust_status);
+            } else {
+                darwin_set_error(error_message, "the kernel rejected the signature (F_ADDFILESIGS_RETURN): %s",
+                                 strerror(error));
+            }
         } else if (request.fs_file_start < (off_t)file.signature->dataoff) {
             error = EBADMACHO;
             darwin_set_error(error_message, "the signature covers 0x%llx instead of 0x%x bytes", request.fs_file_start,
