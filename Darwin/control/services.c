@@ -1,5 +1,6 @@
 #include "control/backend.h"
 #include "control/crash.h"
+#include "control/data.h"
 #include "control/launchd.h"
 #include "control/mount.h"
 #include "shared/log.h"
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static void client_close(client *peer) {
@@ -100,6 +102,42 @@ static bool client_receive(client *peer, ipc_packet *packet) {
     return false;
 }
 
+static bool sign_receive(darwin_container *container, int fd, const ipc_packet *packet) {
+    if (packet->header.size != sizeof(ipc_sign_request) || packet->count > 1) {
+        return false;
+    }
+    int signed_fd = -1;
+    int error = ENOTSUP;
+    if (container->callbacks.sign != nullptr) {
+        ipc_sign_request request;
+        memcpy(&request, packet->data, sizeof(request));
+        if (request.offset < 0) {
+            error = EINVAL;
+        } else {
+            int source = packet->count == 1 ? packet->fds[0] : -1;
+            uint8_t digest[32];
+            char *message = nullptr;
+            error = darwin_data_sign(container, source, (dev_t)request.device, (ino_t)request.inode,
+                                     (off_t)request.offset, (size_t)request.size, container->callbacks.sign,
+                                     container->callbacks.context, &signed_fd, digest, &message);
+            if (error == 0 && signed_fd < 0) {
+                error = EIO;
+            }
+            if (error != 0) {
+                darwin_log("sign: %s\n", message != nullptr ? message : strerror(error));
+            }
+            free(message);
+        }
+    }
+    ipc_packet reply = {.header = {.kind = IPC_SIGN, .id = (uint32_t)error}};
+    if (error == 0) {
+        ipc_add_fd(&reply, signed_fd);
+    }
+    bool sent = ipc_send(fd, &reply);
+    ipc_dispose(&reply);
+    return sent;
+}
+
 static void client_open(darwin_services *server, int fd) {
     client *peer = calloc(1, sizeof(*peer));
     peer->server = server;
@@ -117,8 +155,9 @@ static void client_open(darwin_services *server, int fd) {
     dispatch_source_set_event_handler(peer->reader, ^{
         __block ipc_packet packet;
         bool read = ipc_receive(fd, &packet);
-        if (read && packet.header.kind == IPC_HANDOFF_CLAIM) {
-            bool ok = darwin_handoff_receive(server, fd, &packet);
+        if (read && (packet.header.kind == IPC_HANDOFF_CLAIM || packet.header.kind == IPC_SIGN)) {
+            bool ok = packet.header.kind == IPC_HANDOFF_CLAIM ? darwin_handoff_receive(server, fd, &packet)
+                                                              : sign_receive(server->container, fd, &packet);
             ipc_dispose(&packet);
             if (!ok) {
                 dispatch_sync(server->queue, ^{

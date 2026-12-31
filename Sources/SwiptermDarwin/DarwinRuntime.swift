@@ -9,12 +9,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let run: URL
         let hostname: String
         let workers: DarwinWorkers?
+        let signer: DarwinSigner?
         let systemImage: URL?
         let listenersHandler: @Sendable ([DarwinListener]) -> Void
         let failureHandler: @Sendable (any Error) -> Void
 
         public init(
-            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, systemImage: URL? = nil,
+            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, signer: DarwinSigner? = nil,
+            systemImage: URL? = nil,
             listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in },
             failureHandler: @escaping @Sendable (any Error) -> Void
         ) {
@@ -22,6 +24,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             self.run = run
             self.hostname = hostname
             self.workers = workers
+            self.signer = signer
             self.systemImage = systemImage
             self.listenersHandler = listenersHandler
             self.failureHandler = failureHandler
@@ -81,6 +84,10 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             data_failed: { context, code, message in
                 Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue()
                     .fail(darwinError(code, message: message))
+            },
+            sign: configuration.signer == nil ? nil : { context, source, offset, size, signed, digest, message in
+                Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue().signer!
+                    .sign(source, offset: offset, size: size, signed: signed, digest: digest, message: message)
             },
             context: Unmanaged.passUnretained(callbacks).toOpaque()
         )
@@ -344,6 +351,7 @@ public struct DarwinListener: Sendable {
 
 private final class ContainerCallbacks: @unchecked Sendable {
     let listenersHandler: @Sendable ([DarwinListener]) -> Void
+    let signer: DarwinSigner?
     private let lock = NSLock()
     private let failureHandler: @Sendable (any Error) -> Void
     private var reportedFailure: (any Error)?
@@ -354,6 +362,7 @@ private final class ContainerCallbacks: @unchecked Sendable {
 
     init(_ configuration: DarwinRuntime.Configuration) {
         listenersHandler = configuration.listenersHandler
+        signer = configuration.signer
         failureHandler = configuration.failureHandler
     }
 

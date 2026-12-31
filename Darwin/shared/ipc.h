@@ -15,6 +15,7 @@ typedef enum : uint32_t {
     IPC_LISTENERS,
     IPC_HANDOFF_CLAIM,
     IPC_CRASH,
+    IPC_SIGN,
 } ipc_kind;
 
 typedef struct {
@@ -46,6 +47,13 @@ typedef struct {
     uint32_t scope_id;
     uint8_t address[16];
 } ipc_listener;
+
+typedef struct {
+    uint64_t device;
+    uint64_t inode;
+    int64_t offset;
+    uint64_t size;
+} ipc_sign_request;
 
 int ipc_socket(darwin_container *container, const char *name, bool listen);
 int ipc_accept(int listener);

@@ -209,10 +209,9 @@ static size_t recent_set_index(const source_slice *source, off_t key_offset) {
     uint64_t u0 = 0, u1 = 0;
     memcpy(&u0, source->version.volume_uuid, sizeof(u0));
     memcpy(&u1, source->version.volume_uuid + sizeof(u0), sizeof(u1));
-    uint64_t hash =
-        (u0 ^ u1 ^ (uint64_t)source->version.inode ^ (uint64_t)source->version.device << 32 ^
-         (uint64_t)key_offset << 16) *
-        0x9e3779b97f4a7c15ULL;
+    uint64_t hash = (u0 ^ u1 ^ (uint64_t)source->version.inode ^ (uint64_t)source->version.device << 32 ^
+                     (uint64_t)key_offset << 16) *
+                    0x9e3779b97f4a7c15ULL;
     return (size_t)((hash >> 32) % RECENT_SETS);
 }
 
@@ -413,7 +412,7 @@ static int open_copy(darwin_signed_cache *cache, const char *name, time_t *last_
     }
     struct stat status;
     bool has_stat = fstat(fd, &status) == 0;
-    if (darwin_macho_register(fd, nullptr) != 0) {
+    if (darwin_macho_register(fd, cache->signer == nullptr, nullptr) != 0) {
         close(fd);
         if (unlinkat(cache->directory, name, 0) == 0 && has_stat) {
             pthread_mutex_lock(&cache->lock);
@@ -491,7 +490,7 @@ static int sign_staged(const darwin_signed_cache *cache, const char *staging, in
     if (*fd < 0) {
         return darwin_error(error_message, "open", "the signed copy", errno);
     }
-    return darwin_macho_register(*fd, error_message);
+    return darwin_macho_register(*fd, cache->signer == nullptr, error_message);
 }
 
 // Returns EAGAIN when the source changed since its content was hashed.
@@ -866,7 +865,12 @@ int darwin_signed_cache_create(const char *directory, uint64_t capacity, const d
     CC_SHA256_CTX hash;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Init(&hash);
-    CC_SHA256_Update(&hash, darwin_signer_certificate_digest(signer), CC_SHA256_DIGEST_LENGTH);
+    if (signer != nullptr) {
+        CC_SHA256_Update(&hash, darwin_signer_certificate_digest(signer), CC_SHA256_DIGEST_LENGTH);
+    } else {
+        static const char adhoc[] = "adhoc";
+        CC_SHA256_Update(&hash, adhoc, (CC_LONG)(sizeof(adhoc) - 1));
+    }
     CC_SHA256_Update(&hash, identifier, (CC_LONG)strlen(identifier));
     CC_SHA256_Final(digest, &hash);
     char identity[HASH_TEXT_SIZE];

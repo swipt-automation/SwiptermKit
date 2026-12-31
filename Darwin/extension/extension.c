@@ -181,51 +181,11 @@ static void terminal_changed(void *context, uint32_t terminal, darwin_pty_event 
     options->terminal_changed(options->context, terminal, (swipterm_darwin_terminal_event)events);
 }
 
-typedef struct {
-    darwin_fs_volume *volume;
-    apfs_ino_t ino;
-} volume_file;
-
-static int volume_file_stat(void *context, struct stat *status) {
-    const volume_file *file = context;
-    if (!darwin_fs_volume_lock(file->volume)) {
-        return EIO;
-    }
-    apfs_stat info;
-    int error = -darwin_fs_getattr(file->volume, file->ino, &info);
-    darwin_fs_volume_unlock(file->volume);
-    if (!error) {
-        darwin_image_stat(&info, darwin_fs_volume_device(file->volume), status);
-    }
-    return error;
-}
-
-static ssize_t volume_file_read(void *context, off_t offset, void *buffer, size_t size) {
-    const volume_file *file = context;
-    if (!darwin_fs_volume_lock(file->volume)) {
-        return -EIO;
-    }
-    ssize_t count = darwin_fs_read(file->volume, file->ino, buffer, size, (uint64_t)offset);
-    darwin_fs_volume_unlock(file->volume);
-    return count;
-}
-
 static int sign(void *context, int source, dev_t device, ino_t inode, off_t offset, size_t size, int *fd,
                 uint8_t digest[32], char **error_message) {
     workers *workers = context;
-    volume_file file = {.ino = inode};
-    if (source < 0) {
-        const darwin_data *data = darwin_data_of_device(workers->container, device);
-        if (data == nullptr) {
-            return ENODEV;
-        }
-        file.volume = data->volume;
-    }
-    darwin_code_source code = {.fd = source, .stat = volume_file_stat, .read = volume_file_read, .context = &file};
-    if (file.volume != nullptr) {
-        darwin_fs_volume_uuid(file.volume, code.volume_uuid);
-    }
-    return workers->options.sign(workers->options.context, &code, offset, size, fd, digest, error_message);
+    return darwin_data_sign(workers->container, source, device, inode, offset, size, workers->options.sign,
+                            workers->options.context, fd, digest, error_message);
 }
 
 static int fs_attach_worker(void *context, uint64_t worker, dev_t device, darwin_fs_attachment *out) {
@@ -354,7 +314,7 @@ static int spawn_process(darwin_container *container, const swipterm_darwin_spaw
     for (int index = 0; !error && index < 3; ++index) {
         bool non_terminal = false;
         error = add_standard_file(options, index, ports, &count, &non_terminal);
-        launch->fds[index] = (launch_fd){.fd = index, .non_terminal = non_terminal};
+        launch->fds[index] = (launch_fd){.fd = index, .state.non_terminal = non_terminal};
     }
     if (error) {
         darwin_error(error_message, "send the files of", options->path, error);

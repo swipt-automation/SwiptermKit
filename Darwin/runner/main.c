@@ -4,11 +4,13 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/loader.h"
+#include "runner/loader/macho.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
+#include "runner/services/control.h"
 #include "runner/system/environment.h"
 #include "runner/system/locale.h"
 #include "runner/system/ports.h"
@@ -86,6 +88,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     if ((code = darwin_fd_init()) || (code = darwin_mounts_attach(error_message))) {
         return code;
     }
+    darwin_fd_states_import(darwin_guest.fds, darwin_guest.fd_count);
     if ((code = darwin_vfd_import(getpid(), darwin_guest.transfer))) {
         return code;
     }
@@ -103,6 +106,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
         darwin_command_proxy();
     }
     code = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
+    darwin_mapping_prepare = darwin_control_prepare_mapping;
     darwin_ports_start();
     return code ?: darwin_fork_init();
 }

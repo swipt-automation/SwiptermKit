@@ -7,6 +7,7 @@
 #include "runner/process/limits.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
+#include "runner/services/control.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
 #include "shared/fs_client.h"
@@ -29,6 +30,7 @@ struct darwin_locks darwin_locks = {
     .fd = PTHREAD_MUTEX_INITIALIZER,
     .ports = PTHREAD_MUTEX_INITIALIZER,
     .handoff = PTHREAD_MUTEX_INITIALIZER,
+    .sign = PTHREAD_MUTEX_INITIALIZER,
     .databases = PTHREAD_MUTEX_INITIALIZER,
     .copies = PTHREAD_MUTEX_INITIALIZER,
     .removals = PTHREAD_MUTEX_INITIALIZER,
@@ -37,11 +39,11 @@ struct darwin_locks darwin_locks = {
 };
 
 static pthread_mutex_t *const fork_locks[] = {
-    &darwin_locks.host_library, &darwin_locks.route,   &darwin_locks.missing,
-    &darwin_locks.exec,         &darwin_locks.popen,   &darwin_locks.command,
-    &darwin_locks.xpc,          &darwin_locks.bundles, &darwin_runtime.directory_lock,
-    &darwin_locks.images,       &darwin_locks.ports,   &darwin_locks.handoff,
-    &darwin_locks.environment,
+    &darwin_locks.host_library, &darwin_locks.route,       &darwin_locks.missing,
+    &darwin_locks.exec,         &darwin_locks.popen,       &darwin_locks.command,
+    &darwin_locks.xpc,          &darwin_locks.bundles,     &darwin_runtime.directory_lock,
+    &darwin_locks.images,       &darwin_locks.ports,       &darwin_locks.handoff,
+    &darwin_locks.sign,         &darwin_locks.environment,
 };
 
 static int fork_barrier[2];
@@ -108,6 +110,7 @@ static void fork_child(void) {
         _exit(127);
     }
     darwin_ports_forked();
+    darwin_control_forked();
 }
 
 int darwin_fork_init(void) {

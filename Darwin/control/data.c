@@ -124,6 +124,53 @@ darwin_data *darwin_data_of_device(const darwin_container *container, dev_t devi
     return nullptr;
 }
 
+typedef struct {
+    darwin_fs_volume *volume;
+    apfs_ino_t ino;
+} volume_file;
+
+static int volume_file_stat(void *context, struct stat *status) {
+    const volume_file *file = context;
+    if (!darwin_fs_volume_lock(file->volume)) {
+        return EIO;
+    }
+    apfs_stat info;
+    int error = -darwin_fs_getattr(file->volume, file->ino, &info);
+    darwin_fs_volume_unlock(file->volume);
+    if (!error) {
+        darwin_image_stat(&info, darwin_fs_volume_device(file->volume), status);
+    }
+    return error;
+}
+
+static ssize_t volume_file_read(void *context, off_t offset, void *buffer, size_t size) {
+    const volume_file *file = context;
+    if (!darwin_fs_volume_lock(file->volume)) {
+        return -EIO;
+    }
+    ssize_t count = darwin_fs_read(file->volume, file->ino, buffer, size, (uint64_t)offset);
+    darwin_fs_volume_unlock(file->volume);
+    return count;
+}
+
+int darwin_data_sign(const darwin_container *container, int source, dev_t device, ino_t inode, off_t offset,
+                     size_t size, darwin_sign_fn sign, void *context, int *fd_out, uint8_t digest[32],
+                     char **error_message) {
+    volume_file file = {.ino = inode};
+    if (source < 0) {
+        const darwin_data *data = darwin_data_of_device(container, device);
+        if (data == nullptr) {
+            return ENODEV;
+        }
+        file.volume = data->volume;
+    }
+    darwin_code_source code = {.fd = source, .stat = volume_file_stat, .read = volume_file_read, .context = &file};
+    if (file.volume != nullptr) {
+        darwin_fs_volume_uuid(file.volume, code.volume_uuid);
+    }
+    return sign(context, &code, offset, size, fd_out, digest, error_message);
+}
+
 // MARK: - Files
 
 bool darwin_data_resolve(const darwin_data *data, const char *path, darwin_node *node) {

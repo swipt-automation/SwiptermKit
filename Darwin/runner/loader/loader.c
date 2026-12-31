@@ -7,6 +7,7 @@
 #include "runner/loader/sections.h"
 #include "runner/loader/symbols.h"
 #include "runner/process/process.h"
+#include "runner/services/control.h"
 #include "shared/log.h"
 
 #include <stdlib.h>
@@ -19,8 +20,10 @@ int darwin_loader_run(int argc, char **argv, char **envp) {
     darwin_unwind_init();
     darwin_objc_init();
     if (!darwin_load_program()) {
+        darwin_control_sign_close();
         return 126;
     }
+    darwin_control_sign_close();
     char **apple = envp;
     while (*apple++ != nullptr) {}
     if (!darwin_link_init(apple)) {

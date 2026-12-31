@@ -32,6 +32,18 @@ typedef struct {
     uint16_t host_port;
 } swipterm_darwin_binding;
 
+// The file whose code gets signed.
+typedef struct {
+    // A host file, or -1 for one that only the functions reach.
+    int fd;
+    // Returns 0 or an errno value. The device, the inode, the size and the times identify the content.
+    int (*stat)(void *context, struct stat *status);
+    // Returns the number of bytes, or a negative errno value.
+    ssize_t (*read)(void *context, off_t offset, void *buffer, size_t size);
+    void *context;
+    uint8_t volume_uuid[16];
+} darwin_code_source;
+
 typedef struct {
     // Starts the host command and returns the context for subsequent callbacks. The command name is omitted from
     // argv. The callee owns the three descriptors, closes them when done and calls swipterm_darwin_invocation_finish
@@ -54,6 +66,11 @@ typedef struct {
     // Called at most once, from any thread, when the data volume can no longer store changes. It keeps what it stored
     // before. The container has to be destroyed, though not from within the callback.
     void (*data_failed)(void *context, int error, const char *message);
+    // Returns a descriptor for a copy of the Mach-O slice at offset 0 whose signature the kernel accepts and 32 bytes
+    // that identify the content of the slice, or an errno value and a description that the caller frees. Called on any
+    // thread. NULL when the kernel accepts the files of containers as they are.
+    int (*sign)(void *context, const darwin_code_source *source, off_t slice_offset, size_t slice_size, int *fd_out,
+                uint8_t digest_out[32], char **error_message);
     void *context;
 } swipterm_darwin_callbacks;
 
@@ -86,8 +103,8 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darw
 void swipterm_darwin_destroy(swipterm_darwin_container *container);
 // Stores the changes and releases the locks of the container, which iOS terminates suspended apps for. Uses of the data
 // volume wait until swipterm_darwin_resume. The container is suspended even if this fails.
-// Changes to files that programs map shared, unless msync(2) or fsync(2) stored them already, are only stored for about a
-// second. The rest follows after swipterm_darwin_resume, and is lost when that fails or the app ends before.
+// Changes to files that programs map shared, unless msync(2) or fsync(2) stored them already, are only stored for about
+// a second. The rest follows after swipterm_darwin_resume, and is lost when that fails or the app ends before.
 int swipterm_darwin_suspend(swipterm_darwin_container *container, char **error_message);
 // Fails with EWOULDBLOCK while another process uses the data volume and with ESTALE once one has changed it. The
 // container stays suspended then, and all uses of the data volume fail, including those that wait.

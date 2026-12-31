@@ -59,10 +59,25 @@ public protocol DarwinJITDebugger: Sendable {
     ) async throws
 }
 
-/// Signs the code of containers with a development certificate. Containers may share it.
+/// Signs the code of containers. Containers may share it.
 public final class DarwinSigner: @unchecked Sendable {
-    private let signer: OpaquePointer
+    private let signer: OpaquePointer?
     private let cache: OpaquePointer
+
+    /// Signs copies ad-hoc, keeping at most about `capacity` bytes in `directory`, which no other signer may use at the
+    /// same time.
+    public init(identifier: String, directory: URL, capacity: UInt64) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var cache: OpaquePointer?
+        var message: UnsafeMutablePointer<CChar>?
+        let code = darwin_signed_cache_create(directory.path, capacity, nil, identifier, &cache, &message)
+        guard let cache else {
+            try checkDarwin(code, message: message)
+            throw POSIXError(.EIO)
+        }
+        signer = nil
+        self.cache = cache
+    }
 
     public convenience init(
         identity: SecIdentity, certificateChain: [SecCertificate] = [], identifier: String, directory: URL,
@@ -106,7 +121,9 @@ public final class DarwinSigner: @unchecked Sendable {
 
     deinit {
         darwin_signed_cache_destroy(cache)
-        darwin_signer_free(signer)
+        if let signer {
+            darwin_signer_free(signer)
+        }
     }
 
     public func validate() throws {
@@ -114,7 +131,7 @@ public final class DarwinSigner: @unchecked Sendable {
         try checkDarwin(darwin_signed_cache_validate(cache, &message), message: message)
     }
 
-    fileprivate func sign(
+    func sign(
         _ source: UnsafePointer<darwin_code_source>?,
         offset: off_t,
         size: Int,

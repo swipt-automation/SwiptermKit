@@ -1,6 +1,8 @@
 #ifndef DARWIN_SIGNER_H
 #define DARWIN_SIGNER_H
 
+#include "LibSwiptermDarwin.h"
+
 #include <Security/SecIdentity.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -9,18 +11,6 @@
 
 typedef struct darwin_signer darwin_signer;
 typedef struct darwin_signed_cache darwin_signed_cache;
-
-// The file whose code gets signed.
-typedef struct {
-    // A host file, or -1 for one that only the functions reach.
-    int fd;
-    // Returns 0 or an errno value. The device, the inode, the size and the times identify the content.
-    int (*stat)(void *context, struct stat *status);
-    // Returns the number of bytes, or a negative errno value.
-    ssize_t (*read)(void *context, off_t offset, void *buffer, size_t size);
-    void *context;
-    uint8_t volume_uuid[16];
-} darwin_code_source;
 
 // Functions return 0 or an errno value. A caller-freed description replaces `*error_message`, which may be NULL or
 // point to NULL.
@@ -34,8 +24,9 @@ int darwin_signer_import(const void *pkcs12, size_t size, const char *password, 
 void darwin_signer_free(darwin_signer *signer);
 
 // Keeps signed copies in `directory`, which one cache uses at a time, and removes the least recently used ones once the
-// sum of their file sizes exceeds `capacity`. The signer must outlive the cache. The kernel of iOS refuses signatures
-// whose `identifier` no installed provisioning profile of the certificate allows.
+// sum of their file sizes exceeds `capacity`. When `signer` is non-NULL it must outlive the cache, and the kernel of
+// iOS refuses signatures whose `identifier` no installed provisioning profile of the certificate allows. A NULL
+// `signer` writes ad-hoc signatures.
 int darwin_signed_cache_create(const char *directory, uint64_t capacity, const darwin_signer *signer,
                                const char *identifier, darwin_signed_cache **cache_out, char **error_message);
 void darwin_signed_cache_destroy(darwin_signed_cache *cache);

@@ -3,6 +3,9 @@
 #include "shared/code_signature.h"
 #include "shared/log.h"
 
+#include <TargetConditionals.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
@@ -21,6 +24,7 @@ enum {
     SIGNATURE_ALIGNMENT = 16,
     CD_VERSION_EXEC_SEGMENT = 0x20400,
     CD_HASH_SHA256 = 2,
+    CS_ADHOC = 0x2,
 };
 
 // struct __CodeDirectory, up to the fields of version 0x20400.
@@ -345,8 +349,12 @@ static int prepare_commands(macho_file *file, size_t (^signature_size)(size_t co
         (file->info_plist != nullptr && end < file->info_plist->offset + file->info_plist->size)) {
         return ENOEXEC;
     }
+    uint64_t original_size = file->file_size;
     uint64_t limit = roundup(end, SIGNATURE_ALIGNMENT);
     size_t size = signature_size(limit);
+    if (limit + size < original_size) {
+        size = roundup((size_t)(original_size - limit), SIGNATURE_ALIGNMENT);
+    }
     if (limit + size > UINT32_MAX) {
         return EFBIG;
     }
@@ -366,14 +374,15 @@ static int prepare_commands(macho_file *file, size_t (^signature_size)(size_t co
 
 static size_t directory_size(const macho_file *file, size_t code_limit, const char *identifier, const char *team) {
     size_t slots = howmany(code_limit, PAGE_SIZE_4K) + (file->info_plist != nullptr);
-    return sizeof(code_directory) + strlen(identifier) + 1 + strlen(team) + 1 + slots * HASH_SIZE;
+    size_t team_size = team != nullptr ? strlen(team) + 1 : 0;
+    return sizeof(code_directory) + strlen(identifier) + 1 + team_size + slots * HASH_SIZE;
 }
 
 static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, const char *identifier, const char *team,
                           const uint8_t *page_hashes, size_t page_hash_count, uint8_t *output, size_t size) {
     size_t identifier_offset = sizeof(code_directory);
     size_t team_offset = identifier_offset + strlen(identifier) + 1;
-    size_t special_offset = team_offset + strlen(team) + 1;
+    size_t special_offset = team != nullptr ? team_offset + strlen(team) + 1 : team_offset;
     size_t special_slots = file->info_plist != nullptr;
     size_t hash_offset = special_offset + special_slots * HASH_SIZE;
     size_t total_pages = howmany((size_t)code_limit, PAGE_SIZE_4K);
@@ -381,6 +390,7 @@ static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, c
         .magic = OSSwapHostToBigInt32(DARWIN_CSMAGIC_CODEDIRECTORY),
         .length = OSSwapHostToBigInt32((uint32_t)size),
         .version = OSSwapHostToBigInt32(CD_VERSION_EXEC_SEGMENT),
+        .flags = OSSwapHostToBigInt32(team == nullptr ? CS_ADHOC : 0),
         .hash_offset = OSSwapHostToBigInt32((uint32_t)hash_offset),
         .identifier_offset = OSSwapHostToBigInt32((uint32_t)identifier_offset),
         .special_slots = OSSwapHostToBigInt32((uint32_t)special_slots),
@@ -389,13 +399,15 @@ static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, c
         .hash_size = HASH_SIZE,
         .hash_type = CD_HASH_SHA256,
         .page_shift = PAGE_SHIFT_4K,
-        .team_offset = OSSwapHostToBigInt32((uint32_t)team_offset),
+        .team_offset = OSSwapHostToBigInt32(team != nullptr ? (uint32_t)team_offset : 0),
         .exec_segment_base = OSSwapHostToBigInt64(file->text->fileoff),
         .exec_segment_limit = OSSwapHostToBigInt64(file->text->filesize),
     };
     memcpy(output, &directory, sizeof(directory));
     strcpy((char *)output + identifier_offset, identifier);
-    strcpy((char *)output + team_offset, team);
+    if (team != nullptr) {
+        strcpy((char *)output + team_offset, team);
+    }
     int error = file->info_plist == nullptr
                     ? 0
                     : hash_range(fd, file->info_plist->offset, file->info_plist->size, output + special_offset);
@@ -422,14 +434,14 @@ static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, c
 static int write_signature(int fd, const macho_file *file, uint32_t code_limit, const darwin_signer *signer,
                            const char *identifier, const uint8_t *page_hashes, size_t page_hash_count,
                            char **error_message) {
-    const char *team = darwin_signer_team(signer);
+    const char *team = signer != nullptr ? darwin_signer_team(signer) : nullptr;
     size_t size = directory_size(file, code_limit, identifier, team);
     size_t cms_offset = sizeof(super_blob) + size;
     uint8_t *output = calloc(1, file->signature->datasize);
     der_buffer cms = {};
     int error = fill_directory(fd, file, code_limit, identifier, team, page_hashes, page_hash_count,
                                output + sizeof(super_blob), size);
-    if (error == 0) {
+    if (error == 0 && signer != nullptr) {
         error = darwin_signer_sign(signer, output + sizeof(super_blob), size, &cms, error_message);
     }
     if (error == 0) {
@@ -446,7 +458,9 @@ static int write_signature(int fd, const macho_file *file, uint32_t code_limit, 
                                .length = OSSwapHostToBigInt32((uint32_t)(sizeof(blob_header) + cms.size))};
         memcpy(output, &super, sizeof(super));
         memcpy(output + cms_offset, &wrapper, sizeof(wrapper));
-        memcpy(output + cms_offset + sizeof(wrapper), cms.bytes, cms.size);
+        if (cms.size != 0) {
+            memcpy(output + cms_offset + sizeof(wrapper), cms.bytes, cms.size);
+        }
         error = darwin_write_exactly(fd, output, file->signature->datasize, code_limit);
     }
     free(cms.bytes);
@@ -461,12 +475,13 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
     int error = read_macho(fd, &file);
     if (error == 0) {
         const macho_file *parsed = &file;
+        const char *team = signer != nullptr ? darwin_signer_team(signer) : nullptr;
+        size_t cms_size = signer != nullptr ? darwin_signer_maximum_cms_size(signer) : 0;
         error = prepare_commands(
             &file,
             ^size_t(size_t limit) {
-                return roundup(sizeof(super_blob) +
-                                   directory_size(parsed, limit, identifier, darwin_signer_team(signer)) +
-                                   sizeof(blob_header) + darwin_signer_maximum_cms_size(signer),
+                return roundup(sizeof(super_blob) + directory_size(parsed, limit, identifier, team) +
+                                   sizeof(blob_header) + cms_size,
                                SIGNATURE_ALIGNMENT);
             },
             &code_limit);
@@ -486,7 +501,18 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
     return error;
 }
 
-int darwin_macho_register(int fd, char **error_message) {
+#if TARGET_OS_IPHONE
+static void trust_adhoc_file(int fd) {
+    static dispatch_once_t once;
+    static int (*trust_file)(int, void *);
+    dispatch_once(&once, ^{ trust_file = dlsym(RTLD_DEFAULT, "jbclient_trust_file"); });
+    if (trust_file != nullptr) {
+        trust_file(fd, nullptr);
+    }
+}
+#endif
+
+int darwin_macho_register(int fd, bool adhoc, char **error_message) {
     macho_file file = {};
     int error = read_macho(fd, &file);
     if (error == 0 && file.signature == nullptr) {
@@ -499,6 +525,13 @@ int darwin_macho_register(int fd, char **error_message) {
         darwin_set_error(error_message, "the signature extends past the end of the file");
     }
     if (error == 0) {
+#if TARGET_OS_IPHONE
+        if (adhoc) {
+            // Jailbreaks that do not intercept fcntl(F_ADDFILESIGS*) require registering the CDHash in the trust cache
+            // before the kernel validates the vnode signature.
+            trust_adhoc_file(fd);
+        }
+#endif
         fsignatures_t request = {.fs_blob_start = (void *)(uintptr_t)file.signature->dataoff,
                                  .fs_blob_size = file.signature->datasize};
         if (fcntl(fd, F_ADDFILESIGS_RETURN, &request) != 0) {
@@ -512,7 +545,7 @@ int darwin_macho_register(int fd, char **error_message) {
         }
     }
     free(file.header);
-    if (error != 0) {
+    if (error != 0 || adhoc) {
         return error;
     }
     char message[1024] = "";
