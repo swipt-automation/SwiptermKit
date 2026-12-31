@@ -2,6 +2,7 @@
 
 #include "shared/code_signature.h"
 #include "shared/log.h"
+#include "shared/system_call.h"
 
 #include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
@@ -370,6 +371,59 @@ static int prepare_commands(macho_file *file, size_t (^signature_size)(size_t co
     return 0;
 }
 
+// MARK: - System calls
+
+// Lets the runtime take the system calls that a program makes without calling libSystem.
+static int trap_system_calls(int fd, const struct section_64 *section, uint8_t *page_hashes, size_t page_hash_count,
+                             uint32_t code_limit) {
+    uint8_t *buffer = malloc(READ_SIZE);
+    if (buffer == nullptr) {
+        return ENOMEM;
+    }
+    int error = 0;
+    for (uint64_t done = 0; done < section->size && error == 0; done += READ_SIZE) {
+        size_t count = MIN(section->size - done, READ_SIZE);
+        off_t offset = (off_t)(section->offset + done);
+        error = read_exactly(fd, buffer, count, offset);
+        const uint32_t *code = (const void *)buffer;
+        for (size_t index = 0; index < count / sizeof(*code) && error == 0; ++index) {
+            if (code[index] != DARWIN_SYSTEM_CALL) {
+                continue;
+            }
+            const uint32_t trap = DARWIN_SYSTEM_CALL_TRAP;
+            off_t position = offset + (off_t)(index * sizeof(*code));
+            error = darwin_write_exactly(fd, &trap, sizeof(trap), position);
+            size_t page = (size_t)position / PAGE_SIZE_4K;
+            if (error == 0 && page_hashes != nullptr && page < page_hash_count) {
+                error = hash_page_range(fd, page, page + 1, code_limit, page_hashes + page * HASH_SIZE);
+            }
+        }
+    }
+    free(buffer);
+    return error;
+}
+
+static int trap_all_system_calls(int fd, const macho_file *file, uint8_t *page_hashes, size_t page_hash_count,
+                                 uint32_t code_limit) {
+    const uint8_t *cursor = (const void *)(file->header + 1);
+    int error = 0;
+    for (uint32_t i = 0; i < file->header->ncmds && error == 0; ++i) {
+        const struct segment_command_64 *segment = (const void *)cursor;
+        cursor += segment->cmdsize;
+        if (segment->cmd != LC_SEGMENT_64 || (segment->initprot & VM_PROT_EXECUTE) == 0) {
+            continue;
+        }
+        const struct section_64 *sections = (const void *)(segment + 1);
+        for (uint32_t j = 0; j < segment->nsects && error == 0; ++j) {
+            if ((sections[j].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) != 0 &&
+                sections[j].offset != 0) {
+                error = trap_system_calls(fd, &sections[j], page_hashes, page_hash_count, code_limit);
+            }
+        }
+    }
+    return error;
+}
+
 // MARK: - Signature
 
 static size_t directory_size(const macho_file *file, size_t code_limit, const char *identifier, const char *team) {
@@ -468,7 +522,7 @@ static int write_signature(int fd, const macho_file *file, uint32_t code_limit, 
     return error;
 }
 
-int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifier, const uint8_t *page_hashes,
+int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifier, uint8_t *page_hashes,
                       size_t page_hash_count, char **error_message) {
     macho_file file = {};
     uint32_t code_limit;
@@ -493,6 +547,9 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
     if (error == 0 && (ftruncate(fd, (off_t)file.file_size) != 0 ||
                        ftruncate(fd, (off_t)code_limit + file.signature->datasize) != 0)) {
         error = errno;
+    }
+    if (error == 0) {
+        error = trap_all_system_calls(fd, &file, page_hashes, page_hash_count, code_limit);
     }
     if (error == 0) {
         error = write_signature(fd, &file, code_limit, signer, identifier, page_hashes, page_hash_count, error_message);

@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 enum {
-    TRANSFORM_VERSION = 1,
+    TRANSFORM_VERSION = 2,
     RECENT_SETS = 1024,
     RECENT_WAYS = 4,
     FD_LRU_MIN_SLOTS = 64,
@@ -476,7 +476,7 @@ static int stage_slice(const darwin_signed_cache *cache, const source_slice *sou
                                     : copy_slice(source, *fd);
 }
 
-static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, const uint8_t *page_hashes,
+static int sign_staged(const darwin_signed_cache *cache, const char *staging, int *fd, uint8_t *page_hashes,
                        size_t page_count, char **error_message) {
     int error = darwin_macho_sign(*fd, cache->signer, cache->identifier, page_hashes, page_count, error_message);
     if (error != 0) {
@@ -495,7 +495,7 @@ static int sign_staged(const darwin_signed_cache *cache, const char *staging, in
 
 // Returns EAGAIN when the source changed since its content was hashed.
 static int make_copy(const darwin_signed_cache *cache, const source_slice *source, const uint8_t *source_buffer,
-                     const uint8_t *page_hashes, size_t page_count, const char *name, int *fd_out, uint64_t *size_out,
+                     uint8_t *page_hashes, size_t page_count, const char *name, int *fd_out, uint64_t *size_out,
                      char **error_message) {
     char staging[NAME_MAX];
     staging_name(staging);

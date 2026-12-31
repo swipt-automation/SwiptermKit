@@ -24,7 +24,7 @@ BINARY := $(BUILD)/swipterm-darwin-runner
 # The runner once more, for processes that run several programs. What GUEST names keeps the state of such a program.
 GUEST := $(addprefix runner/loader/,link.c images.c host.c search.c missing.c dyld_process.c dlfcn.c load.c macho.c \
 	segments.c fixups.c classes.c sections.c signature.c) \
-	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c) \
+	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c system_call.c) \
 	$(addprefix runner/filesystem/,directory.c root.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c \
 	quarantine.c descriptors.c translate.c vfd.c mmap.c private_calls.c) $(wildcard runner/sandbox/*.c) \
 	$(addprefix runner/system/,environment.c user_directories.c utmpx.c wtmpx.c) shared/program.c shared/utmpx/utmpx.c

@@ -1,7 +1,5 @@
 #include "runner/process/process.h"
 
-#include <sys/sysctl.h>
-
 // macOS programs are compiled for the M1, so compilers emit instructions that chips before the A13 do not have.
 
 typedef union {
@@ -137,24 +135,10 @@ static bool emulate_dot(_STRUCT_ARM_NEON_STATE64 *state, uint32_t op) {
     return true;
 }
 
-bool darwin_instructions_missing(void) {
-    static const char *const features[] = {
-        "hw.optional.arm.FEAT_LRCPC",
-        "hw.optional.arm.FEAT_LRCPC2",
-        "hw.optional.arm.FEAT_SHA3",
-        "hw.optional.arm.FEAT_DotProd",
-    };
-    for (size_t i = 0; i < sizeof(features) / sizeof(*features); ++i) {
-        int present = 0;
-        size_t size = sizeof(present);
-        if (sysctlbyname(features[i], &present, &size, nullptr, 0) != 0 || present == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool darwin_instruction_emulate(ucontext_t *context) {
+    if (darwin_system_call_trap(context)) {
+        return true;
+    }
     _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
     _STRUCT_ARM_NEON_STATE64 *neon = &context->uc_mcontext->__ns;
     uint32_t op = *(const uint32_t *)state->__pc;

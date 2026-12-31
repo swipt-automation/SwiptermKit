@@ -5,6 +5,8 @@
 
 #include <sys/stat.h>
 
+enum { TERMINAL_NAME_SIZE = 32 };
+
 // Finds the terminal behind a descriptor. The handle stays valid until terminal_leave.
 bool terminal_enter(int fd, darwin_pty_handle *handle);
 void terminal_leave(void);
@@ -23,6 +25,8 @@ bool terminal_set_mode(const char *path, mode_t mode, int *error);
 void terminal_stat(int fd, struct stat *info);
 // Finds the path of the slave device behind a descriptor.
 bool terminal_slave_path(int fd, char *buffer, size_t size);
+// Finds the path of the device behind a descriptor.
+bool terminal_path(int fd, char path[TERMINAL_NAME_SIZE]);
 
 ssize_t guest_read(int fd, void *buffer, size_t size);
 ssize_t guest_write(int fd, const void *buffer, size_t size);

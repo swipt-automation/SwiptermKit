@@ -32,7 +32,6 @@
 
 enum : int {
     TERMINAL_FDS = 1 << 16,
-    TERMINAL_NAME_SIZE = 32,
     // The device numbers that macOS uses.
     MASTER_MAJOR = 15,
     SLAVE_MAJOR = 16,
@@ -404,18 +403,27 @@ bool darwin_terminal_identity(const struct stat *slave, uint32_t *identity) {
            darwin_client_pty_find_master(worker_process.broker, (uint32_t)minor(slave->st_rdev), identity) == 0;
 }
 
+bool terminal_path(int fd, char path[TERMINAL_NAME_SIZE]) {
+    darwin_pty_handle handle;
+    if (!enter(fd, &handle)) {
+        return false;
+    }
+    terminal_leave();
+    if (handle.endpoint.master) {
+        strlcpy(path, "/dev/ptmx", TERMINAL_NAME_SIZE);
+    } else {
+        slave_name(handle.endpoint.pty, path);
+    }
+    return true;
+}
+
 static int shim_ttyname_r(int fd, char *buffer, size_t size) {
     if (darwin_vfd_is_virtual(fd)) {
         return ENOTTY;
     }
-    darwin_pty_handle handle;
-    if (!enter(fd, &handle)) {
+    char name[TERMINAL_NAME_SIZE];
+    if (!terminal_path(fd, name)) {
         return isatty(fd) ? ttyname_r(fd, buffer, size) : errno;
-    }
-    terminal_leave();
-    char name[TERMINAL_NAME_SIZE] = "/dev/ptmx";
-    if (!handle.endpoint.master) {
-        slave_name(handle.endpoint.pty, name);
     }
     return strlcpy(buffer, name, size) < size ? 0 : ERANGE;
 }
