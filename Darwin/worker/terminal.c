@@ -649,8 +649,8 @@ static bool may_write(int fd) {
 }
 
 static ssize_t written(int fd, ssize_t result) {
-    if (result < 0 && errno == EPIPE && guest_isatty(fd)) {
-        errno = EIO;
+    if (result < 0 && errno == EPIPE) {
+        errno = guest_isatty(fd) ? EIO : EPIPE;
     }
     return result;
 }

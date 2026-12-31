@@ -32,6 +32,7 @@
 #include "worker/shim.h"
 #include "worker/loop.h"
 #include "worker/process.h"
+#include "worker/semaphore.h"
 #include "worker/terminal.h"
 
 #include <crt_externs.h>
@@ -728,6 +729,7 @@ void program_discard(void) {
     static char empty[] = "";
     darwin_kqueue_close_all();
     terminals_reset();
+    semaphores_reset();
     stdio_discard();
     libc_discard();
     signals_leave_alternate_stack();
