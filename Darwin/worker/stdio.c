@@ -3,6 +3,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 #include "worker/terminal.h"
@@ -226,7 +227,7 @@ static bool stream_free(const FILE *stream) {
 static ssize_t take_stream(void) {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     ssize_t found = -1;
-    os_unfair_lock_lock(&lock);
+    darwin_unfair_lock(&lock);
     for (size_t index = 3; index < STDIO_STREAMS; ++index) {
         if (stream_free(&state()->streams[index])) {
             void *buffer = state()->buffers[index];
@@ -237,7 +238,7 @@ static ssize_t take_stream(void) {
             break;
         }
     }
-    os_unfair_lock_unlock(&lock);
+    darwin_unfair_unlock(&lock);
     if (found < 0) {
         errno = EMFILE;
     }

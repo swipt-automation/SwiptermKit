@@ -7,6 +7,7 @@
 #include "runner/runtime.h"
 #include "runner/services/jobs.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 
 #include <crt_externs.h>
 #include <dlfcn.h>
@@ -150,9 +151,9 @@ int darwin_link_images(size_t first, char **error_message) {
             headers[count++] = (const struct mach_header *)image->base;
         }
     }
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     darwin_images_published = end;
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     darwin_xpc_images_added(darwin_images.items + first, end - first);
     darwin_dyld_added(darwin_images.items + first, end - first, first == 0);
 

@@ -1,6 +1,7 @@
 #include "worker/jit.h"
 
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/arena.h"
@@ -412,11 +413,11 @@ static bool prepare(size_t first, size_t end) {
 // MARK: - Mappings
 
 void jit_lock(void) {
-    os_unfair_lock_lock(&jit.lock);
+    darwin_unfair_lock(&jit.lock);
 }
 
 void jit_unlock(void) {
-    os_unfair_lock_unlock(&jit.lock);
+    darwin_unfair_unlock(&jit.lock);
 }
 
 // A handler that a signal starts meanwhile might write to such memory.
@@ -436,7 +437,7 @@ bool jit_available(void) {
 
 void jit_detach(void) {
     // A thread that is suspended may hold the lock. The broker asks again.
-    if (!os_unfair_lock_trylock(&jit.lock)) {
+    if (!darwin_unfair_trylock(&jit.lock)) {
         return;
     }
     if (!jit.used) {
@@ -738,7 +739,7 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
     // XNU sends a process-wide SIGSTOP to the first eligible thread (bsd/kern/kern_sig.c, get_signalthread).
     // That thread cannot stop for debugserver until we reply to its Mach exception.
     if (thread) {
-        if (!os_unfair_lock_trylock(&jit.lock)) {
+        if (!darwin_unfair_trylock(&jit.lock)) {
             return false;
         }
     } else {

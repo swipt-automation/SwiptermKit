@@ -2,6 +2,7 @@
 
 #include "runner/system/environment.h"
 #include "runner/system/locale.h"
+#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 
@@ -21,11 +22,11 @@ static libc_state *state(void) {
 }
 
 void libc_lock(void) {
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
 }
 
 void libc_unlock(void) {
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
 }
 
 // MARK: - Environment
@@ -43,10 +44,10 @@ char *guest_getenv(const char *name) {
     if (strcmp(name, "TMPDIR") == 0) {
         darwin_environment();
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     char **variable = darwin_environment_find(name, length);
     char *value = variable ? *variable + length + 1 : nullptr;
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     return value;
 }
 WORKER_SHIM_AS(getenv, guest_getenv)
@@ -84,7 +85,7 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
         return -1;
     }
     int result = 0;
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     char **variable = darwin_environment_find(name, length);
     if (!variable || overwrite) {
         size_t size = strlen(value) + 1;
@@ -106,7 +107,7 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
             }
         }
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     darwin_environment();
     return result;
 }
@@ -117,14 +118,14 @@ static int shim_unsetenv(const char *name) {
     if (!valid_name(name, length)) {
         return -1;
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     char **variable;
     while ((variable = darwin_environment_find(name, length))) {
         do {
             variable[0] = variable[1];
         } while (*variable++);
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     darwin_environment();
     return 0;
 }
@@ -137,14 +138,14 @@ static int shim_putenv(char *entry) {
         return -1;
     }
     int result = 0;
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     char **variable = darwin_environment_find(entry, length);
     if (variable) {
         *variable = entry;
     } else {
         result = append_variable(entry);
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     darwin_environment();
     return result;
 }
@@ -264,10 +265,10 @@ static int shim_regcomp(regex_t *expression, const char *pattern, int flags) {
                              .flags = flags};
     memcpy(record->pattern, pattern, length);
     record->pattern[length] = '\0';
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     record->next = state()->expressions;
     state()->expressions = record;
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     return 0;
 }
 WORKER_SHIM(regcomp)
@@ -276,7 +277,7 @@ static void shim_regfree(regex_t *expression) {
     if (!expression || !expression->re_g) {
         return;
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     regex_record **link = &state()->expressions;
     while (*link && (*link)->compiled != expression->re_g) {
         link = &(*link)->next;
@@ -285,7 +286,7 @@ static void shim_regfree(regex_t *expression) {
     if (record) {
         *link = record->next;
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     regfree(expression);
     guest_free(record);
 }

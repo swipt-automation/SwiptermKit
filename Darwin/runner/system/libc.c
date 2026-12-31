@@ -1,6 +1,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "runner/system/locale.h"
+#include "shared/hold.h"
 
 #include <assert.h>
 #include <dlfcn.h>
@@ -37,19 +38,19 @@ typedef struct {
 static void shim_OSAtomicFifoEnqueue(fifo_head *queue, void *element, size_t offset) {
     void *next = nullptr;
     memcpy((char *)element + offset, &next, sizeof(next));
-    os_unfair_lock_lock(&queue->lock);
+    darwin_unfair_lock(&queue->lock);
     if (queue->last) {
         memcpy((char *)queue->last + offset, &element, sizeof(element));
     } else {
         queue->first = element;
     }
     queue->last = element;
-    os_unfair_lock_unlock(&queue->lock);
+    darwin_unfair_unlock(&queue->lock);
 }
 DARWIN_SHIM(OSAtomicFifoEnqueue)
 
 static void *shim_OSAtomicFifoDequeue(fifo_head *queue, size_t offset) {
-    os_unfair_lock_lock(&queue->lock);
+    darwin_unfair_lock(&queue->lock);
     void *element = queue->first;
     if (element) {
         memcpy(&queue->first, (char *)element + offset, sizeof(queue->first));
@@ -57,7 +58,7 @@ static void *shim_OSAtomicFifoDequeue(fifo_head *queue, size_t offset) {
             queue->last = nullptr;
         }
     }
-    os_unfair_lock_unlock(&queue->lock);
+    darwin_unfair_unlock(&queue->lock);
     return element;
 }
 DARWIN_SHIM(OSAtomicFifoDequeue)
@@ -84,7 +85,7 @@ static void find_bootarg_query(void) {
 
 static int shim_amfi_interface_query_bootarg_state(uint64_t *state) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, find_bootarg_query);
+    darwin_once(&once, find_bootarg_query);
     return query_bootarg_state ? query_bootarg_state(state) : ENOENT;
 }
 DARWIN_SHIM(amfi_interface_query_bootarg_state)

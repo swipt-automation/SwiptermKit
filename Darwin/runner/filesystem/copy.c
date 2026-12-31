@@ -4,6 +4,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <copyfile.h>
@@ -65,18 +66,18 @@ typedef struct copy_record {
 static copy_record *records;
 
 static copy_record *record_find(copyfile_state_t state) {
-    pthread_mutex_lock(&darwin_locks.copies);
+    darwin_mutex_lock(&darwin_locks.copies);
     copy_record *record = records;
     while (record != nullptr && record->state != state) {
         record = record->next;
     }
-    pthread_mutex_unlock(&darwin_locks.copies);
+    darwin_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 
 static void record_remove(copyfile_state_t state) {
     copy_record *removed = nullptr;
-    pthread_mutex_lock(&darwin_locks.copies);
+    darwin_mutex_lock(&darwin_locks.copies);
     for (copy_record **link = &records; *link != nullptr; link = &(*link)->next) {
         if ((*link)->state == state) {
             removed = *link;
@@ -84,7 +85,7 @@ static void record_remove(copyfile_state_t state) {
             break;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.copies);
+    darwin_mutex_unlock(&darwin_locks.copies);
     if (removed != nullptr) {
         free(removed->attribute);
         free(removed);
@@ -95,10 +96,10 @@ static copy_record *record_add(copyfile_state_t state) {
     record_remove(state);
     copy_record *record = calloc(1, sizeof(*record));
     record->state = state;
-    pthread_mutex_lock(&darwin_locks.copies);
+    darwin_mutex_lock(&darwin_locks.copies);
     record->next = records;
     records = record;
-    pthread_mutex_unlock(&darwin_locks.copies);
+    darwin_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 
@@ -815,7 +816,7 @@ static remove_record *removal_find_locked(removefile_state_t state) {
 }
 
 static int shim_removefile_state_get(removefile_state_t state, uint32_t key, void *value) {
-    pthread_mutex_lock(&darwin_locks.removals);
+    darwin_mutex_lock(&darwin_locks.removals);
     const remove_record *record = removal_find_locked(state);
     bool known = record != nullptr && value != nullptr;
     if (known && key == REMOVEFILE_STATE_ERRNO) {
@@ -825,13 +826,13 @@ static int shim_removefile_state_get(removefile_state_t state, uint32_t key, voi
     } else {
         known = false;
     }
-    pthread_mutex_unlock(&darwin_locks.removals);
+    darwin_mutex_unlock(&darwin_locks.removals);
     return known ? 0 : removefile_state_get(state, key, value);
 }
 DARWIN_SHIM(removefile_state_get)
 
 static int shim_removefile_state_free(removefile_state_t state) {
-    pthread_mutex_lock(&darwin_locks.removals);
+    darwin_mutex_lock(&darwin_locks.removals);
     for (remove_record **link = &removals; *link != nullptr; link = &(*link)->next) {
         if ((*link)->state == state) {
             remove_record *removed = *link;
@@ -840,19 +841,19 @@ static int shim_removefile_state_free(removefile_state_t state) {
             break;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.removals);
+    darwin_mutex_unlock(&darwin_locks.removals);
     return removefile_state_free(state);
 }
 DARWIN_SHIM(removefile_state_free)
 
 static int shim_removefile_cancel(removefile_state_t state) {
-    pthread_mutex_lock(&darwin_locks.removals);
+    darwin_mutex_lock(&darwin_locks.removals);
     remove_record *record = removal_find_locked(state);
     bool active = record != nullptr && record->active;
     if (active) {
         record->cancelled = true;
     }
-    pthread_mutex_unlock(&darwin_locks.removals);
+    darwin_mutex_unlock(&darwin_locks.removals);
     return active ? 0 : removefile_cancel(state);
 }
 DARWIN_SHIM(removefile_cancel)
@@ -870,9 +871,9 @@ typedef struct {
 
 static bool removal_stopped(remove_job *job) {
     if (job->record != nullptr && !job->stopped) {
-        pthread_mutex_lock(&darwin_locks.removals);
+        darwin_mutex_lock(&darwin_locks.removals);
         job->stopped = job->record->cancelled;
-        pthread_mutex_unlock(&darwin_locks.removals);
+        darwin_mutex_unlock(&darwin_locks.removals);
         job->error = job->stopped ? ECANCELED : job->error;
     }
     return job->stopped;
@@ -880,9 +881,9 @@ static bool removal_stopped(remove_job *job) {
 
 static void removal_failed(remove_job *job, const char *path, int error) {
     if (job->record != nullptr) {
-        pthread_mutex_lock(&darwin_locks.removals);
+        darwin_mutex_lock(&darwin_locks.removals);
         job->record->error = error;
-        pthread_mutex_unlock(&darwin_locks.removals);
+        darwin_mutex_unlock(&darwin_locks.removals);
     }
     if (job->failed == nullptr) {
         job->error = job->error ?: error;
@@ -968,7 +969,7 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
         removefile_state_get(state, REMOVEFILE_STATE_ERROR_CONTEXT, &job.failed_context);
         removefile_state_get(state, REMOVEFILE_STATE_STATUS_CALLBACK, &job.removed);
         removefile_state_get(state, REMOVEFILE_STATE_STATUS_CONTEXT, &job.removed_context);
-        pthread_mutex_lock(&darwin_locks.removals);
+        darwin_mutex_lock(&darwin_locks.removals);
         job.record = removal_find_locked(state);
         if (job.record == nullptr && (job.record = calloc(1, sizeof(*job.record))) != nullptr) {
             job.record->state = state;
@@ -980,7 +981,7 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
             job.record->cancelled = false;
             job.record->active = true;
         }
-        pthread_mutex_unlock(&darwin_locks.removals);
+        darwin_mutex_unlock(&darwin_locks.removals);
         if (job.record == nullptr) {
             return -1;
         }
@@ -988,9 +989,9 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
     int saved = errno;
     remove_entry(&job, path, true);
     if (job.record != nullptr) {
-        pthread_mutex_lock(&darwin_locks.removals);
+        darwin_mutex_lock(&darwin_locks.removals);
         job.record->active = false;
-        pthread_mutex_unlock(&darwin_locks.removals);
+        darwin_mutex_unlock(&darwin_locks.removals);
     }
     errno = job.error == 0 ? saved : job.error;
     return job.error == 0 ? 0 : -1;

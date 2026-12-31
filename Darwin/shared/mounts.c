@@ -3,6 +3,7 @@
 #include "shared/container.h"
 #include "shared/descriptors.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 
@@ -64,10 +65,12 @@ darwin_mounts *darwin_mounts_acquire(darwin_container *container) {
     if (vfs->refresh) {
         vfs->refresh(container);
     }
+    darwin_hold();
     atomic_fetch_add(&vfs->readers, 1);
     darwin_mounts *mounts = atomic_load(&vfs->mounts);
     atomic_fetch_add_explicit(&mounts->refs, 1, memory_order_relaxed);
     atomic_fetch_sub(&vfs->readers, 1);
+    darwin_unhold();
     return mounts;
 }
 

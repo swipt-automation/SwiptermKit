@@ -7,13 +7,13 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/ports.h"
+#include "shared/hold.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
-#include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +25,6 @@
 #include "worker/control.h"
 #include "worker/process.h"
 #include "worker/program.h"
-#include "worker/signals.h"
 #include "worker/terminal.h"
 
 enum : int { GUEST_FD_FLOOR = 64 };
@@ -48,43 +47,17 @@ static os_unfair_lock udp_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic bool claimed[DARWIN_MAX_FILES];
 #endif
 
-// A handler of a signal can close descriptors and start programs as well.
-static sigset_t lock_udp(void) {
-    sigset_t previous;
-#ifdef DARWIN_WORKER
-    signals_block_async(&previous);
-#else
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &previous);
-#endif
-    os_unfair_lock_lock(&udp_lock);
-    return previous;
-}
-
-static void unlock_udp(sigset_t previous) {
-    os_unfair_lock_unlock(&udp_lock);
-#ifdef DARWIN_WORKER
-    signals_unblock_async(&previous);
-#else
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-#endif
-}
-
 #ifndef DARWIN_WORKER
-static sigset_t fork_mask;
-
 void darwin_fd_fork_prepare(void) {
-    fork_mask = lock_udp();
+    darwin_unfair_lock(&udp_lock);
 }
 
 void darwin_fd_fork_done(bool child) {
     if (child) {
         // Its owner is a thread of the parent.
         udp_lock = OS_UNFAIR_LOCK_INIT;
-        pthread_sigmask(SIG_SETMASK, &fork_mask, nullptr);
     } else {
-        unlock_udp(fork_mask);
+        darwin_unfair_unlock(&udp_lock);
     }
 }
 #endif
@@ -97,20 +70,20 @@ void darwin_udp_mark(int fd, uint8_t flags) {
     if ((unsigned)fd >= DARWIN_MAX_FILES || (darwin_udp_flags(fd) & flags) == flags) {
         return;
     }
-    sigset_t mask = lock_udp();
+    darwin_unfair_lock(&udp_lock);
     int current = fd;
     do {
         udp_flags[current] |= flags;
         current = udp_next[current] - 1;
     } while (current >= 0 && current != fd);
-    unlock_udp(mask);
+    darwin_unfair_unlock(&udp_lock);
 }
 
 static void udp_replace(int fd, int source) {
     if ((unsigned)fd >= DARWIN_MAX_FILES || fd == source || (!darwin_udp_flags(fd) && !darwin_udp_flags(source))) {
         return;
     }
-    sigset_t mask = lock_udp();
+    darwin_unfair_lock(&udp_lock);
     if (udp_next[fd]) {
         int previous = udp_next[fd] - 1;
         while (udp_next[previous] != fd + 1) {
@@ -124,7 +97,7 @@ static void udp_replace(int fd, int source) {
         udp_next[fd] = udp_next[source] ?: source + 1;
         udp_next[source] = fd + 1;
     }
-    unlock_udp(mask);
+    darwin_unfair_unlock(&udp_lock);
 }
 
 darwin_fd_state darwin_fd_state_export(int fd) {
@@ -135,14 +108,14 @@ darwin_fd_state darwin_fd_state_export(int fd) {
     if (!darwin_udp_flags(fd)) {
         return state;
     }
-    sigset_t mask = lock_udp();
+    darwin_unfair_lock(&udp_lock);
     int first = fd;
     for (int next = udp_next[fd] - 1; next >= 0 && next != fd; next = udp_next[next] - 1) {
         first = MIN(first, next);
     }
     state.udp_socket = (uint16_t)first;
     state.udp_flags = udp_flags[fd];
-    unlock_udp(mask);
+    darwin_unfair_unlock(&udp_lock);
     return state;
 }
 
@@ -236,10 +209,10 @@ int darwin_fd_enter(void) {
 }
 
 void darwin_fd_limit_updated(const struct rlimit *limit) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     host_limit = *limit;
     host_limit_known = true;
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
 }
 
 static int reserve_fd(int fd) {
@@ -271,37 +244,37 @@ static int reserve_fd(int fd) {
 }
 
 int darwin_fd_reserve(int fd) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int copy = reserve_fd(fd);
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return copy;
 }
 
 int darwin_fd_replace(int source_fd, int target_fd) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int result = (dup2)(source_fd, target_fd);
     int saved = errno;
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     (close)(source_fd);
     errno = saved;
     return result;
 }
 
 void darwin_fd_unlimited_enter(void) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     if (unlimited_depth++ == 0 && host_limit_known && host_limit.rlim_cur < full_limit.rlim_cur) {
         setrlimit(RLIMIT_NOFILE, &full_limit);
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
 }
 
 void darwin_fd_unlimited_leave(void) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     if (unlimited_depth > 0 && --unlimited_depth == 0 && host_limit_known &&
         host_limit.rlim_cur < full_limit.rlim_cur) {
         setrlimit(RLIMIT_NOFILE, &host_limit);
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
 }
 
 #ifdef DARWIN_WORKER
@@ -311,7 +284,7 @@ void darwin_fd_unlimited_restored(void) {
 #endif
 
 int darwin_fd_unlimited(int (^operation)(void)) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int result = -1;
     if (host_limit_known || getrlimit(RLIMIT_NOFILE, &host_limit) == 0) {
         host_limit_known = true;
@@ -326,7 +299,7 @@ int darwin_fd_unlimited(int (^operation)(void)) {
             errno = saved;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return result;
 }
 
@@ -572,9 +545,9 @@ int darwin_fd_duplicate(int source, int minimum, int fd_flags) {
     int command = (fd_flags & FD_CLOEXEC)               ? F_DUPFD_CLOEXEC
                   : (fd_flags & FD_CLOFORK) && !virtual ? F_DUPFD_CLOFORK
                                                         : F_DUPFD;
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int fd = fcntl(source, command, minimum);
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     fd = admit_fd(fd, minimum <= STDERR_FILENO);
     if (fd < 0) {
         return -1;
@@ -591,15 +564,15 @@ int darwin_fd_placed_with(int source, int target, int fd_flags, darwin_fd_setup 
     }
     bool listener = darwin_ports_tracked(target);
     darwin_kqueue_forget(target);
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int error = (dup2)(source, target) < 0 ? errno : 0;
     if (error) {
-        pthread_mutex_unlock(&darwin_locks.fd);
+        darwin_mutex_unlock(&darwin_locks.fd);
         return shim_fail(error);
     }
     // This only fails after another thread closed the target.
     error = fd_flags && fcntl(target, F_SETFD, fd_flags) < 0 ? errno : 0;
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     forget_state(target);
     if (!error && !set_up(target, setup)) {
         error = errno;
@@ -662,9 +635,9 @@ static int finish_fd_pair(const int pair[2], int out[2]) {
 
 int shim_pipe(int fds[2]) {
     int pair[2];
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int result = pipe(pair);
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return result == 0 ? finish_fd_pair(pair, fds) : -1;
 }
 DARWIN_SHIM(pipe)
@@ -675,7 +648,7 @@ static int shim_pipe2(int fds[2], int flags) {
         return -1;
     }
     int pair[2];
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     int result = pipe(pair);
     if (!result) {
         for (unsigned i = 0; i < 2; ++i) {
@@ -690,7 +663,7 @@ static int shim_pipe2(int fds[2], int flags) {
             }
         }
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return result == 0 ? finish_fd_pair(pair, fds) : -1;
 }
 DARWIN_SHIM(pipe2)
@@ -731,9 +704,9 @@ int shim_getrlimit(int resource, struct rlimit *limit) {
     if (resource != RLIMIT_NOFILE) {
         return getrlimit(resource, limit);
     }
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     *limit = (struct rlimit){soft_limit, darwin_self->max_files};
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return 0;
 }
 DARWIN_SHIM(getrlimit)
@@ -766,9 +739,9 @@ int shim_setrlimit(int resource, const struct rlimit *limit) {
         errno = EINVAL;
         return -1;
     }
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     if (limit->rlim_max > (rlim_t)darwin_self->max_files) {
-        pthread_mutex_unlock(&darwin_locks.fd);
+        darwin_mutex_unlock(&darwin_locks.fd);
         errno = EPERM;
         return -1;
     }
@@ -783,7 +756,7 @@ int shim_setrlimit(int resource, const struct rlimit *limit) {
         program_limit_changed(RLIMIT_NOFILE, &host);
 #endif
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return status;
 }
 DARWIN_SHIM(setrlimit)
@@ -822,6 +795,11 @@ int shim_fcntl(int fd, int command, ...) {
     case F_GETPATH:
     case F_GETPATH_MTMINFO:
     case F_GETPATH_NOFIRMLINK: {
+#ifdef DARWIN_WORKER
+        if (terminal_path(fd, (char *)argument)) {
+            return 0;
+        }
+#endif
         char host[PATH_MAX];
         if (fcntl(fd, command, host) != 0) {
             return -1;

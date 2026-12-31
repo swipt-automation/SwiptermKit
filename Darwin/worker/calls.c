@@ -1,6 +1,7 @@
 #include "worker/calls.h"
 
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/glue.h"
 #include "worker/shim.h"
@@ -26,7 +27,7 @@ void calls_add_initializer(void *function, const uintptr_t arguments[5]) {
 }
 
 static bool next_exit_handler(call_frame *frame, const void *image) {
-    os_unfair_lock_lock(&worker_control->libc.lock);
+    darwin_unfair_lock(&worker_control->libc.lock);
     exit_handler **link = &state()->exit_handlers;
     while (*link && image && (*link)->image != image) {
         link = &(*link)->next;
@@ -37,7 +38,7 @@ static bool next_exit_handler(call_frame *frame, const void *image) {
         frame->function = handler->function;
         frame->arguments[0] = (uintptr_t)handler->argument;
     }
-    os_unfair_lock_unlock(&worker_control->libc.lock);
+    darwin_unfair_unlock(&worker_control->libc.lock);
     guest_free(handler);
     return handler != nullptr;
 }
@@ -93,10 +94,10 @@ static int add_handler(void (*function)(void *), void *argument, const void *ima
         return -1;
     }
     *handler = (exit_handler){.function = function, .argument = argument, .image = image};
-    os_unfair_lock_lock(&worker_control->libc.lock);
+    darwin_unfair_lock(&worker_control->libc.lock);
     handler->next = state()->exit_handlers;
     state()->exit_handlers = handler;
-    os_unfair_lock_unlock(&worker_control->libc.lock);
+    darwin_unfair_unlock(&worker_control->libc.lock);
     return 0;
 }
 
@@ -126,7 +127,7 @@ static int shim_pthread_atfork(void (*prepare)(void), void (*parent)(void), void
         return ENOMEM;
     }
     calls_state *calls = state();
-    os_unfair_lock_lock(&worker_control->libc.lock);
+    darwin_unfair_lock(&worker_control->libc.lock);
     *handler = (atfork_handler){.prepare = prepare, .parent = parent, .child = child, .previous = calls->atfork_last};
     if (calls->atfork_last) {
         calls->atfork_last->next = handler;
@@ -134,7 +135,7 @@ static int shim_pthread_atfork(void (*prepare)(void), void (*parent)(void), void
         calls->atfork_first = handler;
     }
     calls->atfork_last = handler;
-    os_unfair_lock_unlock(&worker_control->libc.lock);
+    darwin_unfair_unlock(&worker_control->libc.lock);
     return 0;
 }
 WORKER_SHIM(pthread_atfork)

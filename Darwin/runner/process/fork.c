@@ -12,6 +12,7 @@
 #include "runner/shim.h"
 #include "runner/system/ports.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -48,15 +49,17 @@ static pthread_mutex_t *const fork_locks[] = {
 };
 
 static int fork_barrier[2];
+static uint32_t fork_holds;
 static fs_transfer_ref pending_transfer;
 
 static void fork_prepare(void) {
+    fork_holds = darwin_hold_depth();
     darwin_loader_lock();
     for (size_t i = 0; i < sizeof(fork_locks) / sizeof(*fork_locks); ++i) {
-        pthread_mutex_lock(fork_locks[i]);
+        darwin_mutex_lock(fork_locks[i]);
     }
     darwin_mounts_lock();
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     darwin_vfd_fork_prepare(&pending_transfer);
     if (pipe(fork_barrier) < 0) {
         fork_barrier[0] = -1;
@@ -76,10 +79,10 @@ static void fork_unlock(bool child) {
         close(fork_barrier[0]);
         errno = saved;
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     darwin_mounts_unlock(child);
     for (size_t i = sizeof(fork_locks) / sizeof(*fork_locks); i > 0; --i) {
-        pthread_mutex_unlock(fork_locks[i - 1]);
+        darwin_mutex_unlock(fork_locks[i - 1]);
     }
     darwin_loader_unlock();
 }
@@ -114,6 +117,7 @@ static void fork_child(void) {
     }
     darwin_ports_forked();
     darwin_control_forked();
+    darwin_hold_forked(fork_holds);
 }
 
 int darwin_fork_init(void) {

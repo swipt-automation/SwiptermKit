@@ -16,6 +16,7 @@
 #include "runner/system/ports.h"
 #include "shared/directory.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 
 #include <crt_externs.h>
@@ -115,11 +116,16 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--self-test")) {
         return self_test() ? 0 : 1;
     }
-    if (argc != 3) {
+    if (argc != 3 && argc != 4) {
         return 64;
     }
+    if (argc == 4) {
+        // A program that starts another one can block signals just for that.
+        sigset_t mask = (sigset_t)strtoul(argv[3], nullptr, 10);
+        pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    }
     char *message = nullptr;
-    int code = start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10), &message);
+    int code = darwin_hold_init() ?: start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10), &message);
     if (code) {
         darwin_log("%s: %s\n", darwin_guest.path ?: argv[0], message ?: strerror(code));
         return code == ENOENT ? 127 : 126;

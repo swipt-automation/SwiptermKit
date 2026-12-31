@@ -5,6 +5,7 @@
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/volume.h"
 
@@ -42,9 +43,9 @@ static int image_map(darwin_library_file *file, darwin_image **out, char **error
     shim_close(file->fd);
     file->candidate = nullptr;
     image->load_order = darwin_next_load_order();
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     darwin_image_list_add(&darwin_images, image);
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     *out = image;
     return 0;
 }

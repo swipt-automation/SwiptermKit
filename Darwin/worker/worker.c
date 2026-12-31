@@ -6,6 +6,7 @@
 #include "runner/runtime.h"
 #include "shared/directory.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -132,8 +133,12 @@ static int start(uint64_t base, size_t size, darwin_worker_identity *identity, c
     identity->cache_base = (uint64_t)_dyld_get_shared_cache_range(&cache_size);
     _dyld_get_shared_cache_uuid(identity->cache_uuid);
     module_init();
-    int error = darwin_error(error_message, "initialize", "the arena", arena_init(base, size, identity->file_base))
-                    ?: darwin_error(error_message, "initialize", "threads", threads_init());
+    int error = darwin_hold_init();
+    if (error) {
+        return error;
+    }
+    error = darwin_error(error_message, "initialize", "the arena", arena_init(base, size, identity->file_base))
+                ?: darwin_error(error_message, "initialize", "threads", threads_init());
     if (error) {
         return error;
     }
@@ -149,8 +154,8 @@ static int start(uint64_t base, size_t size, darwin_worker_identity *identity, c
 
 void worker_reset_locks(void) {
     darwin_locks = unlocked;
-    if (pthread_mutex_trylock(&darwin_runtime.directory_lock) == 0) {
-        pthread_mutex_unlock(&darwin_runtime.directory_lock);
+    if (darwin_mutex_trylock(&darwin_runtime.directory_lock)) {
+        darwin_mutex_unlock(&darwin_runtime.directory_lock);
     } else {
         darwin_runtime.directory = nullptr;
         darwin_users_init(&darwin_runtime);

@@ -10,6 +10,7 @@
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
@@ -280,12 +281,12 @@ static uint16_t ofd_alloc(const darwin_vfd_file *file, uint32_t status_flags, bo
 }
 
 static int null_descriptor(void) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     if (null_fd < 0) {
         null_fd = darwin_fd_private((open)("/dev/null", O_RDWR | O_CLOEXEC));
     }
     int fd = null_fd;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return fd;
 }
 
@@ -363,17 +364,17 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
     uint64_t gen = directory ? fs_client_dir_path_gen(client) : fs_client_path_gen(client);
     uint64_t mount_gen = atomic_load_explicit(&darwin_runtime.vfs.generation, memory_order_acquire);
     if (gen != 0) {
-        os_unfair_lock_lock(&vfd_lock);
+        darwin_unfair_lock(&vfd_lock);
         for (size_t i = 0; i < VFD_PATH_CACHE_SLOTS; ++i) {
             if (path_cache[i].client == client && path_cache[i].ino == ino && path_cache[i].is_dir == directory &&
                 path_cache[i].gen == gen && path_cache[i].mount_gen == mount_gen) {
                 strlcpy(guest, path_cache[i].guest, DARWIN_PATH_MAX);
                 *removed = path_cache[i].removed;
-                os_unfair_lock_unlock(&vfd_lock);
+                darwin_unfair_unlock(&vfd_lock);
                 return 0;
             }
         }
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
     }
     char path[DARWIN_PATH_MAX] = "/";
     int err = fs_client_get_path(client, ino, path + 1, sizeof(path) - 1, removed);
@@ -386,7 +387,7 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
     uint64_t after_gen = directory ? fs_client_dir_path_gen(client) : fs_client_path_gen(client);
     uint64_t after_mount = atomic_load_explicit(&darwin_runtime.vfs.generation, memory_order_acquire);
     if (gen != 0 && after_gen == gen && after_mount == mount_gen) {
-        os_unfair_lock_lock(&vfd_lock);
+        darwin_unfair_lock(&vfd_lock);
         size_t slot = VFD_PATH_CACHE_SLOTS;
         for (size_t i = 0; i < VFD_PATH_CACHE_SLOTS; ++i) {
             if (path_cache[i].client == client && path_cache[i].ino == ino && path_cache[i].is_dir == directory) {
@@ -404,7 +405,7 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
         path_cache[slot].is_dir = directory;
         path_cache[slot].removed = *removed;
         strlcpy(path_cache[slot].guest, guest, sizeof(path_cache[slot].guest));
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
     }
     return 0;
 }
@@ -420,10 +421,10 @@ int darwin_vfd_inode_path(const darwin_mounts *mounts, fs_client *client, apfs_i
 }
 
 bool darwin_vfd_get_cwd(darwin_vfd_file *file) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_thread_cwd *tc = thread_cwd_active ? thread_cwd_find_locked(pthread_self(), false) : nullptr;
     *file = tc ? tc->file : cwd_file;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return file->client != nullptr;
 }
 
@@ -565,9 +566,9 @@ static void runner_hook_stdio(void) {
 #endif
 
 void darwin_vfd_attach(darwin_mounts *mounts) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     path_cache_clear_locked();
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     for (size_t i = 0; i < mounts->count; ++i) {
         if (!mounts->entries[i]->ops->host_files) {
             mounts->locate = locate;
@@ -620,7 +621,7 @@ void darwin_vfd_reset(void) {
     drain_all();
     darwin_vfd_file close_cwds[VFD_THREAD_CWD_SLOTS + 1];
     size_t close_n = 0;
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     if (cwd_file.client != nullptr) {
         close_cwds[close_n++] = cwd_file;
     }
@@ -643,7 +644,7 @@ void darwin_vfd_reset(void) {
     memset(thread_cwds, 0, sizeof(thread_cwds));
     thread_cwd_active = 0;
     path_cache_clear_locked();
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     for (size_t i = 0; i < close_n; ++i) {
         fs_client_close(close_cwds[i].client, close_cwds[i].ofd_id);
     }
@@ -652,15 +653,15 @@ void darwin_vfd_reset(void) {
 // MARK: - Queries & Installation
 
 bool darwin_vfd_is_virtual(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     bool is = s != nullptr;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return is;
 }
 
 bool darwin_vfd_get_file(int fd, darwin_vfd_file *file) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     bool ok = false;
     if (s != nullptr) {
@@ -671,35 +672,35 @@ bool darwin_vfd_get_file(int fd, darwin_vfd_file *file) {
             ok = true;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return ok;
 }
 
 int darwin_vfd_get_fd_flags(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     int res = s != nullptr ? (int)(s->flags & (FD_CLOEXEC | FD_CLOFORK)) : -1;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return res;
 }
 
 int darwin_vfd_set_fd_flags(int fd, int flags) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     if (s == nullptr) {
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
         errno = EBADF;
         return -1;
     }
     flags &= FD_CLOEXEC | FD_CLOFORK;
     s->flags = (uint8_t)((s->flags & VFD_FLAG_HOST) | flags);
     fcntl(fd, F_SETFD, flags);
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return 0;
 }
 
 int darwin_vfd_get_status_flags(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     int flags = -1;
     if (s != nullptr) {
@@ -708,13 +709,13 @@ int darwin_vfd_get_status_flags(int fd) {
             flags = (int)ofd->status_flags;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return flags;
 }
 
 // Places an open file at a number that the kernel has reserved.
 static bool install(int fd, const darwin_vfd_file *file, uint32_t status_flags, bool locked, uint8_t flags) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     bool shared = (status_flags & O_APPEND) != 0;
     bool server_shared = false;
     if (fs_client_ofd_info(file->client, file->ofd_id, nullptr, nullptr, &server_shared) && server_shared) {
@@ -724,7 +725,7 @@ static bool install(int fd, const darwin_vfd_file *file, uint32_t status_flags, 
     if (local_idx != 0) {
         slot_fill_locked(fd, local_idx, flags);
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     if (local_idx == 0) {
         errno = ENOMEM;
     }
@@ -762,14 +763,14 @@ int darwin_vfd_install_at(int target, const darwin_vfd_file *file, int open_flag
 
 bool darwin_vfd_release(int fd, int *error_out) {
     vfd_close_work work = {};
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     bool virtual = slot_virtual_locked(fd) != nullptr;
     vfd_slot *slot = slot_get(fd);
     if (slot != nullptr && slot->kind == VFD_KIND_VIRTUAL) {
         ofd_release_locked(slot->local_idx, &work);
         *slot = (vfd_slot){};
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     *error_out = -descriptor_finish_close(&work);
     return virtual;
 }
@@ -793,15 +794,15 @@ void darwin_vfd_use_host(int fd) {
         errno = saved;
         return;
     }
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     const vfd_slot *slot = slot_virtual_locked(fd);
     bool needed = slot != nullptr && (slot->flags & VFD_FLAG_HOST) == 0;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     int host = -1;
     struct stat info;
     if (needed && ensure_shared_ofd_locked(ofd) == 0 && fs_client_open_host(ofd->client, ofd->ofd_id, &host) == 0 &&
         (fstat)(host, &info) == 0) {
-        os_unfair_lock_lock(&vfd_lock);
+        darwin_unfair_lock(&vfd_lock);
         ofd->host_device = info.st_dev;
         ofd->host_inode = info.st_ino;
         vfd_slot *used = slot_virtual_locked(fd);
@@ -809,7 +810,7 @@ void darwin_vfd_use_host(int fd) {
             fcntl(fd, F_SETFD, used->flags & (FD_CLOEXEC | FD_CLOFORK));
             used->flags |= VFD_FLAG_HOST;
         }
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
     }
     if (host >= 0) {
         (close)(host);
@@ -825,34 +826,34 @@ static void use_standard(int fd) {
 }
 
 void darwin_vfd_host_closed(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     const vfd_slot *slot = slot_get(fd);
     bool closed = slot != nullptr && slot->kind == VFD_KIND_VIRTUAL && slot_virtual_locked(fd) == nullptr;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     if (closed) {
         darwin_vfd_replaced(fd);
     }
 }
 
 int darwin_vfd_send(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     if (s == nullptr) {
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
         errno = EBADF;
         return -1;
     }
     uint16_t local_idx = s->local_idx;
     vfd_local_ofd *ofd = ofd_get(local_idx);
     if (ofd == nullptr || !ofd->in_use) {
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
         errno = EBADF;
         return -1;
     }
     ofd->refs++;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
 
-    os_unfair_lock_lock(&ofd->io_lock);
+    darwin_unfair_lock(&ofd->io_lock);
     int err = 0;
     uint32_t ofd_id = ofd->ofd_id;
     if (!ofd->shared) {
@@ -861,7 +862,7 @@ int darwin_vfd_send(int fd) {
             ofd->shared = true;
         }
     }
-    os_unfair_lock_unlock(&ofd->io_lock);
+    darwin_unfair_unlock(&ofd->io_lock);
 
     int token = -1;
     if (err == 0) {
@@ -869,9 +870,9 @@ int darwin_vfd_send(int fd) {
     }
 
     vfd_close_work cw = {};
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     ofd_release_locked(local_idx, &cw);
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     ofd_finish_close(&cw);
 
     if (err != 0) {
@@ -891,10 +892,14 @@ void darwin_vfd_sent(int token, bool delivered) {
 int darwin_vfd_receive(int token) {
     darwin_vfd_file file = {};
     uint32_t flags = 0;
-    if (fs_scm_redeem(token, &file.client, &file.ofd_id, &file.ino, &flags) != 0) {
+    int error = fs_scm_redeem(token, &file.client, &file.ofd_id, &file.ino, &flags);
+    if (error == -EFTYPE) {
         return -ENOENT;
     }
     (close)(token);
+    if (error != 0) {
+        return shim_fail(-error);
+    }
     int fd = darwin_vfd_install(&file, (int)flags, false, false);
     if (fd < 0) {
         fs_client_close(file.client, file.ofd_id);
@@ -904,7 +909,7 @@ int darwin_vfd_receive(int token) {
 }
 
 bool darwin_vfd_share(int fd, int target, uint8_t flags) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     const vfd_slot *source = slot_virtual_locked(fd);
     int error = source == nullptr ? EBADF : slot_ensure(target) == nullptr ? ENOMEM : 0;
     if (error == 0) {
@@ -913,7 +918,7 @@ bool darwin_vfd_share(int fd, int target, uint8_t flags) {
         ofd_get(source->local_idx)->refs++;
         slot_fill_locked(target, source->local_idx, flags | (source->flags & VFD_FLAG_HOST));
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     if (error != 0) {
         errno = error;
         return false;
@@ -923,9 +928,9 @@ bool darwin_vfd_share(int fd, int target, uint8_t flags) {
 }
 
 void darwin_vfd_close_all(bool only_close_on_exec) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     int high = vfd_high;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     for (int fd = 0; fd <= high; ++fd) {
         int flags = darwin_vfd_get_fd_flags(fd);
         if (flags < 0) {
@@ -943,29 +948,39 @@ void darwin_vfd_close_all(bool only_close_on_exec) {
 #undef free
 
 static void *host_calloc(size_t count, size_t size) {
-    return calloc(count, size);
+    darwin_hold();
+    void *ptr = calloc(count, size);
+    darwin_unhold();
+    return ptr;
 }
 
 static void host_free(void *ptr) {
+    darwin_hold();
     free(ptr);
+    darwin_unhold();
 }
 
 #pragma pop_macro("free")
 #pragma pop_macro("calloc")
 #else
 static void *host_calloc(size_t count, size_t size) {
-    return calloc(count, size);
+    darwin_hold();
+    void *ptr = calloc(count, size);
+    darwin_unhold();
+    return ptr;
 }
 
 static void host_free(void *ptr) {
+    darwin_hold();
     free(ptr);
+    darwin_unhold();
 }
 #endif
 
 // Returns the count of all, of which it stores as many as fit.
 static int list_virtual(int *fds_out, int capacity) {
     int count = 0;
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     for (int fd = 0; fd <= vfd_high; ++fd) {
         if (slot_virtual_locked(fd) != nullptr) {
             if (fds_out && count < capacity) {
@@ -974,7 +989,7 @@ static int list_virtual(int *fds_out, int capacity) {
             ++count;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return count;
 }
 
@@ -1000,39 +1015,39 @@ int darwin_vfd_snapshot(int **fds_out) {
 // MARK: - Data I/O
 
 static vfd_local_ofd *acquire_ofd(int fd, bool need_read, bool need_write, uint16_t *local_idx_out) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
     vfd_local_ofd *ofd = s != nullptr ? ofd_get(s->local_idx) : nullptr;
     int access = ofd != nullptr ? (int)(ofd->status_flags & O_ACCMODE) : 0;
     if (ofd == nullptr || !ofd->in_use || (need_read && access == O_WRONLY) || (need_write && access == O_RDONLY)) {
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
         errno = EBADF;
         return nullptr;
     }
     ofd->refs++;
     *local_idx_out = s->local_idx;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return ofd;
 }
 
 static void release_ofd(uint16_t local_idx) {
     vfd_close_work cw = {};
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     ofd_release_locked(local_idx, &cw);
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     ofd_finish_close(&cw);
 }
 
 static vfd_local_ofd *io_acquire_ofd(int fd, bool need_read, bool need_write, uint16_t *local_idx_out) {
     vfd_local_ofd *ofd = acquire_ofd(fd, need_read, need_write, local_idx_out);
     if (ofd != nullptr) {
-        os_unfair_lock_lock(&ofd->io_lock);
+        darwin_unfair_lock(&ofd->io_lock);
     }
     return ofd;
 }
 
 static void io_release_ofd(vfd_local_ofd *ofd, uint16_t local_idx) {
-    os_unfair_lock_unlock(&ofd->io_lock);
+    darwin_unfair_unlock(&ofd->io_lock);
     release_ofd(local_idx);
 }
 
@@ -1490,9 +1505,9 @@ static int lock_range(vfd_local_ofd *ofd, const struct flock *request, int64_t *
     int64_t base = 0;
     int err = 0;
     if (request->l_whence == SEEK_CUR) {
-        os_unfair_lock_lock(&ofd->io_lock);
+        darwin_unfair_lock(&ofd->io_lock);
         err = ofd_offset_locked(ofd, &base);
-        os_unfair_lock_unlock(&ofd->io_lock);
+        darwin_unfair_unlock(&ofd->io_lock);
     } else if (request->l_whence == SEEK_END) {
         apfs_stat st = {};
         err = fs_client_getattr(ofd->client, ofd->ino, &st);
@@ -1966,7 +1981,7 @@ int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread) {
         errno = -dup_err;
         return -1;
     }
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     darwin_vfd_file *cwd = &cwd_file;
     if (thread) {
         vfd_thread_cwd *tc = thread_cwd_find_locked(pthread_self(), true);
@@ -1976,7 +1991,7 @@ int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread) {
     if (cwd) {
         *cwd = *file;
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     if (old.client != nullptr) {
         fs_client_close(old.client, old.ofd_id);
     }
@@ -1989,7 +2004,7 @@ int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread) {
 
 void darwin_vfd_clear_cwd(bool thread) {
     darwin_vfd_file old = {};
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     if (thread) {
         vfd_thread_cwd *tc = thread_cwd_active ? thread_cwd_find_locked(pthread_self(), false) : nullptr;
         if (tc) {
@@ -2001,7 +2016,7 @@ void darwin_vfd_clear_cwd(bool thread) {
         old = cwd_file;
         cwd_file = (darwin_vfd_file){};
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     if (old.client != nullptr) {
         fs_client_close(old.client, old.ofd_id);
     }
@@ -2089,7 +2104,7 @@ static int transfer_prepare(fs_transfer_kind kind, const darwin_vfd_file *cwd, c
 int darwin_vfd_export_transfer(bool for_fork, fs_transfer_ref *transfer) {
     *transfer = (fs_transfer_ref){};
     uint8_t excluded = for_fork ? FD_CLOFORK : FD_CLOEXEC;
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     const vfd_thread_cwd *thread =
         for_fork && thread_cwd_active ? thread_cwd_find_locked(pthread_self(), false) : nullptr;
     darwin_vfd_file cwd = thread ? thread->file : cwd_file;
@@ -2105,7 +2120,7 @@ int darwin_vfd_export_transfer(bool for_fork, fs_transfer_ref *transfer) {
             ++count;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     err = err
               ?: transfer_prepare(for_fork ? FS_TRANSFER_FORK : FS_TRANSFER_REPLACE, &cwd, items, clients, count,
                                   transfer);
@@ -2126,7 +2141,7 @@ int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_tra
     fs_client **clients = files->file_count > 0 ? malloc(files->file_count * sizeof(*clients)) : nullptr;
     int err = files->file_count > 0 && (items == nullptr || clients == nullptr) ? ENOMEM : 0;
     uint32_t count = 0;
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     for (size_t i = 0; err == 0 && i < files->file_count; ++i) {
         const darwin_spawn_file *f = &files->files[i];
         if (darwin_spawn_file_passes(f, flags) &&
@@ -2135,7 +2150,7 @@ int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_tra
             ++count;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     err = err ?: transfer_prepare(FS_TRANSFER_SPAWN, &cwd, items, clients, count, transfer);
     free(clients);
     free(items);
@@ -2143,9 +2158,9 @@ int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_tra
 }
 
 int darwin_vfd_import(pid_t pid, fs_transfer_ref transfer) {
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     path_cache_clear_locked();
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return -fs_clients_begin(
         pid, transfer, ^(fs_client *client, const fs_session_header *header, const fs_inherited_fd *fds) {
             if (header->locks) {
@@ -2153,9 +2168,9 @@ int darwin_vfd_import(pid_t pid, fs_transfer_ref transfer) {
             }
             darwin_vfd_file file = {.client = client, .ofd_id = header->cwd_ofd};
             if (file.ofd_id != 0 && fs_client_ofd_info(client, file.ofd_id, &file.ino, nullptr, nullptr)) {
-                os_unfair_lock_lock(&vfd_lock);
+                darwin_unfair_lock(&vfd_lock);
                 cwd_file = file;
-                os_unfair_lock_unlock(&vfd_lock);
+                darwin_unfair_unlock(&vfd_lock);
             }
             for (uint32_t i = 0; i < header->fd_count; ++i) {
                 file = (darwin_vfd_file){.client = client, .ofd_id = fds[i].ofd_id};
@@ -2189,7 +2204,7 @@ struct darwin_vfd_saved {
 darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
     drain_all();
     null_close();
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     uint32_t count = 0;
     for (int fd = 0; fd <= vfd_high; ++fd) {
         const vfd_slot *s = slot_virtual_locked(fd);
@@ -2199,7 +2214,7 @@ darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
     }
     darwin_vfd_saved *saved = host_calloc(1, sizeof(*saved) + count * sizeof(saved->items[0]));
     if (!saved) {
-        os_unfair_lock_unlock(&vfd_lock);
+        darwin_unfair_unlock(&vfd_lock);
         return nullptr;
     }
     saved->process_locks = process_locks;
@@ -2237,7 +2252,7 @@ darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
         }
     }
     saved->count = pos;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     return saved;
 }
 
@@ -2246,11 +2261,11 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
         return;
     }
     darwin_host_paths_reset();
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     path_cache_clear_locked();
     process_locks = saved->process_locks;
     cwd_file = saved->cwd;
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     for (uint32_t i = 0; i < saved->count; ++i) {
         darwin_fd_claim(saved->items[i].fd);
         int dup_of = -1;
@@ -2267,7 +2282,7 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
         int fd = darwin_vfd_install_at(saved->items[i].fd, &saved->items[i].file, (int)saved->items[i].status_flags,
                                        false, (saved->items[i].fd_flags & FD_CLOFORK) != 0);
         if (fd >= 0) {
-            os_unfair_lock_lock(&vfd_lock);
+            darwin_unfair_lock(&vfd_lock);
             vfd_slot *s = slot_get(fd);
             vfd_local_ofd *ofd = s ? ofd_get(s->local_idx) : nullptr;
             if (ofd && ofd->in_use) {
@@ -2276,7 +2291,7 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
                 ofd->shared = saved->items[i].shared;
                 ofd->locked = saved->items[i].locked;
             }
-            os_unfair_lock_unlock(&vfd_lock);
+            darwin_unfair_unlock(&vfd_lock);
         }
     }
     host_free(saved);
@@ -2482,7 +2497,7 @@ static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
     if (!any_virtual) {
         return (poll)(files, count, timeout);
     }
-    struct pollfd *host = malloc(count * sizeof(*host));
+    struct pollfd *host = host_calloc(count, sizeof(*host));
     if (!host) {
         errno = ENOMEM;
         return -1;
@@ -2497,7 +2512,7 @@ static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
     int n = (poll)(host, count, any_ready ? 0 : timeout);
     if (n < 0) {
         int saved = errno;
-        free(host);
+        host_free(host);
         errno = saved;
         return -1;
     }
@@ -2512,7 +2527,7 @@ static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
             ++ready;
         }
     }
-    free(host);
+    host_free(host);
     return ready;
 }
 DARWIN_SHIM(poll)
@@ -2542,11 +2557,11 @@ static int runner_pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *e
     if (!any_virtual) {
         return (pselect)(nfds, readfds, writefds, exceptfds, timeout, mask);
     }
-    fd_mask *ar = calloc(words, sizeof(fd_mask));
-    fd_mask *aw = calloc(words, sizeof(fd_mask));
+    fd_mask *ar = host_calloc(words, sizeof(fd_mask));
+    fd_mask *aw = host_calloc(words, sizeof(fd_mask));
     if (!ar || !aw) {
-        free(ar);
-        free(aw);
+        host_free(ar);
+        host_free(aw);
         errno = ENOMEM;
         return -1;
     }
@@ -2575,8 +2590,8 @@ static int runner_pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *e
         total = (pselect)(host_max, readfds, writefds, exceptfds, any_ready ? &zero : timeout, mask);
         if (total < 0) {
             int saved = errno;
-            free(ar);
-            free(aw);
+            host_free(ar);
+            host_free(aw);
             errno = saved;
             return -1;
         }
@@ -2591,8 +2606,8 @@ static int runner_pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *e
             ++total;
         }
     }
-    free(ar);
-    free(aw);
+    host_free(ar);
+    host_free(aw);
     return total;
 }
 
@@ -2618,7 +2633,7 @@ DARWIN_SHIM(pselect)
 #ifndef DARWIN_WORKER
 int darwin_vfd_fork_prepare(fs_transfer_ref *transfer) {
     *transfer = (fs_transfer_ref){};
-    os_unfair_lock_lock(&vfd_lock);
+    darwin_unfair_lock(&vfd_lock);
     darwin_vfd_file cwd = cwd_file;
     size_t capacity = ofd_capacity_locked();
     bool *seen = calloc(capacity, sizeof(*seen));
@@ -2638,7 +2653,7 @@ int darwin_vfd_fork_prepare(fs_transfer_ref *transfer) {
             ++count;
         }
     }
-    os_unfair_lock_unlock(&vfd_lock);
+    darwin_unfair_unlock(&vfd_lock);
     err = err ?: transfer_prepare(FS_TRANSFER_FORK, &cwd, items, clients, count, transfer);
     free(clients);
     free(items);

@@ -1,5 +1,6 @@
 #include "runner/loader/slots.h"
 
+#include "shared/hold.h"
 #include "shared/mach_vm_compat.h"
 
 #include <copyfile.h>
@@ -371,9 +372,9 @@ static void add_region_table(const uintptr_t *slot, bool is_auth) {
 
 static void library_added(const struct mach_header *header, intptr_t slide) {
     (void)slide;
-    pthread_mutex_lock(&slots_lock);
+    darwin_mutex_lock(&slots_lock);
     if (!in_cache((uintptr_t)header)) {
-        pthread_mutex_unlock(&slots_lock);
+        darwin_mutex_unlock(&slots_lock);
         return;
     }
     const struct mach_header_64 *mh = (const void *)header;
@@ -423,7 +424,7 @@ static void library_added(const struct mach_header *header, intptr_t slide) {
             }
         }
     }
-    pthread_mutex_unlock(&slots_lock);
+    darwin_mutex_unlock(&slots_lock);
 }
 
 static void change_addresses_in(const void *function) {
@@ -446,14 +447,14 @@ static void change_addresses_in(const void *function) {
 }
 
 void darwin_slots_change(const darwin_slot_change *wanted, size_t count) {
-    pthread_once(&lock_once, init_lock);
-    pthread_mutex_lock(&slots_lock);
+    darwin_once(&lock_once, init_lock);
+    darwin_mutex_lock(&slots_lock);
     bool first = change_count == 0;
     darwin_slot_change *grown = reallocf(changes, (change_count + count) * sizeof(*changes));
     if (grown == nullptr) {
         changes = nullptr;
         change_count = 0;
-        pthread_mutex_unlock(&slots_lock);
+        darwin_mutex_unlock(&slots_lock);
         return;
     }
     changes = grown;
@@ -476,5 +477,5 @@ void darwin_slots_change(const darwin_slot_change *wanted, size_t count) {
         _dyld_register_func_for_add_image(library_added);
         change_addresses_in(copyfile);
     }
-    pthread_mutex_unlock(&slots_lock);
+    darwin_mutex_unlock(&slots_lock);
 }

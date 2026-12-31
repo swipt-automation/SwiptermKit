@@ -12,6 +12,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/hold.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -486,7 +487,7 @@ static void prepare(sqlite3_vfs *unix) {
 }
 
 void darwin_sqlite_install(void) {
-    pthread_mutex_lock(&lock);
+    darwin_mutex_lock(&lock);
     if (host.open_v2 == nullptr) {
         void *library = dlopen(SQLITE, RTLD_LAZY | RTLD_LOCAL);
         host.open_v2 = dlsym(library, "sqlite3_open_v2");
@@ -506,7 +507,7 @@ void darwin_sqlite_install(void) {
         }
         host.vfs_register(&default_vfs->vfs, true);
     }
-    pthread_mutex_unlock(&lock);
+    darwin_mutex_unlock(&lock);
 }
 
 // MARK: - Connections of programs

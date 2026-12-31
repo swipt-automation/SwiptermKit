@@ -4,6 +4,7 @@
 #include "runner/shim.h"
 #include "runner/system/sysctl.h"
 #include "shared/credentials.h"
+#include "shared/hold.h"
 #include "shared/identity.h"
 
 #include <errno.h>
@@ -497,7 +498,7 @@ int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_
     if (length < 2 || length > CTL_MAXNAME) {
         return shim_fail(EINVAL);
     }
-    pthread_once(&init_once, lookup_auto_mibs);
+    darwin_once(&init_once, lookup_auto_mibs);
     darwin_sysctl_request request = {.old = old_size == nullptr ? nullptr : old,
                                      .capacity = old_size == nullptr ? 0 : *old_size};
     int error = 0;

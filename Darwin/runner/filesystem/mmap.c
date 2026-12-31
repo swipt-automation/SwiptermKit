@@ -5,6 +5,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #ifdef DARWIN_WORKER
 #include "worker/arena.h"
 #undef mmap
@@ -129,9 +130,9 @@ static void entry_add(void *start, size_t length, int flags, vfd_mapping *mappin
         free(mapping);
         return;
     }
-    os_unfair_lock_lock(&mmap_lock);
+    darwin_unfair_lock(&mmap_lock);
     entry_add_locked((uintptr_t)start, length, mapping);
-    os_unfair_lock_unlock(&mmap_lock);
+    darwin_unfair_unlock(&mmap_lock);
 }
 
 static void *map_materialized(void *address, size_t size, size_t length, int protection, int flags, bool writable,
@@ -289,7 +290,7 @@ void *darwin_vfd_mmap(void *address, size_t size, int protection, int flags, int
 
 static void release_range(uintptr_t start, uintptr_t end) {
     vfd_mapping *unused = nullptr;
-    os_unfair_lock_lock(&mmap_lock);
+    darwin_unfair_lock(&mmap_lock);
     vfd_mmap_entry *entry;
     for (size_t i = 0; (entry = entry_at_locked(i)) != nullptr; ++i) {
         uintptr_t entry_end = entry->start + entry->length;
@@ -313,7 +314,7 @@ static void release_range(uintptr_t start, uintptr_t end) {
             }
         }
     }
-    os_unfair_lock_unlock(&mmap_lock);
+    darwin_unfair_unlock(&mmap_lock);
     while (unused != nullptr) {
         vfd_mapping *mapping = unused;
         unused = mapping->next_unused;
@@ -362,7 +363,7 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
 
     size_t capacity = sizeof(stack_files) / sizeof(*stack_files);
     size_t count = 0;
-    os_unfair_lock_lock(&mmap_lock);
+    darwin_unfair_lock(&mmap_lock);
     vfd_mmap_entry *entry;
     for (size_t i = 0; (entry = entry_at_locked(i)) != nullptr; ++i) {
         const vfd_mapping *mapping = entry->mapping;
@@ -383,7 +384,7 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
         files[count].device = mapping->device;
         files[count++].ino = mapping->ino;
     }
-    os_unfair_lock_unlock(&mmap_lock);
+    darwin_unfair_unlock(&mmap_lock);
     if (count == 0) {
         return false;
     }
@@ -410,19 +411,19 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
 void darwin_vfd_reset_mmaps(void) {
     darwin_host_paths_reset();
     release_range(0, UINTPTR_MAX);
-    os_unfair_lock_lock(&mmap_lock);
+    darwin_unfair_lock(&mmap_lock);
     mmap_ext = nullptr;
     mmap_ext_cap = 0;
     memset(mmap_inline, 0, sizeof(mmap_inline));
-    os_unfair_lock_unlock(&mmap_lock);
+    darwin_unfair_unlock(&mmap_lock);
 }
 
 void darwin_vfd_lock_mmaps(void) {
-    os_unfair_lock_lock(&mmap_lock);
+    darwin_unfair_lock(&mmap_lock);
 }
 
 void darwin_vfd_unlock_mmaps(void) {
-    os_unfair_lock_unlock(&mmap_lock);
+    darwin_unfair_unlock(&mmap_lock);
 }
 
 void darwin_vfd_post_fork_reset_mmaps(void) {

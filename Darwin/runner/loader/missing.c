@@ -3,6 +3,7 @@
 #include "runner/loader/classes.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "shared/identity.h"
 #include "shared/log.h"
 
@@ -58,9 +59,9 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
     if (darwin_is_class_symbol(name)) {
         return darwin_missing_class(library, name);
     }
-    pthread_mutex_lock(&darwin_locks.missing);
+    darwin_mutex_lock(&darwin_locks.missing);
     if (!missing_ensure()) {
-        pthread_mutex_unlock(&darwin_locks.missing);
+        darwin_mutex_unlock(&darwin_locks.missing);
         darwin_log("dyld: cannot allocate unresolved import table\n");
         abort();
     }
@@ -72,7 +73,7 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         }
     }
     if (index == SLOTS) {
-        pthread_mutex_unlock(&darwin_locks.missing);
+        darwin_mutex_unlock(&darwin_locks.missing);
         darwin_log("dyld: too many unresolved imports\n");
         abort();
     }
@@ -97,7 +98,7 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         atomic_store_explicit(&missing_count, count + 1, memory_order_release);
     }
     uintptr_t range = atomic_load_explicit(&base, memory_order_relaxed);
-    pthread_mutex_unlock(&darwin_locks.missing);
+    darwin_mutex_unlock(&darwin_locks.missing);
     return range + index * SLOT_SIZE;
 }
 

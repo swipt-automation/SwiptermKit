@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "shared/ports.h"
 
 #include <errno.h>
@@ -15,7 +16,7 @@ static int handoff_connection = -1;
 
 void darwin_ports_update(void) {
     int saved = errno;
-    pthread_mutex_lock(&darwin_locks.ports);
+    darwin_mutex_lock(&darwin_locks.ports);
     ipc_packet request = {.header.kind = IPC_LISTENERS};
     darwin_fd_info *files;
     int count = darwin_fd_list(&files);
@@ -47,7 +48,7 @@ void darwin_ports_update(void) {
         }
     }
     free(request.data);
-    pthread_mutex_unlock(&darwin_locks.ports);
+    darwin_mutex_unlock(&darwin_locks.ports);
     errno = saved;
 }
 
@@ -56,7 +57,7 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
     (void)container;
     int result = -1;
     int error = ENOENT;
-    pthread_mutex_lock(&darwin_locks.handoff);
+    darwin_mutex_lock(&darwin_locks.handoff);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (handoff_connection < 0) {
             darwin_fd_unlimited_enter();
@@ -99,7 +100,7 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
         ipc_dispose(&reply);
         break;
     }
-    pthread_mutex_unlock(&darwin_locks.handoff);
+    darwin_mutex_unlock(&darwin_locks.handoff);
     if (result < 0) {
         errno = error;
     }

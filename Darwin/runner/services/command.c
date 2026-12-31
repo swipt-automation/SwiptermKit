@@ -4,6 +4,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 #include "shared/ipc.h"
 #include "shared/log.h"
 
@@ -24,7 +25,7 @@ static char *commands;
 static size_t command_size;
 
 int darwin_command_lookup(const char *path, bool *found) {
-    pthread_mutex_lock(&darwin_locks.command);
+    darwin_mutex_lock(&darwin_locks.command);
     uint64_t current = atomic_load_explicit(&darwin_runtime.registry->command_generation, memory_order_acquire);
     if (current != generation) {
         char file[DARWIN_PATH_MAX];
@@ -33,7 +34,7 @@ int darwin_command_lookup(const char *path, bool *found) {
         size_t size;
         int error = darwin_map_file(file, &next, &size);
         if (error) {
-            pthread_mutex_unlock(&darwin_locks.command);
+            darwin_mutex_unlock(&darwin_locks.command);
             return error;
         }
         if (commands) {
@@ -50,7 +51,7 @@ int darwin_command_lookup(const char *path, bool *found) {
             break;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.command);
+    darwin_mutex_unlock(&darwin_locks.command);
     return 0;
 }
 

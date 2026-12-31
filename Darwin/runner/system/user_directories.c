@@ -4,6 +4,7 @@
 #include "runner/shim.h"
 #include "runner/system/environment.h"
 #include "runner/system/users.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <crt_externs.h>
@@ -57,9 +58,9 @@ static bool shim__set_user_dir_suffix(const char *suffix) {
         errno = EINVAL;
         return false;
     }
-    pthread_mutex_lock(&darwin_runtime.directory_lock);
+    darwin_mutex_lock(&darwin_runtime.directory_lock);
     strlcpy(directory_suffix, suffix, sizeof(directory_suffix));
-    pthread_mutex_unlock(&darwin_runtime.directory_lock);
+    darwin_mutex_unlock(&darwin_runtime.directory_lock);
     return true;
 }
 DARWIN_SHIM(_set_user_dir_suffix)
@@ -92,13 +93,13 @@ static size_t shim_confstr(int name, char *buffer, size_t size) {
         folder_create(folder, &(darwin_attr){.uid = attr.uid, .gid = attr.gid, .mode = S_IFDIR | 0755});
         folder_create(path, &attr);
     }
-    pthread_mutex_lock(&darwin_runtime.directory_lock);
+    darwin_mutex_lock(&darwin_runtime.directory_lock);
     bool suffixed = directory_suffix[0] != 0;
     if (suffixed) {
         strlcat(path, "/", sizeof(path));
         strlcat(path, directory_suffix, sizeof(path));
     }
-    pthread_mutex_unlock(&darwin_runtime.directory_lock);
+    darwin_mutex_unlock(&darwin_runtime.directory_lock);
     if (suffixed) {
         folder_create(path, &attr);
     }

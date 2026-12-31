@@ -7,6 +7,7 @@
 #include "runner/loader/signature.h"
 #include "runner/runtime.h"
 #include "runner/state.h"
+#include "shared/hold.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -51,28 +52,28 @@ void darwin_image_list_add(darwin_image_list *list, darwin_image *image) {
 }
 
 size_t darwin_image_count(void) {
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     size_t count = darwin_images_published;
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     return count;
 }
 
 darwin_image *darwin_image_at(size_t index) {
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     darwin_image *result = index < darwin_images_published ? darwin_images.items[index] : nullptr;
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     return result;
 }
 
 static darwin_image *find_published(bool (^matches)(const darwin_image *)) {
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     darwin_image *result = nullptr;
     for (size_t i = 0; i < darwin_images_published && result == nullptr; ++i) {
         if (matches(darwin_images.items[i])) {
             result = darwin_images.items[i];
         }
     }
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     return result;
 }
 

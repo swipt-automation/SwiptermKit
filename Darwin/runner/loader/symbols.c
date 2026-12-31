@@ -5,6 +5,7 @@
 #include "runner/loader/missing.h"
 #include "runner/loader/sections.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
@@ -207,7 +208,7 @@ static void shims_load_once(void) {
 
 static void shims_load(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, shims_load_once);
+    darwin_once(&once, shims_load_once);
 }
 
 static bool shim_find(const char *name, uintptr_t *address) {
@@ -288,16 +289,16 @@ static uint64_t dlsym_cache_hash(const void *handle, const char *name) {
 static bool dlsym_cache_lookup(const void *handle, const char *name, uintptr_t *address) {
     uint64_t hash = dlsym_cache_hash(handle, name);
     size_t index = (size_t)hash & DLSYM_CACHE_MASK;
-    os_unfair_lock_lock(&dlsym_cache_lock);
+    darwin_unfair_lock(&dlsym_cache_lock);
     for (;;) {
         const dlsym_cache_entry *entry = &dlsym_cache[index];
         if (entry->handle == nullptr) {
-            os_unfair_lock_unlock(&dlsym_cache_lock);
+            darwin_unfair_unlock(&dlsym_cache_lock);
             return false;
         }
         if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
             *address = entry->address;
-            os_unfair_lock_unlock(&dlsym_cache_lock);
+            darwin_unfair_unlock(&dlsym_cache_lock);
             return true;
         }
         index = (index + 1) & DLSYM_CACHE_MASK;
@@ -306,7 +307,7 @@ static bool dlsym_cache_lookup(const void *handle, const char *name, uintptr_t *
 
 static void dlsym_cache_store(const void *handle, const char *name, uintptr_t address) {
     uint64_t hash = dlsym_cache_hash(handle, name);
-    os_unfair_lock_lock(&dlsym_cache_lock);
+    darwin_unfair_lock(&dlsym_cache_lock);
     size_t index = (size_t)hash & DLSYM_CACHE_MASK;
     for (;;) {
         dlsym_cache_entry *entry = &dlsym_cache[index];
@@ -315,7 +316,7 @@ static void dlsym_cache_store(const void *handle, const char *name, uintptr_t ad
         }
         if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
             entry->address = address;
-            os_unfair_lock_unlock(&dlsym_cache_lock);
+            darwin_unfair_unlock(&dlsym_cache_lock);
             return;
         }
         index = (index + 1) & DLSYM_CACHE_MASK;
@@ -338,7 +339,7 @@ static void dlsym_cache_store(const void *handle, const char *name, uintptr_t ad
         };
         ++dlsym_cache_count;
     }
-    os_unfair_lock_unlock(&dlsym_cache_lock);
+    darwin_unfair_unlock(&dlsym_cache_lock);
 }
 
 static bool shim_has_host_state(const char *base) {

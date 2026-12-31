@@ -4,6 +4,7 @@
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "runner/system/users.h"
+#include "shared/hold.h"
 
 #include <bsm/audit.h>
 #include <string.h>
@@ -52,14 +53,14 @@ const darwin_slot *darwin_peer_slot(pid_t pid, darwin_cred *cred) {
 }
 
 static int cred_change(int (^update)(darwin_cred *)) {
-    pthread_mutex_lock(&darwin_locks.exec);
+    darwin_mutex_lock(&darwin_locks.exec);
     darwin_cred cred = current;
     int error = update(&cred);
     if (error == 0) {
         cred.sugid = true;
         darwin_cred_set(&cred);
     }
-    pthread_mutex_unlock(&darwin_locks.exec);
+    darwin_mutex_unlock(&darwin_locks.exec);
     return error == 0 ? 0 : shim_fail(error);
 }
 

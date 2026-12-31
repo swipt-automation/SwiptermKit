@@ -3,6 +3,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
@@ -82,7 +83,7 @@ static void refresh(darwin_container *container) {
         atomic_load_explicit(&vfs->generation, memory_order_acquire)) {
         return;
     }
-    pthread_mutex_lock(&vfs->lock);
+    darwin_mutex_lock(&vfs->lock);
     uint64_t generation = atomic_load(current);
     if (generation != atomic_load(&vfs->generation)) {
         int saved = errno;
@@ -91,7 +92,7 @@ static void refresh(darwin_container *container) {
         }
         errno = saved;
     }
-    pthread_mutex_unlock(&vfs->lock);
+    darwin_mutex_unlock(&vfs->lock);
 }
 
 int darwin_mounts_attach(char **error_message) {
@@ -104,14 +105,14 @@ int darwin_mounts_attach(char **error_message) {
 }
 
 void darwin_mounts_lock(void) {
-    pthread_mutex_lock(&darwin_runtime.vfs.lock);
+    darwin_mutex_lock(&darwin_runtime.vfs.lock);
     darwin_mounts *mounts = atomic_load(&darwin_runtime.vfs.mounts);
     for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
-        while (atomic_exchange_explicit(&mounts->directories[i].busy, true, memory_order_acquire)) {
+        while (!darwin_flag_trylock(&mounts->directories[i].busy)) {
             sched_yield();
         }
     }
-    while (atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
+    while (!darwin_flag_trylock(&mounts->cwd.busy)) {
         sched_yield();
     }
     for (size_t i = 0; i < mounts->count; ++i) {
@@ -137,11 +138,11 @@ void darwin_mounts_unlock(bool child) {
             }
         }
     }
-    atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
+    darwin_flag_unlock(&mounts->cwd.busy);
     for (size_t i = DIRECTORY_BUCKETS; i > 0; --i) {
-        atomic_store_explicit(&mounts->directories[i - 1].busy, false, memory_order_release);
+        darwin_flag_unlock(&mounts->directories[i - 1].busy);
     }
-    pthread_mutex_unlock(&vfs->lock);
+    darwin_mutex_unlock(&vfs->lock);
 }
 
 void darwin_mounts_reset(void) {

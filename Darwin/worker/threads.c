@@ -1,5 +1,6 @@
 #include "worker/threads.h"
 
+#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/glue.h"
 #include "worker/shim.h"
@@ -62,7 +63,7 @@ static void clear_values(size_t key) {
 
 int guest_key_create(pthread_key_t *key, void (*destructor)(void *)) {
     threads_state *threads = state();
-    os_unfair_lock_lock(&threads->lock);
+    darwin_unfair_lock(&threads->lock);
     size_t index = FIRST_KEY;
     while (index < THREAD_KEYS && threads->keys[index].used) {
         ++index;
@@ -72,7 +73,7 @@ int guest_key_create(pthread_key_t *key, void (*destructor)(void *)) {
         threads->key_count = MAX(threads->key_count, index + 1);
         *key = index;
     }
-    os_unfair_lock_unlock(&threads->lock);
+    darwin_unfair_unlock(&threads->lock);
     return index < THREAD_KEYS ? 0 : EAGAIN;
 }
 WORKER_SHIM_AS(pthread_key_create, guest_key_create)
@@ -82,10 +83,10 @@ int guest_key_delete(pthread_key_t key) {
     if (key >= THREAD_KEYS || !threads->keys[key].used) {
         return EINVAL;
     }
-    os_unfair_lock_lock(&threads->lock);
+    darwin_unfair_lock(&threads->lock);
     threads->keys[key] = (thread_key){};
     clear_values(key);
-    os_unfair_lock_unlock(&threads->lock);
+    darwin_unfair_unlock(&threads->lock);
     return 0;
 }
 WORKER_SHIM_AS(pthread_key_delete, guest_key_delete)
@@ -224,14 +225,14 @@ WORKER_SHIM(pthread_cancel)
 static void link_thread(guest_thread *thread, bool started) {
     threads_state *threads = state();
     forget_ancestor(thread->pthread);
-    os_unfair_lock_lock(&threads->lock);
+    darwin_unfair_lock(&threads->lock);
     if (started) {
         --threads->starting;
     }
     thread->shard = threads->created++ % HEAP_SHARDS;
     thread->next = threads->first;
     threads->first = thread;
-    os_unfair_lock_unlock(&threads->lock);
+    darwin_unfair_unlock(&threads->lock);
 }
 
 static void thread_ended(void *context) {
@@ -240,7 +241,7 @@ static void thread_ended(void *context) {
     run_destructors(thread);
     free(thread->line);
     threads_state *threads = state();
-    os_unfair_lock_lock(&threads->lock);
+    darwin_unfair_lock(&threads->lock);
     size_t remaining = threads->starting;
     guest_thread **link = &threads->first;
     while (*link) {
@@ -253,7 +254,7 @@ static void thread_ended(void *context) {
     }
     thread->exiting = true;
     bool last = threads->leader_exited && !remaining && thread != threads->leader;
-    os_unfair_lock_unlock(&threads->lock);
+    darwin_unfair_unlock(&threads->lock);
     if (last) {
         guest_exit(0);
     }
@@ -323,11 +324,11 @@ int threads_start(size_t stack_size) {
 }
 
 void threads_lock(void) {
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
 }
 
 void threads_unlock(void) {
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
 }
 
 void threads_capture(void) {
@@ -387,7 +388,7 @@ void threads_reset(void) {
 }
 
 void threads_suspend(bool suspend) {
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     for (guest_thread *thread = state()->first; thread; thread = thread->next) {
         if (thread != thread_self() && !thread->exiting && !thread->foreign) {
             if (suspend) {
@@ -397,7 +398,7 @@ void threads_suspend(bool suspend) {
             }
         }
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
 }
 
 static void unmap_stacks(guest_thread *thread) {
@@ -416,9 +417,9 @@ bool threads_all_exited(void) {
         bool alive = false;
         bool exiting = false;
         guest_thread *ended = nullptr;
-        os_unfair_lock_lock(&threads->lock);
+        darwin_unfair_lock(&threads->lock);
         if ((threads->leader && thread_self() != threads->leader) || threads->starting) {
-            os_unfair_lock_unlock(&threads->lock);
+            darwin_unfair_unlock(&threads->lock);
             return false;
         }
         guest_thread **link = &threads->first;
@@ -446,7 +447,7 @@ bool threads_all_exited(void) {
                 ended = thread;
             }
         }
-        os_unfair_lock_unlock(&threads->lock);
+        darwin_unfair_unlock(&threads->lock);
         unmap_stacks(ended);
         if (alive) {
             return false;
@@ -474,7 +475,7 @@ bool threads_all_exited(void) {
 static void reclaim_stacks(void) {
     threads_state *threads = state();
     guest_thread *ended = nullptr;
-    os_unfair_lock_lock(&threads->lock);
+    darwin_unfair_lock(&threads->lock);
     guest_thread **link = &threads->first;
     while (*link) {
         guest_thread *thread = *link;
@@ -490,7 +491,7 @@ static void reclaim_stacks(void) {
         thread->next = ended;
         ended = thread;
     }
-    os_unfair_lock_unlock(&threads->lock);
+    darwin_unfair_unlock(&threads->lock);
     unmap_stacks(ended);
 }
 
@@ -588,15 +589,15 @@ int guest_thread_create(pthread_t *out, const pthread_attr_t *attributes, void *
         sigset_t mask;
         signals_block_async(&mask);
         thread->mask = mask;
-        os_unfair_lock_lock(&state()->lock);
+        darwin_unfair_lock(&state()->lock);
         ++state()->starting;
-        os_unfair_lock_unlock(&state()->lock);
+        darwin_unfair_unlock(&state()->lock);
         error = pthread_create(out, &options, thread_main, thread);
         signals_unblock_async(&mask);
         if (error) {
-            os_unfair_lock_lock(&state()->lock);
+            darwin_unfair_lock(&state()->lock);
             --state()->starting;
-            os_unfair_lock_unlock(&state()->lock);
+            darwin_unfair_unlock(&state()->lock);
             arena_munmap(thread->mapping, thread->mapping_size);
         } else {
             forget_ancestor(*out);
@@ -611,13 +612,13 @@ WORKER_SHIM_AS(pthread_create, guest_thread_create)
     guest_thread *thread = thread_current();
     if (thread == state()->leader) {
         run_destructors(thread);
-        os_unfair_lock_lock(&state()->lock);
+        darwin_unfair_lock(&state()->lock);
         size_t others = state()->starting;
         for (guest_thread *item = state()->first; item; item = item->next) {
             others += item != thread && !item->exiting;
         }
         state()->leader_exited = true;
-        os_unfair_lock_unlock(&state()->lock);
+        darwin_unfair_unlock(&state()->lock);
         if (!others) {
             guest_exit(0);
         }
@@ -628,12 +629,12 @@ WORKER_SHIM(pthread_exit)
 
 static guest_thread *thread_named(pthread_t pthread) {
     pthread = thread_native(pthread);
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     guest_thread *thread = state()->first;
     while (thread && thread->pthread != pthread) {
         thread = thread->next;
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     return thread && !thread->foreign ? thread : nullptr;
 }
 

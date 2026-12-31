@@ -4,6 +4,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #endif
 #include "runner/runtime.h"
 
@@ -32,12 +33,12 @@ static int sign_connection = -1;
 static bool sign_unsupported;
 
 void darwin_control_sign_close(void) {
-    pthread_mutex_lock(&darwin_locks.sign);
+    darwin_mutex_lock(&darwin_locks.sign);
     if (sign_connection >= 0) {
         (close)(sign_connection);
         sign_connection = -1;
     }
-    pthread_mutex_unlock(&darwin_locks.sign);
+    darwin_mutex_unlock(&darwin_locks.sign);
 }
 
 void darwin_control_forked(void) {
@@ -67,7 +68,7 @@ int darwin_control_prepare_mapping(const darwin_image *image, int source_fd, dar
     }
 
     int signed_fd = -1;
-    pthread_mutex_lock(&darwin_locks.sign);
+    darwin_mutex_lock(&darwin_locks.sign);
     if (!sign_unsupported) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (sign_connection < 0) {
@@ -109,7 +110,7 @@ int darwin_control_prepare_mapping(const darwin_image *image, int source_fd, dar
             break;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.sign);
+    darwin_mutex_unlock(&darwin_locks.sign);
 
     if (signed_fd < 0) {
         return ENOTSUP;

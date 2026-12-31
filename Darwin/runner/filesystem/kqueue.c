@@ -4,6 +4,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/registry.h"
 #include "shared/wait_limit.h"
 #ifdef DARWIN_WORKER
@@ -11,13 +12,11 @@
 #include "broker/protocol.h"
 #include "worker/events.h"
 #include "worker/process.h"
-#include "worker/signals.h"
 #endif
 
 #include <errno.h>
 #include <os/lock.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/queue.h>
@@ -141,29 +140,6 @@ static _Atomic uint32_t file_watch_count;
 static _Atomic uint16_t file_watches[DARWIN_MAX_FILES];
 static uint64_t last_watch_id;
 
-// A handler of a signal can use queues as well.
-static sigset_t lock_queues(void) {
-    sigset_t previous;
-#ifdef DARWIN_WORKER
-    signals_block_async(&previous);
-#else
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, &previous);
-#endif
-    os_unfair_lock_lock(&queues_lock);
-    return previous;
-}
-
-static void unlock_queues(sigset_t previous) {
-    os_unfair_lock_unlock(&queues_lock);
-#ifdef DARWIN_WORKER
-    signals_unblock_async(&previous);
-#else
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-#endif
-}
-
 static darwin_kqueue *find_queue(int fd) {
     return (unsigned)fd < DARWIN_MAX_FILES ? descriptors[fd] : nullptr;
 }
@@ -271,17 +247,20 @@ static void remove_file_watch(darwin_kqueue *queue, event_watch *watch) {
 }
 
 bool darwin_kqueue_created(int fd) {
+    // A handler can create one as well, which the lock of the allocator would stop.
+    darwin_hold();
     darwin_kqueue *queue = calloc(1, sizeof(*queue));
+    darwin_unhold();
     if (!queue) {
         errno = ENOMEM;
         return false;
     }
     queue->fd = fd;
     TAILQ_INIT(&queue->watches);
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     LIST_INSERT_HEAD(&queues, queue, link);
     attach_descriptor(queue, fd);
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
     return true;
 }
 
@@ -289,12 +268,12 @@ void darwin_kqueue_copied(int source, int fd) {
     if (source == fd || !find_queue(source)) {
         return;
     }
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     darwin_kqueue *queue = find_queue(source);
     if (queue) {
         attach_descriptor(queue, fd);
     }
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
 }
 
 bool darwin_kqueue_contains(int fd) {
@@ -305,7 +284,7 @@ void darwin_kqueue_forget(int fd) {
     if ((unsigned)fd >= DARWIN_MAX_FILES || (!find_queue(fd) && !file_watches[fd])) {
         return;
     }
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     if (find_queue(fd)) {
         detach_descriptor(fd);
     }
@@ -318,14 +297,14 @@ void darwin_kqueue_forget(int fd) {
             }
         }
     }
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
 }
 
 void darwin_kqueue_moved(const fs_client *client, apfs_ino_t ino) {
     if (!file_watch_count) {
         return;
     }
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     darwin_kqueue *queue;
     LIST_FOREACH(queue, &queues, link) {
         event_watch *watch;
@@ -338,7 +317,7 @@ void darwin_kqueue_moved(const fs_client *client, apfs_ino_t ino) {
             }
         }
     }
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
 }
 
 #ifdef DARWIN_WORKER
@@ -351,11 +330,11 @@ void darwin_kqueue_close_all(void) {
 }
 
 void darwin_kqueue_lock(void) {
-    os_unfair_lock_lock(&queues_lock);
+    darwin_unfair_lock(&queues_lock);
 }
 
 void darwin_kqueue_unlock(void) {
-    os_unfair_lock_unlock(&queues_lock);
+    darwin_unfair_unlock(&queues_lock);
 }
 #else
 // The kernel does not hand queues to a child.
@@ -504,9 +483,9 @@ static int apply_changes(const kevent_call *call, const uint8_t *changes, int ch
             uint64_t context;
             memcpy(&fflags, change + layout->fflags, sizeof(fflags));
             memcpy(&context, change + layout->context, sizeof(context));
-            sigset_t previous = lock_queues();
+            darwin_unfair_lock(&queues_lock);
             error = change_watch(call, &head, fflags, context);
-            unlock_queues(previous);
+            darwin_unfair_unlock(&queues_lock);
         } else {
             kevent_head request = head;
             request.flags |= EV_RECEIPT;
@@ -536,7 +515,7 @@ static int apply_changes(const kevent_call *call, const uint8_t *changes, int ch
 // MARK: - Events
 
 static void take_file_events(int queue_fd, fs_client *client) {
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     const darwin_kqueue *receiver = find_queue(queue_fd);
     fs_client_vnode_events(client, ^(const fs_vnode_event *event) {
         darwin_kqueue *queue;
@@ -555,12 +534,12 @@ static void take_file_events(int queue_fd, fs_client *client) {
             }
         }
     });
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
 }
 
 #ifdef DARWIN_WORKER
 static void take_process_events(int queue_fd) {
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     darwin_kqueue *queue = find_queue(queue_fd);
     broker_packet packet;
     while (queue && queue->prepared && broker_receive(queue->port, MACH_RCV_TIMEOUT, &packet) == KERN_SUCCESS) {
@@ -579,7 +558,7 @@ static void take_process_events(int queue_fd) {
             }
         }
     }
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
 }
 
 // Returns false to drop the event of a terminal that has nothing to read.
@@ -631,7 +610,7 @@ static bool report(event_watch *watch, const kevent_layout *layout, uint8_t *eve
 // Adds the events of the watches behind the first `count` ones.
 static int collect(const kevent_call *call, uint8_t *events, int count, int event_count) {
     const kevent_layout *layout = &layouts[call->type];
-    sigset_t previous = lock_queues();
+    darwin_unfair_lock(&queues_lock);
     darwin_kqueue *queue = find_queue(call->fd);
     bool more = false;
     event_watch *last = queue ? TAILQ_LAST(&queue->watches, event_watches) : nullptr;
@@ -672,7 +651,7 @@ static int collect(const kevent_call *call, uint8_t *events, int count, int even
     if (more) {
         wake(queue);
     }
-    unlock_queues(previous);
+    darwin_unfair_unlock(&queues_lock);
     return count;
 }
 

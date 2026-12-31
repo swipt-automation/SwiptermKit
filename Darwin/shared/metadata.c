@@ -1,5 +1,7 @@
 #include "shared/metadata.h"
 
+#include "shared/hold.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -34,8 +36,11 @@ static void host_ids_load(void) {
 }
 
 static bool host_path(const darwin_mount *mount, const char *rel, char path[PATH_MAX]) {
-    int length = !mount->directory || strcmp(rel, ".") == 0 ? snprintf(path, PATH_MAX, "%s", mount->host)
-                                                            : snprintf(path, PATH_MAX, "%s/%s", mount->host, rel);
+    size_t length = strlcpy(path, mount->host, PATH_MAX);
+    if (mount->directory && strcmp(rel, ".") != 0) {
+        strlcat(path, "/", PATH_MAX);
+        length = strlcat(path, rel, PATH_MAX);
+    }
     if (length >= PATH_MAX) {
         errno = ENAMETOOLONG;
         return false;
@@ -44,7 +49,7 @@ static bool host_path(const darwin_mount *mount, const char *rel, char path[PATH
 }
 
 static void default_attr(const darwin_mount *mount, const struct stat *info, darwin_attr *attr) {
-    pthread_once(&host_once, host_ids_load);
+    darwin_once(&host_once, host_ids_load);
     *attr = (darwin_attr){
         .uid = info->st_uid == host_uid ? mount->options.owner : info->st_uid,
         .gid = info->st_gid == host_gid ? mount->options.group : info->st_gid,
@@ -94,16 +99,16 @@ void darwin_meta_cache_free(struct darwin_meta_cache *cache) {
 }
 
 void darwin_meta_cache_lock(struct darwin_meta_cache *cache) {
-    pthread_mutex_lock(&cache->lock);
+    darwin_mutex_lock(&cache->lock);
 }
 
 void darwin_meta_cache_unlock(struct darwin_meta_cache *cache) {
-    pthread_mutex_unlock(&cache->lock);
+    darwin_mutex_unlock(&cache->lock);
 }
 
 void darwin_meta_cache_reset(struct darwin_meta_cache *cache) {
-    if (pthread_mutex_trylock(&cache->lock) == 0) {
-        pthread_mutex_unlock(&cache->lock);
+    if (darwin_mutex_trylock(&cache->lock)) {
+        darwin_mutex_unlock(&cache->lock);
         return;
     }
     memset(cache, 0, sizeof(*cache));
@@ -134,10 +139,10 @@ static metadata_key record_key(const struct stat *info) {
 static void record_invalidate(const darwin_mount *mount, const struct stat *info) {
     metadata_entry *entry = cache_entry(mount, info);
     if (entry != nullptr) {
-        pthread_mutex_lock(&mount->metadata_cache->lock);
+        darwin_mutex_lock(&mount->metadata_cache->lock);
         entry->valid = false;
         entry->revision++;
-        pthread_mutex_unlock(&mount->metadata_cache->lock);
+        darwin_mutex_unlock(&mount->metadata_cache->lock);
     }
 }
 
@@ -147,15 +152,15 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
     metadata_key key = record_key(info);
     uint32_t revision = 0;
     if (entry != nullptr) {
-        pthread_mutex_lock(&mount->metadata_cache->lock);
+        darwin_mutex_lock(&mount->metadata_cache->lock);
         if (entry->valid && memcmp(&key, &entry->key, sizeof(key)) == 0) {
             *record = entry->record;
             bool present = entry->present;
-            pthread_mutex_unlock(&mount->metadata_cache->lock);
+            darwin_mutex_unlock(&mount->metadata_cache->lock);
             return present;
         }
         revision = entry->revision;
-        pthread_mutex_unlock(&mount->metadata_cache->lock);
+        darwin_mutex_unlock(&mount->metadata_cache->lock);
     }
     if (fd < 0 && mount->directory && strcmp(rel, ".") == 0) {
         fd = mount->fd;
@@ -169,14 +174,14 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
     }
     bool present = length == (ssize_t)sizeof(*record);
     if (entry != nullptr) {
-        pthread_mutex_lock(&mount->metadata_cache->lock);
+        darwin_mutex_lock(&mount->metadata_cache->lock);
         if (entry->revision == revision) {
             entry->key = key;
             entry->record = *record;
             entry->present = present;
             entry->valid = true;
         }
-        pthread_mutex_unlock(&mount->metadata_cache->lock);
+        darwin_mutex_unlock(&mount->metadata_cache->lock);
     }
     return present;
 }
@@ -210,7 +215,7 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
 }
 
 void darwin_meta_read(int fd, const char *path, uid_t owner, gid_t group, const struct stat *info, darwin_attr *attr) {
-    pthread_once(&host_once, host_ids_load);
+    darwin_once(&host_once, host_ids_load);
     *attr = (darwin_attr){
         .uid = info->st_uid == host_uid ? owner : info->st_uid,
         .gid = info->st_gid == host_gid ? group : info->st_gid,

@@ -1,6 +1,7 @@
 #include "worker/heap.h"
 
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "worker/arena.h"
 #include "worker/control.h"
 #include "worker/shim.h"
@@ -137,7 +138,7 @@ static heap_chunk *add_chunk(void) {
 
 static heap_span *take_spans(size_t count, bool *zeroed) {
     heap_state *heap = state();
-    os_unfair_lock_lock(&heap->lock);
+    darwin_unfair_lock(&heap->lock);
     if (count == 1) {
         while (hot_count > 0) {
             heap_span *hot = hot_spans[--hot_count];
@@ -146,7 +147,7 @@ static heap_span *take_spans(size_t count, bool *zeroed) {
             if (!span_used(hot_chunk, hot_first)) {
                 mark_spans(hot_chunk, hot_first, 1, true);
                 *zeroed = false;
-                os_unfair_lock_unlock(&heap->lock);
+                darwin_unfair_unlock(&heap->lock);
                 return hot;
             }
         }
@@ -167,7 +168,7 @@ static heap_span *take_spans(size_t count, bool *zeroed) {
         chunk->fresh = MAX(chunk->fresh, (uint32_t)(first + count));
         mark_spans(chunk, first, count, true);
     }
-    os_unfair_lock_unlock(&heap->lock);
+    darwin_unfair_unlock(&heap->lock);
     return first ? &chunk->spans[first] : nullptr;
 }
 
@@ -176,12 +177,12 @@ static void return_spans(heap_chunk *chunk, heap_span *span, size_t count) {
     span->kind = SPAN_FREE;
     if (count > 1) {
         madvise(span_data(span), count * HEAP_SPAN_SIZE, MADV_FREE);
-        os_unfair_lock_lock(&state()->lock);
+        darwin_unfair_lock(&state()->lock);
         mark_spans(chunk, first, count, false);
-        os_unfair_lock_unlock(&state()->lock);
+        darwin_unfair_unlock(&state()->lock);
         return;
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     size_t kept = 0;
     for (size_t index = 0; index < hot_count; ++index) {
         heap_span *entry = hot_spans[index];
@@ -199,7 +200,7 @@ static void return_spans(heap_chunk *chunk, heap_span *span, size_t count) {
     }
     mark_spans(chunk, first, 1, false);
     hot_spans[hot_count++] = span;
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
 }
 
 static void list_span(heap_shard *shard, heap_span *span) {
@@ -230,13 +231,13 @@ static void *allocate_small(unsigned class, bool *zeroed) {
     unsigned index = thread ? thread->shard : 0;
     heap_shard *shard = &state()->shards[index];
     size_t size = class_size(class);
-    os_unfair_lock_lock(&shard->lock);
+    darwin_unfair_lock(&shard->lock);
     heap_span *span = shard->partial[class];
     if (!span) {
         bool clean;
         span = take_spans(1, &clean);
         if (!span) {
-            os_unfair_lock_unlock(&shard->lock);
+            darwin_unfair_unlock(&shard->lock);
             return nullptr;
         }
         *span = (heap_span){.kind = SPAN_SMALL, .class = (uint8_t)class, .shard = (uint8_t)index, .length = clean};
@@ -254,7 +255,7 @@ static void *allocate_small(unsigned class, bool *zeroed) {
     if (!span->freed && (span->fresh + 1) * size > HEAP_SPAN_SIZE) {
         unlist_span(shard, span);
     }
-    os_unfair_lock_unlock(&shard->lock);
+    darwin_unfair_unlock(&shard->lock);
     return result;
 }
 
@@ -270,12 +271,12 @@ static void *allocate_mapping(size_t size, size_t alignment) {
         return nullptr;
     }
     *mapping = (heap_mapping){.address = address, .size = size};
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     mapping->next = state()->mappings;
     state()->mappings = mapping;
     ++state()->mapping_count;
     state()->mapped += size;
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     return address;
 }
 
@@ -357,10 +358,10 @@ size_t guest_malloc_size(const void *pointer) {
     }
     heap_chunk *chunk = chunk_of(pointer);
     if (!chunk) {
-        os_unfair_lock_lock(&state()->lock);
+        darwin_unfair_lock(&state()->lock);
         heap_mapping *mapping = *find_mapping(pointer);
         size_t size = mapping ? mapping->size : 0;
-        os_unfair_lock_unlock(&state()->lock);
+        darwin_unfair_unlock(&state()->lock);
         return size;
     }
     const heap_span *span = span_of(chunk, pointer);
@@ -380,7 +381,7 @@ size_t guest_malloc_size(const void *pointer) {
 
 static void free_small(heap_span *span, void *pointer) {
     heap_shard *shard = &state()->shards[span->shard];
-    os_unfair_lock_lock(&shard->lock);
+    darwin_unfair_lock(&shard->lock);
     memcpy(pointer, &span->freed, sizeof(span->freed));
     span->freed = pointer;
     if (!span->listed) {
@@ -390,7 +391,7 @@ static void free_small(heap_span *span, void *pointer) {
     if (unused) {
         unlist_span(shard, span);
     }
-    os_unfair_lock_unlock(&shard->lock);
+    darwin_unfair_unlock(&shard->lock);
     if (unused) {
         return_spans((heap_chunk *)((uintptr_t)span & ~(HEAP_CHUNK_SIZE - 1)), span, 1);
     }
@@ -417,14 +418,14 @@ void guest_free(void *pointer) {
         return_spans(chunk, span, span->length);
         return;
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     heap_mapping **link = find_mapping(pointer), *mapping = *link;
     if (mapping) {
         *link = mapping->next;
         --state()->mapping_count;
         state()->mapped -= mapping->size;
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     if (!mapping) {
         invalid_pointer(pointer);
     }
@@ -443,7 +444,7 @@ static bool resize_large(heap_chunk *chunk, heap_span *span, size_t count) {
         return_spans(chunk, span + count, surplus);
         return true;
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
     bool available = true;
     for (size_t index = first + span->length; index < first + count; ++index) {
         available &= !span_used(chunk, index);
@@ -456,7 +457,7 @@ static bool resize_large(heap_chunk *chunk, heap_span *span, size_t count) {
         chunk->fresh = MAX(chunk->fresh, (uint32_t)(first + count));
         span->length = (uint32_t)count;
     }
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     return available;
 }
 
@@ -570,15 +571,15 @@ int guest_asprintf(char **out, const char *format, ...) {
 
 void heap_lock(void) {
     for (size_t index = 0; index < HEAP_SHARDS; ++index) {
-        os_unfair_lock_lock(&state()->shards[index].lock);
+        darwin_unfair_lock(&state()->shards[index].lock);
     }
-    os_unfair_lock_lock(&state()->lock);
+    darwin_unfair_lock(&state()->lock);
 }
 
 void heap_unlock(void) {
-    os_unfair_lock_unlock(&state()->lock);
+    darwin_unfair_unlock(&state()->lock);
     for (size_t index = 0; index < HEAP_SHARDS; ++index) {
-        os_unfair_lock_unlock(&state()->shards[index].lock);
+        darwin_unfair_unlock(&state()->shards[index].lock);
     }
 }
 
@@ -822,15 +823,15 @@ static boolean_t zone_locked(malloc_zone_t *) {
         return false;
     }
     heap_state *heap = state();
-    if (!os_unfair_lock_trylock(&heap->lock)) {
+    if (!darwin_unfair_trylock(&heap->lock)) {
         return true;
     }
-    os_unfair_lock_unlock(&heap->lock);
+    darwin_unfair_unlock(&heap->lock);
     for (size_t index = 0; index < HEAP_SHARDS; ++index) {
-        if (!os_unfair_lock_trylock(&heap->shards[index].lock)) {
+        if (!darwin_unfair_trylock(&heap->shards[index].lock)) {
             return true;
         }
-        os_unfair_lock_unlock(&heap->shards[index].lock);
+        darwin_unfair_unlock(&heap->shards[index].lock);
     }
     return false;
 }

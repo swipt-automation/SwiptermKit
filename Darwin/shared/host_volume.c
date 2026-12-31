@@ -1,5 +1,6 @@
 #include "shared/descriptors.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
@@ -88,7 +89,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
         .change = node->host.st_ctimespec,
     };
     directory_bucket *bucket = &node->mounts->directories[(parent.inode ^ (path_inode(name) >> 1)) % DIRECTORY_BUCKETS];
-    if (strlen(name) > NAME_MAX || atomic_exchange_explicit(&bucket->busy, true, memory_order_acquire)) {
+    if (strlen(name) > NAME_MAX || !darwin_flag_trylock(&bucket->busy)) {
         return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
     }
     directory_entry *matched = nullptr;
@@ -101,19 +102,19 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
                 entry->used = ++bucket->clock;
                 if (entry->target[0] != '\0') {
                     strcpy(walk->target, entry->target);
-                    atomic_store_explicit(&bucket->busy, false, memory_order_release);
+                    darwin_flag_unlock(&bucket->busy);
                     return 0;
                 }
                 if (entry->fd < 0) {
                     entry->fd =
                         darwin_fd_private(openat(at.fd, at.name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY));
                     if (entry->fd < 0) {
-                        atomic_store_explicit(&bucket->busy, false, memory_order_release);
+                        darwin_flag_unlock(&bucket->busy);
                         return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
                     }
                 }
                 atomic_fetch_add_explicit(&entry->readers, 1, memory_order_relaxed);
-                atomic_store_explicit(&bucket->busy, false, memory_order_release);
+                darwin_flag_unlock(&bucket->busy);
                 if (fstat(entry->fd, &node->host) == 0 && node->host.st_nlink != 0) {
                     *opened = entry;
                     return 0;
@@ -138,7 +139,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
                 matched->parent = parent;
                 matched->used = ++bucket->clock;
                 atomic_fetch_add_explicit(&matched->readers, 1, memory_order_relaxed);
-                atomic_store_explicit(&bucket->busy, false, memory_order_release);
+                darwin_flag_unlock(&bucket->busy);
                 node->host = current;
                 *opened = matched;
                 return 0;
@@ -176,7 +177,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
             }
         }
     }
-    atomic_store_explicit(&bucket->busy, false, memory_order_release);
+    darwin_flag_unlock(&bucket->busy);
     if (status == 0 && walk->target[0] == '\0') {
         node->host = info;
     }
@@ -233,9 +234,12 @@ static int host_find(darwin_node *node, darwin_walk *walk) {
 
 static int host_host_path(const darwin_node *node, char host[PATH_MAX]) {
     const darwin_mount *mount = node->mount;
-    int length = strcmp(node->rel, mount->leaf) == 0 ? snprintf(host, PATH_MAX, "%s", mount->host)
-                 : mount->directory                  ? snprintf(host, PATH_MAX, "%s/%s", mount->host, node->rel)
-                                                     : snprintf(host, PATH_MAX, "%s", node->rel);
+    bool whole = strcmp(node->rel, mount->leaf) == 0;
+    size_t length = strlcpy(host, whole || mount->directory ? mount->host : node->rel, PATH_MAX);
+    if (!whole && mount->directory) {
+        strlcat(host, "/", PATH_MAX);
+        length = strlcat(host, node->rel, PATH_MAX);
+    }
     if (length >= PATH_MAX) {
         errno = ENAMETOOLONG;
         return -1;

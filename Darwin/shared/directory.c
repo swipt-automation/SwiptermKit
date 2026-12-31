@@ -1,6 +1,7 @@
 #include "shared/directory.h"
 
 #include "shared/container.h"
+#include "shared/hold.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/volume.h"
@@ -205,7 +206,7 @@ static bool same_stamp(record_stamp left, record_stamp right) {
 }
 
 struct darwin_directory *darwin_directory_lock(darwin_container *container) {
-    pthread_mutex_lock(&container->directory_lock);
+    darwin_mutex_lock(&container->directory_lock);
     struct darwin_directory *directory = container->directory;
     DARWIN_NODE(base);
     DARWIN_NODE(users);
@@ -240,7 +241,7 @@ struct darwin_directory *darwin_directory_lock(darwin_container *container) {
 }
 
 void darwin_directory_unlock(darwin_container *container) {
-    pthread_mutex_unlock(&container->directory_lock);
+    darwin_mutex_unlock(&container->directory_lock);
 }
 
 static bool list_contains(const char *list, const char *item) {

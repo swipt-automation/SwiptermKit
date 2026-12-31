@@ -10,6 +10,7 @@
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <dirent.h>
@@ -933,5 +934,5 @@ static void install(void) {
 
 void darwin_host_calls_install(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, install);
+    darwin_once(&once, install);
 }

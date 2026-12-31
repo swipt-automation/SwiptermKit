@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/vfd.h"
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -88,11 +89,11 @@ int arena_init(uint64_t base, size_t size, uintptr_t file_base) {
 }
 
 void arena_lock(void) {
-    os_unfair_lock_lock(&lock);
+    darwin_unfair_lock(&lock);
 }
 
 void arena_unlock(void) {
-    os_unfair_lock_unlock(&lock);
+    darwin_unfair_unlock(&lock);
 }
 
 static bool clear_range(uintptr_t address, size_t size) {

@@ -8,6 +8,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -44,7 +45,9 @@ const char *darwin_host_path_alias(const char *host) {
 
 bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]) {
     const char *path = strcmp(guest, "/") == 0 ? "" : guest;
-    if (snprintf(host, PATH_MAX, "%s%s%s", darwin_runtime.run_path, aliases, path) >= PATH_MAX) {
+    strlcpy(host, darwin_runtime.run_path, PATH_MAX);
+    strlcat(host, aliases, PATH_MAX);
+    if (strlcat(host, path, PATH_MAX) >= PATH_MAX) {
         errno = ENAMETOOLONG;
         return false;
     }
@@ -54,7 +57,8 @@ bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]) {
 bool darwin_node_translate(const darwin_node *node, const char *rest, char host[PATH_MAX]) {
     char path[DARWIN_PATH_MAX];
     if (darwin_node_ops(node)->host_path(node, path) == 0) {
-        if (snprintf(host, PATH_MAX, "%s%s", path, rest) >= PATH_MAX) {
+        strlcpy(host, path, PATH_MAX);
+        if (strlcat(host, rest, PATH_MAX) >= PATH_MAX) {
             errno = ENAMETOOLONG;
             return false;
         }
@@ -88,7 +92,7 @@ static size_t lease_count;
 
 static bool lease_add(const lease *added) {
     bool found = false;
-    os_unfair_lock_lock(&leases_lock);
+    darwin_unfair_lock(&leases_lock);
     for (size_t i = 0; i < lease_count && !found; ++i) {
         found =
             leases[i].device == added->device && leases[i].ino == added->ino && leases[i].writable == added->writable;
@@ -97,7 +101,7 @@ static bool lease_add(const lease *added) {
         leases = reallocf(leases, (lease_count + 1) * sizeof(*leases));
         leases[lease_count++] = *added;
     }
-    os_unfair_lock_unlock(&leases_lock);
+    darwin_unfair_unlock(&leases_lock);
     return !found;
 }
 
@@ -138,12 +142,12 @@ bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
 }
 
 void darwin_host_paths_reset(void) {
-    os_unfair_lock_lock(&leases_lock);
+    darwin_unfair_lock(&leases_lock);
     lease *released = leases;
     size_t count = lease_count;
     leases = nullptr;
     lease_count = 0;
-    os_unfair_lock_unlock(&leases_lock);
+    darwin_unfair_unlock(&leases_lock);
     for (size_t i = 0; i < count; ++i) {
         fs_client_lease_release(fs_client_of(released[i].device), released[i].ino, released[i].writable);
     }
@@ -151,11 +155,11 @@ void darwin_host_paths_reset(void) {
 }
 
 void darwin_host_paths_lock(void) {
-    os_unfair_lock_lock(&leases_lock);
+    darwin_unfair_lock(&leases_lock);
 }
 
 void darwin_host_paths_unlock(void) {
-    os_unfair_lock_unlock(&leases_lock);
+    darwin_unfair_unlock(&leases_lock);
 }
 
 void darwin_host_paths_fork_child(void) {

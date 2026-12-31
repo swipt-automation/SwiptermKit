@@ -7,6 +7,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #ifdef DARWIN_WORKER
 #include "worker/shim.h"
@@ -185,7 +186,7 @@ static void unload_unreachable(void) {
         }
     }
     darwin_image_list unloaded = {};
-    pthread_mutex_lock(&darwin_locks.images);
+    darwin_mutex_lock(&darwin_locks.images);
     size_t kept = 0;
     for (size_t i = 0; i < darwin_images.count; ++i) {
         darwin_image *item = darwin_images.items[i];
@@ -196,7 +197,7 @@ static void unload_unreachable(void) {
         }
     }
     darwin_images_published = darwin_images.count = kept;
-    pthread_mutex_unlock(&darwin_locks.images);
+    darwin_mutex_unlock(&darwin_locks.images);
     darwin_dyld_removed(unloaded.items, unloaded.count);
     for (size_t i = 0; i < unloaded.count; ++i) {
         darwin_image *item = unloaded.items[i];

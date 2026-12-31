@@ -1,6 +1,7 @@
 #include "runner/process/spawn.h"
 
 #include "runner/shim.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@ static int shim_responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attribu
         return EINVAL;
     }
     int error = 0;
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     disclaimer **entry = find_disclaimer(attributes);
     if (enabled && !*entry) {
         *entry = calloc(1, sizeof(**entry));
@@ -39,7 +40,7 @@ static int shim_responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attribu
         *entry = old->next;
         free(old);
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return error;
 }
 DARWIN_SHIM(responsibility_spawnattrs_setdisclaim)

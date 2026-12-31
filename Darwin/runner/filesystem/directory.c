@@ -6,6 +6,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -26,7 +27,8 @@ extern ssize_t __getdirentries64(int, char *, size_t, off_t *);
 
 void darwin_leave_host_directory(bool thread) {
     char directory[PATH_MAX];
-    if (snprintf(directory, sizeof(directory), "%s/cwd", darwin_runtime.run_path) < (int)sizeof(directory)) {
+    strlcpy(directory, darwin_runtime.run_path, sizeof(directory));
+    if (strlcat(directory, "/cwd", sizeof(directory)) < sizeof(directory)) {
         thread ? pthread_chdir_np(directory) : chdir(directory);
     }
 }
@@ -186,12 +188,12 @@ static os_unfair_lock vfd_dir_lock = OS_UNFAIR_LOCK_INIT;
 static vfd_dir *vfd_dirs;
 
 static vfd_dir *vfd_dir_find(DIR *dir) {
-    os_unfair_lock_lock(&vfd_dir_lock);
+    darwin_unfair_lock(&vfd_dir_lock);
     vfd_dir *cur = vfd_dirs;
     while (cur && &cur->base != dir) {
         cur = cur->next;
     }
-    os_unfair_lock_unlock(&vfd_dir_lock);
+    darwin_unfair_unlock(&vfd_dir_lock);
     return cur;
 }
 
@@ -219,10 +221,10 @@ DIR *darwin_fdopendir(int fd) {
     d->base.__dd_fd = fd;
     d->base.__dd_buf = buf;
     d->base.__dd_len = (int)VFD_DIR_BUFFER;
-    os_unfair_lock_lock(&vfd_dir_lock);
+    darwin_unfair_lock(&vfd_dir_lock);
     d->next = vfd_dirs;
     vfd_dirs = d;
-    os_unfair_lock_unlock(&vfd_dir_lock);
+    darwin_unfair_unlock(&vfd_dir_lock);
     return &d->base;
 }
 
@@ -267,7 +269,7 @@ static int directory_free(DIR *dir, bool keep) {
         errno = EINVAL;
         return -1;
     }
-    os_unfair_lock_lock(&vfd_dir_lock);
+    darwin_unfair_lock(&vfd_dir_lock);
     vfd_dir **link = &vfd_dirs;
     vfd_dir *found = nullptr;
     while (*link) {
@@ -278,7 +280,7 @@ static int directory_free(DIR *dir, bool keep) {
         }
         link = &(*link)->next;
     }
-    os_unfair_lock_unlock(&vfd_dir_lock);
+    darwin_unfair_unlock(&vfd_dir_lock);
     int fd = dir->__dd_fd;
     if (!found) {
         if (keep && (dir->__dd_fd = darwin_fd_private(fcntl(fd, F_DUPFD_CLOEXEC, 0))) < 0) {

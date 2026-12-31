@@ -2,6 +2,7 @@
 
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <mach/machine.h>
@@ -40,19 +41,19 @@ static void shim_xpc_connection_set_instance(xpc_connection_t connection, const 
     if (c->role == DARWIN_CONN_LISTENER) {
         darwin_conn_bug("Cannot set instance on a listener connection.");
     }
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     uuid_copy(c->instance, instance);
     c->has_instance = true;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
 }
 DARWIN_SHIM(xpc_connection_set_instance)
 DARWIN_SHIM_AS(xpc_connection_set_oneshot_instance, shim_xpc_connection_set_instance)
 
 static void shim_xpc_connection_get_instance(xpc_connection_t connection, uuid_t out) {
     darwin_conn *c = darwin_conn_of(connection);
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     uuid_copy(out, c->instance);
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
 }
 DARWIN_SHIM(xpc_connection_get_instance)
 
@@ -193,17 +194,17 @@ DARWIN_SHIM(xpc_connection_set_peer_requirement)
 
 static void shim_xpc_connection_set_bs_type(xpc_connection_t connection, uint32_t type) {
     darwin_conn *c = darwin_conn_inactive(connection, "Attempt to set BS type on an activated connection.");
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     c->bs_type = (uint8_t)(type & 3);
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
 }
 DARWIN_SHIM(xpc_connection_set_bs_type)
 
 static uint32_t shim_xpc_connection_get_bs_type(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     uint32_t type = c->bs_type;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     return type;
 }
 DARWIN_SHIM(xpc_connection_get_bs_type)
@@ -217,10 +218,10 @@ static bool shim_xpc_connection_set_bs_checkin_info(xpc_connection_t connection,
     if (info && !copy) {
         return false;
     }
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     xpc_object_t previous = c->bs_checkin;
     c->bs_checkin = copy;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     if (previous) {
         xpc_release(previous);
     }
@@ -233,10 +234,10 @@ static xpc_object_t shim_xpc_connection_consume_bs_checkin_info(xpc_connection_t
     if (c->role == DARWIN_CONN_LISTENER) {
         darwin_conn_bug("BS checkin info cannot be consumed on a listener connection.");
     }
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     xpc_object_t info = c->bs_checkin;
     c->bs_checkin = nullptr;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     return info;
 }
 DARWIN_SHIM(xpc_connection_consume_bs_checkin_info)

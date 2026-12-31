@@ -5,6 +5,7 @@
 #include "runner/loader/missing.h"
 #include "runner/process/process.h"
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/glue.h"
 #include "worker/jit.h"
@@ -142,6 +143,7 @@ void signals_block(sigset_t *previous) {
 void signals_block_async(sigset_t *previous) {
     sigset_t mask;
     signals_block(&mask);
+    darwin_hold_take(&mask);
     critical_state critical = critical_load();
     if (critical.depth++ == critical.base && (mask & synchronous)) {
         sigset_t pending = 0;
@@ -168,6 +170,7 @@ void signals_thread_started(bool helper) {
 
 void signals_hold(bool keep) {
     signals_block(nullptr);
+    darwin_hold_suspend(&(sigset_t){});
     critical_state critical = keep ? critical_load() : (critical_state){};
     critical_store((critical_state){.depth = 1, .deferred = critical.deferred, .pending = critical.pending});
     block_asynchronous();
@@ -582,7 +585,7 @@ int guest_sigaction(int number, const struct sigaction *action, struct sigaction
     struct sigaction previous = *current;
     if (action) {
         struct sigaction next = *action;
-        next.sa_mask &= ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+        next.sa_mask = darwin_blockable(next.sa_mask) & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
         sigset_t mask;
         signals_block_async(&mask);
         *current = next;
@@ -628,6 +631,7 @@ static void restore_context(ucontext_t *context) {
     thread->mask = frame->context.uc_sigmask;
     signals_block(nullptr);
     critical_leave(context->uc_sigmask);
+    darwin_hold_restore(frame->holds);
 }
 
 // mach_o::UnsafeHeader::hasMachOMagic in /usr/lib/dyld dereferences a null header from _dyld_get_image_uuid when
@@ -762,6 +766,7 @@ static void report_crash(int number, const siginfo_t *info, const ucontext_t *co
 
 bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *frame) {
     ucontext_t *interrupted = context;
+    darwin_hold_recall(number, info);
     bool sent = synchronous & sigmask(number) ? !may_be_fault(number, info, interrupted) : was_sent(number, info);
     // A debugger that detached sent it.
     if (number == SIGCONT && !sent) {
@@ -785,6 +790,9 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
     }
     int saved = errno;
     struct sigaction action = state()->actions[number];
+    if (action.sa_handler != SIG_IGN && darwin_hold_defer(number, info, interrupted)) {
+        return false;
+    }
     bool custom = action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN;
     if (!custom || (synchronous & sigmask(number))) {
         sigset_t handling = interrupted->uc_sigmask | ~synchronous;
@@ -813,6 +821,7 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
         install(number);
     }
     thread_current()->interruptions += !(action.sa_flags & SA_RESTART);
+    frame->holds = darwin_hold_suspend(&interrupted->uc_sigmask);
     frame->handler = (void *)action.sa_sigaction;
     frame->generation = worker_control->fork_generation;
     frame->info = *info;
@@ -840,6 +849,7 @@ void signal_leave(signal_frame *frame) {
     const ucontext_t *interrupted = (const ucontext_t *)frame->arguments[2];
     if (frame->generation == worker_control->fork_generation) {
         thread->mask = interrupted->uc_sigmask;
+        darwin_hold_restore(frame->holds);
         return;
     }
     frame->context = *interrupted;
@@ -913,12 +923,24 @@ WORKER_SHIM_AS(siglongjmp, worker_siglongjmp)
 
 int guest_sigmask(int how, const sigset_t *set, sigset_t *old) {
     guest_thread *thread = thread_current();
-    sigset_t previous;
-    int error = pthread_sigmask(how, set, &previous);
+    sigset_t blockable = set ? darwin_blockable(*set) : 0, previous;
+    if (set && how != SIG_UNBLOCK) {
+        set = &blockable;
+    }
+    sigset_t *held = darwin_hold_mask();
+    int error = 0;
+    if (held) {
+        previous = *held;
+    } else {
+        error = pthread_sigmask(how, set, &previous);
+    }
     if (!error && set) {
         sigset_t next = how == SIG_BLOCK ? previous | *set : how == SIG_UNBLOCK ? previous & ~*set : *set;
         // A handler that ran meanwhile put back the mask from before it.
         thread->mask = next & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
+        if (held) {
+            *held = thread->mask;
+        }
     }
     if (!error && old) {
         *old = previous;
@@ -968,7 +990,7 @@ WORKER_SHIM(sigrelse)
 static int shim_sigsuspend(const sigset_t *mask) {
     guest_thread *thread = thread_current();
     sigset_t previous = thread->mask;
-    sigset_t set = mask ? *mask : 0;
+    sigset_t set = mask ? darwin_blockable(*mask) : 0;
     thread->mask = set;
     int result = sigsuspend(&set);
     thread->mask = previous;

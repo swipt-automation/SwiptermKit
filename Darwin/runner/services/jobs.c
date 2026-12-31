@@ -7,6 +7,7 @@
 #include "runner/shim.h"
 #include "runner/system/ports.h"
 #include "shared/credentials.h"
+#include "shared/hold.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/ports.h"
@@ -120,7 +121,7 @@ static void add_image(const char *path) {
 // libxpc queues image paths until first use. Neither these paths nor the services
 // already published to the process are withdrawn by dlclose.
 void darwin_xpc_images_added(darwin_image *const *images, size_t count) {
-    pthread_mutex_lock(&darwin_locks.bundles);
+    darwin_mutex_lock(&darwin_locks.bundles);
     for (size_t i = 0; i < count; ++i) {
         const char *path = images[i]->real_path;
         if (bundle_services) {
@@ -132,11 +133,11 @@ void darwin_xpc_images_added(darwin_image *const *images, size_t count) {
             xpc_array_set_string(pending_images, XPC_ARRAY_APPEND, path);
         }
     }
-    pthread_mutex_unlock(&darwin_locks.bundles);
+    darwin_mutex_unlock(&darwin_locks.bundles);
 }
 
 static void shim_xpc_init_services(void) {
-    pthread_mutex_lock(&darwin_locks.bundles);
+    darwin_mutex_lock(&darwin_locks.bundles);
     if (!bundle_services) {
         bundle_services = xpc_dictionary_create_empty();
         if (pending_images) {
@@ -148,28 +149,28 @@ static void shim_xpc_init_services(void) {
             pending_images = nullptr;
         }
     }
-    pthread_mutex_unlock(&darwin_locks.bundles);
+    darwin_mutex_unlock(&darwin_locks.bundles);
 }
 DARWIN_SHIM(xpc_init_services)
 
 static void shim_xpc_add_bundle(const char *path, int flags) {
     (void)flags;
     shim_xpc_init_services();
-    pthread_mutex_lock(&darwin_locks.bundles);
+    darwin_mutex_lock(&darwin_locks.bundles);
     char directory[DARWIN_PATH_MAX];
     snprintf(directory, sizeof(directory), "%s/Contents/XPCServices", path);
     publish_services(directory);
     snprintf(directory, sizeof(directory), "%s/XPCServices", path);
     publish_services(directory);
-    pthread_mutex_unlock(&darwin_locks.bundles);
+    darwin_mutex_unlock(&darwin_locks.bundles);
 }
 DARWIN_SHIM(xpc_add_bundle)
 
 static xpc_object_t bundled_service(const char *name) {
     shim_xpc_init_services();
-    pthread_mutex_lock(&darwin_locks.bundles);
+    darwin_mutex_lock(&darwin_locks.bundles);
     xpc_object_t service = xpc_dictionary_get_dictionary(bundle_services, name);
-    pthread_mutex_unlock(&darwin_locks.bundles);
+    darwin_mutex_unlock(&darwin_locks.bundles);
     return service;
 }
 
@@ -217,7 +218,7 @@ static bool describe_service(xpc_object_t request, xpc_object_t service, uid_t u
 // MARK: - Broker
 
 void darwin_xpc_reset(void) {
-    pthread_mutex_lock(&darwin_locks.bundles);
+    darwin_mutex_lock(&darwin_locks.bundles);
     if (pending_images) {
         xpc_release(pending_images);
         pending_images = nullptr;
@@ -226,7 +227,7 @@ void darwin_xpc_reset(void) {
         xpc_release(bundle_services);
         bundle_services = nullptr;
     }
-    pthread_mutex_unlock(&darwin_locks.bundles);
+    darwin_mutex_unlock(&darwin_locks.bundles);
 }
 
 #ifdef DARWIN_WORKER
@@ -252,7 +253,7 @@ bool darwin_xpc_has_broker(void) {
 xpc_connection_t darwin_xpc_broker(void) {
 #ifdef DARWIN_WORKER
     worker_taint();
-    pthread_once(&broker_endpoint_once, init_broker_endpoint);
+    darwin_once(&broker_endpoint_once, init_broker_endpoint);
     xpc_connection_t broker =
         broker_endpoint ? xpc_connection_create_from_endpoint(broker_endpoint) : host_mach_service("", nullptr, 0);
 #else
@@ -375,7 +376,7 @@ static char *shim_launch_version_for_user_service_4coresim(const char *name) {
     xpc_release(reply);
     // xpc_init_services publishes user services before their first request starts a process.
     if (!result) {
-        pthread_mutex_lock(&darwin_locks.bundles);
+        darwin_mutex_lock(&darwin_locks.bundles);
         xpc_object_t service = bundle_services ? xpc_dictionary_get_dictionary(bundle_services, name) : nullptr;
         xpc_object_t info = service ? xpc_dictionary_get_dictionary(service, "info") : nullptr;
         xpc_object_t options = info ? xpc_dictionary_get_dictionary(info, "XPCService") : nullptr;
@@ -384,7 +385,7 @@ static char *shim_launch_version_for_user_service_4coresim(const char *name) {
             const char *declared = xpc_dictionary_get_string(info, "CFBundleVersion");
             result = declared ? strdup(declared) : nullptr;
         }
-        pthread_mutex_unlock(&darwin_locks.bundles);
+        darwin_mutex_unlock(&darwin_locks.bundles);
     }
     return result;
 }

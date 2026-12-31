@@ -14,6 +14,7 @@
 #include "runner/runtime.h"
 #include "runner/system/ports.h"
 #include "shared/fs_client.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
 #include "worker/control.h"
@@ -266,7 +267,7 @@ static pthread_mutex_t *const guest_locks[] = {
 
 static int capture(snapshot *snapshot, bool *jit) {
     for (size_t index = 0; index < sizeof(guest_locks) / sizeof(*guest_locks); ++index) {
-        pthread_mutex_lock(guest_locks[index]);
+        darwin_mutex_lock(guest_locks[index]);
     }
     darwin_host_paths_lock();
     libc_lock();
@@ -293,7 +294,7 @@ static int capture(snapshot *snapshot, bool *jit) {
     libc_unlock();
     darwin_host_paths_unlock();
     for (size_t index = sizeof(guest_locks) / sizeof(*guest_locks); index > 0; --index) {
-        pthread_mutex_unlock(guest_locks[index - 1]);
+        darwin_mutex_unlock(guest_locks[index - 1]);
     }
     if (snapshot->error_message) {
         darwin_log("fork: %s\n", snapshot->error_message);
@@ -303,10 +304,10 @@ static int capture(snapshot *snapshot, bool *jit) {
 }
 
 static int copy_process(fork_context *context, pid_t *process) {
-    pthread_mutex_lock(&darwin_locks.utmpx);
+    darwin_mutex_lock(&darwin_locks.utmpx);
     darwin_loader_lock();
-    pthread_mutex_lock(&darwin_locks.exec);
-    pthread_mutex_lock(&darwin_locks.popen);
+    darwin_mutex_lock(&darwin_locks.exec);
+    darwin_mutex_lock(&darwin_locks.popen);
     darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
     int error = slot ? darwin_program_link(&darwin_runtime, darwin_self, slot) : EAGAIN;
     launch_fd *fds = nullptr;
@@ -366,10 +367,10 @@ static int copy_process(fork_context *context, pid_t *process) {
     payload_ports_free(&ports);
     free(snapshot.regions);
     free(fds);
-    pthread_mutex_unlock(&darwin_locks.popen);
-    pthread_mutex_unlock(&darwin_locks.exec);
+    darwin_mutex_unlock(&darwin_locks.popen);
+    darwin_mutex_unlock(&darwin_locks.exec);
     darwin_loader_unlock();
-    pthread_mutex_unlock(&darwin_locks.utmpx);
+    darwin_mutex_unlock(&darwin_locks.utmpx);
     return error;
 }
 

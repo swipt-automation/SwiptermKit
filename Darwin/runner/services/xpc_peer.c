@@ -6,6 +6,7 @@
 #include "runner/process/process.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/program.h"
@@ -83,7 +84,7 @@ static darwin_conn_identity conn_remote(xpc_connection_t connection, darwin_conn
     if (!c->send_queue) {
         return darwin_conn_identify_host(native_pid(connection));
     }
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     darwin_conn_identity remote = c->remote;
     if (c->host && c->service && native_pid(c->service) > 0) {
         audit_token_t token = {};
@@ -99,7 +100,7 @@ static darwin_conn_identity conn_remote(xpc_connection_t connection, darwin_conn
             .serial = token.val[7],
         };
     }
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     return remote;
 }
 
@@ -168,11 +169,11 @@ static bool same_team(pid_t pid) {
 }
 
 void darwin_conn_require(darwin_conn *c, xpc_object_t requirement) {
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     xpc_object_t previous = c->requirement;
     c->requirement = requirement;
     c->drops = false;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     if (previous) {
         xpc_release(previous);
     }
@@ -186,9 +187,9 @@ bool darwin_conn_accepts(xpc_connection_t connection, darwin_conn *c) {
     const char *entitlement = xpc_dictionary_get_string(c->requirement, "entitlement");
     const char *identifier = xpc_dictionary_get_string(c->requirement, "identifier");
     bool platform = xpc_dictionary_get_bool(c->requirement, "platform");
-    pthread_mutex_lock(&darwin_locks.xpc);
+    darwin_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t host = c->host && c->service ? xpc_retain(c->service) : nullptr;
-    pthread_mutex_unlock(&darwin_locks.xpc);
+    darwin_mutex_unlock(&darwin_locks.xpc);
     darwin_conn_identity remote = conn_remote(connection, c);
     const darwin_slot *slot = darwin_member(darwin_runtime.registry, remote.pid);
     bool member = slot && slot->unique_id == remote.serial, accepted;

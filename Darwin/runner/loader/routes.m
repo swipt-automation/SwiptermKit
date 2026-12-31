@@ -3,6 +3,7 @@
 #include "runner/loader/image.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/hold.h"
 #include "shared/log.h"
 
 #import <objc/runtime.h>
@@ -32,7 +33,7 @@ IMP darwin_route_target(size_t index, uintptr_t caller) {
 
 static IMP objc_route(Class cls, SEL selector, IMP guest) {
     Method method = class_getInstanceMethod(cls, selector);
-    pthread_mutex_lock(&darwin_locks.route);
+    darwin_mutex_lock(&darwin_locks.route);
     size_t index = 0;
     while (index < route_count && (routes[index].cls != cls || routes[index].selector != selector)) {
         index++;
@@ -53,7 +54,7 @@ static IMP objc_route(Class cls, SEL selector, IMP guest) {
         method_setImplementation(method, stub);
     }
     IMP original = routes[index].original;
-    pthread_mutex_unlock(&darwin_locks.route);
+    darwin_mutex_unlock(&darwin_locks.route);
     return original;
 }
 DARWIN_SHIM_AS(swipterm_objc_route, objc_route)

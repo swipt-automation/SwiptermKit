@@ -1,6 +1,7 @@
 #include "shared/fs_client.h"
 
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 #include "shared/mach_vm_compat.h"
 
 #include <errno.h>
@@ -326,11 +327,14 @@ static void reap_async_slots_locked(fs_client *client) {
     }
 }
 
+// The caller holds the slot until release_slot.
 static int take_slot(fs_client *client, uint32_t *slot_out) {
-    pthread_mutex_lock(&client->lock);
+    darwin_hold();
+    darwin_mutex_lock(&client->lock);
     for (;;) {
         if (client->disconnected) {
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
+            darwin_unhold();
             return -EIO;
         }
         reap_async_slots_locked(client);
@@ -338,7 +342,7 @@ static int take_slot(fs_client *client, uint32_t *slot_out) {
         if (free_mask != 0) {
             uint32_t idx = (uint32_t)__builtin_ctz(free_mask);
             client->used_slots |= 1u << idx;
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
             *slot_out = idx;
             return 0;
         }
@@ -347,14 +351,14 @@ static int take_slot(fs_client *client, uint32_t *slot_out) {
             uint32_t idx = (uint32_t)__builtin_ctz(async);
             atomic_store_explicit(&client->async_slots, async & ~(1u << idx), memory_order_release);
             atomic_fetch_add_explicit(&client->async_inflight, 1, memory_order_release);
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
             wait_slot(client, idx);
             atomic_store_explicit(&client->link.ring->slots[idx].state, FS_SLOT_FREE, memory_order_release);
-            pthread_mutex_lock(&client->lock);
+            darwin_mutex_lock(&client->lock);
             if (atomic_fetch_sub_explicit(&client->async_inflight, 1, memory_order_acq_rel) == 1) {
                 pthread_cond_broadcast(&client->cond);
             }
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
             *slot_out = idx;
             return 0;
         }
@@ -370,10 +374,11 @@ static int acquire_slot(fs_client *client, uint32_t *slot_out) {
 static void release_slot(fs_client *client, uint32_t idx) {
     fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
     atomic_store_explicit(&slot->state, FS_SLOT_FREE, memory_order_release);
-    pthread_mutex_lock(&client->lock);
+    darwin_mutex_lock(&client->lock);
     client->used_slots &= ~(1u << idx);
     pthread_cond_broadcast(&client->cond);
-    pthread_mutex_unlock(&client->lock);
+    darwin_mutex_unlock(&client->lock);
+    darwin_unhold();
 }
 
 static void kick_slot(fs_client *client, uint32_t idx) {
@@ -397,7 +402,7 @@ static void wait_doorbell_locked(fs_client *client) {
         return;
     }
     client->doorbell_reading = true;
-    pthread_mutex_unlock(&client->lock);
+    darwin_mutex_unlock(&client->lock);
     uint8_t bytes[64];
     struct iovec vector = {bytes, sizeof(bytes)};
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))];
@@ -411,7 +416,7 @@ static void wait_doorbell_locked(fs_client *client) {
         memcpy(&fd, CMSG_DATA(rights), sizeof(fd));
         fd = private_fd(fd);
     }
-    pthread_mutex_lock(&client->lock);
+    darwin_mutex_lock(&client->lock);
     // A descriptor comes with the first byte of what is read together.
     if (rights != nullptr) {
         client->passed_fds[bytes[0]] = fd < 0 ? -2 : fd;
@@ -447,20 +452,20 @@ static int wait_slot(fs_client *client, uint32_t idx) {
     }
 
     for (;;) {
-        pthread_mutex_lock(&client->lock);
+        darwin_mutex_lock(&client->lock);
         atomic_store_explicit(&slot->client_sleeping, 1, memory_order_seq_cst);
         if (atomic_load_explicit(&slot->state, memory_order_seq_cst) == FS_SLOT_DONE) {
             atomic_store_explicit(&slot->client_sleeping, 0, memory_order_relaxed);
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
             return -slot->error;
         }
         if (client->disconnected) {
             atomic_store_explicit(&slot->client_sleeping, 0, memory_order_relaxed);
-            pthread_mutex_unlock(&client->lock);
+            darwin_mutex_unlock(&client->lock);
             return -EIO;
         }
         wait_doorbell_locked(client);
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
     }
 }
 
@@ -474,40 +479,42 @@ void fs_client_drain_async(fs_client *client) {
                                      atomic_load_explicit(&client->async_inflight, memory_order_acquire) == 0)) {
         return;
     }
+    darwin_hold();
     for (;;) {
-        pthread_mutex_lock(&client->lock);
+        darwin_mutex_lock(&client->lock);
         if (client->disconnected) {
             atomic_store_explicit(&client->async_slots, 0, memory_order_release);
             while (atomic_load_explicit(&client->async_inflight, memory_order_acquire) != 0) {
                 pthread_cond_wait(&client->cond, &client->lock);
             }
-            pthread_mutex_unlock(&client->lock);
-            return;
+            darwin_mutex_unlock(&client->lock);
+            break;
         }
         reap_async_slots_locked(client);
         uint32_t async = atomic_load_explicit(&client->async_slots, memory_order_relaxed);
         if (async == 0) {
             if (atomic_load_explicit(&client->async_inflight, memory_order_acquire) != 0) {
                 pthread_cond_wait(&client->cond, &client->lock);
-                pthread_mutex_unlock(&client->lock);
+                darwin_mutex_unlock(&client->lock);
                 continue;
             }
             pthread_cond_broadcast(&client->cond);
-            pthread_mutex_unlock(&client->lock);
-            return;
+            darwin_mutex_unlock(&client->lock);
+            break;
         }
         uint32_t idx = (uint32_t)__builtin_ctz(async);
         atomic_store_explicit(&client->async_slots, async & ~(1u << idx), memory_order_release);
         atomic_fetch_add_explicit(&client->async_inflight, 1, memory_order_release);
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
         wait_slot(client, idx);
         atomic_store_explicit(&client->link.ring->slots[idx].state, FS_SLOT_FREE, memory_order_release);
-        pthread_mutex_lock(&client->lock);
+        darwin_mutex_lock(&client->lock);
         client->used_slots &= ~(1u << idx);
         atomic_fetch_sub_explicit(&client->async_inflight, 1, memory_order_acq_rel);
         pthread_cond_broadcast(&client->cond);
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
     }
+    darwin_unhold();
 }
 
 // MARK: - Lifecycle
@@ -590,9 +597,9 @@ static int connect_client(fs_client *client) {
 }
 
 static int client_start(fs_client *client, uint64_t token, fs_session_header *header, fs_inherited_fd **fds) {
-    pthread_mutex_lock(&program.lock);
+    darwin_mutex_lock(&program.lock);
     if (token == 0 && fs_client_ready(client)) {
-        pthread_mutex_unlock(&program.lock);
+        darwin_mutex_unlock(&program.lock);
         return 0;
     }
     int err = client->link.ring == nullptr ? connect_client(client) : 0;
@@ -615,7 +622,7 @@ static int client_start(fs_client *client, uint64_t token, fs_session_header *he
         release_slot(client, idx);
     }
     atomic_store_explicit(&client->ready, err == 0, memory_order_release);
-    pthread_mutex_unlock(&program.lock);
+    darwin_mutex_unlock(&program.lock);
     return err;
 }
 
@@ -639,7 +646,7 @@ fs_client *fs_client_of(dev_t device) {
     if (client != nullptr) {
         return client;
     }
-    pthread_mutex_lock(&program.lock);
+    darwin_mutex_lock(&program.lock);
     client = find_client(device);
     if (client == nullptr && (client = calloc(1, sizeof(*client))) != nullptr) {
         client->device = device;
@@ -653,7 +660,7 @@ fs_client *fs_client_of(dev_t device) {
         client->next = atomic_load_explicit(&program.clients, memory_order_relaxed);
         atomic_store_explicit(&program.clients, client, memory_order_release);
     }
-    pthread_mutex_unlock(&program.lock);
+    darwin_mutex_unlock(&program.lock);
     return client;
 }
 
@@ -924,10 +931,10 @@ void fs_transfer_abort(fs_transfer_ref transfer) {
 }
 
 void fs_clients_fork_prepare(void) {
-    pthread_mutex_lock(&program.lock);
+    darwin_mutex_lock(&program.lock);
     fs_client *client = nullptr;
     while ((client = fs_client_next(client)) != nullptr) {
-        pthread_mutex_lock(&client->lock);
+        darwin_mutex_lock(&client->lock);
         while (client->link.ring != nullptr) {
             reap_async_slots_locked(client);
             if (client->used_slots == 0 && !client->doorbell_reading) {
@@ -941,9 +948,9 @@ void fs_clients_fork_prepare(void) {
 void fs_clients_fork_parent(void) {
     fs_client *client = nullptr;
     while ((client = fs_client_next(client)) != nullptr) {
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
     }
-    pthread_mutex_unlock(&program.lock);
+    darwin_mutex_unlock(&program.lock);
 }
 
 void fs_clients_fork_child(void) {
@@ -1143,9 +1150,9 @@ int fs_client_close(fs_client *client, uint32_t ofd_id) {
 }
 
 void fs_client_close_async(fs_client *client, uint32_t ofd_id) {
-    pthread_mutex_lock(&client->lock);
+    darwin_mutex_lock(&client->lock);
     if (!fs_client_ready(client) || client->disconnected) {
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
         return;
     }
     reap_async_slots_locked(client);
@@ -1157,10 +1164,10 @@ void fs_client_close_async(fs_client *client, uint32_t ofd_id) {
         atomic_store_explicit(&client->async_slots, async, memory_order_release);
         client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_CLOSE, .arg0 = ofd_id};
         kick_slot(client, idx);
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
         return;
     }
-    pthread_mutex_unlock(&client->lock);
+    darwin_mutex_unlock(&client->lock);
     fs_client_close(client, ofd_id);
 }
 
@@ -2165,14 +2172,14 @@ int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out) {
     client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_OPEN_HOST, .arg0 = ofd_id};
     err = submit_slot(client, idx);
     if (err == 0) {
-        pthread_mutex_lock(&client->lock);
+        darwin_mutex_lock(&client->lock);
         while (client->passed_fds[idx] == -1 && !client->disconnected) {
             wait_doorbell_locked(client);
         }
         *fd_out = client->passed_fds[idx];
         client->passed_fds[idx] = -1;
         err = *fd_out == -1 ? -EIO : *fd_out < 0 ? -EMFILE : 0;
-        pthread_mutex_unlock(&client->lock);
+        darwin_mutex_unlock(&client->lock);
     }
     release_slot(client, idx);
     return err;
@@ -2255,7 +2262,7 @@ int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, ap
                   uint32_t *status_flags_out) {
     fs_scm_wire_token wire;
     if (!read_scm_token(token_fd, &wire)) {
-        return -ENOENT;
+        return -EFTYPE;
     }
     fs_client *client = fs_client_of(wire.device);
     if (client == nullptr) {

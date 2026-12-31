@@ -2,6 +2,7 @@
 
 #include "shared/container.h"
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -174,7 +175,10 @@ static uint16_t unused_port(const darwin_ports *ports) {
 // Returns a private port for `guest`, or 0 when none is left. Without `reuse`, ports that others had are passed over.
 static uint16_t claim_port(darwin_ports *ports, uint16_t guest, bool reuse) {
     const uint32_t count = DARWIN_PRIVATE_PORTS_END - DARWIN_PRIVATE_PORTS;
+    // Its lock is one of the whole process.
+    darwin_hold();
     uint32_t start = arc4random_uniform(count);
+    darwin_unhold();
     for (uint32_t index = 0; index < count; ++index) {
         uint16_t port = (uint16_t)(DARWIN_PRIVATE_PORTS + (start + index) % count);
         if (ports->listening[port] || ports->device[port]) {

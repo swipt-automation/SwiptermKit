@@ -6,6 +6,7 @@
 #include "runner/loader/image.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
+#include "shared/hold.h"
 #include "shared/namespace.h"
 
 #import <Foundation/Foundation.h>
@@ -57,12 +58,12 @@ static bool replacement_exists(const replacement *item) {
 }
 
 void darwin_objc_discard_replacements(void) {
-    if (pthread_mutex_trylock(&replacement_lock) != 0) {
+    if (!darwin_mutex_trylock(&replacement_lock)) {
         return;
     }
     replacement *item = replacements;
     replacements = nullptr;
-    pthread_mutex_unlock(&replacement_lock);
+    darwin_mutex_unlock(&replacement_lock);
     while (item) {
         replacement *next = item->next;
         if (item->owner == getpid() && replacement_exists(item)) {
@@ -87,7 +88,7 @@ static void track_replacement(const char *path) {
     item->inode = info.st_ino;
     strcpy(item->path, path);
 
-    pthread_mutex_lock(&replacement_lock);
+    darwin_mutex_lock(&replacement_lock);
     for (replacement **link = &replacements; *link;) {
         replacement *previous = *link;
         if (replacement_exists(previous)) {
@@ -99,7 +100,7 @@ static void track_replacement(const char *path) {
     }
     item->next = replacements;
     replacements = item;
-    pthread_mutex_unlock(&replacement_lock);
+    darwin_mutex_unlock(&replacement_lock);
 }
 
 // Foundation normally stages replacements in the host volume's .TemporaryItems or the host user's temporary directory.

@@ -8,6 +8,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/hold.h"
 
 #include <TargetConditionals.h>
 #include <dlfcn.h>
@@ -107,9 +108,9 @@ static darwin_host_library *named_locked(const char *path) {
 darwin_host_library *darwin_host_library_named(const char *name) {
     char path[DARWIN_PATH_MAX];
     darwin_host_library_path(name, path, sizeof(path));
-    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_mutex_lock(&darwin_locks.host_library);
     darwin_host_library *library = named_locked(path);
-    pthread_mutex_unlock(&darwin_locks.host_library);
+    darwin_mutex_unlock(&darwin_locks.host_library);
     return library;
 }
 
@@ -137,7 +138,7 @@ darwin_host_library *darwin_host_library_open(const char *name) {
     if (handle == nullptr) {
         return nullptr;
     }
-    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_mutex_lock(&darwin_locks.host_library);
     library = named_locked(path);
     if (library == nullptr) {
         library = calloc(1, sizeof(*library));
@@ -147,7 +148,7 @@ darwin_host_library *darwin_host_library_open(const char *name) {
         libraries = realloc(libraries, (library_count + 1) * sizeof(*libraries));
         libraries[library_count++] = library;
     }
-    pthread_mutex_unlock(&darwin_locks.host_library);
+    darwin_mutex_unlock(&darwin_locks.host_library);
     if (handle != nullptr) {
         dlclose(handle);
     }
@@ -155,14 +156,14 @@ darwin_host_library *darwin_host_library_open(const char *name) {
 }
 
 darwin_host_library *darwin_host_library_for_handle(const void *handle) {
-    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_mutex_lock(&darwin_locks.host_library);
     darwin_host_library *found = nullptr;
     for (size_t i = 0; i < library_count && found == nullptr; ++i) {
         if (handle == libraries[i] || handle == &libraries[i]->private_handle) {
             found = libraries[i];
         }
     }
-    pthread_mutex_unlock(&darwin_locks.host_library);
+    darwin_mutex_unlock(&darwin_locks.host_library);
     return found;
 }
 

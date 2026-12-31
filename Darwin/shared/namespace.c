@@ -2,6 +2,7 @@
 
 #include "shared/container.h"
 #include "shared/descriptors.h"
+#include "shared/hold.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
@@ -138,11 +139,13 @@ static const darwin_mount *firmlink(const darwin_mounts *mounts, const darwin_mo
 static bool guest_path_in_volume(const darwin_mounts *mounts, const darwin_mount *volume, const char *path,
                                  char guest[DARWIN_PATH_MAX]) {
     char host[PATH_MAX];
-    if (snprintf(host, sizeof(host), "%s%s", volume->host, path) >= (int)sizeof(host)) {
+    strlcpy(host, volume->host, sizeof(host));
+    if (strlcat(host, path, sizeof(host)) >= sizeof(host)) {
         return false;
     }
     const darwin_mount *mount = firmlink(mounts, volume, host) ?: volume;
-    return snprintf(guest, DARWIN_PATH_MAX, "%s%s", mount->guest, host + mount->host_length) < DARWIN_PATH_MAX;
+    strlcpy(guest, mount->guest, DARWIN_PATH_MAX);
+    return strlcat(guest, host + mount->host_length, DARWIN_PATH_MAX) < DARWIN_PATH_MAX;
 }
 
 static bool cross_firmlink(darwin_node *node) {
@@ -239,11 +242,11 @@ void darwin_cwd_invalidate(darwin_mounts *mounts) {
     if (mounts == nullptr) {
         return;
     }
-    while (atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
+    while (!darwin_flag_trylock(&mounts->cwd.busy)) {
         sched_yield();
     }
     mounts->cwd.valid = false;
-    atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
+    darwin_flag_unlock(&mounts->cwd.busy);
 }
 
 // Places a directory that has no path any more, which ".." still leads out of.
@@ -268,7 +271,7 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
     if (fstatat(AT_FDCWD, ".", &node->host, 0) != 0) {
         return false;
     }
-    if (node->host.st_nlink != 0 && !atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
+    if (node->host.st_nlink != 0 && darwin_flag_trylock(&mounts->cwd.busy)) {
         bool hit = mounts->cwd.valid && mounts->cwd.device == node->host.st_dev &&
                    mounts->cwd.inode == node->host.st_ino && mounts->cwd.file_gen == node->host.st_gen &&
                    mounts->cwd.birth.tv_sec == node->host.st_birthtimespec.tv_sec &&
@@ -277,10 +280,10 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
             node->mount = mounts->cwd.mount;
             strcpy(node->guest, mounts->cwd.guest);
             strcpy(node->rel, mounts->cwd.rel);
-            atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
+            darwin_flag_unlock(&mounts->cwd.busy);
             return true;
         }
-        atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
+        darwin_flag_unlock(&mounts->cwd.busy);
     }
     char host[PATH_MAX];
     if (getcwd(host, sizeof(host)) == nullptr) {
@@ -297,8 +300,7 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
     strcpy(node->rel, mount_relative(node->mount, node->guest));
     struct stat verify;
     if (fstatat(AT_FDCWD, ".", &verify, 0) == 0 && verify.st_nlink != 0 &&
-        darwin_same_directory(&verify, &node->host) &&
-        !atomic_exchange_explicit(&mounts->cwd.busy, true, memory_order_acquire)) {
+        darwin_same_directory(&verify, &node->host) && darwin_flag_trylock(&mounts->cwd.busy)) {
         mounts->cwd.valid = true;
         mounts->cwd.device = verify.st_dev;
         mounts->cwd.inode = verify.st_ino;
@@ -307,7 +309,7 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
         mounts->cwd.mount = node->mount;
         strcpy(mounts->cwd.guest, node->guest);
         strcpy(mounts->cwd.rel, node->rel);
-        atomic_store_explicit(&mounts->cwd.busy, false, memory_order_release);
+        darwin_flag_unlock(&mounts->cwd.busy);
     }
     return true;
 }
@@ -599,8 +601,8 @@ static bool guest_in_mount(const darwin_mount *mount, const void *image, const c
     if (mount->options.image != image || !path_within(host, mount->host, mount->host_length)) {
         return false;
     }
-    int written = snprintf(guest, DARWIN_PATH_MAX, "%s%s", mount->guest, host + mount->host_length);
-    if (written >= (int)DARWIN_PATH_MAX) {
+    strlcpy(guest, mount->guest, DARWIN_PATH_MAX);
+    if (strlcat(guest, host + mount->host_length, DARWIN_PATH_MAX) >= DARWIN_PATH_MAX) {
         return false;
     }
     if (guest[0] == '\0') {
@@ -653,9 +655,11 @@ bool darwin_guest_path_in_image(const darwin_mounts *mounts, const void *image, 
 bool darwin_guest_path_from_host(darwin_container *container, const char *host, char guest[DARWIN_PATH_MAX]) {
     // File URLs and the dynamic loader can return /var while the mount's canonical path starts with /private/var.
     char canonical[PATH_MAX] = "";
-    if (strncmp(host, "/var/", 5) == 0 &&
-        snprintf(canonical, sizeof(canonical), "/private%s", host) >= (int)sizeof(canonical)) {
-        *canonical = '\0';
+    if (strncmp(host, "/var/", 5) == 0) {
+        strlcpy(canonical, "/private", sizeof(canonical));
+        if (strlcat(canonical, host, sizeof(canonical)) >= sizeof(canonical)) {
+            *canonical = '\0';
+        }
     }
     darwin_mounts *mounts = darwin_mounts_acquire(container);
     bool found = false;

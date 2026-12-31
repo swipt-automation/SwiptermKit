@@ -7,6 +7,7 @@
 #include "runner/sandbox/profile.h"
 #include "runner/shim.h"
 #include "shared/files.h"
+#include "shared/hold.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -274,7 +275,7 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
     while (parameters != nullptr && parameters[count] != nullptr) {
         ++count;
     }
-    pthread_mutex_lock(&darwin_locks.exec);
+    darwin_mutex_lock(&darwin_locks.exec);
     sandbox->outer = atomic_load(&active);
     if (sandbox->outer) {
         sandbox->sandbox = sandbox->outer->sandbox;
@@ -299,7 +300,7 @@ int shim_sandbox_init_with_parameters(const char *profile, uint64_t flags, const
     if (!code) {
         atomic_store(&active, sandbox);
     }
-    pthread_mutex_unlock(&darwin_locks.exec);
+    darwin_mutex_unlock(&darwin_locks.exec);
     if (code) {
         sandbox->outer = nullptr;
         darwin_profile_free(sandbox);

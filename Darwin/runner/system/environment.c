@@ -3,6 +3,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/container.h"
+#include "shared/hold.h"
 
 #include <crt_externs.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ static void environment_lock(void) {
 #ifdef DARWIN_WORKER
     libc_lock();
 #else
-    pthread_mutex_lock(&darwin_locks.environment);
+    darwin_mutex_lock(&darwin_locks.environment);
 #endif
 }
 
@@ -35,7 +36,7 @@ static void environment_unlock(void) {
 #ifdef DARWIN_WORKER
     libc_unlock();
 #else
-    pthread_mutex_unlock(&darwin_locks.environment);
+    darwin_mutex_unlock(&darwin_locks.environment);
 #endif
 }
 

@@ -7,6 +7,7 @@
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "runner/system/usb.h"
+#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <ctype.h>
@@ -34,7 +35,7 @@ mode_t darwin_current_umask(void) {
     if ((val & UMASK_VALID_BIT) != 0) {
         return (mode_t)(val & ACCESSPERMS);
     }
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     val = atomic_load_explicit(&cached_umask, memory_order_relaxed);
     if ((val & UMASK_VALID_BIT) == 0) {
         mode_t mask = (umask)(0);
@@ -42,15 +43,15 @@ mode_t darwin_current_umask(void) {
         val = (uint32_t)(mask & ACCESSPERMS) | UMASK_VALID_BIT;
         atomic_store_explicit(&cached_umask, val, memory_order_release);
     }
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return (mode_t)(val & ACCESSPERMS);
 }
 
 mode_t shim_umask(mode_t mask) {
-    pthread_mutex_lock(&darwin_locks.fd);
+    darwin_mutex_lock(&darwin_locks.fd);
     mode_t prev = (umask)(mask);
     atomic_store_explicit(&cached_umask, (uint32_t)(mask & ACCESSPERMS) | UMASK_VALID_BIT, memory_order_release);
-    pthread_mutex_unlock(&darwin_locks.fd);
+    darwin_mutex_unlock(&darwin_locks.fd);
     return prev;
 }
 DARWIN_SHIM(umask)
@@ -284,12 +285,12 @@ static os_unfair_lock vfd_stream_lock = OS_UNFAIR_LOCK_INIT;
 static vfd_stream *vfd_streams;
 
 static vfd_stream *vfd_stream_find(FILE *stream) {
-    os_unfair_lock_lock(&vfd_stream_lock);
+    darwin_unfair_lock(&vfd_stream_lock);
     vfd_stream *cur = vfd_streams;
     while (cur && cur->stream != stream) {
         cur = cur->next;
     }
-    os_unfair_lock_unlock(&vfd_stream_lock);
+    darwin_unfair_unlock(&vfd_stream_lock);
     return cur;
 }
 
@@ -314,7 +315,7 @@ static fpos_t vfd_sseek(void *cookie, fpos_t off, int whence) {
 static int vfd_sclose(void *cookie) {
     vfd_stream *vs = cookie;
     int fd = vs->fd;
-    os_unfair_lock_lock(&vfd_stream_lock);
+    darwin_unfair_lock(&vfd_stream_lock);
     vfd_stream **link = &vfd_streams;
     while (*link) {
         if (*link == vs) {
@@ -323,7 +324,7 @@ static int vfd_sclose(void *cookie) {
         }
         link = &(*link)->next;
     }
-    os_unfair_lock_unlock(&vfd_stream_lock);
+    darwin_unfair_unlock(&vfd_stream_lock);
     free(vs);
     return shim_close(fd);
 }
@@ -356,10 +357,10 @@ static FILE *vfd_fdopen_runner(int fd, const char *mode) {
         return nullptr;
     }
     vs->stream = stream;
-    os_unfair_lock_lock(&vfd_stream_lock);
+    darwin_unfair_lock(&vfd_stream_lock);
     vs->next = vfd_streams;
     vfd_streams = vs;
-    os_unfair_lock_unlock(&vfd_stream_lock);
+    darwin_unfair_unlock(&vfd_stream_lock);
     return stream;
 }
 
@@ -482,14 +483,14 @@ static void database_free(open_database *entry) {
 }
 
 static int database_close(DB *database) {
-    pthread_mutex_lock(&darwin_locks.databases);
+    darwin_mutex_lock(&darwin_locks.databases);
     open_database **link = &databases;
     while ((*link)->database != database) {
         link = &(*link)->next;
     }
     open_database *entry = *link;
     *link = entry->next;
-    pthread_mutex_unlock(&darwin_locks.databases);
+    darwin_mutex_unlock(&darwin_locks.databases);
     int result = entry->close_database(database);
     darwin_node_ops(&entry->node)->release(&entry->node, entry->writable);
     database_free(entry);
@@ -533,10 +534,10 @@ DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *
     entry->database = database;
     entry->close_database = database->close;
     database->close = database_close;
-    pthread_mutex_lock(&darwin_locks.databases);
+    darwin_mutex_lock(&darwin_locks.databases);
     entry->next = databases;
     databases = entry;
-    pthread_mutex_unlock(&darwin_locks.databases);
+    darwin_mutex_unlock(&darwin_locks.databases);
     return database;
 }
 DARWIN_SHIM(dbopen)

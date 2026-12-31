@@ -1,5 +1,7 @@
 #include "shared/identity.h"
 
+#include "shared/hold.h"
+
 #include <TargetConditionals.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -55,6 +57,6 @@ static void identity_init(void) {
 
 const darwin_identity *darwin_identity_current(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, identity_init);
+    darwin_once(&once, identity_init);
     return &identity;
 }
