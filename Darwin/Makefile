@@ -45,9 +45,8 @@ HOST := $(wildcard extension/*.c signer/*.c) $(filter-out broker/client.c,$(wild
 HOST_OBJECTS := $(foreach source,$(HOST),$(call object,$(source)))
 HOST_LIB := $(BUILD)/libdarwin-host.a
 
-.PHONY: all cli workers
+.PHONY: all workers
 all: $(LIB) $(BINARY)
-cli: all workers $(BUILD)/darwin_run $(BUILD)/darwin_worker $(BUILD)/Frameworks/libdarwin_runner.dylib
 
 define compile
 $(call object,$(1)): $(1) Makefile
@@ -93,27 +92,5 @@ $(HOST_LIB): $(HOST_OBJECTS)
 	@xcrun libtool -static -no_warning_for_no_symbols -o $@ $^
 
 workers: $(LIB) $(HOST_LIB) $(BOOTSTRAP_LIB) $(MODULE)
-
-$(BUILD)/darwin_run: ../Tools/darwin_run/darwin_run.c $(LIB) $(HOST_LIB) include/LibSwiptermDarwin.h \
-	include/LibSwiptermDarwinExtension.h $(if $(filter iphoneos,$(SDK)),runner.entitlements)
-	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(HOST_LIB) $(LIB) -framework CoreFoundation \
-		-framework Security -larchive -o $@
-ifeq ($(SDK),iphoneos)
-	@codesign --force --sign - --timestamp=none --entitlements runner.entitlements $@
-endif
-
-$(BUILD)/darwin_worker: ../Tools/darwin_run/darwin_worker.c $(BOOTSTRAP_LIB) include/darwin_worker.h \
-	$(if $(filter iphoneos,$(SDK)),runner.entitlements)
-	@$(CC) -std=gnu2x -Wall -Wextra -Werror -O2 -Iinclude $< $(BOOTSTRAP_LIB) -lobjc -o $@
-ifeq ($(SDK),iphoneos)
-	@codesign --force --sign - --timestamp=none --entitlements runner.entitlements $@
-endif
-
-$(BUILD)/Frameworks/libdarwin_runner.dylib: $(MODULE)
-	@mkdir -p $(@D)
-	@cp -f $< $@
-ifeq ($(SDK),iphoneos)
-	@codesign --force --sign - --timestamp=none $@
-endif
 
 -include $(LIB_OBJECTS:.o=.d) $(RUN_OBJECTS:.o=.d) $(WORKER_OBJECTS:.o=.d) $(HOST_OBJECTS:.o=.d) $(BOOTSTRAP_OBJECTS:.o=.d)
