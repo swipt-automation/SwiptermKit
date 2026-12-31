@@ -106,7 +106,7 @@ fi
 
 if [[ $BINARY_EXISTS == false && ! -d $stage/$BINARY_TAG ]]; then
   if [[ $GUEST_EXISTS == true ]]; then
-    gh release download "$GUEST_TAG" --pattern initramfs.cpio.gz --dir build --clobber
+    rm -f build/initramfs.cpio.gz
   else
     cp "$stage/$GUEST_TAG/initramfs.cpio.gz" build/
   fi

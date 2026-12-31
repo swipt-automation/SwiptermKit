@@ -20,7 +20,7 @@ var (
 	}}
 	Binary = Artifact{"binary", []string{
 		"VMM", "Darwin", "Kernel", "Tools/gen_a64", "Guest", "go.mod", "go.sum", "internal", "libswipterm",
-		":(exclude)internal/cmd/release",
+		":(exclude)internal/cmd/release", ":(exclude)internal/github",
 	}}
 )
 

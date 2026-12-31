@@ -1,13 +1,13 @@
 package main
 
 import (
+	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	"github.com/swipt-automation/SwiptermKit/internal/tool"
+	"github.com/swipt-automation/SwiptermKit/internal/github"
 )
 
 type prebuilt struct {
@@ -28,13 +28,25 @@ func (p prebuilt) fetch() error {
 	}) {
 		return nil
 	}
-	arguments := []string{"release", "download", p.version, "--repo", p.repository, "--dir", buildPath, "--clobber"}
-	for _, name := range p.files {
-		arguments = append(arguments, "--pattern", name)
-	}
-	err := tool.Run(exec.Command("gh", arguments...))
+	repository, err := github.Open(p.repository)
 	if err != nil {
-		return E.Cause(err, "download ", p.repository, " ", p.version)
+		return err
+	}
+	err = download(repository, p.version, p.files...)
+	if err != nil {
+		return err
 	}
 	return os.WriteFile(versionPath, []byte(p.version), 0o644)
+}
+
+func download(repository *github.Repository, tag string, names ...string) error {
+	ctx := context.Background()
+	release, err := repository.Release(ctx, tag)
+	if err != nil {
+		return err
+	}
+	if release == nil {
+		return E.New("missing release ", tag, " of ", repository)
+	}
+	return repository.Download(ctx, release, buildPath, names...)
 }

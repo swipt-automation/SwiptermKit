@@ -22,6 +22,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/SwiptermKit/internal/artifact"
+	"github.com/swipt-automation/SwiptermKit/internal/github"
 	"github.com/swipt-automation/SwiptermKit/internal/submodule"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 
@@ -305,11 +306,11 @@ func fetchGuest() error {
 	if err != nil {
 		return err
 	}
-	err = tool.Run(exec.Command("gh", "release", "download", tag, "--pattern", name, "--dir", buildPath))
+	repository, err := github.OpenOrigin()
 	if err != nil {
-		return E.Cause(err, "missing ", path, " and download ", tag, " failed")
+		return err
 	}
-	return nil
+	return download(repository, tag, name)
 }
 
 func prepareInputs() error {

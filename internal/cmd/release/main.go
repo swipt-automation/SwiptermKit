@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
+	"github.com/swipt-automation/SwiptermKit/internal/github"
 	"github.com/swipt-automation/SwiptermKit/internal/tool"
 )
 
@@ -58,14 +60,15 @@ func main() {
 	if len(os.Args) < 2 {
 		log.Fatal(errUsage)
 	}
+	ctx := context.Background()
 	var err error
 	switch os.Args[1] {
 	case "resolve":
-		err = resolve(os.Args[2:])
+		err = resolve(ctx, os.Args[2:])
 	case "upload":
-		err = upload(os.Args[2:])
+		err = upload(ctx, os.Args[2:])
 	case "publish":
-		err = publish(os.Args[2:])
+		err = publish(ctx, os.Args[2:])
 	case "manifest":
 		err = manifest(os.Args[2:])
 	default:
@@ -76,7 +79,7 @@ func main() {
 	}
 }
 
-func resolve(arguments []string) error {
+func resolve(ctx context.Context, arguments []string) error {
 	if len(arguments) > 1 {
 		return errUsage
 	}
@@ -91,7 +94,11 @@ func resolve(arguments []string) error {
 	tags := common.Map(strings.Fields(remote), func(field string) string {
 		return strings.TrimPrefix(field, "refs/tags/")
 	})
-	nextVersion, err := resolveVersion(requested, tags, time.Now().UTC())
+	repository, err := github.OpenOrigin()
+	if err != nil {
+		return err
+	}
+	nextVersion, err := resolveVersion(ctx, repository, requested, tags, time.Now().UTC())
 	if err != nil {
 		return err
 	}
@@ -102,20 +109,20 @@ func resolve(arguments []string) error {
 		if err != nil {
 			return err
 		}
-		current, err := getRelease(tag)
+		current, err := repository.Release(ctx, tag)
 		if err != nil {
 			return err
 		}
 		result.WriteString(F.ToString(
 			strings.ToUpper(item.Name), "_TAG=", tag, "\n",
-			strings.ToUpper(item.Name), "_EXISTS=", current.complete(item.files), "\n",
+			strings.ToUpper(item.Name), "_EXISTS=", item.complete(current), "\n",
 		))
 	}
 	_, err = os.Stdout.WriteString(result.String())
 	return err
 }
 
-func resolveVersion(requested string, tags []string, now time.Time) (version, error) {
+func resolveVersion(ctx context.Context, repository *github.Repository, requested string, tags []string, now time.Time) (version, error) {
 	versions := common.FilterNotDefault(common.Map(tags, func(tag string) version {
 		parsed, _ := parseVersion(tag)
 		return parsed
@@ -127,11 +134,11 @@ func resolveVersion(requested string, tags []string, now time.Time) (version, er
 		})
 		resume := requested == latest.String()
 		if requested == "" {
-			current, err := getRelease(latest.String())
+			current, err := repository.Release(ctx, latest.String())
 			if err != nil {
 				return version{}, err
 			}
-			resume = current == nil || current.IsDraft
+			resume = current == nil || current.Draft
 		}
 		if resume {
 			err := tool.Run(exec.Command("git", "fetch", "--no-tags", "origin", "refs/tags/"+latest.String()))

@@ -3,6 +3,7 @@ module github.com/swipt-automation/SwiptermKit
 go 1.26.8
 
 require (
+	github.com/google/go-github/v91 v91.0.0
 	github.com/google/uuid v1.6.0
 	github.com/miekg/dns v1.1.72
 	github.com/sagernet/sing v0.9.7-0.20261221041315-4600cb2a55be
@@ -15,6 +16,7 @@ require (
 )
 
 require (
+	github.com/google/go-querystring v1.2.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/libp2p/go-buffer-pool v0.0.2 // indirect
 	github.com/libp2p/go-yamux/v5 v5.1.0 // indirect
