@@ -352,10 +352,8 @@ static bool small_valid(const heap_span *span, const void *pointer) {
     return (uint32_t)((offset >> shift) * inv) < span->fresh;
 }
 
-size_t guest_malloc_size(const void *pointer) {
-    if (!arena_contains(pointer)) {
-        return malloc_size(pointer);
-    }
+// The size of an allocation of this heap, and 0 for any other pointer into the arena.
+static size_t heap_size(const void *pointer) {
     heap_chunk *chunk = chunk_of(pointer);
     if (!chunk) {
         darwin_unfair_lock(&state()->lock);
@@ -369,6 +367,38 @@ size_t guest_malloc_size(const void *pointer) {
         return ((uintptr_t)pointer & (HEAP_SPAN_SIZE - 1)) ? 0 : span->length * HEAP_SPAN_SIZE;
     }
     return span->kind == SPAN_SMALL && small_valid(span, pointer) ? class_size(span->class) : 0;
+}
+
+// A program can register a zone of its own, such as jemalloc does, ask it for memory directly and release that with
+// free. The zone is not registered with libmalloc, since the host libraries share this process and must not have their
+// memory come from the program, so it is this heap that looks for the owner.
+static malloc_zone_t *program_zone(const void *pointer, size_t *size) {
+    for (unsigned index = 0; index < HEAP_PROGRAM_ZONES; ++index) {
+        darwin_unfair_lock(&state()->lock);
+        malloc_zone_t *zone = index < state()->zone_count ? state()->zones[index] : nullptr;
+        darwin_unfair_unlock(&state()->lock);
+        size_t found = zone ? zone->size(zone, pointer) : 0;
+        if (found != 0) {
+            if (size) {
+                *size = found;
+            }
+            return zone;
+        }
+    }
+    return nullptr;
+}
+
+// The size of any allocation in the arena, and 0 for a pointer that nothing there owns.
+static size_t arena_size_of(const void *pointer) {
+    size_t size = heap_size(pointer);
+    if (size == 0) {
+        program_zone(pointer, &size);
+    }
+    return size;
+}
+
+size_t guest_malloc_size(const void *pointer) {
+    return arena_contains(pointer) ? arena_size_of(pointer) : malloc_size(pointer);
 }
 
 [[noreturn]] static void invalid_pointer(const void *pointer) {
@@ -427,7 +457,12 @@ void guest_free(void *pointer) {
     }
     darwin_unfair_unlock(&state()->lock);
     if (!mapping) {
-        invalid_pointer(pointer);
+        malloc_zone_t *zone = program_zone(pointer, nullptr);
+        if (!zone) {
+            invalid_pointer(pointer);
+        }
+        zone->free(zone, pointer);
+        return;
     }
     arena_munmap(mapping->address, mapping->size);
     guest_free(mapping);
@@ -473,9 +508,13 @@ void *guest_realloc(void *pointer, size_t size) {
         }
         return copy;
     }
-    size_t previous = guest_malloc_size(pointer);
+    size_t previous = heap_size(pointer);
     if (!previous) {
-        invalid_pointer(pointer);
+        malloc_zone_t *zone = program_zone(pointer, nullptr);
+        if (!zone) {
+            invalid_pointer(pointer);
+        }
+        return zone->realloc(zone, pointer, size);
     }
     if (size <= previous && (previous <= 64 || size > previous / 2)) {
         return pointer;
@@ -638,7 +677,7 @@ static size_t shim_malloc_good_size(size_t size) {
 WORKER_SHIM(malloc_good_size)
 
 static size_t zone_size(malloc_zone_t *, const void *pointer) {
-    return arena_contains(pointer) ? guest_malloc_size(pointer) : 0;
+    return arena_contains(pointer) ? arena_size_of(pointer) : 0;
 }
 
 static void *zone_malloc(malloc_zone_t *, size_t size) {
@@ -885,6 +924,60 @@ static malloc_zone_t *shim_malloc_default_zone(void) {
 }
 WORKER_SHIM(malloc_default_zone)
 WORKER_SHIM_AS(malloc_default_purgeable_zone, shim_malloc_default_zone)
+
+// An allocator of a program makes its zone the default one by reordering the list until it is first. It gets a list of
+// its own, which the caller holds the lock of.
+static malloc_zone_t **zone_list(void) {
+    heap_state *heap = state();
+    if (heap->zone_count == 0) {
+        heap->zones[0] = nullptr;
+        heap->zone_count = 1;
+    }
+    return heap->zones;
+}
+
+static void shim_malloc_zone_register(malloc_zone_t *zone) {
+    darwin_unfair_lock(&state()->lock);
+    malloc_zone_t **zones = zone_list();
+    if (state()->zone_count < HEAP_PROGRAM_ZONES) {
+        zones[state()->zone_count++] = zone == &worker_control->zone ? nullptr : zone;
+    }
+    darwin_unfair_unlock(&state()->lock);
+}
+WORKER_SHIM(malloc_zone_register)
+
+// As libmalloc does it, the last zone takes the place of the removed one.
+static void shim_malloc_zone_unregister(malloc_zone_t *zone) {
+    darwin_unfair_lock(&state()->lock);
+    malloc_zone_t **zones = zone_list();
+    for (unsigned index = 0; index < state()->zone_count; ++index) {
+        if ((zones[index] ?: &worker_control->zone) == zone) {
+            zones[index] = zones[--state()->zone_count];
+            break;
+        }
+    }
+    darwin_unfair_unlock(&state()->lock);
+}
+WORKER_SHIM(malloc_zone_unregister)
+
+static kern_return_t shim_malloc_get_all_zones(task_t task, memory_reader_t reader, vm_address_t **addresses,
+                                               unsigned *count) {
+    // Only this process has a list of its own.
+    if (task != TASK_NULL && task != mach_task_self()) {
+        return malloc_get_all_zones(task, reader, addresses, count);
+    }
+    static vm_address_t list[HEAP_PROGRAM_ZONES];
+    darwin_unfair_lock(&state()->lock);
+    malloc_zone_t **zones = zone_list();
+    for (unsigned index = 0; index < state()->zone_count; ++index) {
+        list[index] = (vm_address_t)(zones[index] ?: &worker_control->zone);
+    }
+    *addresses = list;
+    *count = state()->zone_count;
+    darwin_unfair_unlock(&state()->lock);
+    return KERN_SUCCESS;
+}
+WORKER_SHIM(malloc_get_all_zones)
 
 static malloc_zone_t *shim_malloc_create_zone(vm_size_t, unsigned) {
     malloc_zone_t *zone = guest_malloc(sizeof(*zone));
