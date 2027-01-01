@@ -1,5 +1,6 @@
 #pragma once
 
+#include <malloc/malloc.h>
 #include "shared/common.h"
 
 #include <os/lock.h>
@@ -27,6 +28,8 @@ typedef struct heap_mapping {
     size_t size;
 } heap_mapping;
 
+enum : unsigned { HEAP_PROGRAM_ZONES = 32 };
+
 typedef struct {
     os_unfair_lock lock;
     bool chunks[HEAP_CHUNKS];
@@ -35,6 +38,9 @@ typedef struct {
     unsigned mapping_count;
     size_t mapped;
     heap_shard shards[HEAP_SHARDS];
+    // The malloc zones as the program sees them, of which null is the one of this heap.
+    malloc_zone_t *zones[HEAP_PROGRAM_ZONES];
+    unsigned zone_count;
 } heap_state;
 
 void *guest_malloc(size_t size);
