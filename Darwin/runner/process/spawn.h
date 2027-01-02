@@ -22,9 +22,7 @@ static inline bool darwin_spawn_file_passes(const darwin_spawn_file *file, short
 typedef struct darwin_spawn_files {
     darwin_spawn_file *files;
     size_t file_count;
-#ifdef DARWIN_WORKER
-    const struct spawn_actions *actions;
-#else
+#ifndef DARWIN_WORKER
     // Null when there are none.
     void *actions;
 #endif
@@ -35,10 +33,6 @@ typedef struct darwin_spawn_files {
 
 // Fails where XNU does, and changes no descriptor of this process.
 int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags, darwin_spawn_files *files);
-#ifdef DARWIN_WORKER
-// Does to this process what was opened with POSIX_SPAWN_SETEXEC, except for the working directory.
-int darwin_spawn_files_apply(const darwin_spawn_files *files, short flags);
-#endif
 void darwin_spawn_files_close(darwin_spawn_files *files);
 
 // What the program asks for, by its own pointers.

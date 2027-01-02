@@ -114,7 +114,6 @@ _msync$NOCANCEL
 _munmap
 _open$NOCANCEL
 _openat$NOCANCEL
-_openat_dprotected_np
 _os_unfair_lock_lock
 _os_unfair_lock_trylock
 _os_unfair_lock_unlock

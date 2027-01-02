@@ -5,6 +5,7 @@
 #include "shared/descriptors.h"
 #include "shared/files.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/lock.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
@@ -102,6 +103,10 @@ static bool classify(darwin_node *node, darwin_mount *parent, size_t guest_lengt
         if (darwin_fd_visible(fd)) {
             darwin_node file = {};
             int located = mounts->locate == nullptr ? 0 : mounts->locate(mounts, fd, &file);
+            if (located < 0) {
+                errno = -located;
+                return false;
+            }
             if (located > 0) {
                 node->host = file.host;
             }
@@ -224,19 +229,15 @@ static bool enter_directory(const darwin_cred *cred, const darwin_node *node, co
 }
 
 bool darwin_node_locate(int fd, darwin_node *node) {
-    int saved = errno;
     char host[PATH_MAX];
-    if (fcntl(fd, F_GETPATH, host) != 0) {
-        errno = saved;
+    if (HOST_CALL(fcntl(fd, F_GETPATH, host)) != 0) {
         return false;
     }
     node->mount = darwin_mount_of_host(node->mounts, host, node->guest);
     if (node->mount == nullptr) {
-        errno = saved;
         return false;
     }
     strcpy(node->rel, mount_relative(node->mount, node->guest));
-    errno = saved;
     return true;
 }
 
@@ -320,11 +321,11 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
 static bool resolve_base(int dirfd, darwin_node *node, darwin_walk *walk) {
     int located = node->mounts->locate == nullptr ? 0 : node->mounts->locate(node->mounts, dirfd, node);
     if (located != 0) {
-        if (located > 0 && !S_ISDIR(node->host.st_mode)) {
-            errno = ENOTDIR;
+        if (located < 0 || !S_ISDIR(node->host.st_mode)) {
+            errno = located < 0 ? -located : ENOTDIR;
             return false;
         }
-        return located > 0;
+        return true;
     }
     if (dirfd == AT_FDCWD) {
         if (!resolve_cwd(node->mounts, node)) {

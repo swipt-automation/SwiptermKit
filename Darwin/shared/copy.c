@@ -84,9 +84,7 @@ int copy_poll(struct pollfd *files, nfds_t count, int (^perform)(struct pollfd *
     if (result >= 0 && !copyout(copy, files, size)) {
         result = -1;
     }
-    int saved = errno;
     runtime_free(copy);
-    errno = saved;
     return result;
 }
 

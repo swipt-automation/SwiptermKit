@@ -109,7 +109,7 @@ enum : int {
 #define ISSET(option) ((sp->fts_options & (option)) != 0)
 #define SET(option) (sp->fts_options |= (option))
 #define CLR(option) (sp->fts_options &= ~(option))
-#define FCHDIR(sp, fd) (!ISSET(FTS_NOCHDIR) && shim_fchdir(fd) != 0)
+#define FCHDIR(sp, fd) (ISSET(FTS_NOCHDIR) ? 0 : HOST_CALL(shim_fchdir(fd)))
 
 typedef int (*entry_compare)(const FTSENT **, const FTSENT **);
 typedef int (^entry_compare_block)(const FTSENT **, const FTSENT **);
@@ -134,7 +134,8 @@ static FTSENT *entry_alloc(FTS *sp, const char *name, size_t length) {
     if (!ISSET(FTS_NOSTAT)) {
         size += sizeof(struct stat) + ALIGNBYTES;
     }
-    FTSENT *p = runtime_calloc(1, size);
+    FTSENT *p;
+    HOST_CALL((p = runtime_calloc(1, size)) ? 0 : -1);
     if (p == nullptr) {
         return nullptr;
     }
@@ -151,7 +152,7 @@ static FTSENT *entry_alloc(FTS *sp, const char *name, size_t length) {
 
 static void entry_free(FTSENT *p) {
     if (p->fts_symfd >= 0) {
-        darwin_close_keep_errno(p->fts_symfd);
+        HOST_CALL(shim_close(p->fts_symfd));
     }
     runtime_free(p);
 }
@@ -165,23 +166,20 @@ static void list_free(FTSENT *head) {
 }
 
 // Grows the path buffer by at least `more` bytes; paths stay below USHRT_MAX because FTSENT lengths are 16-bit.
-static bool path_grow(FTS *sp, size_t more) {
+static int path_grow(FTS *sp, size_t more) {
     size_t length = (size_t)sp->fts_pathlen + more + 256;
-    if (length >= USHRT_MAX) {
-        runtime_free(sp->fts_path);
-        sp->fts_path = nullptr;
-        errno = ENAMETOOLONG;
-        return false;
+    char *grown = nullptr;
+    if (length < USHRT_MAX) {
+        HOST_CALL((grown = runtime_realloc(sp->fts_path, length)) ? 0 : -1);
     }
-    char *grown = runtime_realloc(sp->fts_path, length);
     if (grown == nullptr) {
         runtime_free(sp->fts_path);
         sp->fts_path = nullptr;
-        return false;
+        return length >= USHRT_MAX ? -ENAMETOOLONG : -ENOMEM;
     }
     sp->fts_path = grown;
     sp->fts_pathlen = (int)length;
-    return true;
+    return 0;
 }
 
 // Rebases the path pointers of every live entry after the path buffer moved.
@@ -207,7 +205,8 @@ static void path_adjust(FTS *sp, FTSENT *head) {
 static FTSENT *entry_sort(FTS *sp, FTSENT *head, int count) {
     if (count > sp->fts_nitems) {
         int capacity = count + 40;
-        FTSENT **grown = runtime_realloc(sp->fts_array, (size_t)capacity * sizeof(FTSENT *));
+        FTSENT **grown;
+        HOST_CALL((grown = runtime_realloc(sp->fts_array, (size_t)capacity * sizeof(*grown))) ? 0 : -1);
         if (grown == nullptr) {
             runtime_free(sp->fts_array);
             sp->fts_array = nullptr;
@@ -222,10 +221,13 @@ static FTSENT *entry_sort(FTS *sp, FTSENT *head, int count) {
         *cursor++ = p;
     }
     if (ISSET(FTS_BLOCK_COMPAR)) {
-        qsort_b(sp->fts_array, (size_t)count, sizeof(FTSENT *), (int (^)(const void *, const void *))sp->fts_compar_b);
+        HOST_CALL((qsort_b(sp->fts_array, (size_t)count, sizeof(FTSENT *),
+                           (int (^)(const void *, const void *))sp->fts_compar_b),
+                   0));
     } else {
-        qsort(sp->fts_array, (size_t)count, sizeof(FTSENT *),
-              (int (*)(const void *, const void *))(void *)sp->fts_compar);
+        HOST_CALL((qsort(sp->fts_array, (size_t)count, sizeof(FTSENT *),
+                         (int (*)(const void *, const void *))(void *)sp->fts_compar),
+                   0));
     }
     head = sp->fts_array[0];
     for (int index = 0; index < count - 1; ++index) {
@@ -239,6 +241,7 @@ static FTSENT *entry_sort(FTS *sp, FTSENT *head, int count) {
 
 // `follow` is 1 to follow symbolic links, -1 to follow them only to directories.
 static unsigned short entry_stat(FTS *sp, FTSENT *p, int follow, int dirfd) {
+    p->fts_errno = 0;
     const char *path = p->fts_accpath;
     if (dirfd == -1) {
         dirfd = AT_FDCWD;
@@ -247,27 +250,17 @@ static unsigned short entry_stat(FTS *sp, FTSENT *p, int follow, int dirfd) {
     }
     struct stat scratch;
     struct stat *info = ISSET(FTS_NOSTAT) ? &scratch : p->fts_statp;
-    if (ISSET(FTS_LOGICAL) || follow != 0) {
-        if (shim_fstatat(dirfd, path, info, 0) != 0) {
-            int saved = errno;
-            if (shim_fstatat(dirfd, path, info, AT_SYMLINK_NOFOLLOW) == 0) {
-                if (saved == ELOOP) {
-                    p->fts_errno = ELOOP;
-                }
-                errno = 0;
-                return FTS_SLNONE;
-            }
-            p->fts_errno = saved;
-            memset(info, 0, sizeof(*info));
-            return FTS_NS;
-        }
-        if (follow == -1 && !S_ISDIR(info->st_mode) && shim_fstatat(dirfd, path, info, AT_SYMLINK_NOFOLLOW) != 0) {
-            p->fts_errno = errno;
-            memset(info, 0, sizeof(*info));
-            return FTS_NS;
-        }
-    } else if (shim_fstatat(dirfd, path, info, AT_SYMLINK_NOFOLLOW) != 0) {
-        p->fts_errno = errno;
+    bool follows = ISSET(FTS_LOGICAL) || follow != 0;
+    int result = HOST_CALL(shim_fstatat(dirfd, path, info, follows ? 0 : AT_SYMLINK_NOFOLLOW));
+    if (follows && result < 0 && HOST_CALL(shim_fstatat(dirfd, path, info, AT_SYMLINK_NOFOLLOW)) == 0) {
+        p->fts_errno = result == -ELOOP ? ELOOP : 0;
+        return FTS_SLNONE;
+    }
+    if (!result && follow == -1 && !S_ISDIR(info->st_mode)) {
+        result = HOST_CALL(shim_fstatat(dirfd, path, info, AT_SYMLINK_NOFOLLOW));
+    }
+    if (result < 0) {
+        p->fts_errno = -result;
         memset(info, 0, sizeof(*info));
         return FTS_NS;
     }
@@ -298,41 +291,42 @@ static int safe_changedir(FTS *sp, FTSENT *p, int fd, const char *path) {
     if (ISSET(FTS_NOCHDIR)) {
         return 0;
     }
-    int target = fd;
-    if (fd < 0 && (target = shim_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)) < 0) {
-        return -1;
+    int target = fd >= 0 ? fd : HOST_CALL(shim_open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (target < 0) {
+        return target;
     }
-    int result = -1;
     struct stat info;
-    if (shim_fstat(target, &info) != 0) {
+    int result = HOST_CALL(shim_fstat(target, &info));
+    if (result < 0) {
         goto done;
     }
     if (fd != -1) {
-        int current = shim_open(".", O_RDONLY | O_CLOEXEC);
+        int current = HOST_CALL(shim_open(".", O_RDONLY | O_CLOEXEC));
         struct stat current_info;
         if (current < 0) {
-            goto done;
+            return current;
         }
-        if (shim_fstat(current, &current_info) != 0) {
-            darwin_close_keep_errno(current);
-            goto done;
+        result = HOST_CALL(shim_fstat(current, &current_info));
+        if (result < 0) {
+            HOST_CALL(shim_close(current));
+            return result;
         }
         if (info.st_dev != current_info.st_dev) {
             p->fts_symfd = current;
             p->fts_flags |= FTS_CHDIRFD;
         } else {
-            shim_close(current);
+            HOST_CALL(shim_close(current));
         }
     } else if (strcmp(path, "..") == 0 && (p->fts_flags & FTS_CHDIRFD) != 0) {
-        shim_close(target);
+        HOST_CALL(shim_close(target));
         target = p->fts_symfd;
         p->fts_symfd = -1;
         p->fts_flags &= ~FTS_CHDIRFD;
     }
-    result = shim_fchdir(target);
+    result = HOST_CALL(shim_fchdir(target));
 done:;
     if (fd < 0) {
-        darwin_close_keep_errno(target);
+        HOST_CALL(shim_close(target));
     }
     return result;
 }
@@ -340,13 +334,17 @@ done:;
 // MARK: - Building
 
 // Reads the directory of the current entry into a list of children.
-static FTSENT *build(FTS *sp, int type) {
+static FTSENT *build(FTS *sp, int type, int *status) {
     FTSENT *cur = sp->fts_cur;
-    DIR *dir = shim_opendir(cur->fts_accpath);
+    cur->fts_errno = 0;
+    DIR *dir;
+    int result = HOST_CALL((dir = shim_opendir(cur->fts_accpath)) ? 0 : -1);
     if (dir == nullptr) {
         if (type == BUILD_READ) {
             cur->fts_info = FTS_DNR;
-            cur->fts_errno = errno;
+            cur->fts_errno = -result;
+        } else {
+            *status = result;
         }
         return nullptr;
     }
@@ -363,13 +361,10 @@ static FTSENT *build(FTS *sp, int type) {
     int changedir_error = 0;
     bool descend = false;
     if (stat_mode != STAT_NONE || type == BUILD_READ) {
-        if (safe_changedir(sp, cur, dir->__dd_fd, nullptr) != 0) {
-            if (stat_mode != STAT_NONE && type == BUILD_READ) {
-                cur->fts_errno = errno;
-            }
+        changedir_error = -safe_changedir(sp, cur, dir->__dd_fd, nullptr);
+        if (changedir_error) {
             cur->fts_flags |= FTS_DONTCHDIR;
-            changedir_error = errno;
-            darwin_closedir(dir);
+            HOST_CALL(darwin_closedir(dir));
             dir = nullptr;
         } else {
             descend = true;
@@ -388,19 +383,27 @@ static FTSENT *build(FTS *sp, int type) {
     FTSENT *head = nullptr;
     FTSENT *tail = nullptr;
     int count = 0;
-    struct dirent *entry;
-    while (dir != nullptr && (entry = shim_readdir(dir)) != nullptr) {
+    int read_error = changedir_error;
+    while (dir != nullptr) {
+        struct dirent *entry;
+        result = darwin_readdir(dir, &entry);
+        if (result <= 0) {
+            read_error = -result;
+            break;
+        }
         if (!ISSET(FTS_SEEDOT) && ISDOT(entry->d_name)) {
             continue;
         }
         size_t name_length = entry->d_namlen;
         FTSENT *p = entry_alloc(sp, entry->d_name, name_length);
         if (p == nullptr) {
+            *status = -ENOMEM;
             goto fail;
         }
         if (name_length >= room) {
             char *old = sp->fts_path;
-            if (!path_grow(sp, name_length + length + 1)) {
+            *status = path_grow(sp, name_length + length + 1);
+            if (*status) {
                 entry_free(p);
                 goto fail;
             }
@@ -414,7 +417,7 @@ static FTSENT *build(FTS *sp, int type) {
         }
         if (length + name_length >= USHRT_MAX) {
             entry_free(p);
-            errno = ENAMETOOLONG;
+            *status = -ENAMETOOLONG;
             goto fail;
         }
         p->fts_level = (short)level;
@@ -499,7 +502,8 @@ static FTSENT *build(FTS *sp, int type) {
         ++count;
     }
     if (dir != nullptr) {
-        darwin_closedir(dir);
+        HOST_CALL(darwin_closedir(dir));
+        dir = nullptr;
     }
     if (adjust) {
         path_adjust(sp, head);
@@ -507,16 +511,23 @@ static FTSENT *build(FTS *sp, int type) {
     if (ISSET(FTS_NOCHDIR)) {
         sp->fts_path[cur->fts_pathlen] = '\0';
     }
-    if (descend && (type == BUILD_CHILD || count == 0) &&
-        (cur->fts_level == FTS_ROOTLEVEL ? FCHDIR(sp, sp->fts_rfd) : safe_changedir(sp, cur, -1, "..") != 0)) {
-        cur->fts_info = FTS_ERR;
-        SET(FTS_STOP);
-        list_free(head);
-        return nullptr;
+    if (descend && (type == BUILD_CHILD || count == 0)) {
+        *status = cur->fts_level == FTS_ROOTLEVEL ? FCHDIR(sp, sp->fts_rfd) : safe_changedir(sp, cur, -1, "..");
+        if (*status) {
+            goto fail;
+        }
+    }
+    if (read_error != 0) {
+        if (type != BUILD_READ) {
+            list_free(head);
+            *status = -read_error;
+            return nullptr;
+        }
+        cur->fts_errno = read_error;
     }
     if (count == 0) {
         if (type == BUILD_READ) {
-            cur->fts_info = FTS_DP;
+            cur->fts_info = read_error ? FTS_ERR : FTS_DP;
         }
         return nullptr;
     }
@@ -525,15 +536,13 @@ static FTSENT *build(FTS *sp, int type) {
     }
     return head;
 
-fail:;
-    int saved = errno;
+fail:
     list_free(head);
     if (dir != nullptr) {
-        darwin_closedir(dir);
+        HOST_CALL(darwin_closedir(dir));
     }
     cur->fts_info = FTS_ERR;
     SET(FTS_STOP);
-    errno = saved;
     return nullptr;
 }
 
@@ -551,7 +560,8 @@ static FTS *stream_open(char *const *argv, FTS *sp) {
         size_t length = strlen(*argument);
         longest = length > longest ? length : longest;
     }
-    if (!path_grow(sp, MAX(longest + 1, (size_t)PATH_MAX))) {
+    int status = path_grow(sp, MAX(longest + 1, (size_t)PATH_MAX));
+    if (status) {
         goto fail_stream;
     }
     FTSENT *parent = entry_alloc(sp, "", 0);
@@ -597,7 +607,7 @@ static FTS *stream_open(char *const *argv, FTS *sp) {
     }
     sp->fts_cur->fts_link = root;
     sp->fts_cur->fts_info = FTS_INIT;
-    if (!ISSET(FTS_NOCHDIR) && (sp->fts_rfd = shim_open(".", O_RDONLY | O_CLOEXEC)) < 0) {
+    if (!ISSET(FTS_NOCHDIR) && (sp->fts_rfd = HOST_CALL(shim_open(".", O_RDONLY | O_CLOEXEC))) < 0) {
         SET(FTS_NOCHDIR);
     }
     if (count == 0) {
@@ -612,9 +622,10 @@ fail_path:
     runtime_free(sp->fts_path);
 fail_stream:
     if (ISSET(FTS_BLOCK_COMPAR)) {
-        Block_release(sp->fts_compar_b);
+        HOST_CALL((Block_release(sp->fts_compar_b), 0));
     }
     runtime_free(sp);
+    errno = status ? -status : ENOMEM;
     return nullptr;
 }
 
@@ -685,23 +696,15 @@ int shim_fts_close(FTS *sp) {
     runtime_free(sp->fts_array);
     runtime_free(sp->fts_path);
     if (ISSET(FTS_BLOCK_COMPAR)) {
-        Block_release(sp->fts_compar_b);
+        HOST_CALL((Block_release(sp->fts_compar_b), 0));
     }
     int result = 0;
     if (root != -1) {
-        int saved = errno;
-        if (shim_fchdir(root) != 0) {
-            result = -1;
-            saved = errno;
-        }
-        if (shim_close(root) != 0) {
-            result = -1;
-            saved = errno;
-        }
-        errno = saved;
+        result = HOST_CALL(shim_fchdir(root));
+        result = HOST_CALL(shim_close(root)) ?: result;
     }
     runtime_free(sp);
-    return result;
+    return shim_result(result);
 }
 DARWIN_SHIM(fts_close)
 
@@ -709,19 +712,18 @@ DARWIN_SHIM(fts_close)
 static void follow_directory(FTS *sp, FTSENT *p) {
     p->fts_info = entry_stat(sp, p, 1, -1);
     if (p->fts_info == FTS_D && !ISSET(FTS_NOCHDIR)) {
-        if ((p->fts_symfd = shim_open(".", O_RDONLY | O_CLOEXEC)) < 0) {
-            p->fts_errno = errno;
+        int fd = HOST_CALL(shim_open(".", O_RDONLY | O_CLOEXEC));
+        if (fd < 0) {
+            p->fts_errno = -fd;
             p->fts_info = FTS_ERR;
         } else {
+            p->fts_symfd = fd;
             p->fts_flags |= FTS_SYMFOLLOW;
         }
     }
 }
 
-FTSENT *shim_fts_read(FTS *sp) {
-    if (sp->fts_cur == nullptr || ISSET(FTS_STOP)) {
-        return nullptr;
-    }
+static FTSENT *next_entry(FTS *sp, int *status) {
     FTSENT *p = sp->fts_cur;
     int instruction = p->fts_instr;
     p->fts_instr = FTS_NOINSTR;
@@ -737,7 +739,7 @@ FTSENT *shim_fts_read(FTS *sp) {
     if (p->fts_info == FTS_D) {
         if (instruction == FTS_SKIP || (ISSET(FTS_XDEV) && p->fts_dev != sp->fts_dev)) {
             if ((p->fts_flags & FTS_SYMFOLLOW) != 0) {
-                shim_close(p->fts_symfd);
+                HOST_CALL(shim_close(p->fts_symfd));
                 p->fts_symfd = -1;
             }
             if (sp->fts_child != nullptr) {
@@ -753,14 +755,15 @@ FTSENT *shim_fts_read(FTS *sp) {
             sp->fts_child = nullptr;
         }
         if (sp->fts_child != nullptr) {
-            if (safe_changedir(sp, p, -1, p->fts_accpath) != 0) {
-                p->fts_errno = errno;
+            int result = safe_changedir(sp, p, -1, p->fts_accpath);
+            if (result < 0) {
+                p->fts_errno = -result;
                 p->fts_flags |= FTS_DONTCHDIR;
                 for (FTSENT *child = sp->fts_child; child != nullptr; child = child->fts_link) {
                     child->fts_accpath = child->fts_parent->fts_accpath;
                 }
             }
-        } else if ((sp->fts_child = build(sp, BUILD_READ)) == nullptr) {
+        } else if ((sp->fts_child = build(sp, BUILD_READ, status)) == nullptr) {
             return ISSET(FTS_STOP) ? nullptr : p;
         }
         p = sp->fts_child;
@@ -773,7 +776,7 @@ next:
         entry_free(previous);
         if (p->fts_level == FTS_ROOTLEVEL) {
             sp->fts_cur = p;
-            if (FCHDIR(sp, sp->fts_rfd)) {
+            if ((*status = FCHDIR(sp, sp->fts_rfd)) != 0) {
                 SET(FTS_STOP);
                 return nullptr;
             }
@@ -797,33 +800,37 @@ next:
     entry_free(previous);
     if (p->fts_level == FTS_ROOTPARENTLEVEL) {
         entry_free(p);
-        errno = 0;
         return sp->fts_cur = nullptr;
     }
     sp->fts_path[p->fts_pathlen] = '\0';
     if (p->fts_level == FTS_ROOTLEVEL) {
-        if (FCHDIR(sp, sp->fts_rfd)) {
-            SET(FTS_STOP);
-            sp->fts_cur = p;
-            return nullptr;
-        }
+        *status = FCHDIR(sp, sp->fts_rfd);
     } else if ((p->fts_flags & FTS_SYMFOLLOW) != 0) {
-        if (FCHDIR(sp, p->fts_symfd)) {
-            darwin_close_keep_errno(p->fts_symfd);
-            p->fts_symfd = -1;
-            SET(FTS_STOP);
-            sp->fts_cur = p;
-            return nullptr;
-        }
-        shim_close(p->fts_symfd);
+        *status = FCHDIR(sp, p->fts_symfd);
+        HOST_CALL(shim_close(p->fts_symfd));
         p->fts_symfd = -1;
-    } else if ((p->fts_flags & FTS_DONTCHDIR) == 0 && safe_changedir(sp, p, -1, "..") != 0) {
+    } else if ((p->fts_flags & FTS_DONTCHDIR) == 0) {
+        *status = safe_changedir(sp, p, -1, "..");
+    }
+    if (*status) {
         SET(FTS_STOP);
         sp->fts_cur = p;
         return nullptr;
     }
     p->fts_info = p->fts_errno != 0 ? FTS_ERR : FTS_DP;
     return sp->fts_cur = p;
+}
+
+FTSENT *shim_fts_read(FTS *sp) {
+    if (sp->fts_cur == nullptr || ISSET(FTS_STOP)) {
+        return nullptr;
+    }
+    int status = 0;
+    FTSENT *entry = next_entry(sp, &status);
+    if (!entry) {
+        errno = -status;
+    }
+    return entry;
 }
 DARWIN_SHIM(fts_read)
 
@@ -845,42 +852,45 @@ FTSENT *shim_fts_children(FTS *sp, int instruction) {
         return nullptr;
     }
     FTSENT *p = sp->fts_cur;
-    errno = 0;
-    if (ISSET(FTS_STOP)) {
-        return nullptr;
-    }
-    if (p->fts_info == FTS_INIT) {
+    if (!ISSET(FTS_STOP) && p && p->fts_info == FTS_INIT && p->fts_link) {
         return p->fts_link;
     }
-    if (p->fts_info != FTS_D) {
+    if (ISSET(FTS_STOP) || !p || p->fts_info != FTS_D) {
+        errno = 0;
         return nullptr;
     }
     if (sp->fts_child != nullptr) {
         list_free(sp->fts_child);
+        sp->fts_child = nullptr;
     }
     int type = BUILD_CHILD;
     if (instruction == FTS_NAMEONLY) {
         SET(FTS_NAMEONLY);
         type = BUILD_NAMES;
     }
-    if (p->fts_level != FTS_ROOTLEVEL || p->fts_accpath[0] == '/' || ISSET(FTS_NOCHDIR)) {
-        sp->fts_child = build(sp, type);
-        if (errno != 0) {
-            p->fts_errno = errno;
+    int fd = -1;
+    if (p->fts_level == FTS_ROOTLEVEL && p->fts_accpath[0] != '/' && !ISSET(FTS_NOCHDIR)) {
+        fd = HOST_CALL(shim_open(".", O_RDONLY | O_CLOEXEC));
+        if (fd < 0) {
+            errno = -fd;
+            return nullptr;
         }
-        return sp->fts_child;
     }
-    int fd = shim_open(".", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return nullptr;
+    int status = 0;
+    sp->fts_child = build(sp, type, &status);
+    if (fd >= 0) {
+        int result = HOST_CALL(shim_fchdir(fd));
+        HOST_CALL(shim_close(fd));
+        if (result != 0) {
+            errno = -result;
+            return nullptr;
+        }
     }
-    sp->fts_child = build(sp, type);
-    if (errno != 0) {
-        p->fts_errno = errno;
+    p->fts_errno = -status;
+    if (!sp->fts_child) {
+        errno = -status;
     }
-    bool returned = shim_fchdir(fd) == 0;
-    shim_close(fd);
-    return returned ? sp->fts_child : nullptr;
+    return sp->fts_child;
 }
 DARWIN_SHIM(fts_children)
 
@@ -890,43 +900,44 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
                 int (*function)(const char *, const struct stat *, int, struct FTW *), int descriptors, int flags) {
     FTS *sp = nullptr;
     int cwd = -1;
-    int result = -1;
+    int status = 0;
+    int callback_error = 0;
+    int result = 0;
     if (descriptors < 1 || descriptors > OPEN_MAX) {
-        errno = EINVAL;
-        goto done;
+        return shim_fail(EINVAL);
     }
     int options = FTS_COMFOLLOW | ((flags & FTW_CHDIR) == 0 ? FTS_NOCHDIR : 0) |
                   ((flags & FTW_MOUNT) != 0 ? FTS_XDEV : 0) | ((flags & FTW_PHYS) != 0 ? FTS_PHYSICAL : FTS_LOGICAL);
     bool postorder = (flags & FTW_DEPTH) != 0;
     if ((flags & FTW_CHDIR) != 0) {
-        if ((cwd = shim_open(".", O_RDONLY)) < 0) {
-            goto done;
+        if ((cwd = HOST_CALL(shim_open(".", O_RDONLY))) < 0) {
+            return shim_result(cwd);
         }
         options |= FTS_NOCHDIR;
     }
     struct stat root_info = {};
-    int root_stat = shim_stat(path, &root_info);
-    if (root_stat < 0 &&
-        (errno == ELOOP || errno == ENAMETOOLONG || errno == ENOENT || errno == ENOTDIR || errno == EACCES)) {
+    int root_stat = HOST_CALL(shim_stat(path, &root_info));
+    if (root_stat == -ELOOP || root_stat == -ENAMETOOLONG || root_stat == -ENOENT || root_stat == -ENOTDIR ||
+        root_stat == -EACCES) {
+        status = root_stat;
         goto done;
     }
     if (root_stat >= 0 && function != nullptr && !S_ISDIR(root_info.st_mode)) {
-        errno = ENOTDIR;
+        status = -ENOTDIR;
         goto done;
     }
     char *paths[] = {(char *)path, nullptr};
-    sp = shim_fts_open(paths, options, nullptr);
-    if (sp == nullptr) {
+    status = HOST_CALL((sp = shim_fts_open(paths, options, nullptr)) ? 0 : -1);
+    if (!sp) {
         goto done;
     }
-    result = 0;
     FTSENT *cur;
-    while ((cur = shim_fts_read(sp)) != nullptr) {
+    while ((cur = next_entry(sp, &status)) != nullptr) {
         bool other_mount = (flags & FTW_MOUNT) != 0 && cur->fts_statp->st_dev != root_info.st_dev;
         int kind;
         switch (cur->fts_info) {
         case FTS_D:
-            if (postorder || other_mount || shim_access(cur->fts_path, R_OK) != 0) {
+            if (postorder || other_mount || HOST_CALL(shim_access(cur->fts_path, R_OK)) != 0) {
                 continue;
             }
             kind = FTW_D;
@@ -934,6 +945,9 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
         case FTS_DNR:
             kind = FTW_DNR;
             break;
+        case FTS_ERR:
+            status = -cur->fts_errno;
+            goto done;
         case FTS_DP:
             if (!postorder || other_mount) {
                 continue;
@@ -957,8 +971,8 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
         case FTS_SLNONE: {
             kind = function != nullptr ? FTW_SLN : FTW_SL;
             struct stat info;
-            if (shim_stat(cur->fts_path, &info) < 0 && errno == ELOOP) {
-                result = -1;
+            if (HOST_CALL(shim_stat(cur->fts_path, &info)) == -ELOOP) {
+                status = -ELOOP;
                 goto done;
             }
             break;
@@ -971,56 +985,54 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
                 kind = FTW_D;
                 break;
             }
-            errno = ELOOP;
-            result = -1;
+            status = -ELOOP;
             goto done;
         default:
             result = -1;
             goto done;
         }
         if (cwd >= 0) {
-            char *directory = runtime_strdup(cur->fts_path);
-            if (directory == nullptr) {
-                result = -1;
+            char *directory;
+            status = HOST_CALL((directory = runtime_strdup(cur->fts_path)) ? 0 : -1);
+            if (!directory) {
                 goto done;
             }
             if (kind != FTW_D) {
                 directory[cur->fts_pathlen - cur->fts_namelen] = '\0';
             }
-            int changed = shim_chdir(directory);
+            status = HOST_CALL(shim_chdir(directory));
             runtime_free(directory);
-            if (changed < 0) {
+            if (status < 0) {
                 if (cur->fts_pathlen == cur->fts_namelen && kind == FTW_DNR) {
-                    errno = EMFILE;
+                    status = -EMFILE;
                 }
-                result = -1;
                 goto done;
             }
         }
-        if (function != nullptr) {
-            struct FTW position = {.base = cur->fts_pathlen - cur->fts_namelen, .level = cur->fts_level};
-            result = function(cur->fts_path, cur->fts_statp, kind, &position);
-        } else {
-            result = old_function(cur->fts_path, cur->fts_statp, kind);
-        }
-        if (cwd >= 0 && shim_fchdir(cwd) < 0) {
-            result = -1;
+        struct FTW position = {.base = cur->fts_pathlen - cur->fts_namelen, .level = cur->fts_level};
+        int callback = HOST_CALL((result = function ? function(cur->fts_path, cur->fts_statp, kind, &position)
+                                                    : old_function(cur->fts_path, cur->fts_statp, kind))
+                                     ? -1
+                                     : 0);
+        if (cwd >= 0 && (status = HOST_CALL(shim_fchdir(cwd))) < 0) {
             goto done;
         }
         if (result != 0) {
+            callback_error = -callback;
             break;
         }
     }
-done:;
-    int saved = errno;
+done:
     if (sp != nullptr) {
-        shim_fts_close(sp);
+        HOST_CALL(shim_fts_close(sp));
     }
     if (cwd >= 0) {
-        shim_close(cwd);
+        HOST_CALL(shim_close(cwd));
     }
-    errno = saved;
-    return result;
+    if (callback_error) {
+        errno = callback_error;
+    }
+    return status < 0 ? shim_result(status) : result;
 }
 
 int shim_ftw(const char *path, int (*function)(const char *, const struct stat *, int), int descriptors) {

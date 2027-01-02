@@ -145,18 +145,21 @@ static copy_job copy_job_start(copyfile_state_t state, copyfile_flags_t flags) {
     copy_job job = {.flags = flags, .state = state};
     if (state != nullptr) {
         job.record = record_add(state);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &job.callback);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &job.context);
+        HOST_CALL(copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &job.callback));
+        HOST_CALL(copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &job.context));
     }
     return job;
 }
 
 // Returns what the program wants, with errno when that is to quit.
 static int copy_report(const copy_job *job, int what, int stage, const copy_end *from, const copy_end *to) {
-    int saved = errno;
-    int answer = job->callback == nullptr ? COPYFILE_CONTINUE
-                                          : job->callback(what, stage, job->state, from->path, to->path, job->context);
-    errno = answer == COPYFILE_QUIT ? ECANCELED : saved;
+    int answer = COPYFILE_CONTINUE;
+    if (job->callback) {
+        answer = HOST_CALL(job->callback(what, stage, job->state, from->path, to->path, job->context));
+        if (answer == COPYFILE_QUIT) {
+            errno = ECANCELED;
+        }
+    }
     return answer;
 }
 
@@ -328,10 +331,10 @@ static int copy_regular(const copy_end *from, const copy_end *to, mode_t mode, c
     }
     int result = output < 0 ? -1 : copy_bytes(input, output, from, to, job);
     if (output >= 0 && output != to->fd) {
-        darwin_close_keep_errno(output);
+        HOST_CALL(shim_close(output));
     }
     if (input != from->fd) {
-        darwin_close_keep_errno(input);
+        HOST_CALL(shim_close(input));
     }
     return result;
 }
@@ -501,7 +504,8 @@ static bool open_temporary(char path[PATH_MAX], bool link, copy_end *end) {
     if (!darwin_temporary_path("copy", path) || (link && (symlink)("copy", path) != 0)) {
         return false;
     }
-    end->fd = darwin_fd_private((open)(path, link ? O_RDONLY | O_SYMLINK : O_RDWR | O_CREAT | O_EXCL, 0600));
+    int fd = HOST_CALL((open)(path, link ? O_RDONLY | O_SYMLINK : O_RDWR | O_CREAT | O_EXCL, 0600));
+    end->fd = shim_result(darwin_fd_private(fd));
     return end->fd >= 0;
 }
 
@@ -534,16 +538,14 @@ static int copy_packed(copy_end *from, copy_end *to, const copy_job *job) {
         }
     }
     DARWIN_HOST_BYPASS;
-    int saved = errno;
     if (stub.fd >= 0) {
-        (close)(stub.fd);
+        HOST_CALL((close)(stub.fd));
     }
     if (packed.fd >= 0) {
-        (close)(packed.fd);
+        HOST_CALL((close)(packed.fd));
     }
-    (unlink)(stub_path);
-    (unlink)(packed_path);
-    errno = saved;
+    HOST_CALL((unlink)(stub_path));
+    HOST_CALL((unlink)(packed_path));
     return result;
 }
 
@@ -583,19 +585,17 @@ static int run_on_host(host_copy copy, copyfile_state_t state, int (^run)(void))
     DARWIN_HOST_BYPASS;
     if (state != nullptr) {
         record_remove(state);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &copy.callback);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &copy.context);
+        HOST_CALL(copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &copy.callback));
+        HOST_CALL(copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &copy.context));
     }
     if (copy.callback != nullptr) {
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, &host_copy_report);
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &copy);
+        HOST_CALL(copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, &host_copy_report));
+        HOST_CALL(copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &copy));
     }
     int result = run();
     if (copy.callback != nullptr) {
-        int saved = errno;
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, copy.callback);
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, copy.context);
-        errno = saved;
+        HOST_CALL(copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, copy.callback));
+        HOST_CALL(copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, copy.context));
     }
     return result;
 }
@@ -942,15 +942,13 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
             return -1;
         }
     }
-    int saved = errno;
-    remove_entry(&job, path, true);
+    HOST_CALL((remove_entry(&job, path, true), 0));
     if (job.record != nullptr) {
         pthread_mutex_lock(&darwin_locks.removals);
         job.record->active = false;
         pthread_mutex_unlock(&darwin_locks.removals);
     }
-    errno = job.error == 0 ? saved : job.error;
-    return job.error == 0 ? 0 : -1;
+    return job.error == 0 ? 0 : shim_fail(job.error);
 }
 DARWIN_SHIM(removefile)
 
@@ -967,9 +965,7 @@ static int shim_removefileat(int dirfd, const char *path, removefile_state_t sta
         return -1;
     }
     int result = shim_removefile(full, state, flags);
-    int saved = errno;
-    runtime_free(full);
-    errno = saved;
+    HOST_CALL((runtime_free(full), 0));
     return result;
 }
 DARWIN_SHIM(removefileat)

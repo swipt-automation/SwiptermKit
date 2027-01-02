@@ -3,7 +3,9 @@
 #include "shared/allocation.h"
 #include "shared/container.h"
 #include "shared/descriptors.h"
+#include "shared/files.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,18 +16,20 @@
 
 static int private_socket(int fd) {
     if (fd < 0) {
-        return -1;
+        return fd;
     }
     int enabled = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    HOST_CALL(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)));
+    HOST_CALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
     return darwin_fd_private(fd);
 }
 
 extern int __pthread_chdir(const char *path);
 extern int __pthread_fchdir(int fd);
 
-int ipc_socket(darwin_container *container, const char *name, bool listening) {
+typedef enum { IPC_LISTENER, IPC_SERVICE, IPC_PEER } socket_role;
+
+static int open_socket(darwin_container *container, const char *name, socket_role role) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     // No short path to the directory exists that app extensions could use as well.
     bool relative = !*container->registry->socket_dir;
@@ -33,39 +37,75 @@ int ipc_socket(darwin_container *container, const char *name, bool listening) {
         relative ? snprintf(address.sun_path, sizeof(address.sun_path), "%s", name)
                  : snprintf(address.sun_path, sizeof(address.sun_path), "%s/%s", container->registry->socket_dir, name);
     if (length >= (int)sizeof(address.sun_path)) {
-        errno = ENAMETOOLONG;
-        return -1;
+        return -ENAMETOOLONG;
     }
     address.sun_len = (uint8_t)SUN_LEN(&address);
-    int fd = private_socket(socket(AF_UNIX, SOCK_STREAM, 0));
+    int fd = private_socket(HOST_CALL(socket(AF_UNIX, SOCK_STREAM, 0)));
     if (fd < 0) {
-        return -1;
+        return fd;
     }
-    if (relative && __pthread_chdir(container->run_path) != 0) {
-        int error = errno;
-        (close)(fd);
-        errno = error;
-        return -1;
+    int result = relative ? HOST_CALL(__pthread_chdir(container->run_path)) : 0;
+    if (!result) {
+        if (role == IPC_PEER) {
+            darwin_gate_rest();
+        }
+        result = HOST_CALL(role == IPC_LISTENER ? bind(fd, (struct sockaddr *)&address, address.sun_len)
+                                                : connect(fd, (struct sockaddr *)&address, address.sun_len));
+        if (role == IPC_PEER) {
+            darwin_gate_resume();
+        }
+        if (relative) {
+            HOST_CALL(__pthread_fchdir(-1));
+        }
+        if (!result && role == IPC_LISTENER) {
+            result = HOST_CALL(listen(fd, SOMAXCONN));
+        }
     }
-    int result = listening ? bind(fd, (struct sockaddr *)&address, address.sun_len)
-                           : connect(fd, (struct sockaddr *)&address, address.sun_len);
-    int error = errno;
-    if (relative) {
-        __pthread_fchdir(-1);
-        errno = error;
+    if (result < 0) {
+        HOST_CALL((close)(fd));
+        return result;
     }
-    if (result != 0 || (listening && listen(fd, SOMAXCONN) != 0)) {
-        error = errno;
-        (close)(fd);
-        errno = error;
+    return fd;
+}
+
+int ipc_socket(darwin_container *container, const char *name, bool listening) {
+    int fd = open_socket(container, name, listening ? IPC_LISTENER : IPC_SERVICE);
+    if (fd < 0) {
+        errno = -fd;
         return -1;
     }
     return fd;
 }
 DARWIN_ENTRY(ipc_socket)
 
+int ipc_post(darwin_container *container, const char *name, const void *bytes, size_t length) {
+    int fd = open_socket(container, name, IPC_PEER);
+    if (fd < 0) {
+        return -fd;
+    }
+    darwin_gate_rest();
+    int error = darwin_write_all(fd, bytes, length);
+    darwin_gate_resume();
+    HOST_CALL((close)(fd));
+    return error;
+}
+DARWIN_ENTRY(ipc_post)
+
 int ipc_accept(int listener) {
-    return private_socket(accept(listener, nullptr, nullptr));
+    bool gated = darwin_gate_inside();
+    if (gated) {
+        darwin_gate_rest();
+    }
+    int fd = HOST_CALL(accept(listener, nullptr, nullptr));
+    if (gated) {
+        darwin_gate_resume();
+    }
+    fd = private_socket(fd);
+    if (fd < 0) {
+        errno = -fd;
+        return -1;
+    }
+    return fd;
 }
 DARWIN_ENTRY(ipc_accept)
 
@@ -75,22 +115,19 @@ pid_t ipc_peer(int fd) {
     return getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &size) == 0 ? pid : -1;
 }
 
-static bool transfer(int fd, uint8_t *data, size_t size, bool sending) {
+static int transfer(int fd, uint8_t *data, size_t size, bool sending) {
     while (size != 0) {
-        ssize_t bytes = sending ? (write)(fd, data, size) : (read)(fd, data, size);
-        if (bytes < 0 && errno == EINTR) {
+        ssize_t bytes = HOST_CALL(sending ? (write)(fd, data, size) : (read)(fd, data, size));
+        if (bytes == -EINTR) {
             continue;
         }
         if (bytes <= 0) {
-            if (!bytes) {
-                errno = ECONNRESET;
-            }
-            return false;
+            return bytes ? (int)bytes : -ECONNRESET;
         }
         data += bytes;
         size -= (size_t)bytes;
     }
-    return true;
+    return 0;
 }
 
 bool ipc_send(int fd, const ipc_packet *packet) {
@@ -112,10 +149,16 @@ bool ipc_send(int fd, const ipc_packet *packet) {
     }
     ssize_t bytes;
     do {
-        bytes = sendmsg(fd, &message, 0);
-    } while (bytes < 0 && errno == EINTR);
-    return bytes > 0 && transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, true) &&
-           transfer(fd, packet->data, packet->header.size, true);
+        bytes = HOST_CALL(sendmsg(fd, &message, 0));
+    } while (bytes == -EINTR);
+    int result = bytes <= 0 ? ((int)bytes ?: -ECONNRESET)
+                            : transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, true);
+    result = result ?: transfer(fd, packet->data, packet->header.size, true);
+    if (result < 0) {
+        errno = -result;
+        return false;
+    }
+    return true;
 }
 DARWIN_ENTRY(ipc_send)
 
@@ -127,62 +170,59 @@ bool ipc_receive(int fd, ipc_packet *packet) {
         .msg_iov = &header, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
     ssize_t bytes;
     do {
-        bytes = recvmsg(fd, &message, 0);
-    } while (bytes < 0 && errno == EINTR);
+        bytes = HOST_CALL(recvmsg(fd, &message, 0));
+    } while (bytes == -EINTR);
     if (bytes <= 0) {
-        if (!bytes) {
-            errno = ECONNRESET;
-        }
+        errno = bytes ? (int)-bytes : ECONNRESET;
         return false;
     }
+    int result = message.msg_flags & MSG_CTRUNC ? -EMSGSIZE : 0;
     for (struct cmsghdr *rights = CMSG_FIRSTHDR(&message); rights; rights = CMSG_NXTHDR(&message, rights)) {
         size_t count = ipc_control_fds(&message, rights);
         const int *fds = (const int *)CMSG_DATA(rights);
         for (size_t index = 0; index < count; ++index) {
-            fcntl(fds[index], F_SETFD, FD_CLOEXEC);
+            HOST_CALL(fcntl(fds[index], F_SETFD, FD_CLOEXEC));
             int received = darwin_fd_private(fds[index]);
             if (received < 0) {
-                packet->failed = true;
+                result = result ?: received;
             } else {
                 ipc_add_fd(packet, received);
             }
         }
     }
-    if (!(message.msg_flags & MSG_CTRUNC) && !packet->failed &&
-        transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, false)) {
-        packet->data = process_malloc(packet->header.size);
-        if (!packet->header.size || (packet->data && transfer(fd, packet->data, packet->header.size, false))) {
-            return true;
-        }
+    result = result ?: transfer(fd, (uint8_t *)header.iov_base + bytes, header.iov_len - (size_t)bytes, false);
+    if (!result && packet->header.size) {
+        HOST_CALL((packet->data = process_malloc(packet->header.size)) ? 0 : -1);
+        result = packet->data ? transfer(fd, packet->data, packet->header.size, false) : -ENOMEM;
     }
-    int error = (message.msg_flags & MSG_CTRUNC) ? EMSGSIZE : errno;
+    if (!result) {
+        return true;
+    }
     ipc_dispose(packet);
-    errno = error;
+    errno = -result;
     return false;
 }
 DARWIN_ENTRY(ipc_receive)
 
 uint64_t ipc_request(darwin_container *container, const ipc_packet *request) {
-    int fd = ipc_socket(container, "control.sock", false);
+    int fd = HOST_CALL(ipc_socket(container, "control.sock", false));
     if (fd < 0) {
-        return (uint64_t)errno;
+        return (uint64_t)-fd;
     }
     ipc_packet reply;
-    uint64_t result;
-    if (ipc_send(fd, request) && ipc_receive(fd, &reply)) {
-        result = reply.header.id;
-        ipc_dispose(&reply);
-    } else {
-        result = (uint64_t)errno;
+    int result = HOST_CALL(ipc_send(fd, request) && ipc_receive(fd, &reply) ? 0 : -1);
+    HOST_CALL((close)(fd));
+    if (result < 0) {
+        return (uint64_t)-result;
     }
-    (close)(fd);
-    return result;
+    ipc_dispose(&reply);
+    return reply.header.id;
 }
 
 void ipc_dispose(ipc_packet *packet) {
     for (size_t index = 0; index < packet->count; ++index) {
         if (packet->fds[index] >= 0) {
-            (close)(packet->fds[index]);
+            HOST_CALL((close)(packet->fds[index]));
         }
     }
     process_free(packet->fds);

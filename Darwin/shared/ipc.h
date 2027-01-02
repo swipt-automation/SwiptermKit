@@ -74,6 +74,7 @@ static inline size_t ipc_control_fds(const struct msghdr *message, const struct 
 }
 
 int ipc_socket(darwin_container *container, const char *name, bool listen);
+int ipc_post(darwin_container *container, const char *name, const void *bytes, size_t length);
 int ipc_accept(int listener);
 pid_t ipc_peer(int socket);
 bool ipc_send(int fd, const ipc_packet *packet);

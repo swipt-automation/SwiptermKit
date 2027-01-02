@@ -1,5 +1,6 @@
 #include "shared/socket_address.h"
 
+#include "shared/host_call.h"
 #include "shared/namespace.h"
 
 #include <errno.h>
@@ -25,15 +26,16 @@ int darwin_socket_address_set(const char *socket_directory, const char *host, da
         strlcpy(out->directory, host, (size_t)(name - host) + 1);
     } else {
         // XNU follows the last symlink for AF_UNIX bind as well as connect.
-        snprintf(un->sun_path, sizeof(un->sun_path), "%s/u%016llx", socket_directory, path_inode(host));
-        if (symlink(host, un->sun_path) != 0) {
-            if (errno != EEXIST) {
-                return errno;
+        HOST_CALL(snprintf(un->sun_path, sizeof(un->sun_path), "%s/u%016llx", socket_directory, path_inode(host)));
+        int status = HOST_CALL(symlink(host, un->sun_path));
+        if (status != 0) {
+            if (status != -EEXIST) {
+                return -status;
             }
             char target[PATH_MAX];
-            ssize_t n = readlink(un->sun_path, target, sizeof(target));
+            ssize_t n = HOST_CALL(readlink(un->sun_path, target, sizeof(target)));
             if (n < 0 || (size_t)n != strlen(host) || memcmp(target, host, (size_t)n)) {
-                return n < 0 ? errno : EADDRINUSE;
+                return n < 0 ? (int)-n : EADDRINUSE;
             }
         }
     }
@@ -48,8 +50,6 @@ bool darwin_socket_address_enter(const darwin_socket_address *address) {
 
 void darwin_socket_address_leave(const darwin_socket_address *address) {
     if (*address->directory) {
-        int saved = errno;
-        __pthread_fchdir(-1);
-        errno = saved;
+        HOST_CALL(__pthread_fchdir(-1));
     }
 }

@@ -42,6 +42,8 @@
 .endm
 
 // Both take the function in x16. Its arguments and what is on the stack stay in place.
+_gate_call_cancelable_int32:
+    orr x16, x16, #GATE_SIGNED_INT32
 .globl _gate_call_cancelable
 .private_extern _gate_call_cancelable
 _gate_call_cancelable:
@@ -56,6 +58,8 @@ _gate_call_cancelable:
     pop_call
     b enter
 
+_gate_call_int32:
+    orr x16, x16, #GATE_SIGNED_INT32
 .globl _gate_call
 .private_extern _gate_call
 _gate_call:
@@ -91,9 +95,14 @@ enter:
     bl _gate_park
     pop_call
 1:
+    bic x16, x16, #GATE_SIGNED_INT32
     blr x16
     load_gate x9, x10
-    ldr x30, [x9, #GATE_RETURN]
+    ldp x10, x30, [x9, #GATE_FUNCTION]
+    // Assembly callers compare all of x0 against the -1 returned by libsystem_kernel before reading errno.
+    tst x10, #GATE_SIGNED_INT32
+    sxtw x10, w0
+    csel x0, x10, x0, ne
     leaves_slowly leave
     strb wzr, [x9, #GATE_CANCELABLE]
     strb wzr, [x9, #GATE_INSIDE]
@@ -147,6 +156,8 @@ create:
     b _gate_call_cancelable
 nested:
     brk #0xda7e
+
+#include "entries.inc"
 
 // A signal or a cancellation that comes at an instruction before gate_wait_end continues at gate_wait_interrupted. The
 // thread holds nothing up to gate_wait_closed, where it finds out whether it may go on.

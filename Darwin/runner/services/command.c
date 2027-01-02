@@ -1,4 +1,5 @@
 #include "runner/services/command.h"
+#include "runner/filesystem/descriptors.h"
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
@@ -119,7 +120,13 @@ static bool report_size(int fd, ipc_kind kind, int error) {
     struct kevent changes[2];
     EV_SET(&changes[0], fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
     EV_SET(&changes[1], SIGWINCH, EVFILT_SIGNAL, EV_ADD, 0, 0, nullptr);
-    if (events < 0 || kevent(events, changes, 2, nullptr, 0, nullptr) < 0) {
+    if (events < 0) {
+        goto done;
+    }
+    darwin_fd_unlimited_enter();
+    int registered = kevent(events, changes, 2, nullptr, 0, nullptr);
+    darwin_fd_unlimited_leave();
+    if (registered < 0) {
         goto done;
     }
     for (;;) {

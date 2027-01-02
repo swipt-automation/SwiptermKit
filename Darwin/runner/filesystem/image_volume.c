@@ -72,7 +72,7 @@ static int image_find(darwin_node *node, darwin_walk *walk) {
 
 static int image_path_of_inode(const darwin_mounts *mounts, const darwin_mount *mount, uint64_t inode,
                                char guest[DARWIN_PATH_MAX]) {
-    return darwin_vfd_inode_path(mounts, mount->options.image, inode, guest);
+    return finish(darwin_vfd_inode_path(mounts, mount->options.image, inode, guest));
 }
 
 static int image_statfs(const darwin_mount *mount, struct statfs *info) {
@@ -99,7 +99,7 @@ static int image_statfs(const darwin_mount *mount, struct statfs *info) {
 static int image_stat(const darwin_node *node, int fd, struct stat *info) {
     // A pipe has a descriptor of the host.
     if (fd >= 0 && darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_fstat(fd, info);
+        return finish(darwin_vfd_fstat(fd, info));
     }
     *info = node->host;
     return 0;
@@ -886,10 +886,8 @@ static int image_make_socket(darwin_node *node, const darwin_attr *attr, int (^b
     if (image_endpoint(node, host) == 0 && bind(host) == 0) {
         return 0;
     }
-    int saved = errno;
-    image_remove(node, false);
+    HOST_CALL(image_remove(node, false));
     node->exists = false;
-    errno = saved;
     return -1;
 }
 
@@ -955,9 +953,8 @@ static int install(uint32_t ofd, const darwin_node *node, int flags) {
         &(darwin_vfd_file){.client = client_of(node), .ino = node->ino, .ofd_id = ofd, .device = node->mount->device},
         (flags & O_CLOEXEC) != 0, (flags & O_CLOFORK) != 0);
     if (fd < 0) {
-        int saved = errno;
         fs_client_close(client_of(node), ofd);
-        errno = saved;
+        return finish(fd);
     }
     return fd;
 }
@@ -972,8 +969,9 @@ static int image_open(const darwin_node *node, int flags, const darwin_protectio
         if (image_endpoint(node, host) != 0) {
             return -1;
         }
-        if (mkfifo(host, S_IRUSR | S_IWUSR) != 0 && errno != EEXIST) {
-            return -1;
+        int result = HOST_CALL(mkfifo(host, S_IRUSR | S_IWUSR));
+        if (result != 0 && result != -EEXIST) {
+            return finish(result);
         }
         flags &= ~(O_CREAT | O_EXCL | O_RESOLVE_BENEATH | O_NOFOLLOW_ANY | O_EXEC);
         return darwin_fd_created(wait_open(host, flags | O_NOFOLLOW, 0));
@@ -1003,9 +1001,7 @@ static int image_materialize(const darwin_node *node, bool writable, char host[P
 }
 
 static void image_release(const darwin_node *node, bool writable) {
-    int saved = errno;
     fs_client_lease_release(client_of(node), node->ino, writable);
-    errno = saved;
 }
 
 const darwin_volume_ops darwin_image_volume = {

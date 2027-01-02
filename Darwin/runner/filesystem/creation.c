@@ -45,11 +45,10 @@ void *darwin_creation_begin(const char *host) {
         return nullptr;
     }
     DARWIN_HOST_BYPASS;
-    int saved = errno;
     creation created = {};
     strlcpy(created.path, host, sizeof(created.path));
     struct stat info;
-    int result = lstat(host, &info);
+    int result = HOST_CALL(lstat(host, &info));
     if (result == 0) {
         created.device = info.st_dev;
         created.inode = info.st_ino;
@@ -58,22 +57,21 @@ void *darwin_creation_begin(const char *host) {
     char missing[PATH_MAX], prefix[PATH_MAX];
     strlcpy(missing, host, sizeof(missing));
     strlcpy(prefix, host, sizeof(prefix));
-    while (result != 0 && errno == ENOENT) {
+    while (result == -ENOENT) {
         char *slash = strrchr(prefix, '/');
         if (slash == prefix) {
             break;
         }
         strlcpy(missing, prefix, sizeof(missing));
         *slash = '\0';
-        result = lstat(prefix, &info);
+        result = HOST_CALL(lstat(prefix, &info));
     }
     created.existing = strlen(prefix);
     creation *token = nullptr;
-    if (result == 0 && !owned(missing)) {
-        token = runtime_malloc(sizeof(*token));
+    if (result == 0 && !HOST_CALL((int)owned(missing)) &&
+        HOST_CALL((token = runtime_malloc(sizeof(*token))) ? 0 : -1) == 0) {
         *token = created;
     }
-    errno = saved;
     return token;
 }
 DARWIN_SHIM_AS(swipterm_creation_begin, darwin_creation_begin)
@@ -110,19 +108,18 @@ void darwin_creation_end(void *token) {
         return;
     }
     DARWIN_HOST_BYPASS;
-    int saved = errno;
     struct stat info;
-    if (lstat(created->path, &info) == 0 && (info.st_dev != created->device || info.st_ino != created->inode)) {
+    if (HOST_CALL(lstat(created->path, &info)) == 0 &&
+        (info.st_dev != created->device || info.st_ino != created->inode)) {
         size_t end = created->existing;
         for (char *slash; created->path[end] == '/' && (slash = strchr(created->path + end + 1, '/')) != nullptr;) {
             *slash = '\0';
-            darwin_host_created(created->path);
+            HOST_CALL((darwin_host_created(created->path), 0));
             *slash = '/';
             end = (size_t)(slash - created->path);
         }
-        give_tree(created->path);
+        HOST_CALL((give_tree(created->path), 0));
     }
-    runtime_free(created);
-    errno = saved;
+    HOST_CALL((runtime_free(created), 0));
 }
 DARWIN_SHIM_AS(swipterm_creation_end, darwin_creation_end)

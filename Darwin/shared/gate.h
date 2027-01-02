@@ -15,6 +15,8 @@
 #define GATE_SERVES 101
 #define GATE_HOST_BYPASS 104
 
+#define GATE_SIGNED_INT32 1
+
 #ifndef __ASSEMBLER__
 #include <errno.h>
 #include <mach/mach.h>
@@ -123,6 +125,11 @@ static inline bool darwin_gate_inside(void) {
     return gate && gate->inside;
 }
 
+// Whether a signal or a cancellation ends the waits of the thread. Otherwise it was the host that interrupted one.
+static inline bool gate_was_interrupted(const darwin_gate *gate) {
+    return gate != nullptr && (gate->signaled || gate->kicked);
+}
+
 struct darwin_system_call;
 
 // These run outside of the layer.
@@ -214,6 +221,14 @@ intptr_t gate_wait(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintp
 
 #define GATE_SYMBOL(function) __asm__("call_" #function)
 
+#ifdef DARWIN_GATE_ENTRIES
+#define GATE_CALL(function) "gate_call_" #function
+#define GATE_CANCEL(function) "gate_cancel_" #function
+#else
+#define GATE_CALL(function) "_gate_call"
+#define GATE_CANCEL(function) "_gate_call_cancelable"
+#endif
+
 // Makes a function of the kernel layer available to everything above it, which calls it by the same name.
 #define DARWIN_ENTRY(function)                                                                                         \
     __asm__(".text\n"                                                                                                  \
@@ -222,7 +237,7 @@ intptr_t gate_wait(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintp
             "call_" #function ":\n"                                                                                    \
             "    adrp x16, _" #function "@PAGE\n"                                                                      \
             "    add x16, x16, _" #function "@PAGEOFF\n"                                                               \
-            "    b _gate_call\n");
+            "    b " GATE_CALL(function) "\n");
 // One that is a cancellation point as well.
 #define DARWIN_ENTRY_CANCELABLE(function)                                                                              \
     DARWIN_ENTRY(function)                                                                                             \
@@ -232,7 +247,7 @@ intptr_t gate_wait(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintp
             "cancel_" #function ":\n"                                                                                  \
             "    adrp x16, _" #function "@PAGE\n"                                                                      \
             "    add x16, x16, _" #function "@PAGEOFF\n"                                                               \
-            "    b _gate_call_cancelable\n");
+            "    b " GATE_CANCEL(function) "\n");
 // Makes a function available that a thread needs outside of the kernel layer.
 #define DARWIN_UNGATED(function) static_assert(sizeof(&function));
 #endif

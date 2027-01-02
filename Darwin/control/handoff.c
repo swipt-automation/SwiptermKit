@@ -1,5 +1,6 @@
 #include "control/launchd.h"
 #include "control/server.h"
+#include "shared/host_call.h"
 #include "shared/ipc.h"
 #include "shared/ports.h"
 
@@ -208,17 +209,14 @@ static int claim_entry(darwin_handoff *handoff, const uint8_t token[16], struct 
 int darwin_port_claim_handoff(const darwin_container *container, const uint8_t token[16],
                               struct sockaddr_storage *peer_out, socklen_t *peer_len_out) {
     if (!container || !container->services || !container->services->handoff) {
-        errno = ENOENT;
-        return -1;
+        return -ENOENT;
     }
-    return claim_entry(container->services->handoff, token, peer_out, peer_len_out);
+    return HOST_CALL(claim_entry(container->services->handoff, token, peer_out, peer_len_out));
 }
 
 int darwin_port_replace_fd(int source_fd, int target_fd) {
-    int result = dup2(source_fd, target_fd);
-    int saved = errno;
-    (close)(source_fd);
-    errno = saved;
+    int result = HOST_CALL(dup2(source_fd, target_fd));
+    HOST_CALL((close)(source_fd));
     return result;
 }
 

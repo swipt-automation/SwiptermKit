@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shared/fs_client.h"
 #include "worker/allocation.h"
 #include "worker/arena.h"
 #include "worker/calls.h"
@@ -45,6 +46,10 @@ static_assert(ARENA_STREAMS_OFFSET + sizeof(stdio_state) <= ARENA_PROGRAM_OFFSET
 
 // Set once the worker keeps state outside of the arena that belongs to a program. It cannot run another one then.
 extern _Atomic bool worker_tainted;
+
+static inline bool worker_reusable(void) {
+    return !worker_tainted && !fs_clients_disconnected();
+}
 
 static inline void worker_taint(void) {
     worker_tainted = true;

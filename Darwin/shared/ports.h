@@ -51,6 +51,7 @@ bool darwin_port_udp_from_relay(const darwin_container *container, uint16_t devi
 bool darwin_port_udp_to_relay(const darwin_container *container, int fd, struct sockaddr_storage *dest,
                               socklen_t *dest_len);
 
+// Returns a descriptor or a negative error code. Replacing the destination consumes the source in either case.
 int darwin_port_claim_handoff(const darwin_container *container, const uint8_t token[16],
                               struct sockaddr_storage *peer_out, socklen_t *peer_len_out);
 int darwin_port_replace_fd(int source_fd, int target_fd);

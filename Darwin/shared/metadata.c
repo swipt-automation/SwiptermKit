@@ -3,6 +3,7 @@
 #include "shared/allocation.h"
 #include "shared/files.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/lock.h"
 
 #include <errno.h>
@@ -153,9 +154,9 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
     char path[PATH_MAX];
     ssize_t length = -1;
     if (fd >= 0) {
-        length = fgetxattr(fd, metadata_name, record, sizeof(*record), 0, 0);
-    } else if (host_path(mount, rel, path)) {
-        length = getxattr(path, metadata_name, record, sizeof(*record), 0, XATTR_NOFOLLOW);
+        length = HOST_CALL(fgetxattr(fd, metadata_name, record, sizeof(*record), 0, 0));
+    } else if (HOST_CALL((int)host_path(mount, rel, path))) {
+        length = HOST_CALL(getxattr(path, metadata_name, record, sizeof(*record), 0, XATTR_NOFOLLOW));
     }
     bool present = length == (ssize_t)sizeof(*record);
     if (entry != nullptr) {
@@ -210,8 +211,8 @@ void darwin_meta_read(int fd, const char *path, uid_t owner, gid_t group, const 
         return;
     }
     metadata_record record;
-    ssize_t length = fd >= 0 ? fgetxattr(fd, metadata_name, &record, sizeof(record), 0, 0)
-                             : getxattr(path, metadata_name, &record, sizeof(record), 0, XATTR_NOFOLLOW);
+    ssize_t length = HOST_CALL(fd >= 0 ? fgetxattr(fd, metadata_name, &record, sizeof(record), 0, 0)
+                                       : getxattr(path, metadata_name, &record, sizeof(record), 0, XATTR_NOFOLLOW));
     if (length == (ssize_t)sizeof(record)) {
         *attr = (darwin_attr){
             .uid = record.uid,
@@ -248,12 +249,16 @@ static int record_write(const darwin_mount *mount, int fd, const char *rel, cons
 static int record_remove(const darwin_mount *mount, int fd, const char *rel) {
     int result;
     if (fd >= 0) {
-        result = fremovexattr(fd, metadata_name, 0);
+        result = HOST_CALL(fremovexattr(fd, metadata_name, 0));
     } else {
         char path[PATH_MAX];
-        result = host_path(mount, rel, path) ? removexattr(path, metadata_name, XATTR_NOFOLLOW) : -1;
+        result = HOST_CALL(host_path(mount, rel, path) ? removexattr(path, metadata_name, XATTR_NOFOLLOW) : -1);
     }
-    return result != 0 && errno == ENOATTR ? 0 : result;
+    if (result < 0 && result != -ENOATTR) {
+        errno = -result;
+        return -1;
+    }
+    return 0;
 }
 
 int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const struct stat *info,
@@ -295,7 +300,7 @@ int darwin_meta_set(const darwin_mount *mount, int fd, const char *rel, const st
     }
     record_invalidate(mount, info);
     if (!marked) {
-        host_chflags(mount, fd, rel, info->st_flags | METADATA_MARKER);
+        HOST_CALL(host_chflags(mount, fd, rel, info->st_flags | METADATA_MARKER));
     }
     return 0;
 }

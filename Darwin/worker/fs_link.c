@@ -7,6 +7,8 @@
 #include <mach/mach.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 int fs_link_connect(dev_t device, const char *, fs_link *link) {
     darwin_fs_attachment fs;
     int error = darwin_client_fs_attach(worker_process.broker, device, &fs);
@@ -34,9 +36,9 @@ int fs_link_connect(dev_t device, const char *, fs_link *link) {
         if (offsets) {
             mach_vm_deallocate(mach_task_self(), offsets, FS_OFFSETS_SIZE);
         }
-        (close)(fs.doorbell_fd);
-        (close)(fs.vnode_fd);
-        (close)(fs.image_ro_fd);
+        HOST_CALL((close)(fs.doorbell_fd));
+        HOST_CALL((close)(fs.vnode_fd));
+        HOST_CALL((close)(fs.image_ro_fd));
         return -ENOMEM;
     }
     *link = (fs_link){

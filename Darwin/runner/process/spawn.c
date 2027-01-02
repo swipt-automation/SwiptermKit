@@ -140,7 +140,7 @@ static int replace_process(const darwin_spawn_request *request, const darwin_lau
                            const darwin_spawn_files *files, sigset_t mask) {
 #ifdef DARWIN_WORKER
     (void)mask;
-    const bool stays = worker_replace_begin(request, files, &launch->program.jit);
+    const bool stays = worker_replace_begin(files, &launch->program.jit);
 #else
     darwin_gates_close(false);
 #endif

@@ -37,17 +37,21 @@ DIR *guest_fdopendir(int fd) {
         errno = ENOTDIR;
         return nullptr;
     }
-    DIR *directory = runtime_calloc(1, sizeof(*directory) + sizeof(positions));
-    char *buffer = guest_malloc(BUFFER_SIZE);
-    if (!directory || !buffer) {
+    DIR *directory;
+    HOST_CALL((directory = runtime_calloc(1, sizeof(*directory) + sizeof(positions))) ? 0 : -1);
+    char *buffer = nullptr;
+    if (directory) {
+        HOST_CALL((buffer = guest_malloc(BUFFER_SIZE)) ? 0 : -1);
+    }
+    if (!buffer) {
         runtime_free(directory);
-        guest_free(buffer);
+        errno = ENOMEM;
         return nullptr;
     }
     if (darwin_vfd_is_virtual(fd)) {
         darwin_vfd_fcntl(fd, F_SETFD, FD_CLOEXEC);
     } else {
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        HOST_CALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
     }
     directory->__dd_fd = fd;
     directory->__dd_buf = buffer;
@@ -67,17 +71,18 @@ struct dirent *guest_readdir(DIR *directory) {
             if (directory->__dd_flags & __DTF_ATEND) {
                 return nullptr;
             }
-            bool is_virtual = darwin_vfd_is_virtual(directory->__dd_fd);
-            directory->__dd_td->block =
-                is_virtual ? darwin_vfd_lseek(directory->__dd_fd, 0, SEEK_CUR) : lseek(directory->__dd_fd, 0, SEEK_CUR);
-            off_t base = 0;
-            ssize_t size = is_virtual ? darwin_vfd_getdirentries(directory->__dd_fd, directory->__dd_buf,
-                                                                 (size_t)directory->__dd_len, &base)
-                                      : __getdirentries64(directory->__dd_fd, directory->__dd_buf,
-                                                          (size_t)directory->__dd_len, &base);
+            int fd = directory->__dd_fd;
+            off_t *base = &directory->__dd_td->block;
+            size_t length = (size_t)directory->__dd_len;
+            ssize_t size = darwin_vfd_is_virtual(fd)
+                               ? darwin_vfd_getdirentries(fd, directory->__dd_buf, length, base)
+                               : HOST_CALL(__getdirentries64(fd, directory->__dd_buf, length, base));
             directory->__dd_loc = 0;
             directory->__dd_size = size > 0 ? (typeof(directory->__dd_size))size : 0;
             if (size <= 0) {
+                if (size < 0) {
+                    errno = (int)-size;
+                }
                 return nullptr;
             }
         }
@@ -103,7 +108,7 @@ static int directory_free(DIR *directory) {
         runtime_free(item);
         item = next;
     }
-    guest_free(directory->__dd_buf);
+    HOST_CALL((guest_free(directory->__dd_buf), 0));
     runtime_free(directory);
     return fd;
 }
@@ -119,7 +124,7 @@ static void restart(DIR *directory, off_t block) {
     if (darwin_vfd_is_virtual(directory->__dd_fd)) {
         darwin_vfd_lseek(directory->__dd_fd, block, SEEK_SET);
     } else {
-        lseek(directory->__dd_fd, block, SEEK_SET);
+        HOST_CALL(lseek(directory->__dd_fd, block, SEEK_SET));
     }
     directory->__dd_loc = 0;
     if (!(directory->__dd_flags & __DTF_SKIPREAD)) {
@@ -133,9 +138,10 @@ static long shim_telldir(DIR *directory) {
         return -1;
     }
     bool started = directory->__dd_size != 0;
-    off_t cur = started ? directory->__dd_td->block
-                        : (darwin_vfd_is_virtual(directory->__dd_fd) ? darwin_vfd_lseek(directory->__dd_fd, 0, SEEK_CUR)
-                                                                     : lseek(directory->__dd_fd, 0, SEEK_CUR));
+    off_t cur = started
+                    ? directory->__dd_td->block
+                    : (darwin_vfd_is_virtual(directory->__dd_fd) ? darwin_vfd_lseek(directory->__dd_fd, 0, SEEK_CUR)
+                                                                 : HOST_CALL(lseek(directory->__dd_fd, 0, SEEK_CUR)));
     *item = (position){
         .next = directory->__dd_td->first, .block = cur, .offset = started ? (size_t)directory->__dd_loc : 0};
     directory->__dd_td->first = item;
@@ -147,7 +153,8 @@ static void shim_seekdir(DIR *directory, long token) {
     for (const position *item = directory->__dd_td->first; item; item = item->next) {
         if ((long)item == token) {
             restart(directory, item->block);
-            while ((size_t)directory->__dd_loc < item->offset && guest_readdir(directory)) {}
+            while ((size_t)directory->__dd_loc < item->offset &&
+                   HOST_CALL((int)(guest_readdir(directory) != nullptr))) {}
             return;
         }
     }

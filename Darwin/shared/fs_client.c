@@ -10,7 +10,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,8 +20,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern int __pthread_chdir(const char *path);
-extern int __pthread_fchdir(int fd);
+#include "shared/kernel_errno.h"
 
 struct fs_client {
     fs_client *next;
@@ -30,7 +28,7 @@ struct fs_client {
     char run_path[PATH_MAX];
     // Whether the server knows this program, and everything below is in place.
     _Atomic bool ready;
-    bool disconnected;
+    _Atomic bool disconnected;
     fs_link link;
     os_unfair_lock lock;
     darwin_condition cond;
@@ -70,24 +68,24 @@ static inline void cpu_yield(void) {
 
 static int private_fd(int fd) {
     if (fd < 0) {
-        return -1;
+        return fd;
     }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    HOST_CALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
     return darwin_fd_private(fd);
 }
 
 static int configure_socket(int fd) {
     if (fd < 0) {
-        return -1;
+        return fd;
     }
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    HOST_CALL(setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)));
     return private_fd(fd);
 }
 
 static void close_fd_if(int *fd) {
     if (*fd >= 0) {
-        (close)(*fd);
+        HOST_CALL((close)(*fd));
         *fd = -1;
     }
 }
@@ -282,7 +280,7 @@ static void kick_slot(fs_client *client, uint32_t idx) {
 
     if (atomic_load_explicit(&client->link.shm->server_sleeping, memory_order_seq_cst) != 0) {
         uint8_t byte = 1;
-        send(client->link.doorbell_fd, &byte, 1, MSG_DONTWAIT);
+        while (HOST_CALL(send(client->link.doorbell_fd, &byte, 1, MSG_DONTWAIT)) == -EINTR) {}
     }
 }
 
@@ -294,27 +292,27 @@ static void wait_doorbell_locked(fs_client *client) {
     }
     client->doorbell_reading = true;
     os_unfair_lock_unlock(&client->lock);
-    (poll)(&(struct pollfd){.fd = client->link.doorbell_fd, .events = POLLIN}, 1, -1);
-    os_unfair_lock_lock(&client->lock);
     uint8_t bytes[64];
     struct iovec vector = {bytes, sizeof(bytes)};
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))];
     struct msghdr message = {
         .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
-    ssize_t n = recvmsg(client->link.doorbell_fd, &message, MSG_DONTWAIT);
-    int error = errno;
+    ssize_t n;
+    do {
+        n = HOST_CALL(recvmsg(client->link.doorbell_fd, &message, 0));
+    } while (n == -EINTR);
+    os_unfair_lock_lock(&client->lock);
     const struct cmsghdr *rights = n > 0 ? CMSG_FIRSTHDR(&message) : nullptr;
-    int fd = -1;
-    if (rights != nullptr) {
+    if (n <= 0) {
+        client->disconnected = true;
+    } else if (rights != nullptr && rights->cmsg_level == SOL_SOCKET && rights->cmsg_type == SCM_RIGHTS) {
+        int fd;
         memcpy(&fd, CMSG_DATA(rights), sizeof(fd));
         fd = private_fd(fd);
         // A descriptor comes with the first byte of what is read together.
         client->passed_fds[bytes[0]] = fd < 0 ? -2 : fd;
     }
     client->doorbell_reading = false;
-    if (n == 0 || (n < 0 && error != EINTR && error != EAGAIN)) {
-        client->disconnected = true;
-    }
     darwin_condition_broadcast(&client->cond);
 }
 
@@ -410,7 +408,7 @@ void fs_client_drain_async(fs_client *client) {
 static void disconnect(fs_client *client) {
     atomic_store_explicit(&client->ready, false, memory_order_relaxed);
     if (client->link.ring != nullptr) {
-        munmap(client->link.ring, client->link.ring_size);
+        HOST_CALL(munmap(client->link.ring, client->link.ring_size));
         client->link.ring = nullptr;
     }
     close_fd_if(&client->link.doorbell_fd);
@@ -429,17 +427,15 @@ static int connect_client(fs_client *client) {
             link->image_fd = private_fd(link->image_fd);
         }
         if (link->doorbell_fd < 0 || link->vnode_fd < 0 || link->image_fd < 0) {
-            err = -EMFILE;
+            err = link->doorbell_fd < 0 ? link->doorbell_fd : link->vnode_fd < 0 ? link->vnode_fd : link->image_fd;
         } else if (link->shm->magic != FS_SHM_MAGIC || link->ring->magic != FS_RING_MAGIC) {
             err = -EPROTO;
         }
     }
     if (err != 0) {
         disconnect(client);
-        return err;
     }
-    fcntl(link->vnode_fd, F_SETFL, O_NONBLOCK);
-    return 0;
+    return err;
 }
 
 static int client_start(fs_client *client, uint64_t token, fs_session_header *header, fs_inherited_fd **fds) {
@@ -458,7 +454,7 @@ static int client_start(fs_client *client, uint64_t token, fs_session_header *he
             const uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
             memcpy(header, data, sizeof(*header));
             size_t size = header->fd_count * sizeof(fs_inherited_fd);
-            *fds = process_malloc(size);
+            HOST_CALL((*fds = process_malloc(size)) ? 0 : -1);
             if (*fds == nullptr) {
                 err = -ENOMEM;
             } else {
@@ -481,6 +477,17 @@ fs_client *fs_client_next(const fs_client *client) {
     return client == nullptr ? atomic_load_explicit(&program.clients, memory_order_acquire) : client->next;
 }
 
+bool fs_clients_disconnected(void) {
+    const fs_client *client = nullptr;
+    while ((client = fs_client_next(client)) != nullptr) {
+        if (client->disconnected) {
+            return true;
+        }
+    }
+    return false;
+}
+DARWIN_ENTRY(fs_clients_disconnected)
+
 static fs_client *find_client(dev_t device) {
     fs_client *client = nullptr;
     while ((client = fs_client_next(client)) != nullptr && client->device != device) {}
@@ -494,7 +501,7 @@ fs_client *fs_client_of(dev_t device) {
     }
     os_unfair_lock_lock(&program.lock);
     client = find_client(device);
-    if (client == nullptr && (client = process_calloc(1, sizeof(*client))) != nullptr) {
+    if (client == nullptr && HOST_CALL((client = process_calloc(1, sizeof(*client))) != nullptr)) {
         client->device = device;
         client->link = (fs_link){.doorbell_fd = -1, .vnode_fd = -1, .image_fd = -1};
         for (uint32_t i = 0; i < FS_RING_SLOTS; ++i) {
@@ -522,7 +529,7 @@ int fs_clients_begin(pid_t pid, fs_transfer_ref transfer, fs_client_inherit_bloc
             return err;
         }
         inherit(client, &header, fds);
-        process_free(fds);
+        HOST_CALL((process_free(fds), 0));
         transfer = header.next;
     }
     return 0;
@@ -530,7 +537,10 @@ int fs_clients_begin(pid_t pid, fs_transfer_ref transfer, fs_client_inherit_bloc
 
 static void drain_vnode_fd(const fs_client *client) {
     uint8_t bytes[64];
-    while ((read)(client->link.vnode_fd, bytes, sizeof(bytes)) > 0) {}
+    ssize_t n;
+    do {
+        n = HOST_CALL(recv(client->link.vnode_fd, bytes, sizeof(bytes), MSG_DONTWAIT));
+    } while (n > 0 || n == -EINTR);
 }
 
 void fs_clients_end(void) {
@@ -1049,7 +1059,7 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
             if (next_ext_start != UINT64_MAX && next_ext_start - cur < hole) {
                 hole = (size_t)(next_ext_start - cur);
             }
-            if (!copyout_zeros(dst + done, hole)) {
+            if (copy_zeros(dst + done, hole).number) {
                 return -1;
             }
             done += hole;
@@ -1073,7 +1083,8 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
         if (ext->xid <= x0 && client->link.image_fd >= 0) {
             size_t ext_rem = (size_t)(ext->length - rel);
             size_t run = want - done < ext_rem ? want - done : ext_rem;
-            ssize_t n = (pread)(client->link.image_fd, dst + done, run, (off_t)(paddr * APFS_BLOCK_SIZE + boff));
+            ssize_t n =
+                HOST_CALL((pread)(client->link.image_fd, dst + done, run, (off_t)(paddr * APFS_BLOCK_SIZE + boff)));
             if (n != (ssize_t)run) {
                 return -1;
             }
@@ -1220,7 +1231,7 @@ static int seek_host(fs_client *client, uint32_t idx, uint32_t ofd_id, int64_t o
 // Copies what the slot has got from the file, and has the file go on behind what could be copied.
 static fs_io copyout_host(fs_client *client, uint32_t idx, uint32_t ofd_id, void *buf, size_t size) {
     const uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
-    if (copyout(data, buf, size)) {
+    if (!copy_bytes(data, buf, size).number) {
         return (fs_io){.done = size};
     }
     int64_t start, reached;
@@ -1690,7 +1701,7 @@ static ssize_t get_value(fs_client *client, uint32_t idx, uint8_t *value) {
     int err = submit_slot(client, idx);
     size_t length = (size_t)slot->res0, done = 0;
     while (err == 0 && slot->out_len > 0) {
-        if (!copyout(data, value + done, slot->out_len)) {
+        if (copy_bytes(data, value + done, slot->out_len).number) {
             return -EFAULT;
         }
         done += slot->out_len;
@@ -1741,8 +1752,9 @@ static int put_value(fs_client *client, uint32_t idx, const uint8_t *value, size
         size_t part = MIN(size - done, FS_RING_SLOT_DATA);
         client->link.ring->slots[idx] =
             (fs_ring_slot_hdr){.op = FS_OP_VALUE_PUT, .arg0 = done, .arg1 = size, .in_len = (uint32_t)part};
-        err =
-            copyin(value + done, fs_ring_slot_data(client->link.ring, idx), part) ? submit_slot(client, idx) : -EFAULT;
+        err = copy_bytes(value + done, fs_ring_slot_data(client->link.ring, idx), part).number
+                  ? -EFAULT
+                  : submit_slot(client, idx);
         done += part;
     }
     return err;
@@ -1773,7 +1785,8 @@ int fs_client_setxattr(fs_client *client, apfs_ino_t ino, const char *name, cons
         };
         uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
         memcpy(data, name, name_size);
-        err = copyin((const uint8_t *)value + done, data + name_size, part) ? submit_slot(client, idx) : -EFAULT;
+        err = copy_bytes((const uint8_t *)value + done, data + name_size, part).number ? -EFAULT
+                                                                                       : submit_slot(client, idx);
         done += part;
         flags = 0;
         if (done == size) {
@@ -1840,13 +1853,13 @@ static int lock_operation(fs_client *client, const fs_ring_slot_hdr *operation, 
 static int await_lock(fs_client *client, uint64_t wait) {
     char path[PATH_MAX];
     fs_wait_path(client->run_path, wait, path);
-    int fd = private_fd(open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC));
-    int err = fd < 0 ? -errno : 0;
+    int fd = private_fd(HOST_CALL(open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)));
+    int err = fd < 0 ? fd : 0;
     if (fd >= 0) {
-        fcntl(fd, F_SETFL, 0);
+        HOST_CALL(fcntl(fd, F_SETFL, 0));
         uint8_t byte;
-        wait_read(fd, &byte, 1);
-        (close)(fd);
+        while (HOST_CALL(wait_read(fd, &byte, 1)) == -EINTR && wait_interrupted_by_host()) {}
+        HOST_CALL((close)(fd));
     }
     int result = lock_operation(client, &(fs_ring_slot_hdr){.op = FS_OP_LOCK_END_WAIT, .arg0 = wait}, nullptr, nullptr);
     // It can be there already.
@@ -2022,9 +2035,10 @@ static int scm_abort(fs_client *client, uint64_t token) {
 // `wire` is what identifies a descriptor in a message to a process that receives `token_fd`.
 static bool read_scm_token(int token_fd, fs_scm_wire_token *wire) {
     struct stat st;
-    return fstat(token_fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0 && st.st_size == (off_t)sizeof(*wire) &&
-           (pread)(token_fd, wire, sizeof(*wire), 0) == (ssize_t)sizeof(*wire) && wire->magic0 == FS_SCM_MAGIC_0 &&
-           wire->magic1 == FS_SCM_MAGIC_1;
+    return HOST_CALL(fstat(token_fd, &st)) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0 &&
+           st.st_size == (off_t)sizeof(*wire) &&
+           HOST_CALL((pread)(token_fd, wire, sizeof(*wire), 0)) == (ssize_t)sizeof(*wire) &&
+           wire->magic0 == FS_SCM_MAGIC_0 && wire->magic1 == FS_SCM_MAGIC_1;
 }
 
 void fs_scm_abort(int token_fd) {
@@ -2050,28 +2064,26 @@ int fs_client_scm_export(fs_client *client, uint32_t ofd_id, int *token_fd_out) 
         return err;
     }
     char path[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/scm/%u.%llu", client->run_path, client->link.ring->client_id,
-                     (unsigned long long)token);
+    int n = HOST_CALL(snprintf(path, sizeof(path), "%s/scm/%u.%llu", client->run_path, client->link.ring->client_id,
+                               (unsigned long long)token));
     if (n <= 0 || n >= PATH_MAX) {
         scm_abort(client, token);
         return -ENAMETOOLONG;
     }
     // Unlinked regular file avoids XNU unp_gc dropping peer-closed AF_UNIX socket buffers in flight over SCM_RIGHTS.
-    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int fd = HOST_CALL(open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
     if (fd < 0) {
-        int oerr = -errno;
         scm_abort(client, token);
-        return oerr;
+        return fd;
     }
-    unlink(path);
+    HOST_CALL(unlink(path));
     fs_scm_wire_token wire = {
         .magic0 = FS_SCM_MAGIC_0, .magic1 = FS_SCM_MAGIC_1, .token = token, .device = client->device};
-    ssize_t w = (pwrite)(fd, &wire, sizeof(wire), 0);
+    ssize_t w = HOST_CALL((pwrite)(fd, &wire, sizeof(wire), 0));
     if (w != (ssize_t)sizeof(wire)) {
-        int werr = w < 0 ? -errno : -EIO;
-        (close)(fd);
+        HOST_CALL((close)(fd));
         scm_abort(client, token);
-        return werr;
+        return w < 0 ? (int)w : -EIO;
     }
     *token_fd_out = fd;
     return 0;

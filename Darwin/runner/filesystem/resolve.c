@@ -3,6 +3,7 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
+#include "runner/shim.h"
 #include "shared/copy.h"
 #include "shared/descriptors.h"
 #include "shared/fs_protocol.h"
@@ -21,17 +22,25 @@ static bool resolve_at(int dirfd, const char *given, darwin_lookup lookup, darwi
         return false;
     }
     const darwin_cred *cred = darwin_cred_current();
-    bool resolved = darwin_node_resolve(&darwin_runtime, cred, darwin_root(), dirfd, path, lookup, node);
-    if (path[0] != '/' || (resolved ? node->exists : errno != ENOENT)) {
-        return resolved;
+    if (path[0] != '/') {
+        return darwin_node_resolve(&darwin_runtime, cred, darwin_root(), dirfd, path, lookup, node);
+    }
+    int result =
+        HOST_CALL(darwin_node_resolve(&darwin_runtime, cred, darwin_root(), dirfd, path, lookup, node) ? 0 : -1);
+    if (result == 0 && node->exists) {
+        return true;
     }
 
     // Host frameworks can return the backing paths of mounted files in bundle URLs.
     char guest[DARWIN_PATH_MAX];
-    if (!darwin_guest_path_from_host(&darwin_runtime, path, guest)) {
-        return resolved;
+    if ((result != 0 && result != -ENOENT) ||
+        !HOST_CALL((int)darwin_guest_path_from_host(&darwin_runtime, path, guest))) {
+        if (result < 0) {
+            errno = -result;
+        }
+        return result == 0;
     }
-    if (resolved && lookup == LOOKUP_EXCLUSIVE && darwin_node_occupied(node)) {
+    if (result == 0 && lookup == LOOKUP_EXCLUSIVE && HOST_CALL((int)darwin_node_occupied(node))) {
         return true;
     }
     return darwin_node_resolve(&darwin_runtime, cred, "", AT_FDCWD, guest, lookup, node);
@@ -109,7 +118,7 @@ bool darwin_fd_resolve(int fd, darwin_node *node, bool need_path) {
         node->mounts = darwin_mounts_acquire(&darwin_runtime);
     }
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_locate(node->mounts, fd, need_path, node);
+        return shim_result(darwin_vfd_locate(node->mounts, fd, need_path, node)) == 0;
     }
     if (darwin_node_locate(fd, node)) {
         return true;
@@ -118,7 +127,7 @@ bool darwin_fd_resolve(int fd, darwin_node *node, bool need_path) {
     darwin_vfd_file file;
     return node->mounts->locate != nullptr && fcntl(fd, F_GETPATH, host) == 0 &&
            darwin_endpoint_find(node->mounts, host, &file) &&
-           darwin_vfd_locate_file(node->mounts, &file, need_path, node);
+           shim_result(darwin_vfd_locate_file(node->mounts, &file, need_path, node)) == 0;
 }
 
 bool darwin_fd_find(int fd, darwin_node *node, bool need_path) {
@@ -134,19 +143,14 @@ bool darwin_fd_find(int fd, darwin_node *node, bool need_path) {
     if (fstat(fd, &node->host) != 0) {
         return false;
     }
-    int saved = errno;
-    node->exists = darwin_fd_resolve(fd, node, true);
-    errno = saved;
+    node->exists = HOST_CALL((int)darwin_fd_resolve(fd, node, true));
     return true;
 }
 DARWIN_ENTRY(darwin_fd_find)
 
 bool darwin_node_occupied(const darwin_node *node) {
     DARWIN_NODE(current);
-    int saved = errno;
-    bool occupied = darwin_node_sibling(node, darwin_node_name(node), &current) && current.exists;
-    errno = saved;
-    return occupied;
+    return HOST_CALL((int)darwin_node_sibling(node, darwin_node_name(node), &current)) && current.exists;
 }
 
 dev_t darwin_mount_device(const char *path, int flags) {

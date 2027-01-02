@@ -120,9 +120,7 @@ char *shim_realpath(const char *path, char *resolved) {
     struct stat info;
     if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_stat(&node, &info) != 0) {
         if (path != nullptr && resolved != nullptr) {
-            int saved = errno;
-            realpath_failure(path, resolved);
-            errno = saved;
+            HOST_CALL((realpath_failure(path, resolved), 0));
         }
         return nullptr;
     }
@@ -220,7 +218,7 @@ DIR *darwin_fdopendir(int fd) {
         return fdopendir(fd);
     }
     struct stat info;
-    if (darwin_vfd_fstat(fd, &info) != 0) {
+    if (shim_result(darwin_vfd_fstat(fd, &info)) != 0) {
         return nullptr;
     }
     if (!S_ISDIR(info.st_mode)) {
@@ -251,33 +249,32 @@ static DIR *shim_fdopendir(int fd) {
 }
 DARWIN_SHIM(fdopendir)
 
-static struct dirent *vfd_dir_readdir(vfd_dir *d) {
+static int vfd_dir_readdir(vfd_dir *d, struct dirent **out) {
     DIR *dir = &d->base;
     for (;;) {
         if ((size_t)dir->__dd_loc >= (size_t)dir->__dd_size) {
             if (dir->__dd_flags & __DTF_ATEND) {
-                return nullptr;
+                return 0;
             }
-            d->block = darwin_vfd_lseek(dir->__dd_fd, 0, SEEK_CUR);
-            off_t base;
-            ssize_t n = darwin_vfd_getdirentries(dir->__dd_fd, dir->__dd_buf, (size_t)dir->__dd_len, &base);
+            ssize_t n = darwin_vfd_getdirentries(dir->__dd_fd, dir->__dd_buf, (size_t)dir->__dd_len, &d->block);
             dir->__dd_loc = 0;
             dir->__dd_size = n > 0 ? (typeof(dir->__dd_size))n : 0;
             if (n <= 0) {
                 if (n == 0) {
                     dir->__dd_flags |= __DTF_ATEND;
                 }
-                return nullptr;
+                return (int)n;
             }
         }
         struct dirent *entry = (struct dirent *)(dir->__dd_buf + dir->__dd_loc);
         if (!entry->d_reclen) {
-            return nullptr;
+            return 0;
         }
         dir->__dd_loc += entry->d_reclen;
         if (entry->d_ino) {
             darwin_directory_mount_entry(dir->__dd_fd, entry);
-            return entry;
+            *out = entry;
+            return 1;
         }
     }
 }
@@ -301,9 +298,12 @@ static int directory_free(DIR *dir, bool keep) {
     os_unfair_lock_unlock(&vfd_dir_lock);
     int fd = dir->__dd_fd;
     if (!found) {
-        if (keep && (dir->__dd_fd = darwin_fd_private(fcntl(fd, F_DUPFD_CLOEXEC, 0))) < 0) {
-            dir->__dd_fd = fd;
-            return -1;
+        if (keep) {
+            int copy = darwin_fd_private(HOST_CALL(fcntl(fd, F_DUPFD_CLOEXEC, 0)));
+            if (copy < 0) {
+                return shim_result(copy);
+            }
+            dir->__dd_fd = copy;
         }
         return closedir(dir) != 0 ? -1 : keep ? fd : 0;
     }
@@ -363,7 +363,8 @@ static void shim_seekdir(DIR *dir, long token) {
             dir->__dd_loc = 0;
             dir->__dd_size = 0;
             dir->__dd_flags &= ~__DTF_ATEND;
-            while ((size_t)dir->__dd_loc < item->offset && vfd_dir_readdir(d)) {}
+            struct dirent *entry;
+            while ((size_t)dir->__dd_loc < item->offset && vfd_dir_readdir(d, &entry) > 0) {}
             return;
         }
     }
@@ -402,49 +403,60 @@ int darwin_closedir(DIR *dir) {
 #endif
 
 DIR *shim_opendir(const char *path) {
-    int fd = darwin_open_at(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int fd = HOST_CALL(darwin_open_at(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0));
     if (fd < 0) {
+        errno = -fd;
         return nullptr;
     }
-    DIR *dir = darwin_fdopendir(fd);
-    if (dir == nullptr) {
-        darwin_close_keep_errno(fd);
+    DIR *dir;
+    int result = HOST_CALL((dir = darwin_fdopendir(fd)) ? 0 : -1);
+    if (!dir) {
+        HOST_CALL(shim_close(fd));
+        errno = -result;
     }
     return dir;
 }
 DARWIN_SHIM(opendir)
 
-struct dirent *shim_readdir(DIR *dir) {
+int darwin_readdir(DIR *dir, struct dirent **out) {
 #ifndef DARWIN_WORKER
     vfd_dir *vd = vfd_dir_find(dir);
     if (vd) {
-        return vfd_dir_readdir(vd);
+        return vfd_dir_readdir(vd, out);
     }
 #endif
-    if (!dir->__dd_loc && darwin_process_fd_directory(dirfd(dir))) {
+    int fd = HOST_CALL(dirfd(dir));
+    if (!dir->__dd_loc && darwin_process_fd_directory(fd)) {
         size_t length;
-        char *entries = darwin_descriptor_entries(dirfd(dir), &length);
+        char *entries;
+        int result = HOST_CALL((entries = darwin_descriptor_entries(fd, &length)) ? 0 : -1);
         if (!entries) {
-            return nullptr;
+            return result;
         }
-        char *buffer = guest_malloc(MAX(length, 1));
+        char *buffer;
+        HOST_CALL((buffer = guest_malloc(MAX(length, 1))) ? 0 : -1);
         if (!buffer) {
             runtime_free(entries);
-            return nullptr;
+            return -ENOMEM;
         }
         memcpy(buffer, entries, length);
         runtime_free(entries);
-        guest_free(dir->__dd_buf);
+        HOST_CALL((guest_free(dir->__dd_buf), 0));
         dir->__dd_buf = buffer;
         dir->__dd_len = (int)length;
         dir->__dd_size = length;
         dir->__dd_flags |= __DTF_SKIPREAD | __DTF_ATEND;
     }
-    struct dirent *entry = readdir(dir);
-    if (entry) {
-        darwin_directory_mount_entry(dirfd(dir), entry);
+    int result = HOST_CALL((*out = readdir(dir)) ? 1 : -1);
+    if (result > 0) {
+        darwin_directory_mount_entry(fd, *out);
     }
-    return entry;
+    return result;
+}
+
+struct dirent *shim_readdir(DIR *dir) {
+    struct dirent *entry;
+    return shim_result(darwin_readdir(dir, &entry)) > 0 ? entry : nullptr;
 }
 DARWIN_SHIM(readdir)
 
@@ -454,13 +466,10 @@ static DIR *shim___opendir2(const char *path, int) {
 DARWIN_SHIM(__opendir2)
 
 int shim_readdir_r(DIR *dir, struct dirent *entry, struct dirent **result) {
-    int saved = errno;
-    errno = 0;
-    struct dirent *item = shim_readdir(dir);
-    int error = item == nullptr ? errno : 0;
-    *result = item != nullptr ? memcpy(entry, item, item->d_reclen) : nullptr;
-    errno = saved;
-    return error;
+    struct dirent *item;
+    int status = darwin_readdir(dir, &item);
+    *result = status > 0 ? memcpy(entry, item, item->d_reclen) : nullptr;
+    return status < 0 ? -status : 0;
 }
 DARWIN_SHIM(readdir_r)
 
@@ -542,17 +551,15 @@ static int shim_dirstatat_np(int dirfd, const char *path, int flags, void *stats
     if (darwin_vfd_is_virtual(fd)) {
         // DIRSTAT_FAST_ONLY, for volumes that keep the statistics.
         if ((flags & 1) != 0) {
-            shim_close(fd);
+            HOST_CALL(shim_close(fd));
             errno = ENOTSUP;
             return -1;
         }
-        int saved = errno;
         directory_statistics statistics = {};
         linked_files linked = {};
-        directory_measure(fd, &statistics, &linked);
+        HOST_CALL((directory_measure(fd, &statistics, &linked), 0));
         runtime_free(linked.files);
         memcpy(stats, &statistics, MIN(size, sizeof(statistics)));
-        errno = saved;
         return 0;
     } else {
         int (*measure)(int, const char *, int, void *, size_t) = dlsym(RTLD_DEFAULT, "dirstatat_np");
@@ -562,7 +569,7 @@ static int shim_dirstatat_np(int dirfd, const char *path, int flags, void *stats
             errno = ENOSYS;
         }
     }
-    darwin_close_keep_errno(fd);
+    HOST_CALL(shim_close(fd));
     return result;
 }
 DARWIN_SHIM(dirstatat_np)
@@ -618,69 +625,68 @@ typedef struct {
 } scan_filter;
 
 static int scan_fd(int fd, struct dirent ***out, scan_filter filter) {
-    int duplicate = shim_fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    int duplicate = HOST_CALL(shim_fcntl(fd, F_DUPFD_CLOEXEC, 0));
     if (duplicate < 0) {
-        return -1;
+        return shim_result(duplicate);
     }
-    DIR *dir = darwin_fdopendir(duplicate);
-    if (dir == nullptr) {
-        darwin_close_keep_errno(duplicate);
-        return -1;
+    DIR *dir;
+    int result = HOST_CALL((dir = darwin_fdopendir(duplicate)) ? 0 : -1);
+    if (!dir) {
+        HOST_CALL(shim_close(duplicate));
+        return shim_result(result);
     }
     size_t count = 0;
     size_t capacity = 32;
-    struct dirent **entries = guest_malloc(capacity * sizeof(*entries));
-    if (entries == nullptr) {
-        goto fail;
-    }
+    struct dirent **entries;
+    result = HOST_CALL((entries = guest_malloc(capacity * sizeof(*entries))) ? 0 : -1);
     struct dirent *entry;
-    while ((entry = shim_readdir(dir)) != nullptr) {
-        if ((filter.select != nullptr && filter.select(entry) == 0) ||
-            (filter.select_block != nullptr && filter.select_block(entry) == 0)) {
+    while (result >= 0 && (result = darwin_readdir(dir, &entry)) > 0) {
+        if ((filter.select && !HOST_CALL((int)(filter.select(entry) != 0))) ||
+            (filter.select_block && !HOST_CALL((int)(filter.select_block(entry) != 0)))) {
             continue;
         }
         if (count == capacity) {
-            struct dirent **grown = guest_realloc(entries, capacity * 2 * sizeof(*entries));
-            if (grown == nullptr) {
-                goto fail;
+            struct dirent **grown;
+            result = HOST_CALL((grown = guest_realloc(entries, capacity * 2 * sizeof(*entries))) ? 0 : -1);
+            if (!grown) {
+                break;
             }
             entries = grown;
             capacity *= 2;
         }
-        struct dirent *copy = guest_malloc(entry->d_reclen);
-        if (copy == nullptr) {
-            goto fail;
+        struct dirent *copy;
+        result = HOST_CALL((copy = guest_malloc(entry->d_reclen)) ? 0 : -1);
+        if (!copy) {
+            break;
         }
         memcpy(copy, entry, entry->d_reclen);
         entries[count++] = copy;
     }
-    darwin_closedir(dir);
+    HOST_CALL(darwin_closedir(dir));
+    if (result < 0) {
+        while (count > 0) {
+            HOST_CALL((guest_free(entries[--count]), 0));
+        }
+        HOST_CALL((guest_free(entries), 0));
+        return shim_result(result);
+    }
     if (filter.compare != nullptr) {
-        qsort(entries, count, sizeof(*entries), (int (*)(const void *, const void *))filter.compare);
+        HOST_CALL((qsort(entries, count, sizeof(*entries), (int (*)(const void *, const void *))filter.compare), 0));
     } else if (filter.compare_block != nullptr) {
-        qsort_b(entries, count, sizeof(*entries), (int (^)(const void *, const void *))filter.compare_block);
+        HOST_CALL(
+            (qsort_b(entries, count, sizeof(*entries), (int (^)(const void *, const void *))filter.compare_block), 0));
     }
     *out = entries;
     return (int)count;
-
-fail:;
-    int saved = errno;
-    while (count > 0) {
-        guest_free(entries[--count]);
-    }
-    guest_free(entries);
-    darwin_closedir(dir);
-    errno = saved;
-    return -1;
 }
 
 static int scan_at(int dirfd, const char *path, struct dirent ***out, scan_filter filter) {
-    int fd = darwin_open_at(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int fd = HOST_CALL(darwin_open_at(dirfd, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0));
     if (fd < 0) {
-        return -1;
+        return shim_result(fd);
     }
     int result = scan_fd(fd, out, filter);
-    darwin_close_keep_errno(fd);
+    HOST_CALL(shim_close(fd));
     return result;
 }
 

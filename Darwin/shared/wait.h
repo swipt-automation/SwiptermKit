@@ -2,6 +2,7 @@
 
 #include "shared/gate.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/event.h>
 #include <sys/select.h>
@@ -11,7 +12,8 @@
 #include <sys/wait.h>
 
 // The system calls that block, none of which is a cancellation point. A signal ends them, and unless they are in the
-// second group the entry then makes the call again where XNU would.
+// second group the entry then makes the call again where XNU would. When only the host interrupted one in a worker, the
+// entry makes those of DARWIN_WAIT_RESTARTING and gate_undisturbed again, and the caller deals with the others.
 
 #define DARWIN_WAIT_0(call, a, b, c, d, e, f, g, h, ...)                                                               \
     gate_wait((uintptr_t)(a), (uintptr_t)(b), (uintptr_t)(c), (uintptr_t)(d), (uintptr_t)(e), (uintptr_t)(f),          \
@@ -27,6 +29,25 @@ static inline intptr_t gate_restarts(intptr_t result) {
         }
     }
     return result;
+}
+
+// Whether only the host interrupted a wait, as it does when a debugger attaches or detaches. A worker then goes on
+// waiting.
+static inline bool wait_interrupted_by_host(void) {
+#ifdef DARWIN_WORKER
+    return !gate_was_interrupted(darwin_gate_current());
+#else
+    return false;
+#endif
+}
+
+static inline bool wait_disturbed(intptr_t result) {
+    return result == -1 && errno == EINTR && wait_interrupted_by_host();
+}
+
+// For a call that XNU never makes again after a signal.
+static inline intptr_t gate_undisturbed(intptr_t result) {
+    return wait_disturbed(result) ? gate_restarts(result) : result;
 }
 
 // Fails like one of these.
@@ -111,33 +132,67 @@ static inline int wait_waitid(idtype_t type, id_t id, siginfo_t *info, int optio
 
 // MARK: - Not made again
 
+// The file can be there already when a call that has to create it is interrupted.
+static inline intptr_t gate_opened(intptr_t result, int flags) {
+    return (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL) ? result : gate_undisturbed(result);
+}
+
 static inline int wait_open(const char *path, int flags, mode_t mode) {
-    return (int)DARWIN_WAIT(SYS_open_nocancel, path, flags, mode);
+    return (int)gate_opened(DARWIN_WAIT(SYS_open_nocancel, path, flags, mode), flags);
 }
 
 static inline int wait_openat(int fd, const char *path, int flags, mode_t mode) {
-    return (int)DARWIN_WAIT(SYS_openat_nocancel, fd, path, flags, mode);
+    return (int)gate_opened(DARWIN_WAIT(SYS_openat_nocancel, fd, path, flags, mode), flags);
 }
 
-static inline int wait_connect(int fd, const struct sockaddr *address, socklen_t length) {
-    return (int)DARWIN_WAIT(SYS_connect_nocancel, fd, address, length);
-}
-
-static inline int wait_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t association, unsigned flags,
-                                const struct iovec *vectors, unsigned count, size_t *sent, sae_connid_t *connection) {
-    return (int)DARWIN_WAIT(SYS_connectx, fd, endpoints, association, flags, vectors, count, sent, connection);
+static inline int wait_openat_dprotected_np(int fd, const char *path, int flags, int protection_class,
+                                            int protection_flags, mode_t mode) {
+    intptr_t result = DARWIN_WAIT(SYS_openat_dprotected_np, fd, path, flags, protection_class, protection_flags, mode);
+    return (int)gate_opened(result, flags);
 }
 
 static inline int wait_fsync(int fd) {
-    return (int)DARWIN_WAIT(SYS_fsync_nocancel, fd);
+    return (int)gate_undisturbed(DARWIN_WAIT(SYS_fsync_nocancel, fd));
 }
 
 static inline int wait_fdatasync(int fd) {
-    return (int)DARWIN_WAIT(SYS_fdatasync, fd);
+    return (int)gate_undisturbed(DARWIN_WAIT(SYS_fdatasync, fd));
 }
 
 static inline int wait_poll(struct pollfd *files, nfds_t count, int timeout) {
     return (int)DARWIN_WAIT(SYS_poll_nocancel, files, count, timeout);
+}
+
+// The connection goes on without the call that made it, which would fail if it was made again.
+static inline int gate_connected(int fd, int result) {
+    if (!wait_disturbed(result)) {
+        return result;
+    }
+    struct pollfd file = {.fd = fd, .events = POLLOUT};
+    do {
+        result = wait_poll(&file, 1, -1);
+    } while (wait_disturbed(result));
+    int error = 0;
+    if (result < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &(socklen_t){sizeof(error)}) != 0) {
+        return -1;
+    }
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
+static inline int wait_connect(int fd, const struct sockaddr *address, socklen_t length) {
+    return gate_connected(fd, (int)DARWIN_WAIT(SYS_connect_nocancel, fd, address, length));
+}
+
+static inline int wait_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t association, unsigned flags,
+                                const struct iovec *vectors, unsigned count, size_t *sent, sae_connid_t *connection) {
+    int result = (int)DARWIN_WAIT(SYS_connectx, fd, endpoints, association, flags, vectors, count, sent, connection);
+    // XNU reports that it sent nothing when it was interrupted while it queued the data, even if it took some
+    // (xnu-12377.121.6, bsd/netinet/tcp_usrreq.c, tcp_usr_connectx_common).
+    return vectors ? result : gate_connected(fd, result);
 }
 
 static inline int wait_select(int count, fd_set *read, fd_set *write, fd_set *error, struct timeval *timeout) {
@@ -170,4 +225,15 @@ static inline int wait_pselect(int count, fd_set *read, fd_set *write, fd_set *e
 
 static inline int wait_sigsuspend(sigset_t mask) {
     return (int)gate_masked(DARWIN_WAIT(SYS_sigsuspend_nocancel, mask), mask);
+}
+
+// Like wait_disturbed for these two. Without a signal to deliver, XNU leaves the thread with the mask of the wait,
+// which the next one would take for the one to return to (xnu-12377.121.6, pselect_nocancel and sigsuspend_nocancel).
+static inline bool wait_masked_disturbed(intptr_t result, sigset_t previous) {
+    if (!wait_disturbed(result)) {
+        return false;
+    }
+    darwin_gate_current()->masked = false;
+    darwin_gate_mask(SIG_SETMASK, &previous, nullptr);
+    return true;
 }

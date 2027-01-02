@@ -27,6 +27,8 @@ int darwin_vfd_fork_prepare(fs_transfer_ref *transfer);
 void darwin_vfd_fork_child(void);
 #endif
 
+// Internal descriptor operations return negative error codes on failure.
+
 // Whether only this process knows the descriptor.
 bool darwin_vfd_is_virtual(int fd);
 bool darwin_vfd_get_file(int fd, darwin_vfd_file *file);
@@ -46,13 +48,13 @@ void darwin_vfd_host_closed(int fd);
 // Returns a descriptor of the host that stands for `fd` in a message, until darwin_vfd_sent.
 int darwin_vfd_send(int fd);
 void darwin_vfd_sent(int token, bool delivered);
-// Returns the descriptor for one that a message contained, and -ENOENT if that does not stand for another.
+// Returns the descriptor for one that a message contained, and -EFTYPE if that does not stand for another.
 int darwin_vfd_receive(int token);
 
 // Lets go of the open file, but not of the number, and returns whether the descriptor was virtual.
 bool darwin_vfd_release(int fd, int *error_out);
 // Makes `target`, for which the kernel has the same as for `fd` already, the same open file.
-bool darwin_vfd_share(int fd, int target, uint8_t flags);
+int darwin_vfd_share(int fd, int target, uint8_t flags);
 // darwin_vfd_use_host for a standard descriptor that host code used before it got another open file.
 void darwin_vfd_use_standard(int fd);
 void darwin_vfd_close_all(bool only_close_on_exec);
@@ -74,10 +76,12 @@ int darwin_vfd_sync_volume(int fd, bool full_sync);
 int darwin_vfd_remaining(int fd, int64_t *count_out);
 int darwin_vfd_flock(int fd, int operation);
 int darwin_vfd_fcntl(int fd, int command, intptr_t argument);
-int darwin_vfd_ioctl(int fd, unsigned long request, void *argument);
+int darwin_vfd_control(int fd, unsigned long request, void *argument);
 int darwin_vfd_fstat(int fd, struct stat *info);
 ssize_t darwin_vfd_getdirentries(int fd, char *buffer, size_t size, off_t *base);
 
+// Guest-facing operations report errors through errno.
+int darwin_vfd_ioctl(int fd, unsigned long request, void *argument);
 // For descriptors of any kind.
 ssize_t darwin_fd_read(int fd, void *buffer, size_t size);
 ssize_t darwin_fd_write(int fd, const void *buffer, size_t size);
@@ -90,7 +94,8 @@ void darwin_fd_unmap(void *address, size_t size);
 
 // Returns false when the kernel knows the working directory.
 bool darwin_vfd_get_cwd(darwin_vfd_file *file);
-int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread);
+bool darwin_vfd_resource_cwd(char path[DARWIN_PATH_MAX]);
+int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread, int fd);
 void darwin_vfd_clear_cwd(bool thread);
 // Makes the directory of the calling thread that of the process. Returns false if the thread has none of its own.
 bool darwin_vfd_hand_over_cwd(void);
@@ -102,11 +107,10 @@ int darwin_vfd_inode_path(const darwin_mounts *mounts, struct fs_client *client,
                           char guest[DARWIN_PATH_MAX]);
 // Completes the node with the file of a virtual descriptor, or the working directory for AT_FDCWD. A file that has no
 // path any more is at the root of its volume.
-bool darwin_vfd_locate(const darwin_mounts *mounts, int fd, bool need_path, darwin_node *node);
-bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *file, bool need_path,
-                            darwin_node *node);
+int darwin_vfd_locate(const darwin_mounts *mounts, int fd, bool need_path, darwin_node *node);
+int darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *file, bool need_path, darwin_node *node);
 
-// The virtual descriptors in ascending order, on the heap of the host. Returns -1 without memory.
+// The virtual descriptors in ascending order, on the heap of the host. Returns -ENOMEM without memory.
 int darwin_vfd_snapshot(int **fds_out);
 
 short darwin_vfd_poll_events(int fd, short events);
@@ -114,7 +118,13 @@ short darwin_vfd_poll_events(int fd, short events);
 void *darwin_vfd_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset);
 // Forgets the mappings of files in the range, which the caller unmaps.
 void darwin_vfd_munmap(void *address, size_t size);
-bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out);
+int darwin_vfd_map(void *address, size_t size, int protection, int flags, int fd, off_t offset, void **out);
+int darwin_map_host(void *address, size_t size, int protection, int flags, int fd, off_t offset, void **out);
+int darwin_reserve_file(void *address, size_t size, int protection, int flags, void **out);
+#ifndef DARWIN_WORKER
+int darwin_unmap_host(void *address, size_t size);
+#endif
+int darwin_vfd_msync(void *address, size_t size, int flags);
 void darwin_vfd_reset_mmaps(void);
 
 // Return an error code. The program that receives `transfer` gets the files with darwin_vfd_import. Without that the

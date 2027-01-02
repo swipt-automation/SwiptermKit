@@ -82,7 +82,7 @@ static void perform(darwin_assignment *assignment) {
         program_close_files(false);
         program_end_session();
         bool recycle;
-        if (darwin_client_fail(worker_process.broker, error, message, !worker_tainted, &recycle) != 0 || !recycle) {
+        if (darwin_client_fail(worker_process.broker, error, message, worker_reusable(), &recycle) != 0 || !recycle) {
             (_exit)(0);
         }
         process_free(message);

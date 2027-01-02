@@ -9,7 +9,7 @@ BASE_CFLAGS := -std=gnu2x -O2 -g -fno-common -fblocks -fno-autolink -Wall -Wextr
 CASFLAGS := -fdepscan=inline "-fdepscan-prefix-map=$(ROOT)=/^src"
 CFLAGS := $(BASE_CFLAGS) -MMD -MP $(CASFLAGS)
 # Only the entries of the kernel layer are cancellation points.
-KERNEL_CFLAGS := -D__DARWIN_NON_CANCELABLE=1
+KERNEL_CFLAGS = -D__DARWIN_NON_CANCELABLE=1 -DDARWIN_GATE_ENTRIES $(if $(filter shared/gate.S,$<),-I$(dir $@))
 APFS := $(wildcard apfs/*.c)
 APFS_PURE := apfs/apfs_unicode.c
 HOT := $(APFS) control/fs_server.c control/fs_volume.c shared/fs_client.c runner/filesystem/vfd.c
@@ -27,7 +27,7 @@ BINARY := $(BUILD)/swipterm-darwin-runner
 # KERNEL_CHECK looks for are functions from above that would run inside.
 KERNEL_COMMON := $(filter-out shared/directory.c shared/host_calls.c shared/plist.c shared/universal.c shared/utmpx/%,$(SHARED)) \
 	shared/fs_client.c $(APFS_PURE) runner/kernel.c runner/shim.c \
-	$(addprefix runner/filesystem/,attributes.c descriptors.c directory.c image_volume.c kqueue.c mmap.c mounts.c \
+	$(addprefix runner/filesystem/,attributes.c descriptor_calls.c descriptors.c directory.c image_volume.c io.c kqueue.c mmap.c mounts.c \
 	nodes.c open.c paths.c private_calls.c quarantine.c resolve.c root.c statfs.c translate.c vfd.c xattr.c) \
 	$(addprefix runner/process/,credentials.c file_actions.c instructions.c limits.c proc_info.c procinfo.c signal.c spawn.c \
 	system_call.c task.c) \
@@ -46,7 +46,7 @@ GUEST := $(addprefix runner/loader/,link.c images.c host.c search.c missing.c dy
 	segments.c fixups.c classes.c sections.c signature.c) \
 	$(addprefix runner/process/,credentials.c shell.c file_actions.c executable.c spawn.c responsibility.c system_call.c) \
 	$(addprefix runner/filesystem/,directory.c root.c fts.c temporary.c copy.c xattr.c paths.c open.c statfs.c \
-	quarantine.c descriptors.c translate.c vfd.c mmap.c private_calls.c host_paths.c libquarantine.c listing.c \
+	quarantine.c descriptor_calls.c descriptors.c io.c translate.c vfd.c mmap.c private_calls.c host_paths.c libquarantine.c listing.c \
 	security.c streams.c) $(wildcard runner/sandbox/*.c) \
 	$(addprefix runner/system/,environment.c user_directories.c utmpx.c wtmpx.c) shared/program.c shared/utmpx/utmpx.c
 ADAPTED := $(filter-out $(GUEST) shared/fs_client.c $(APFS_PURE) runner/main.c runner/allocation.c runner/state.c \
@@ -106,14 +106,17 @@ $(foreach source,$(filter-out $(GUEST) $(ADAPTED),$(WORKER)),$(eval $(call compi
 UNGATED := sed -nE 's/^DARWIN_UNGATED\(([A-Za-z0-9_]+)\)$$/_\1/p'
 
 define kernel
-$(1)/kernel.o: $(foreach source,$(2),$(call $(3),$(source))) $$(KERNEL_IMPORTS) $$(KERNEL_CHECK) Makefile
+$(call $(3),shared/gate.S): $(1)/entries.inc
+$(1)/entries.inc: $(foreach source,$(filter-out shared/gate.S,$(2)),$(call $(3),$(source))) $$(KERNEL_CHECK) Makefile
+	@{ xcrun nm -gUj $$(filter %.o,$$^); xcrun otool -rv $$(filter %.o,$$^); \
+		xcrun dwarfdump --debug-info $$(filter %.o,$$^); } | awk -f $$(KERNEL_CHECK) > $$@.tmp && mv $$@.tmp $$@
+
+$(1)/kernel.o: $(foreach source,$(2),$(call $(3),$(source))) $$(KERNEL_IMPORTS) Makefile
 	@$$(UNGATED) $(2) > $(1)/kernel.ungated
 	@{ printf 'call_*\ncancel_*\n'; xcrun nm -gUj $$(filter %.o,$$^) | grep -xFf $(1)/kernel.ungated; } > $(1)/kernel.exports
 	@$$(CC) -nostdlib -r -o $$@ $$(filter %.o,$$^) -Wl,-exported_symbols_list,$(1)/kernel.exports
 	@imports=$$$$(xcrun nm -uj $$@ | grep -vxFf $$(KERNEL_IMPORTS)); [ -z "$$$$imports" ] || \
 		{ echo "error: the kernel layer uses" $$$$imports; rm $$@; exit 1; }
-	@{ xcrun nm -gUj $$@; xcrun otool -rv $$@; xcrun dwarfdump --debug-info $$(filter %.o,$$^); } | \
-		awk -f $$(KERNEL_CHECK) || { rm $$@; exit 1; }
 
 # A header that is as it was does not count as changed.
 $(1)/calls.stamp: $(1)/kernel.o

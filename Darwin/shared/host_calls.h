@@ -7,9 +7,11 @@
     X(open)                                                                                                            \
     X(openat)                                                                                                          \
     X(open_dprotected_np)                                                                                              \
+    X(openat_dprotected_np)                                                                                            \
     X(__open_extended)                                                                                                 \
-    X(guarded_open_np) X(guarded_open_dprotected_np) X(close) X(guarded_close_np) X(change_fdguard_np) X(dup) X(dup2)  \
-        X(dup3) X(fcntl) X(ioctl) X(flock) X(read) X(readv) X(pread) X(preadv) X(write) X(writev) X(pwrite) X(pwritev) \
+    X(guarded_open_np)                                                                                                 \
+    X(guarded_open_dprotected_np) X(close) X(guarded_close_np) X(change_fdguard_np) X(dup) X(dup2) X(dup3) X(fcntl)    \
+        X(ioctl) X(flock) X(read) X(readv) X(pread) X(preadv) X(write) X(writev) X(pwrite) X(pwritev)                  \
             X(guarded_write_np) X(guarded_pwrite_np) X(guarded_writev_np) X(lseek) X(ftruncate) X(truncate) X(fsync)   \
                 X(fdatasync) X(mmap) X(munmap) X(msync) X(sendfile) X(fileport_makeport) X(stat) X(lstat) X(fstat) X(  \
                     fstatat) X(__stat64_extended) X(__lstat64_extended) X(__fstat64_extended) X(statfs) X(fstatfs)     \

@@ -151,7 +151,7 @@ static int access_all(const struct accessx_descriptor *list, size_t size, int *o
             count = MIN(count, offset / sizeof(*list));
             path = (const char *)list + offset;
         }
-        results[i] = shim_faccessat(AT_FDCWD, path, list[i].ad_flags, AT_EACCESS) == 0 ? 0 : errno;
+        results[i] = -HOST_CALL(shim_faccessat(AT_FDCWD, path, list[i].ad_flags, AT_EACCESS));
     }
     return copyout(results, out, count * sizeof(*results)) ? 0 : -1;
 }
@@ -166,9 +166,7 @@ static int shim_accessx_np(const struct accessx_descriptor *list, size_t size, i
         return -1;
     }
     int result = access_all(copy, size, results);
-    int saved = errno;
-    runtime_free(copy);
-    errno = saved;
+    HOST_CALL((runtime_free(copy), 0));
     return result;
 }
 DARWIN_CALL(accessx_np)
@@ -377,29 +375,23 @@ int shim_truncate(const char *path, off_t length) {
 DARWIN_CALL(truncate)
 
 int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
-    int saved = errno;
-    int result = 0;
+    int status = HOST_CALL(shim_mkdirat(dirfd, path, mode));
     struct stat info;
-    char *parent = nullptr;
-    if (shim_mkdirat(dirfd, path, mode) == 0) {
-        goto done;
+    if (status == -EEXIST || status == -EISDIR) {
+        return status == -EISDIR                                ? EEXIST
+               : HOST_CALL(shim_fstatat(dirfd, path, &info, 0)) ? EIO
+               : S_ISDIR(info.st_mode)                          ? EEXIST
+                                                                : ENOTDIR;
     }
-    if (errno == EEXIST || errno == EISDIR) {
-        result = errno == EISDIR                            ? EEXIST
-                 : shim_fstatat(dirfd, path, &info, 0) != 0 ? EIO
-                 : S_ISDIR(info.st_mode)                    ? EEXIST
-                                                            : ENOTDIR;
-        goto done;
+    if (status != -ENOENT) {
+        return -status;
     }
-    if (errno != ENOENT) {
-        result = errno;
-        goto done;
+    char *parent;
+    status = HOST_CALL((parent = copyin_text(path)) ? 0 : -1);
+    if (status < 0) {
+        return -status;
     }
-    parent = copyin_text(path);
-    if (parent == nullptr) {
-        result = errno;
-        goto done;
-    }
+    int result = 0;
     size_t length = strlen(parent);
     for (;;) {
         if (length > 2 && parent[length - 1] == '.' && parent[length - 2] == '/') {
@@ -411,13 +403,13 @@ int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
         }
     }
     parent[length] = '\0';
-    char *target = runtime_strdup(parent);
-    if (target == nullptr) {
+    char *target;
+    if (HOST_CALL((target = runtime_strdup(parent)) ? 0 : -1) < 0) {
         result = ENOMEM;
         goto done;
     }
-    if (shim_mkdirat(dirfd, target, mode) == 0) {
-        runtime_free(target);
+    if (HOST_CALL(shim_mkdirat(dirfd, target, mode)) == 0) {
+        HOST_CALL((runtime_free(target), 0));
         goto done;
     }
     unsigned depth = 0;
@@ -430,53 +422,54 @@ int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
         }
         *slash = '\0';
         depth++;
-        if (shim_mkdirat(dirfd, parent, S_IRWXU | S_IRWXG | S_IRWXO) == 0) {
-            if (shim_fstatat(dirfd, parent, &info, 0) != 0) {
+        status = HOST_CALL(shim_mkdirat(dirfd, parent, S_IRWXU | S_IRWXG | S_IRWXO));
+        if (status == 0) {
+            if (HOST_CALL(shim_fstatat(dirfd, parent, &info, 0)) != 0) {
                 result = ENOENT;
                 break;
             }
             if ((info.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR)) {
                 fixed_mode = info.st_mode | S_IWUSR | S_IXUSR;
-                if (shim_fchmodat(dirfd, parent, fixed_mode, 0) != 0) {
+                if (HOST_CALL(shim_fchmodat(dirfd, parent, fixed_mode, 0)) != 0) {
                     result = ENOENT;
                 }
             }
             break;
         }
-        if (errno == EEXIST) {
-            if (shim_fstatat(dirfd, parent, &info, 0) != 0 || !S_ISDIR(info.st_mode)) {
+        if (status == -EEXIST) {
+            if (HOST_CALL(shim_fstatat(dirfd, parent, &info, 0)) != 0 || !S_ISDIR(info.st_mode)) {
                 result = ENOTDIR;
             }
             break;
         }
-        if (errno != ENOENT) {
-            result = errno;
+        if (status != -ENOENT) {
+            result = -status;
             break;
         }
     }
     while (result == 0 && depth > 1) {
         parent[strlen(parent)] = '/';
         depth--;
-        if (shim_mkdirat(dirfd, parent, S_IRWXU | S_IRWXG | S_IRWXO) != 0) {
-            if (errno != EEXIST) {
-                result = errno;
+        status = HOST_CALL(shim_mkdirat(dirfd, parent, S_IRWXU | S_IRWXG | S_IRWXO));
+        if (status != 0) {
+            if (status != -EEXIST) {
+                result = -status;
             }
             continue;
         }
-        if (fixed_mode != 0 && shim_fchmodat(dirfd, parent, fixed_mode, 0) != 0) {
+        if (fixed_mode != 0 && HOST_CALL(shim_fchmodat(dirfd, parent, fixed_mode, 0)) != 0) {
             result = ENOENT;
         }
     }
-    if (result == 0 && shim_mkdirat(dirfd, target, mode) != 0) {
-        result = errno;
-        if (errno == EEXIST && shim_fstatat(dirfd, target, &info, 0) == 0 && !S_ISDIR(info.st_mode)) {
+    if (result == 0) {
+        result = -HOST_CALL(shim_mkdirat(dirfd, target, mode));
+        if (result == EEXIST && HOST_CALL(shim_fstatat(dirfd, target, &info, 0)) == 0 && !S_ISDIR(info.st_mode)) {
             result = ENOTDIR;
         }
     }
-    runtime_free(target);
+    HOST_CALL((runtime_free(target), 0));
 done:
-    runtime_free(parent);
-    errno = saved;
+    HOST_CALL((runtime_free(parent), 0));
     return result;
 }
 DARWIN_CALL(mkpathat_np)

@@ -15,6 +15,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 enum : size_t { ARGUMENTS = 8 };
 
 typedef struct {
@@ -164,7 +166,6 @@ static const function functions[] = {
     CALL(getattrlist),
     CALL(setattrlist),
     CALL(getdirentriesattr),
-    CALL(exchangedata),
     CALL(searchfs),
     CALL(fgetattrlist),
     CALL(fsetattrlist),
@@ -213,7 +214,6 @@ static const function functions[] = {
     CALL(kevent_qos),
     CALL(lchown),
     CALL(fsgetpath, .wide = true),
-    CALL(fsgetpath_ext, .wide = true),
     CALL(fileport_makeport),
     CALL(fileport_makefd),
     CALL(guarded_open_np, .fixed = 4),
@@ -224,7 +224,6 @@ static const function functions[] = {
     CALL(guarded_pwrite_np, .wide = true),
     CALL(guarded_writev_np, .wide = true),
     CALL(change_fdguard_np),
-    CALL(openbyid_np),
     CALL(clonefileat),
     CALL(fclonefileat),
     CALL_AS(openat, "__openat"),
@@ -249,13 +248,15 @@ static const function functions[] = {
 static void invoke(darwin_system_call *call, uintptr_t address, function kind, const uintptr_t *arguments) {
     uintptr_t (*target)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                         uintptr_t, uintptr_t) = (void *)address;
-    errno = 0;
-    uintptr_t value = target(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
-                             arguments[6], arguments[7], arguments[kind.fixed], arguments[kind.fixed + 1]);
+    uintptr_t value;
+    int status =
+        HOST_CALL((value = target(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
+                                  arguments[6], arguments[7], arguments[kind.fixed], arguments[kind.fixed + 1])),
+                  (kind.wide ? (intptr_t)value : (int)value) == -1 ? -1 : 0);
     if (!kind.wide) {
         value = (uint32_t)value;
     }
-    call->error = value == (kind.wide ? UINTPTR_MAX : UINT32_MAX) ? errno : 0;
+    call->error = -status;
     call->values[0] = value;
 }
 
@@ -289,7 +290,7 @@ static bool adapt_action(darwin_system_call *call) {
     if (call->number != SYS_sigaction || !call->arguments[1]) {
         return true;
     }
-    if (!copyin((const void *)call->arguments[1], &raw, sizeof(raw))) {
+    if (copy_bytes((const void *)call->arguments[1], &raw, sizeof(raw)).number) {
         call->error = EFAULT;
         return false;
     }
@@ -376,11 +377,14 @@ static uintptr_t take_stack(void) {
             return stack;
         }
     }
-    void *stack = mmap(nullptr, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (stack == MAP_FAILED) {
+    void *stack;
+    if (HOST_CALL((stack = mmap(nullptr, STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)) ==
+                          MAP_FAILED
+                      ? -1
+                      : 0) < 0) {
         return 0;
     }
-    mprotect(stack, DARWIN_PAGE_SIZE, PROT_NONE);
+    HOST_CALL(mprotect(stack, DARWIN_PAGE_SIZE, PROT_NONE));
     return (uintptr_t)stack;
 }
 
@@ -392,25 +396,25 @@ static void give_stack(uintptr_t stack) {
             return;
         }
     }
-    munmap((void *)stack, STACK_SIZE);
+    HOST_CALL(munmap((void *)stack, STACK_SIZE));
 }
 
 extern void system_call_enter(void);
 extern void system_call_leave(void);
 
 static void run(darwin_system_call *call) {
-    int saved = errno;
     const uintptr_t *arguments = call->arguments;
     if (!call->target) {
-        errno = 0;
-        intptr_t value = gate_wait(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
-                                   arguments[6], arguments[7], call->number);
-        call->error = call->number >= 0 && value == -1 ? errno : 0;
+        intptr_t value;
+        int status = HOST_CALL((value = gate_wait(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4],
+                                                  arguments[5], arguments[6], arguments[7], call->number)) == -1
+                                   ? -1
+                                   : 0);
+        call->error = call->number >= 0 ? -status : 0;
         call->values[0] = (uintptr_t)value;
     } else if (adapt_action(call)) {
         darwin_system_call_invoke(call);
     }
-    errno = saved;
 }
 
 __asm__(".text\n"

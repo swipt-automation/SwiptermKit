@@ -242,6 +242,7 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
                              darwin_vfd_import(worker_process.id, launch->state.transfer));
     }
     if (!error) {
+        darwin_resource_fork_child();
         error =
             darwin_error(error_message, "publish", "the process", darwin_slot_publish(darwin_self, worker_process.id));
     }

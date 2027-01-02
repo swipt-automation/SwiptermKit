@@ -463,7 +463,7 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
         !image_base_occupied((uintptr_t)cached.base)) {
         int fd = arena_dup_cached_fd(cached.image_id);
         if (fd < 0) {
-            return errno;
+            return -fd;
         }
         *out = (darwin_mapping){
             .fd = fd,
@@ -489,7 +489,7 @@ static int prepare_mapping(const darwin_image *image, int source, darwin_mapping
     }
     int fd = darwin_fd_private(prepared.fd);
     if (fd < 0) {
-        return errno;
+        return -fd;
     }
     arena_slot_state slot = ARENA_SLOT_TAKEN;
     if (prepared.image_id && prepared.slot_base && prepared.slot_size >= image->size &&

@@ -38,6 +38,7 @@ typedef void (^fs_client_inherit_block)(fs_client *client, const fs_session_head
 int fs_clients_begin(pid_t pid, fs_transfer_ref transfer, fs_client_inherit_block inherit);
 // Ends the program, but keeps the connections.
 void fs_clients_end(void);
+bool fs_clients_disconnected(void);
 // For the child of a fork, which has to call fs_clients_begin then.
 void fs_clients_fork_child(void);
 

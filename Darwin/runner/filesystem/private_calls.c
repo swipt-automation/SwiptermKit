@@ -30,7 +30,7 @@
 
 // MARK: - Protected files
 
-int darwin_fd_protect(int fd, int protection_class, int protection_flags) {
+static int protect(int fd, int protection_class, int protection_flags) {
     // The other flags open the encrypted content, which takes an entitlement.
     if (protection_flags != 0) {
         errno = EPERM;
@@ -38,14 +38,13 @@ int darwin_fd_protect(int fd, int protection_class, int protection_flags) {
     }
     return protection_class <= 0 ? 0 : shim_fcntl(fd, F_SETPROTECTIONCLASS, protection_class) < 0 ? -1 : 0;
 }
-DARWIN_ENTRY(darwin_fd_protect)
 
 static int open_protected(int dirfd, const char *path, int flags, mode_t mode, int protection_class,
                           int protection_flags) {
     int fd = darwin_open_at(dirfd, path, flags, mode);
     // The class is for a file that the call makes.
-    if (fd >= 0 && darwin_fd_protect(fd, (flags & O_CREAT) != 0 ? protection_class : 0, protection_flags) != 0) {
-        darwin_close_keep_errno(fd);
+    if (fd >= 0 && protect(fd, (flags & O_CREAT) != 0 ? protection_class : 0, protection_flags) != 0) {
+        HOST_CALL(shim_close(fd));
         return -1;
     }
     return fd;
@@ -67,22 +66,6 @@ static int shim_openat_authenticated_np(int dirfd, const char *path, int flags, 
                : darwin_open_at(dirfd, path, flags, 0);
 }
 DARWIN_CALL(openat_authenticated_np)
-
-static int shim_openbyid_np(fsid_t *fsid, fsobj_id_t *object, int flags) {
-    char path[DARWIN_PATH_MAX];
-    if (darwin_cred_current()->uid != 0) {
-        errno = EPERM;
-        return -1;
-    }
-    fsobj_id_t wanted;
-    if (!copyin(object, &wanted, sizeof(wanted))) {
-        return -1;
-    }
-    return shim_fsgetpath(path, sizeof(path), fsid, (uint64_t)wanted.fid_generation << 32 | wanted.fid_objno) < 0
-               ? -1
-               : darwin_open_at(AT_FDCWD, path, flags & ~O_CREAT, 0);
-}
-DARWIN_CALL(openbyid_np)
 
 // MARK: - Guarded descriptors, whose guard is only a check
 
@@ -138,15 +121,13 @@ DARWIN_CALL(change_fdguard_np)
 #define FSCTL_SYNC_VOLUME _IOW('A', 1, uint32_t)
 
 static void shim_sync(void) {
-    int saved = errno;
     fs_client *client = nullptr;
     while ((client = fs_client_next(client)) != nullptr) {
         if (fs_client_ready(client)) {
             fs_client_sync(client, false);
         }
     }
-    sync();
-    errno = saved;
+    HOST_CALL((sync(), 0));
 }
 DARWIN_CALL(sync)
 
@@ -169,7 +150,7 @@ static int shim_sync_volume_np(const char *path, int flags) {
 DARWIN_CALL(sync_volume_np)
 
 static int shim_fsync_volume_np(int fd, int flags) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_sync_volume(fd, (flags & SYNC_VOLUME_FULLSYNC) != 0)
+    return darwin_vfd_is_virtual(fd) ? shim_result(darwin_vfd_sync_volume(fd, (flags & SYNC_VOLUME_FULLSYNC) != 0))
            : darwin_fd_visible(fd)   ? ffsctl(fd, FSCTL_SYNC_VOLUME, &flags, 0)
                                      : -1;
 }
@@ -186,11 +167,6 @@ static int shim_fstatfs_ext(int fd, struct statfs *info, int) {
     return darwin_fd_statfs(fd, info);
 }
 DARWIN_CALL(fstatfs_ext)
-
-static ssize_t shim_fsgetpath_ext(char *buffer, size_t size, fsid_t *fsid, uint64_t object, uint32_t) {
-    return shim_fsgetpath(buffer, size, fsid, object);
-}
-DARWIN_CALL(fsgetpath_ext)
 
 static int shim_rename_ext(const char *from, const char *to, unsigned flags) {
     return shim_renamex_np(from, to, flags);
@@ -210,24 +186,10 @@ DARWIN_CALL(stat_with_subsystem)
 
 // MARK: - Calls that macOS refuses
 
-// Without the entitlement for them, which only its own services have.
-static int not_permitted(void) {
-    return shim_fail(EPERM);
-}
-DARWIN_ENTRY(not_permitted)
-DARWIN_CALL_AS(fs_snapshot_create, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_delete, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_list, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_mount, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_rename, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_revert, not_permitted)
-DARWIN_CALL_AS(fs_snapshot_root, not_permitted)
-
-// APFS has no exchangedata and getdirentriesattr, and the volumes do not claim VOL_CAP_INT_SEARCHFS.
+// APFS has no getdirentriesattr, and the volumes do not claim VOL_CAP_INT_SEARCHFS.
 static int not_supported(void) {
     return shim_fail(ENOTSUP);
 }
 DARWIN_ENTRY(not_supported)
-DARWIN_CALL_AS(exchangedata, not_supported)
 DARWIN_CALL_AS(searchfs, not_supported)
 DARWIN_CALL_AS(getdirentriesattr, not_supported)

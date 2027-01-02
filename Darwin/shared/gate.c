@@ -2,10 +2,12 @@
 
 #include "shared/allocation.h"
 #include "shared/lock.h"
+#include "shared/log.h"
 
 #include <mach/thread_switch.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <time.h>
 
 extern int __pthread_kill(mach_port_t thread, int signal);
 extern int __pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
@@ -27,6 +29,8 @@ static darwin_gate *gates;
 static darwin_condition opened;
 
 static const sigset_t all_signals = ~(sigset_t)0;
+
+enum : size_t { GATE_ENTRY_INDEX = GATE_FUNCTION / sizeof(uintptr_t) };
 
 // For a thread inside. The one that closes the gates holds the lock until it opens them, so that no thread is suspended
 // when the lock wakes it.
@@ -256,6 +260,7 @@ void darwin_gate_enter(void) {
         __builtin_trap();
     }
     gate->inside = true;
+    gate->frame[GATE_ENTRY_INDEX] = (uintptr_t)__builtin_return_address(0);
     gate->restarts = gate->cancelable = false;
     atomic_signal_fence(memory_order_seq_cst);
     if (gate->closed) {
@@ -448,7 +453,7 @@ static bool ended(kern_return_t result) {
     return result == KERN_TERMINATED || result == KERN_INVALID_ARGUMENT || result == MACH_SEND_INVALID_DEST;
 }
 
-static bool hold(darwin_gate *gate, bool suspend) {
+static bool hold(darwin_gate *gate, bool suspend, uint64_t *report_at) {
     arm_thread_state64_t state;
     mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
     kern_return_t result = thread_suspend(gate->port);
@@ -463,21 +468,29 @@ static bool hold(darwin_gate *gate, bool suspend) {
         __builtin_trap();
     }
     uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
+    uintptr_t entry = gate->frame[GATE_ENTRY_INDEX] & ~(uintptr_t)GATE_SIGNED_INT32;
     bool stops =
         !gate->inside || gate->resting || (pc >= (uintptr_t)gate_wait_begin && pc <= (uintptr_t)gate_wait_closed);
     gate->suspended = stops && suspend;
     if (!gate->suspended) {
         thread_resume(gate->port);
     }
+    if (!stops && *report_at && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= *report_at) {
+        *report_at = 0;
+        int saved = errno;
+        darwin_log("darwin: still waiting for gate %p after 5 seconds (thread %#x, entry %p, PC %p)\n", (void *)gate,
+                   gate->port, (void *)entry, (void *)pc);
+        errno = saved;
+    }
     return stops;
 }
 
-static bool hold_others(const darwin_gate *self, bool suspend, bool serving) {
+static bool hold_others(const darwin_gate *self, bool suspend, bool serving, uint64_t *report_at) {
     bool all = true;
     for (darwin_gate *gate = gates; gate; gate = gate->next) {
         if (gate != self && !gate->held && gate->serves == serving) {
             gate->closed = true;
-            gate->held = hold(gate, suspend && !serving);
+            gate->held = hold(gate, suspend && !serving, report_at);
             all &= gate->held;
         }
     }
@@ -489,8 +502,10 @@ void darwin_gates_close(bool suspend) {
 
     const darwin_gate *self = darwin_gate_current();
     lock_gates();
+    uint64_t report_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 5 * NSEC_PER_SEC;
     // Those that serve have to until all others stopped.
-    for (unsigned tries = 0; !hold_others(self, suspend, false) || !hold_others(self, suspend, true); ++tries) {
+    for (unsigned tries = 0;
+         !hold_others(self, suspend, false, &report_at) || !hold_others(self, suspend, true, &report_at); ++tries) {
         if (tries < SPINS) {
             darwin_yield();
         } else {

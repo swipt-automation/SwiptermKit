@@ -143,16 +143,14 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
         }
     }
     if (host != files && host != stack_host) {
-        int saved = errno;
         runtime_free(host);
-        errno = saved;
     }
     return result_out;
 }
 
 static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
     if (!darwin_fd_poll_permitted(count)) {
-        return -1;
+        return shim_fail(EINVAL);
     }
     const struct timespec time = {.tv_sec = timeout / 1000, .tv_nsec = timeout % 1000 * 1000000L};
     return copy_poll(files, count,

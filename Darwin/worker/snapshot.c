@@ -278,7 +278,7 @@ int fork_copy(const fork_context *context, uint32_t loader_depth, pid_t *process
                           .context = (uintptr_t)context,
                           .thread = (uintptr_t)thread_current(),
                           .loader_depth = loader_depth,
-                          .tainted = worker_tainted};
+                          .tainted = !worker_reusable()};
     launch_fd *fds = nullptr;
     snapshot snapshot = {};
     darwin_gates_close(true);

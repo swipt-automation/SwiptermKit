@@ -103,9 +103,7 @@ static int apply_filesec_security(const darwin_node *node, int fd, bool has_owne
                  : darwin_node_host_path(node, host) == 0 ? chmodx_np(host, host_sec)
                                                           : -1;
     }
-    int saved = errno;
-    filesec_free(host_sec);
-    errno = saved;
+    HOST_CALL((filesec_free(host_sec), 0));
     return result;
 }
 
@@ -113,22 +111,21 @@ static int apply_filesec(const darwin_node *node, int fd, filesec_t security, bo
     if (security == nullptr) {
         return 0;
     }
-    int entry_errno = errno;
     uid_t uid = keep_id;
     gid_t gid = (gid_t)keep_id;
     mode_t mode = 0;
     guid_t owner_uuid = {}, group_uuid = {};
     acl_t acl = nullptr;
-    if (filesec_get_property(security, FILESEC_OWNER, &uid) != 0) {
+    if (HOST_CALL(filesec_get_property(security, FILESEC_OWNER, &uid)) != 0) {
         uid = keep_id;
     }
-    if (filesec_get_property(security, FILESEC_GROUP, &gid) != 0) {
+    if (HOST_CALL(filesec_get_property(security, FILESEC_GROUP, &gid)) != 0) {
         gid = (gid_t)keep_id;
     }
-    bool has_mode = apply_mode && filesec_get_property(security, FILESEC_MODE, &mode) == 0;
-    bool has_owner_uuid = filesec_get_property(security, FILESEC_UUID, &owner_uuid) == 0;
-    bool has_group_uuid = filesec_get_property(security, FILESEC_GRPUUID, &group_uuid) == 0;
-    bool has_acl = filesec_get_property(security, FILESEC_ACL, &acl) == 0;
+    bool has_mode = apply_mode && HOST_CALL(filesec_get_property(security, FILESEC_MODE, &mode)) == 0;
+    bool has_owner_uuid = HOST_CALL(filesec_get_property(security, FILESEC_UUID, &owner_uuid)) == 0;
+    bool has_group_uuid = HOST_CALL(filesec_get_property(security, FILESEC_GRPUUID, &group_uuid)) == 0;
+    bool has_acl = HOST_CALL(filesec_get_property(security, FILESEC_ACL, &acl)) == 0;
     int result = 0;
     if ((uid != keep_id || gid != (gid_t)keep_id || has_mode) &&
         darwin_node_change_owner(node, fd, has_mode, mode, uid, gid) != 0) {
@@ -138,11 +135,9 @@ static int apply_filesec(const darwin_node *node, int fd, filesec_t security, bo
         result =
             apply_filesec_security(node, fd, has_owner_uuid, &owner_uuid, has_group_uuid, &group_uuid, has_acl, acl);
     }
-    int saved = result == 0 ? entry_errno : errno;
     if (has_acl && acl != nullptr && acl != _FILESEC_REMOVE_ACL) {
-        acl_free(acl);
+        HOST_CALL(acl_free(acl));
     }
-    errno = saved;
     return result;
 }
 
@@ -168,28 +163,27 @@ static int fill_filesec(const darwin_node *node, int fd, const struct stat *info
     if (security == nullptr) {
         return 0;
     }
-    int entry_errno = errno;
     if (!darwin_node_ops(node)->host_files) {
         uint8_t raw[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
         ssize_t length = darwin_image_get_filesec(node, 0, raw, sizeof(raw));
         if (length < 0) {
             return -1;
         }
-        filesec_set_property(security, FILESEC_OWNER, &info->st_uid);
-        filesec_set_property(security, FILESEC_GROUP, &info->st_gid);
-        filesec_set_property(security, FILESEC_MODE, &info->st_mode);
+        HOST_CALL(filesec_set_property(security, FILESEC_OWNER, &info->st_uid));
+        HOST_CALL(filesec_set_property(security, FILESEC_GROUP, &info->st_gid));
+        HOST_CALL(filesec_set_property(security, FILESEC_MODE, &info->st_mode));
         static const guid_t none = {};
         if (length > 0) {
             const struct kauth_filesec *fsec = (const struct kauth_filesec *)raw;
             if (memcmp(&fsec->fsec_owner, &none, sizeof(none)) != 0) {
-                filesec_set_property(security, FILESEC_UUID, &fsec->fsec_owner);
+                HOST_CALL(filesec_set_property(security, FILESEC_UUID, &fsec->fsec_owner));
             } else {
-                filesec_unset_property(security, FILESEC_UUID);
+                HOST_CALL(filesec_unset_property(security, FILESEC_UUID));
             }
             if (memcmp(&fsec->fsec_group, &none, sizeof(none)) != 0) {
-                filesec_set_property(security, FILESEC_GRPUUID, &fsec->fsec_group);
+                HOST_CALL(filesec_set_property(security, FILESEC_GRPUUID, &fsec->fsec_group));
             } else {
-                filesec_unset_property(security, FILESEC_GRPUUID);
+                HOST_CALL(filesec_unset_property(security, FILESEC_GRPUUID));
             }
             if (fsec->fsec_entrycount != 0 && fsec->fsec_entrycount != KAUTH_FILESEC_NOACL) {
                 acl_t acl = acl_copy_int_native(raw);
@@ -197,21 +191,18 @@ static int fill_filesec(const darwin_node *node, int fd, const struct stat *info
                     return -1;
                 }
                 int rc = filesec_set_property(security, FILESEC_ACL, &acl);
-                int saved = errno;
-                acl_free(acl);
+                HOST_CALL(acl_free(acl));
                 if (rc != 0) {
-                    errno = saved;
                     return -1;
                 }
             } else {
-                filesec_unset_property(security, FILESEC_ACL);
+                HOST_CALL(filesec_unset_property(security, FILESEC_ACL));
             }
         } else {
-            filesec_unset_property(security, FILESEC_UUID);
-            filesec_unset_property(security, FILESEC_GRPUUID);
-            filesec_unset_property(security, FILESEC_ACL);
+            HOST_CALL(filesec_unset_property(security, FILESEC_UUID));
+            HOST_CALL(filesec_unset_property(security, FILESEC_GRPUUID));
+            HOST_CALL(filesec_unset_property(security, FILESEC_ACL));
         }
-        errno = entry_errno;
         return 0;
     }
     DARWIN_HOST_BYPASS;
@@ -223,10 +214,9 @@ static int fill_filesec(const darwin_node *node, int fd, const struct stat *info
     if (rc != 0) {
         return -1;
     }
-    filesec_set_property(security, FILESEC_OWNER, &info->st_uid);
-    filesec_set_property(security, FILESEC_GROUP, &info->st_gid);
-    filesec_set_property(security, FILESEC_MODE, &info->st_mode);
-    errno = entry_errno;
+    HOST_CALL(filesec_set_property(security, FILESEC_OWNER, &info->st_uid));
+    HOST_CALL(filesec_set_property(security, FILESEC_GROUP, &info->st_gid));
+    HOST_CALL(filesec_set_property(security, FILESEC_MODE, &info->st_mode));
     return 0;
 }
 
@@ -262,19 +252,17 @@ DARWIN_SHIM(fstatx_np)
 
 static mode_t filesec_mode(filesec_t security, mode_t fallback) {
     mode_t mode = fallback;
-    return security != nullptr && filesec_get_property(security, FILESEC_MODE, &mode) == 0 ? mode : fallback;
+    return security != nullptr && HOST_CALL(filesec_get_property(security, FILESEC_MODE, &mode)) == 0 ? mode : fallback;
 }
 
 static int shim_openx_np(const char *path, int flags, filesec_t security) {
-    bool creates = (flags & O_CREAT) != 0 && shim_access(path, F_OK) != 0;
+    bool creates = (flags & O_CREAT) != 0 && HOST_CALL(shim_access(path, F_OK)) != 0;
     int fd = shim_open(path, flags, filesec_mode(security, 0666));
     if (fd >= 0 && creates && security != nullptr) {
         DARWIN_NODE(node);
         if (!darwin_fd_find(fd, &node, !darwin_vfd_is_virtual(fd)) || apply_filesec(&node, fd, security, false) != 0) {
-            int saved = errno;
-            shim_close(fd);
-            shim_unlink(path);
-            errno = saved;
+            HOST_CALL(shim_close(fd));
+            HOST_CALL(shim_unlink(path));
             return -1;
         }
     }
@@ -288,9 +276,7 @@ static int shim_mkdirx_np(const char *path, filesec_t security) {
         DARWIN_NODE(node);
         if (!darwin_node_resolve_at(AT_FDCWD, path, false, &node) || !node.exists ||
             apply_filesec(&node, -1, security, false) != 0) {
-            int saved = errno;
-            shim_rmdir(path);
-            errno = saved;
+            HOST_CALL(shim_rmdir(path));
             return -1;
         }
     }
@@ -304,9 +290,7 @@ static int shim_mkfifox_np(const char *path, filesec_t security) {
         DARWIN_NODE(node);
         if (!darwin_node_resolve_at(AT_FDCWD, path, false, &node) || !node.exists ||
             apply_filesec(&node, -1, security, false) != 0) {
-            int saved = errno;
-            shim_unlink(path);
-            errno = saved;
+            HOST_CALL(shim_unlink(path));
             return -1;
         }
     }
@@ -369,15 +353,19 @@ int darwin_node_copy_filesec(const darwin_node *from, int from_fd, const darwin_
         }
     } else {
         char host[PATH_MAX];
-        acl_t acl = from_fd >= 0                             ? acl_get_fd_np(from_fd, ACL_TYPE_EXTENDED)
-                    : darwin_node_host_path(from, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
-                                                             : nullptr;
+        acl_t acl;
+        int status =
+            HOST_CALL((acl = from_fd >= 0                             ? acl_get_fd_np(from_fd, ACL_TYPE_EXTENDED)
+                             : darwin_node_host_path(from, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
+                                                                      : nullptr)
+                          ? 0
+                          : -1);
         if (acl == nullptr) {
-            return errno == ENOENT || errno == ENOTSUP ? 0 : -1;
+            return status == -ENOENT || status == -ENOTSUP ? 0 : shim_result(status);
         }
         ssize_t size = acl_size(acl);
         length = size > 0 && size <= (ssize_t)FILESEC_MAX_SIZE ? acl_copy_ext_native(raw, acl, size) : -1;
-        acl_free(acl);
+        HOST_CALL(acl_free(acl));
         if (length < (ssize_t)KAUTH_FILESEC_SIZE(0)) {
             errno = EINVAL;
             return -1;
@@ -398,9 +386,7 @@ int darwin_node_copy_filesec(const darwin_node *from, int from_fd, const darwin_
     int result = to_fd >= 0                             ? acl_set_fd_np(to_fd, acl, ACL_TYPE_EXTENDED)
                  : darwin_node_host_path(to, host) == 0 ? acl_set_link_np(host, ACL_TYPE_EXTENDED, acl)
                                                         : -1;
-    int saved = errno;
-    acl_free(acl);
-    errno = saved;
+    HOST_CALL(acl_free(acl));
     return result;
 }
 

@@ -13,12 +13,13 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 static _Atomic bool tracked[DARWIN_MAX_FILES];
 static int connection = -1;
 static int handoff_connection = -1;
 
 void darwin_ports_update(void) {
-    int saved = errno;
     os_unfair_lock_lock(&darwin_kernel_locks.ports);
     ipc_packet request = {.header.kind = IPC_LISTENERS};
     darwin_fd_info *files;
@@ -27,47 +28,45 @@ void darwin_ports_update(void) {
     for (int index = 0; index < count; ++index) {
         ipc_listener listener;
         if (files[index].type == XNU_PROX_FDTYPE_SOCKET && !(darwin_udp_flags(files[index].fd) & DARWIN_UDP_NATIVE) &&
-            darwin_port_describe(&darwin_runtime, files[index].fd, &listener)) {
+            HOST_CALL((int)darwin_port_describe(&darwin_runtime, files[index].fd, &listener))) {
             tracked[files[index].fd] = true;
             ipc_append(&request, &listener, sizeof(listener));
         }
     }
-    runtime_free(files);
+    HOST_CALL((runtime_free(files), 0));
     if (request.header.size != 0 && connection < 0) {
         darwin_fd_unlimited_enter();
-        connection = ipc_socket(&darwin_runtime, "control.sock", false);
+        connection = HOST_CALL(ipc_socket(&darwin_runtime, "control.sock", false));
         darwin_fd_unlimited_leave();
     }
     if (connection >= 0) {
         // The host reads what the program may rely on once this returns.
         ipc_packet reply;
-        bool replied = ipc_send(connection, &request) && ipc_receive(connection, &reply);
+        bool replied = HOST_CALL((int)(ipc_send(connection, &request) && ipc_receive(connection, &reply)));
         if (replied) {
             ipc_dispose(&reply);
         }
         if (!replied || request.header.size == 0) {
-            (close)(connection);
+            HOST_CALL((close)(connection));
             connection = -1;
         }
     }
-    process_free(request.data);
+    HOST_CALL((process_free(request.data), 0));
     os_unfair_lock_unlock(&darwin_kernel_locks.ports);
-    errno = saved;
 }
 
 int darwin_port_claim_handoff(const darwin_container *container, const uint8_t token[16],
                               struct sockaddr_storage *peer_out, socklen_t *peer_len_out) {
     (void)container;
-    int result = -1;
-    int error = ENOENT;
+    int result = -ENOENT;
     os_unfair_lock_lock(&darwin_kernel_locks.handoff);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (handoff_connection < 0) {
             darwin_fd_unlimited_enter();
-            handoff_connection = ipc_socket(&darwin_runtime, "control.sock", false);
+            handoff_connection = HOST_CALL(ipc_socket(&darwin_runtime, "control.sock", false));
             darwin_fd_unlimited_leave();
             if (handoff_connection < 0) {
-                error = errno;
+                result = handoff_connection;
                 break;
             }
         }
@@ -76,16 +75,14 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
             .data = (uint8_t *)token,
         };
         ipc_packet reply;
-        bool sent = ipc_send(handoff_connection, &request);
-        bool received = false;
-        if (sent) {
+        result = HOST_CALL(ipc_send(handoff_connection, &request) ? 0 : -1);
+        if (!result) {
             darwin_fd_unlimited_enter();
-            received = ipc_receive(handoff_connection, &reply);
+            result = HOST_CALL(ipc_receive(handoff_connection, &reply) ? 0 : -1);
             darwin_fd_unlimited_leave();
         }
-        if (!sent || !received) {
-            error = errno;
-            (close)(handoff_connection);
+        if (result < 0) {
+            HOST_CALL((close)(handoff_connection));
             handoff_connection = -1;
             continue;
         }
@@ -96,17 +93,13 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
                 memcpy(peer_out, reply.data, reply.header.size);
                 *peer_len_out = (socklen_t)reply.header.size;
             }
-            error = 0;
         } else {
-            error = reply.header.id ? (int)reply.header.id : ENOENT;
+            result = reply.header.id ? -(int)reply.header.id : -ENOENT;
         }
         ipc_dispose(&reply);
         break;
     }
     os_unfair_lock_unlock(&darwin_kernel_locks.handoff);
-    if (result < 0) {
-        errno = error;
-    }
     return result;
 }
 
@@ -130,12 +123,12 @@ DARWIN_ENTRY(darwin_ports_start)
 
 void darwin_ports_forked(void) {
     if (handoff_connection >= 0) {
-        (close)(handoff_connection);
+        HOST_CALL((close)(handoff_connection));
         handoff_connection = -1;
     }
     if (connection >= 0) {
         // It belongs to the parent, whose listeners the host forgets once every copy is closed.
-        (close)(connection);
+        HOST_CALL((close)(connection));
         connection = -1;
         darwin_ports_update();
     }
@@ -144,11 +137,11 @@ DARWIN_ENTRY(darwin_ports_forked)
 
 void darwin_ports_reset(void) {
     if (handoff_connection >= 0) {
-        (close)(handoff_connection);
+        HOST_CALL((close)(handoff_connection));
         handoff_connection = -1;
     }
     if (connection >= 0) {
-        (close)(connection);
+        HOST_CALL((close)(connection));
         connection = -1;
     }
     memset((void *)tracked, 0, sizeof(tracked));

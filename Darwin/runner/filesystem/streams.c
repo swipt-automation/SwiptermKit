@@ -127,19 +127,19 @@ void darwin_streams_fork_done(bool child) {
 
 static int vfd_sread(void *cookie, char *buf, int len) {
     vfd_stream *vs = cookie;
-    return darwin_vfd_is_virtual(vs->fd) ? (int)darwin_vfd_read(vs->fd, buf, (size_t)len)
+    return darwin_vfd_is_virtual(vs->fd) ? (int)shim_result(darwin_vfd_read(vs->fd, buf, (size_t)len))
                                          : (int)(read)(vs->fd, buf, (size_t)len);
 }
 
 static int vfd_swrite(void *cookie, const char *buf, int len) {
     vfd_stream *vs = cookie;
-    return darwin_vfd_is_virtual(vs->fd) ? (int)darwin_vfd_write(vs->fd, buf, (size_t)len)
+    return darwin_vfd_is_virtual(vs->fd) ? (int)shim_result(darwin_vfd_write(vs->fd, buf, (size_t)len))
                                          : (int)(write)(vs->fd, buf, (size_t)len);
 }
 
 static fpos_t vfd_sseek(void *cookie, fpos_t off, int whence) {
     vfd_stream *vs = cookie;
-    return darwin_vfd_is_virtual(vs->fd) ? (fpos_t)darwin_vfd_lseek(vs->fd, (off_t)off, whence)
+    return darwin_vfd_is_virtual(vs->fd) ? (fpos_t)shim_result(darwin_vfd_lseek(vs->fd, (off_t)off, whence))
                                          : (fpos_t)(lseek)(vs->fd, (off_t)off, whence);
 }
 
@@ -207,7 +207,7 @@ static int std_index(const FILE *f) {
 static int runner_std_read(void *cookie, char *buf, int len) {
     FILE *f = cookie;
     if (f->_file >= 0 && darwin_vfd_is_virtual(f->_file)) {
-        return (int)darwin_vfd_read(f->_file, buf, (size_t)len);
+        return (int)shim_result(darwin_vfd_read(f->_file, buf, (size_t)len));
     }
     int idx = std_index(f);
     return idx >= 0 && orig_std_read[idx] ? orig_std_read[idx](cookie, buf, len) : -1;
@@ -216,7 +216,7 @@ static int runner_std_read(void *cookie, char *buf, int len) {
 static int runner_std_write(void *cookie, const char *buf, int len) {
     FILE *f = cookie;
     if (f->_file >= 0 && darwin_vfd_is_virtual(f->_file)) {
-        return (int)darwin_vfd_write(f->_file, buf, (size_t)len);
+        return (int)shim_result(darwin_vfd_write(f->_file, buf, (size_t)len));
     }
     int idx = std_index(f);
     return idx >= 0 && orig_std_write[idx] ? orig_std_write[idx](cookie, buf, len) : -1;
@@ -225,7 +225,7 @@ static int runner_std_write(void *cookie, const char *buf, int len) {
 static fpos_t runner_std_seek(void *cookie, fpos_t off, int whence) {
     FILE *f = cookie;
     if (f->_file >= 0 && darwin_vfd_is_virtual(f->_file)) {
-        return (fpos_t)darwin_vfd_lseek(f->_file, (off_t)off, whence);
+        return (fpos_t)shim_result(darwin_vfd_lseek(f->_file, (off_t)off, whence));
     }
     int idx = std_index(f);
     return idx >= 0 && orig_std_seek[idx] ? orig_std_seek[idx](cookie, off, whence) : -1;
@@ -303,7 +303,7 @@ static FILE *stream_from_fd(int fd, const char *mode) {
     }
     FILE *stream = darwin_fdopen(fd, mode);
     if (stream == nullptr) {
-        darwin_close_keep_errno(fd);
+        HOST_CALL(shim_close(fd));
     }
     return stream;
 }
@@ -317,20 +317,18 @@ FILE *shim_freopen(const char *path, const char *mode, FILE *stream) {
     if (path == nullptr) {
         return freopen(nullptr, mode, stream);
     }
-    fflush(stream);
+    HOST_CALL(fflush(stream));
     int target = darwin_fileno(stream);
     int fd = darwin_stream_open(path, mode);
     if (fd < 0 || shim_dup2(fd, target) < 0 || (strchr(mode, 'e') && shim_fcntl(target, F_SETFD, FD_CLOEXEC) < 0)) {
-        int saved = errno;
         if (fd >= 0) {
-            shim_close(fd);
+            HOST_CALL(shim_close(fd));
         }
-        fclose(stream);
-        errno = saved;
+        HOST_CALL(fclose(stream));
         return nullptr;
     }
     if (fd != target) {
-        shim_close(fd);
+        HOST_CALL(shim_close(fd));
     }
 #ifndef DARWIN_WORKER
     if (vfd_stream_find(stream) != nullptr) {

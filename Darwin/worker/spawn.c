@@ -119,19 +119,8 @@ int worker_spawn(const darwin_slot *slot, const darwin_spawn_request *request, c
 
 // MARK: - Replacing the program
 
-// Host code of this worker can use a number that the new program gets.
-static bool files_fit(const darwin_spawn_files *files) {
-    bool fit = true;
-    for (size_t index = 0; files && fit && index < files->file_count; ++index) {
-        fit = darwin_fd_visible(files->files[index].target);
-    }
-    return fit;
-}
-
-bool worker_replace_begin(const darwin_spawn_request *request, const darwin_spawn_files *files,
-                          const darwin_jit_traits *jit) {
-    bool stays = !worker_tainted && clamp_of(request) == threads_qos_clamp && threads_all_exited() &&
-                 !program_has_guarded_files() && files_fit(files) &&
+bool worker_replace_begin(const darwin_spawn_files *files, const darwin_jit_traits *jit) {
+    bool stays = !files && worker_reusable() && threads_all_exited() && !program_has_guarded_files() &&
                  !darwin_client_prefers_jit(worker_process.broker, jit);
     if (stays) {
         signals_pause();
@@ -143,23 +132,9 @@ bool worker_replace_begin(const darwin_spawn_request *request, const darwin_spaw
     return stays;
 }
 
-static int replace_here(const darwin_spawn_request *request, const darwin_spawn_files *files) {
-    if (darwin_directory_hand_over(files ? files->dirfd : AT_FDCWD) != 0) {
-        return errno;
-    }
-    if (files) {
-        int error = darwin_spawn_files_apply(files, request->flags);
-        if (error) {
-            return error;
-        }
-        for (int number = 1; number < NSIG; ++number) {
-            if (request->defaults & sigmask(number)) {
-                guest_sigaction(number, &(struct sigaction){}, nullptr);
-            }
-        }
-        thread_current()->mask = mask_of(request);
-    }
-    worker_process.attributes = attributes_of(request);
+static int replace_here(void) {
+    darwin_directory_hand_over();
+    worker_process.attributes = (process_attributes){};
     program_close_files(true);
     darwin_gates_open();
     return 0;
@@ -188,7 +163,7 @@ static int move(const darwin_spawn_request *request, const darwin_spawn_files *f
 
 int worker_replace(const darwin_spawn_request *request, const darwin_spawn_files *files, const darwin_jit_traits *jit,
                    bool stays) {
-    return stays ? replace_here(request, files) : move(request, files, jit);
+    return stays ? replace_here() : move(request, files, jit);
 }
 
 void worker_replace_failed(bool stays) {

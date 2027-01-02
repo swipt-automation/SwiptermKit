@@ -16,12 +16,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 void darwin_mount_release(darwin_mount *mount) {
     if (atomic_fetch_sub_explicit(&mount->refs, 1, memory_order_acq_rel) != 1) {
         return;
     }
     if (mount->fd >= 0) {
-        (close)(mount->fd);
+        HOST_CALL((close)(mount->fd));
     }
     for (size_t index = 0; index < mount->made_count; ++index) {
         process_free(mount->made[index]);
@@ -34,7 +36,8 @@ void darwin_mount_release(darwin_mount *mount) {
 }
 
 darwin_mounts *darwin_mounts_create(size_t capacity) {
-    darwin_mounts *mounts = process_calloc(1, sizeof(*mounts) + capacity * sizeof(darwin_mount *));
+    darwin_mounts *mounts;
+    HOST_CALL((mounts = process_calloc(1, sizeof(*mounts) + capacity * sizeof(darwin_mount *))) ? 0 : -1);
     if (mounts == nullptr) {
         return nullptr;
     }
@@ -76,12 +79,11 @@ void darwin_mounts_release(darwin_mounts *mounts) {
     if (mounts == nullptr || atomic_fetch_sub_explicit(&mounts->refs, 1, memory_order_acq_rel) != 1) {
         return;
     }
-    int saved = errno;
     for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
         for (size_t j = 0; j < DIRECTORY_WAYS; ++j) {
             int fd = mounts->directories[i].entries[j].fd;
             if (fd >= 0) {
-                (close)(fd);
+                HOST_CALL((close)(fd));
             }
         }
     }
@@ -89,7 +91,6 @@ void darwin_mounts_release(darwin_mounts *mounts) {
         darwin_mount_release(mounts->entries[i]);
     }
     process_free(mounts);
-    errno = saved;
 }
 
 int darwin_mounts_init(darwin_container *container, char **error_message) {

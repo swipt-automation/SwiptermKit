@@ -2,7 +2,6 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
-#include "runner/shim.h"
 #include "shared/allocation.h"
 #include "shared/copy.h"
 #include "shared/fs_client.h"
@@ -25,13 +24,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// MARK: - Structures of the kernel
+#include "shared/kernel_errno.h"
 
-typedef enum {
-    KEVENT_LEGACY,
-    KEVENT_64,
-    KEVENT_QOS,
-} kevent_type;
+// MARK: - Structures of the kernel
 
 enum : size_t { KEVENT_MAX_SIZE = 72 };
 
@@ -63,25 +58,17 @@ typedef struct {
 
 enum : size_t { KEVENT_HEAD_SIZE = 12 };
 
-typedef struct {
-    int fd;
-    kevent_type type;
-    unsigned flags;
-    void *data_out;
-    size_t *data_available;
-} kevent_call;
-
 static int wait_native(const kevent_call *call, const void *changes, int change_count, void *events, int event_count,
                        const struct timespec *timeout) {
     switch (call->type) {
     case KEVENT_LEGACY:
-        return (int)DARWIN_WAIT(SYS_kevent, call->fd, changes, change_count, events, event_count, timeout);
+        return HOST_CALL((int)DARWIN_WAIT(SYS_kevent, call->fd, changes, change_count, events, event_count, timeout));
     case KEVENT_64:
-        return (int)DARWIN_WAIT(SYS_kevent64, call->fd, changes, change_count, events, event_count, call->flags,
-                                timeout);
+        return HOST_CALL(
+            (int)DARWIN_WAIT(SYS_kevent64, call->fd, changes, change_count, events, event_count, call->flags, timeout));
     case KEVENT_QOS:
-        return (int)DARWIN_WAIT(SYS_kevent_qos, call->fd, changes, change_count, events, event_count, call->data_out,
-                                call->data_available, call->flags);
+        return HOST_CALL((int)DARWIN_WAIT(SYS_kevent_qos, call->fd, changes, change_count, events, event_count,
+                                          call->data_out, call->data_available, call->flags));
     }
 }
 
@@ -91,12 +78,12 @@ static int change_native(const kevent_call *call, const void *change, void *rece
     int count = receipt ? 1 : 0;
     switch (call->type) {
     case KEVENT_LEGACY:
-        return (kevent)(call->fd, change, 1, receipt, count, &none);
+        return HOST_CALL((kevent)(call->fd, change, 1, receipt, count, &none));
     case KEVENT_64:
-        return (kevent64)(call->fd, change, 1, receipt, count, call->flags, &none);
+        return HOST_CALL((kevent64)(call->fd, change, 1, receipt, count, call->flags, &none));
     case KEVENT_QOS:
-        return (kevent_qos)(call->fd, change, 1, receipt, count, call->data_out, call->data_available,
-                            call->flags | KEVENT_FLAG_IMMEDIATE);
+        return HOST_CALL((kevent_qos)(call->fd, change, 1, receipt, count, call->data_out, call->data_available,
+                                      call->flags | KEVENT_FLAG_IMMEDIATE));
     }
 }
 
@@ -194,8 +181,9 @@ static int prepare_queue(darwin_kqueue *queue, kevent_type type) {
     }
     // The kernel ties a queue to the structure that it is first used with.
     queue->type = type;
-    if (change_queue(queue, (uintptr_t)&internal, EVFILT_USER, EV_ADD | EV_CLEAR, 0) != 0) {
-        return errno;
+    int result = change_queue(queue, (uintptr_t)&internal, EVFILT_USER, EV_ADD | EV_CLEAR, 0);
+    if (result < 0) {
+        return -result;
     }
 #ifdef DARWIN_WORKER
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &queue->port) != KERN_SUCCESS) {
@@ -223,7 +211,7 @@ static void remove_watch(darwin_kqueue *queue, event_watch *watch) {
         darwin_client_unwatch_process(worker_process.broker, watch->id);
     }
 #endif
-    process_free(watch);
+    HOST_CALL((process_free(watch), 0));
 }
 
 static void attach_descriptor(darwin_kqueue *queue, int fd) {
@@ -252,7 +240,7 @@ static void detach_descriptor(int fd) {
     }
 #endif
     LIST_REMOVE(queue, link);
-    process_free(queue);
+    HOST_CALL((process_free(queue), 0));
 }
 
 static void remove_file_watch(darwin_kqueue *queue, event_watch *watch) {
@@ -263,11 +251,11 @@ static void remove_file_watch(darwin_kqueue *queue, event_watch *watch) {
     }
 }
 
-bool darwin_kqueue_created(int fd) {
-    darwin_kqueue *queue = process_calloc(1, sizeof(*queue));
+int darwin_kqueue_created(int fd) {
+    darwin_kqueue *queue;
+    HOST_CALL((queue = process_calloc(1, sizeof(*queue))) ? 0 : -1);
     if (!queue) {
-        errno = ENOMEM;
-        return false;
+        return -ENOMEM;
     }
     queue->fd = fd;
     TAILQ_INIT(&queue->watches);
@@ -275,7 +263,7 @@ bool darwin_kqueue_created(int fd) {
     LIST_INSERT_HEAD(&queues, queue, link);
     attach_descriptor(queue, fd);
     os_unfair_lock_unlock(&queues_lock);
-    return true;
+    return 0;
 }
 
 void darwin_kqueue_copied(int source, int fd) {
@@ -340,7 +328,7 @@ void darwin_kqueue_close_all(void) {
     while (!LIST_EMPTY(&queues)) {
         int fd = LIST_FIRST(&queues)->fd;
         detach_descriptor(fd);
-        (close)(fd);
+        HOST_CALL((close)(fd));
     }
 }
 DARWIN_ENTRY(darwin_kqueue_close_all)
@@ -371,10 +359,7 @@ static bool handles(const kevent_head *head) {
 // Starts what makes the watch active, or changes what it is about.
 static int watch_file(darwin_kqueue *queue, event_watch *watch, uint32_t events) {
     int error = -fs_client_vnode_watch(watch->client, watch->ino, events, watch->id);
-    if (!error && change_client(queue, watch->client, EV_ADD | EV_CLEAR) != 0) {
-        error = errno;
-    }
-    return error;
+    return error ?: -change_client(queue, watch->client, EV_ADD | EV_CLEAR);
 }
 
 static int change_watch(const kevent_call *call, const kevent_head *head, uint32_t fflags, uint64_t context) {
@@ -414,7 +399,7 @@ static int change_watch(const kevent_call *call, const kevent_head *head, uint32
             }
         }
         if (!watch) {
-            watch = process_calloc(1, sizeof(*watch));
+            HOST_CALL((watch = process_calloc(1, sizeof(*watch))) ? 0 : -1);
             if (!watch) {
                 return ENOMEM;
             }
@@ -483,8 +468,8 @@ static int apply_changes(const kevent_call *call, const uint8_t *changes, int ch
         alignas(uint64_t) uint8_t change[KEVENT_MAX_SIZE], receipt[KEVENT_MAX_SIZE];
         kevent_head head;
         // The events can take the place of the changes.
-        if (!copyin(changes + (size_t)index * layout->size, change, layout->size)) {
-            return -1;
+        if (copy_bytes(changes + (size_t)index * layout->size, change, layout->size).number) {
+            return -EFAULT;
         }
         memcpy(&head, change, KEVENT_HEAD_SIZE);
         int64_t error;
@@ -500,8 +485,9 @@ static int apply_changes(const kevent_call *call, const uint8_t *changes, int ch
             kevent_head request = head;
             request.flags |= EV_RECEIPT;
             memcpy(change, &request, KEVENT_HEAD_SIZE);
-            if (change_native(call, change, receipt) < 0) {
-                return -1;
+            int result = change_native(call, change, receipt);
+            if (result < 0) {
+                return result;
             }
             memcpy(&error, receipt + layout->data, sizeof(error));
         }
@@ -510,15 +496,15 @@ static int apply_changes(const kevent_call *call, const uint8_t *changes, int ch
         }
         if (reported == event_count) {
             if (error) {
-                return shim_fail((int)error);
+                return -(int)error;
             }
             continue;
         }
         head.flags |= EV_ERROR;
         memcpy(change, &head, KEVENT_HEAD_SIZE);
         memcpy(change + layout->data, &error, sizeof(error));
-        if (!copyout(change, events + (size_t)reported++ * layout->size, layout->size)) {
-            return -1;
+        if (copy_bytes(change, events + (size_t)reported++ * layout->size, layout->size).number) {
+            return -EFAULT;
         }
     }
     return reported;
@@ -640,8 +626,8 @@ static int collect(const kevent_call *call, uint8_t *events, int count, int even
             watch->active = false;
             continue;
         }
-        if (!copyout(event, events + (size_t)count * layout->size, layout->size)) {
-            count = -1;
+        if (copy_bytes(event, events + (size_t)count * layout->size, layout->size).number) {
+            count = -EFAULT;
             more = true;
             break;
         }
@@ -680,8 +666,8 @@ static int accept_events(const kevent_call *call, uint8_t *events, int count, in
     int kept = 0;
     for (int index = 0; index < count; ++index) {
         alignas(uint64_t) uint8_t event[KEVENT_MAX_SIZE];
-        if (!copyin(events + (size_t)index * layout->size, event, layout->size)) {
-            return -1;
+        if (copy_bytes(events + (size_t)index * layout->size, event, layout->size).number) {
+            return -EFAULT;
         }
         kevent_head head;
         memcpy(&head, event, KEVENT_HEAD_SIZE);
@@ -711,23 +697,23 @@ static int accept_events(const kevent_call *call, uint8_t *events, int count, in
             }
 #endif
         }
-        if (!copyout(event, events + (size_t)kept++ * layout->size, layout->size)) {
-            return -1;
+        if (copy_bytes(event, events + (size_t)kept++ * layout->size, layout->size).number) {
+            return -EFAULT;
         }
     }
     return woken ? collect(call, events, kept, event_count) : kept;
 }
 
-static int wait_events(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events,
-                       int event_count, const struct timespec *timeout) {
-    if (!darwin_fd_visible(call->fd)) {
-        return -1;
+int darwin_kevent(const kevent_call *call, const uint8_t *changes, int change_count, uint8_t *events, int event_count,
+                  const struct timespec *timeout) {
+    if (!darwin_fd_accessible(call->fd)) {
+        return -EBADF;
     }
     const kevent_layout *layout = &layouts[call->type];
     for (int index = 0; index < change_count; ++index) {
         kevent_head head;
-        if (!copyin(changes + (size_t)index * layout->size, &head, KEVENT_HEAD_SIZE)) {
-            return -1;
+        if (copy_bytes(changes + (size_t)index * layout->size, &head, KEVENT_HEAD_SIZE).number) {
+            return -EFAULT;
         }
         if (handles(&head)) {
             int reported = apply_changes(call, changes, change_count, events, event_count);
@@ -741,46 +727,16 @@ static int wait_events(const kevent_call *call, const uint8_t *changes, int chan
     struct timespec storage;
     for (;;) {
         int count = wait_native(call, change_count ? changes : nullptr, change_count, events, event_count, timeout);
+        bool again = count == -EINTR && wait_interrupted_by_host();
         if (count > 0) {
             count = accept_events(call, events, count, event_count);
-            if (!count) {
-                change_count = 0;
-                timeout = limit_remaining(&limit, &storage);
-                continue;
-            }
+            again = !count;
         }
-        return count;
+        if (!again) {
+            return count;
+        }
+        // XNU made all changes before it waited (xnu-12377.121.6, bsd/kern/kern_event.c, kevent_internal).
+        change_count = 0;
+        timeout = limit_remaining(&limit, &storage);
     }
 }
-
-int shim_kevent(int fd, const struct kevent *changes, int change_count, struct kevent *events, int event_count,
-                const struct timespec *timeout) {
-    struct timespec interval;
-    if (timeout && !copyin(timeout, &interval, sizeof(interval))) {
-        return -1;
-    }
-    kevent_call call = {.fd = fd, .type = KEVENT_LEGACY};
-    return wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count,
-                       timeout ? &interval : nullptr);
-}
-DARWIN_CALL(kevent)
-
-static int shim_kevent64(int fd, const struct kevent64_s *changes, int change_count, struct kevent64_s *events,
-                         int event_count, unsigned flags, const struct timespec *timeout) {
-    struct timespec interval;
-    if (timeout && !copyin(timeout, &interval, sizeof(interval))) {
-        return -1;
-    }
-    kevent_call call = {.fd = fd, .type = KEVENT_64, .flags = flags};
-    return wait_events(&call, (const uint8_t *)changes, change_count, (uint8_t *)events, event_count,
-                       timeout ? &interval : nullptr);
-}
-DARWIN_CALL(kevent64)
-
-static int shim_kevent_qos(int fd, const void *changes, int change_count, void *events, int event_count, void *data_out,
-                           size_t *data_available, unsigned flags) {
-    kevent_call call = {
-        .fd = fd, .type = KEVENT_QOS, .flags = flags, .data_out = data_out, .data_available = data_available};
-    return wait_events(&call, changes, change_count, events, event_count, nullptr);
-}
-DARWIN_CALL(kevent_qos)

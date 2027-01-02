@@ -1,5 +1,6 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "shared/host_call.h"
 #include "worker/control.h"
 #include "worker/process.h"
 #include "worker/shim.h"
@@ -26,7 +27,8 @@ static int shim_ttyname_r(int fd, char *buffer, size_t size) {
     }
     char name[TERMINAL_NAME_SIZE];
     if (!terminal_path(fd, name)) {
-        return (isatty)(fd) ? ttyname_r(fd, buffer, size) : errno;
+        int status = HOST_CALL((isatty)(fd) ? 0 : -1);
+        return status < 0 ? -status : HOST_CALL(ttyname_r(fd, buffer, size));
     }
     return strlcpy(buffer, name, size) < size ? 0 : ERANGE;
 }
@@ -118,7 +120,7 @@ static char *read_passphrase(const char *prompt, char *buffer, size_t size, int 
         struct sigaction previous[SIGNAL_COUNT], action = {.sa_handler = remember_signal};
         int input = STDIN_FILENO, output = STDERR_FILENO, terminal = -1;
         if (!(flags & RPP_STDIN)) {
-            if (!terminal_open(_PATH_TTY, O_RDWR | O_CLOEXEC, &terminal) || terminal < 0) {
+            if (!HOST_CALL((int)terminal_open(_PATH_TTY, O_RDWR | O_CLOEXEC, &terminal)) || terminal < 0) {
                 if (flags & RPP_REQUIRE_TTY) {
                     errno = ENOTTY;
                     return nullptr;
@@ -129,25 +131,25 @@ static char *read_passphrase(const char *prompt, char *buffer, size_t size, int 
         }
         for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
             received[signals[index]] = 0;
-            guest_sigaction(signals[index], &action, &previous[index]);
+            HOST_CALL(guest_sigaction(signals[index], &action, &previous[index]));
         }
         struct termios original, silent;
         bool changed = false;
-        if (guest_tcgetattr(input, &original) == 0) {
+        if (HOST_CALL(guest_tcgetattr(input, &original)) == 0) {
             silent = original;
             if (!(flags & RPP_ECHO_ON)) {
                 silent.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
             }
             silent.c_cc[VSTATUS] = _POSIX_VDISABLE;
-            changed = guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &silent) == 0;
+            changed = HOST_CALL(guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &silent)) == 0;
         }
         if (!(flags & RPP_STDIN)) {
-            guest_write(output, prompt, strlen(prompt));
+            HOST_CALL(guest_write(output, prompt, strlen(prompt)));
         }
         char character;
         size_t length = 0;
         ssize_t count;
-        while ((count = guest_read(input, &character, 1)) == 1 && character != '\n' && character != '\r') {
+        while ((count = HOST_CALL(guest_read(input, &character, 1))) == 1 && character != '\n' && character != '\r') {
             if (length + 1 < size) {
                 if (flags & RPP_SEVENBIT) {
                     character &= 0x7F;
@@ -162,31 +164,33 @@ static char *read_passphrase(const char *prompt, char *buffer, size_t size, int 
             }
         }
         buffer[length] = '\0';
-        int saved = errno;
         if (changed) {
             if (!(silent.c_lflag & ECHO)) {
-                guest_write(output, "\n", 1);
+                HOST_CALL(guest_write(output, "\n", 1));
             }
-            while (guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &original) != 0 && errno == EINTR &&
-                   !received[SIGTTOU]) {}
+            while (HOST_CALL(guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &original)) == -EINTR && !received[SIGTTOU]) {
+            }
         }
         for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
-            guest_sigaction(signals[index], &previous[index], nullptr);
+            HOST_CALL(guest_sigaction(signals[index], &previous[index], nullptr));
         }
         if (terminal >= 0) {
-            shim_close(terminal);
+            HOST_CALL(shim_close(terminal));
         }
         bool restart = false;
         for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
             int number = signals[index];
             if (received[number]) {
-                guest_kill(worker_process.id, number);
+                HOST_CALL(guest_kill(worker_process.id, number));
                 restart |= number == SIGTSTP || number == SIGTTIN || number == SIGTTOU;
             }
         }
         if (!restart) {
-            errno = saved;
-            return count < 0 ? nullptr : buffer;
+            if (count < 0) {
+                errno = (int)-count;
+                return nullptr;
+            }
+            return buffer;
         }
     }
 }

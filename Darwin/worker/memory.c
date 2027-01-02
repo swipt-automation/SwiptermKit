@@ -79,9 +79,11 @@ static int replace(uintptr_t address, size_t size, vm_prot_t protection, vm_prot
             }
             continue;
         }
-        if (arena_mmap_host((void *)part.address, part.size, protection, MAP_PRIVATE | MAP_ANON | MAP_FIXED, tag, 0) ==
-            MAP_FAILED) {
-            return errno;
+        void *mapped;
+        int result = darwin_map_host((void *)part.address, part.size, protection, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
+                                     tag, 0, &mapped);
+        if (result < 0) {
+            return -result;
         }
         if (((maximum & VM_PROT_ALL) != VM_PROT_ALL &&
              mach_vm_protect(mach_task_self(), part.address, part.size, true, maximum) != KERN_SUCCESS) ||
@@ -156,8 +158,8 @@ void *darwin_mmap(void *address, size_t size, int protection, int flags, int fd,
 DARWIN_ENTRY(darwin_mmap)
 
 void *darwin_mmap_code(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
-    void *result = arena_mmap(address, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | (flags & MAP_FIXED), -1, 0);
-    if (result == MAP_FAILED) {
+    void *result;
+    if (shim_result(darwin_reserve_file(address, size, PROT_NONE, flags, &result)) < 0) {
         return MAP_FAILED;
     }
     int error = arena_map_code(result, size, protection, VM_PROT_ALL, fd, offset);

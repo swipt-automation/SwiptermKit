@@ -117,36 +117,35 @@ bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
         guest = host;
     }
     DARWIN_NODE(node);
-    if (guest == nullptr || !darwin_node_resolve_at(AT_FDCWD, guest, true, &node) || !node.exists) {
+    if (guest == nullptr || !HOST_CALL((int)darwin_node_resolve_at(AT_FDCWD, guest, true, &node)) || !node.exists) {
         return false;
     }
-    int saved = errno;
     const char *tail = strcmp(guest, "/") == 0 ? "" : guest;
-    int prefix_len = snprintf(published, PATH_MAX, "%s%s", darwin_runtime.run_path, published_prefix);
+    int prefix_len = HOST_CALL(snprintf(published, PATH_MAX, "%s%s", darwin_runtime.run_path, published_prefix));
     if (prefix_len < 0 || prefix_len >= PATH_MAX || strlcat(published, tail, PATH_MAX) >= PATH_MAX) {
-        errno = saved;
         return false;
     }
     char content[PATH_MAX];
     for (char *slash = published + prefix_len; (slash = strchr(slash + 1, '/')) != nullptr; *slash = '/') {
         *slash = '\0';
-        (mkdir)(published, 0700);
+        HOST_CALL((mkdir)(published, 0700));
     }
     lease used = {node.mount->options.image_device, node.ino, darwin_node_permits(&node, DARWIN_ACCESS_WRITE)};
     bool ok = false;
     if (S_ISDIR(node.host.st_mode)) {
-        ok = (mkdir)(published, 0700) == 0 || errno == EEXIST;
-    } else if (darwin_node_ops(&node)->host_path(&node, content) == 0) {
-        (unlink)(published);
-        ok = (symlink)(content, published) == 0;
-    } else if (S_ISREG(node.host.st_mode) && darwin_node_ops(&node)->materialize(&node, used.writable, content) == 0) {
-        (unlink)(published);
-        ok = (symlink)(content, published) == 0;
+        int result = HOST_CALL((mkdir)(published, 0700));
+        ok = result == 0 || result == -EEXIST;
+    } else if (HOST_CALL(darwin_node_ops(&node)->host_path(&node, content)) == 0) {
+        HOST_CALL((unlink)(published));
+        ok = HOST_CALL((symlink)(content, published)) == 0;
+    } else if (S_ISREG(node.host.st_mode) &&
+               HOST_CALL(darwin_node_ops(&node)->materialize(&node, used.writable, content)) == 0) {
+        HOST_CALL((unlink)(published));
+        ok = HOST_CALL((symlink)(content, published)) == 0;
         if (!ok || !lease_add(&used)) {
             fs_client_lease_release(fs_client_of(used.device), used.ino, used.writable);
         }
     }
-    errno = saved;
     return ok;
 }
 DARWIN_ENTRY(darwin_host_path_publish)

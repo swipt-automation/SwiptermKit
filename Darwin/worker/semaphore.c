@@ -151,24 +151,27 @@ static int find(const char *name, char path[PATH_MAX]) {
 // The name appears together with the value.
 static int create(const char *path, unsigned value) {
     char temporary[PATH_MAX];
-    snprintf(temporary, sizeof(temporary), "%s/semaphores", darwin_runtime.run_path);
-    if (mkdir(temporary, 0700) != 0 && errno != EEXIST) {
-        return -1;
+    HOST_CALL(snprintf(temporary, sizeof(temporary), "%s/semaphores", darwin_runtime.run_path));
+    int status = HOST_CALL(mkdir(temporary, 0700));
+    if (status < 0 && status != -EEXIST) {
+        return status;
     }
     static _Atomic unsigned made_count;
     size_t length = strlen(temporary);
-    snprintf(temporary + length, sizeof(temporary) - length, "/new.%d.%u", (getpid)(), ++made_count);
-    int fd = open(temporary, O_RDWR | O_CREAT | O_EXCL, 0600);
+    HOST_CALL(snprintf(temporary + length, sizeof(temporary) - length, "/new.%d.%u", (getpid)(), ++made_count));
+    int fd = HOST_CALL(open(temporary, O_RDWR | O_CREAT | O_EXCL, 0600));
     if (fd < 0) {
-        return -1;
+        return fd;
     }
     shared_state initial = {.magic = MAGIC, .value = value};
-    if (pwrite(fd, &initial, sizeof(initial), 0) != sizeof(initial) || renamex_np(temporary, path, RENAME_EXCL) != 0) {
-        int error = errno;
-        unlink(temporary);
-        (close)(fd);
-        errno = error;
-        return -1;
+    ssize_t written = HOST_CALL(pwrite(fd, &initial, sizeof(initial), 0));
+    status = written < 0                  ? (int)written
+             : written != sizeof(initial) ? -EIO
+                                          : HOST_CALL(renamex_np(temporary, path, RENAME_EXCL));
+    if (status < 0) {
+        HOST_CALL(unlink(temporary));
+        HOST_CALL((close)(fd));
+        return status;
     }
     return fd;
 }
@@ -191,22 +194,24 @@ static sem_t *shim_sem_open(const char *name, int flags, ...) {
         errno = error;
         return SEM_FAILED;
     }
-    int saved = errno;
     bool exclusive = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
     int fd;
     do {
-        fd = exclusive ? -1 : open(path, O_RDWR);
-        if (exclusive || (fd < 0 && errno == ENOENT && (flags & O_CREAT))) {
+        fd = exclusive ? -ENOENT : HOST_CALL(open(path, O_RDWR));
+        if (fd == -ENOENT && (flags & O_CREAT)) {
             fd = create(path, value);
         }
-    } while (fd < 0 && errno == EEXIST && !exclusive);
+    } while (fd == -EEXIST && !exclusive);
+    if (fd < 0) {
+        errno = -fd;
+        return SEM_FAILED;
+    }
     fd = darwin_fd_created(fd);
     if (fd < 0) {
         return SEM_FAILED;
     }
     // The program can have closed the one that had the number without sem_close(3).
-    forget(fd);
-    errno = saved;
+    HOST_CALL((forget(fd), 0));
     return (sem_t *)(intptr_t)fd;
 }
 WORKER_CALL(sem_open)

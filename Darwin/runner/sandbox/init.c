@@ -68,7 +68,7 @@ static char *read_guest_profile(const char *guest_path) {
             content = nullptr;
         }
     }
-    darwin_close_keep_errno(fd);
+    HOST_CALL(shim_close(fd));
     return content;
 }
 

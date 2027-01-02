@@ -15,15 +15,23 @@
 #include <string.h>
 #include <sys/mman.h>
 
+#include "shared/kernel_errno.h"
+
 static int mount_load(darwin_mounts *mounts, const darwin_mount_record *record, char **error_message) {
-    darwin_mount *mount = process_calloc(1, sizeof(*mount));
+    darwin_mount *mount;
+    HOST_CALL((mount = process_calloc(1, sizeof(*mount))) ? 0 : -1);
     if (mount == nullptr) {
         return ENOMEM;
     }
     atomic_init(&mount->refs, 1);
-    mount->guest = process_strdup(record->guest);
+    HOST_CALL((mount->guest = process_strdup(record->guest)) ? 0 : -1);
     mount->guest_length = strlen(record->guest);
-    mount->host = process_strdup(record->host);
+    HOST_CALL((mount->host = process_strdup(record->host)) ? 0 : -1);
+    if (!mount->guest || !mount->host) {
+        mount->fd = -1;
+        darwin_mount_release(mount);
+        return ENOMEM;
+    }
     mount->host_length = strlen(record->host);
     mount->directory = record->directory;
     mount->device = record->device;
@@ -66,7 +74,7 @@ static int load(uint64_t generation, char **error_message) {
     for (size_t i = 0; error == 0 && i < count; ++i) {
         mounts->entries[i]->volume = mounts->entries[records[i].volume];
     }
-    munmap(data, size);
+    HOST_CALL(munmap(data, size));
     if (error != 0) {
         darwin_mounts_release(mounts);
         return darwin_error(error_message, "load", path, error);
@@ -87,11 +95,9 @@ static void refresh(darwin_container *container) {
     os_unfair_lock_lock(&vfs->lock);
     uint64_t generation = atomic_load(current);
     if (generation != atomic_load(&vfs->generation)) {
-        int saved = errno;
         if (load(generation, nullptr) != 0) {
             atomic_store_explicit(&vfs->generation, generation, memory_order_release);
         }
-        errno = saved;
     }
     os_unfair_lock_unlock(&vfs->lock);
 }

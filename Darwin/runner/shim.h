@@ -50,3 +50,7 @@ static inline int shim_fail(int error) {
     errno = error;
     return -1;
 }
+
+static inline intptr_t shim_result(intptr_t result) {
+    return result < 0 ? shim_fail((int)-result) : result;
+}

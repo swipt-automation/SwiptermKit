@@ -2,6 +2,7 @@
 #include "runner/shim.h"
 #include "runner/system/environment.h"
 #include "shared/allocation.h"
+#include "shared/host_call.h"
 
 #include <crt_externs.h>
 #include <errno.h>
@@ -63,18 +64,17 @@ static int launch(const darwin_spawn_request *request, darwin_spawn_files *files
 static int spawn_process(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
                          const posix_spawnattr_t *attributes, char *const argv[], char *const envp[],
                          const char *path) {
-    int saved = errno;
     darwin_spawn_request request = {.file = file, .path = path, .argv = argv, .envp = envp, .actions = actions};
-    int error = read_attributes(attributes, &request);
+    int error = HOST_CALL(read_attributes(attributes, &request));
     if (!error) {
         char **variables = nullptr;
         if (envp == *_NSGetEnviron()) {
-            request.envp = variables = darwin_environment_copy();
+            HOST_CALL((request.envp = variables = darwin_environment_copy()) ? 0 : -1);
         }
-        error = request.envp || !envp ? launch(&request, &(darwin_spawn_files){.dirfd = AT_FDCWD}, pid) : ENOMEM;
-        runtime_free(variables);
+        error =
+            request.envp || !envp ? HOST_CALL(launch(&request, &(darwin_spawn_files){.dirfd = AT_FDCWD}, pid)) : ENOMEM;
+        HOST_CALL((runtime_free(variables), 0));
     }
-    errno = saved;
     return error;
 }
 

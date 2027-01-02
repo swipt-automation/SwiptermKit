@@ -141,7 +141,7 @@ static int mounts_list(struct statfs *out, size_t capacity, bool images) {
     bool copied = true;
     for (size_t index = 0; copied && index < count; ++index) {
         if (!sorted[index]->directory || sorted[index]->volume != sorted[index] ||
-            (images && sorted[index]->ops->host_files) || statfs_mount(sorted[index], &info) != 0) {
+            (images && sorted[index]->ops->host_files) || HOST_CALL(statfs_mount(sorted[index], &info)) != 0) {
             continue;
         }
         if (total < capacity) {
@@ -149,10 +149,8 @@ static int mounts_list(struct statfs *out, size_t capacity, bool images) {
         }
         total++;
     }
-    int saved = errno;
-    runtime_free(sorted);
+    HOST_CALL((runtime_free(sorted), 0));
     darwin_mounts_release(mounts);
-    errno = saved;
     return copied ? (int)total : -1;
 }
 

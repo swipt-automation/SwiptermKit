@@ -398,9 +398,7 @@ static int answer_attributes(const void *list, void *buffer, size_t size,
     if (count > 0 && !copyout(answer, buffer, MIN(used, size))) {
         count = -1;
     }
-    int saved = errno;
     runtime_free(answer);
-    errno = saved;
     return count;
 }
 
@@ -465,7 +463,6 @@ DARWIN_ENTRY(darwin_getattrlistat)
 
 // Replaces what the kernel knows about the entries with what the process sees.
 static void entries_translate(int fd, const struct attrlist *list, char *buffer, int count, uint64_t options) {
-    int saved = errno;
     struct attrlist request = *list;
     request.commonattr &= ~(attrgroup_t)ATTR_CMN_ERROR;
     uint32_t length;
@@ -484,10 +481,14 @@ static void entries_translate(int fd, const struct attrlist *list, char *buffer,
         memcpy(&name, target + offset, sizeof(name));
         size_t start = offset + (size_t)name.attr_dataoffset;
         size_t capacity = length - error_size;
-        char *entry = runtime_malloc(capacity);
+        char *entry;
+        int result = HOST_CALL((entry = runtime_malloc(capacity)) ? 0 : -1);
         uint32_t total = 0;
-        if (entry != nullptr && path_attributes(fd, target + start, &request, entry, capacity,
-                                                options | FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE) == 0) {
+        if (!result) {
+            result = HOST_CALL(path_attributes(fd, target + start, &request, entry, capacity,
+                                               options | FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE));
+        }
+        if (!result) {
             memcpy(&total, entry, sizeof(total));
         }
         if (total >= header && total <= capacity) {
@@ -504,7 +505,7 @@ static void entries_translate(int fd, const struct attrlist *list, char *buffer,
                    (present.forkattr & (ATTR_CMNEXT_RELPATH | ATTR_CMNEXT_NOFIRMLINKPATH)) != 0) {
             attribute_set_t kept = {.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME};
             if (error_size != 0) {
-                uint32_t error = total != 0 ? ERANGE : errno;
+                uint32_t error = result ? (uint32_t)-result : ERANGE;
                 kept.commonattr |= ATTR_CMN_ERROR;
                 memcpy(target + header, &error, sizeof(error));
             }
@@ -514,18 +515,65 @@ static void entries_translate(int fd, const struct attrlist *list, char *buffer,
         }
         runtime_free(entry);
     }
-    errno = saved;
 }
 
-static int entries_read(int fd, struct attrlist *list, char *buffer, size_t size, uint64_t options) {
+static int entries_read(int fd, struct attrlist *list, char *buffer, size_t size, uint64_t options, bool resource) {
     if ((list->commonattr & ATTR_CMN_NAME) == 0 || (list->commonattr & ATTR_CMN_RETURNED_ATTRS) == 0) {
         errno = EINVAL;
         return -1;
     }
-    int saved = errno;
+    __block size_t used = 0;
+    __block int count = 0;
+    bool with_error = resource && (list->commonattr & ATTR_CMN_ERROR) != 0;
+    unsigned long flags = options | FSOPT_NOFOLLOW | (resource ? FSOPT_REPORT_FULLSIZE : 0);
+    if (with_error) {
+        list->commonattr &= ~(attrgroup_t)ATTR_CMN_ERROR;
+    }
+    int (^emit)(const struct dirent *, const char *) = ^int(const struct dirent *entry, const char *host) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            return 0;
+        }
+        size_t left = size - used;
+        char *target = buffer + used;
+        uint32_t total;
+        if (left <= sizeof(total)) {
+            return -ERANGE;
+        }
+        int result;
+        if (host) {
+            char path[PATH_MAX];
+            if (snprintf(path, sizeof(path), "%s/%s", host, entry->d_name) >= (int)sizeof(path)) {
+                return -ENAMETOOLONG;
+            }
+            result = HOST_CALL(getattrlist(path, list, target, left, flags));
+        } else {
+            result = HOST_CALL(path_attributes(fd, entry->d_name, list, target, left, flags));
+        }
+        if (result) {
+            return result == -ENOENT ? 0 : result;
+        }
+        memcpy(&total, target, sizeof(total));
+        size_t length = (total + (with_error ? sizeof(uint32_t) : 0) + 7u) & ~(size_t)7;
+        size_t header = sizeof(total) + sizeof(attribute_set_t);
+        if (total < header || length > left) {
+            return -ERANGE;
+        }
+        if (with_error) {
+            memmove(target + header + sizeof(uint32_t), target + header, total - header);
+            memset(target + header, 0, sizeof(uint32_t));
+            ((attribute_set_t *)(target + sizeof(total)))->commonattr |= ATTR_CMN_ERROR;
+        }
+        total = (uint32_t)length;
+        memcpy(target, &total, sizeof(total));
+        used += total;
+        ++count;
+        return 0;
+    };
+    if (resource) {
+        int error = darwin_resource_enumerate(fd, nullptr, emit);
+        return error && !count ? shim_result(error) : count;
+    }
     char entries[4096];
-    size_t used = 0;
-    int count = 0;
     // Of the entry that comes next.
     off_t position;
     ssize_t length;
@@ -533,42 +581,21 @@ static int entries_read(int fd, struct attrlist *list, char *buffer, size_t size
         const struct dirent *entry;
         for (ssize_t offset = 0; offset < length; offset += entry->d_reclen, position = (off_t)entry->d_seekoff) {
             entry = (const struct dirent *)(entries + offset);
-            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
-                continue;
-            }
-            size_t left = size - used;
-            uint32_t total = 0;
-            errno = ERANGE;
-            if (left > sizeof(total) &&
-                path_attributes(fd, entry->d_name, list, buffer + used, left, options | FSOPT_NOFOLLOW) == 0) {
-                memcpy(&total, buffer + used, sizeof(total));
-                total = (total + 7u) & ~7u;
-                errno = ERANGE;
-            } else if (errno == ENOENT) {
-                continue;
-            }
-            if (total == 0 || total > left) {
-                int error = errno;
+            int result = emit(entry, nullptr);
+            if (result) {
                 darwin_vfd_lseek(fd, position, SEEK_SET);
-                errno = count > 0 ? saved : error;
-                return count > 0 ? count : -1;
+                return count > 0 ? count : shim_result(result);
             }
-            memcpy(buffer + used, &total, sizeof(total));
-            used += total;
-            ++count;
         }
     }
-    if (length < 0 && count == 0) {
-        return -1;
-    }
-    errno = saved;
-    return count;
+    return length < 0 && count == 0 ? shim_result(length) : count;
 }
 
 int darwin_getattrlistbulk(int fd, void *list, void *buffer, size_t size, uint64_t options) {
     return answer_attributes(list, buffer, size, ^int(struct attrlist *request, void *answer) {
-        if (darwin_vfd_is_virtual(fd)) {
-            return entries_read(fd, request, answer, size, options);
+        bool resource = darwin_resource_directory(fd);
+        if (resource || darwin_vfd_is_virtual(fd)) {
+            return entries_read(fd, request, answer, size, options, resource);
         }
         int count = darwin_fd_visible(fd) ? getattrlistbulk(fd, request, answer, size, options) : -1;
         if (count > 0) {
@@ -893,9 +920,7 @@ static int change_attributes(const darwin_node *node, int fd, const struct attrl
         memcpy(kept, buffer, start);
         memcpy(kept + start, (const uint8_t *)buffer + start + length, size - start - length);
         int result = darwin_node_ops(node)->set_attributes(node, fd, &others, kept, size - length, options);
-        int saved = errno;
         runtime_free(kept);
-        errno = saved;
         if (result != 0) {
             return -1;
         }
@@ -926,9 +951,7 @@ static int set_attributes(const darwin_node *node, int fd, const void *list, con
         return -1;
     }
     int result = change_attributes(node, fd, &request, values, size, options);
-    int saved = errno;
     runtime_free(values);
-    errno = saved;
     return result;
 }
 

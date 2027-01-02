@@ -4,6 +4,7 @@
 #include "shared/allocation.h"
 #include "shared/descriptors.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
@@ -460,7 +461,7 @@ DARWIN_ENTRY(arena_commit_image)
 
 int arena_dup_cached_fd(uint64_t image_id) {
     arena_lock();
-    int fd = fileport_makefd(find_known(image_id)->port);
+    int fd = HOST_CALL(fileport_makefd(find_known(image_id)->port));
     arena_unlock();
     return darwin_fd_private(fd);
 }
@@ -665,7 +666,7 @@ bool arena_claim(uintptr_t address, size_t size) {
     return true;
 }
 
-void *arena_mmap_host(void *hint, size_t size, int protection, int flags, int fd, off_t offset) {
+void *arena_mmap_host(void *hint, size_t size, int protection, int flags, int fd, off_t offset, bool file) {
     uintptr_t address = (uintptr_t)hint;
     size_t length = DARWIN_PAGE_ROUND(size);
     if (!size || length < size) {
@@ -698,20 +699,14 @@ void *arena_mmap_host(void *hint, size_t size, int protection, int flags, int fd
         errno = ENOMEM;
         return MAP_FAILED;
     }
+    arena_page_map *target = file && arena_files ? &worker_control->files : &worker_control->data;
     size_t count = length / DARWIN_PAGE_SIZE;
     size_t page = map ? page_index(map, address) : 0;
-    if (map && (fixed || next_page(map, page, page + count, true) == page + count)) {
+    if (fixed || (map == target && next_page(map, page, page + count, true) == page + count)) {
         mark(map, page, count, true);
     } else {
-        address = 0;
-        if (!(flags & MAP_ANON) && arena_files) {
-            map = &worker_control->files;
-            address = allocate(map, length, DARWIN_PAGE_SIZE);
-        }
-        if (!address) {
-            map = &worker_control->data;
-            address = allocate(map, length, DARWIN_PAGE_SIZE);
-        }
+        map = target;
+        address = allocate(map, length, DARWIN_PAGE_SIZE);
     }
     void *result = MAP_FAILED;
     if (!address) {
@@ -732,7 +727,7 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
     if (!(flags & MAP_ANON) && fd >= 0 && darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_mmap(hint, size, protection, flags, fd, offset);
     }
-    return arena_mmap_host(hint, size, protection, flags, fd, offset);
+    return arena_mmap_host(hint, size, protection, flags, fd, offset, !(flags & MAP_ANON));
 }
 DARWIN_ENTRY(arena_mmap)
 

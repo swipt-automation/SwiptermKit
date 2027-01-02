@@ -168,7 +168,7 @@ struct darwin_mounts {
     size_t count;
     uint64_t path_lengths;
     // Fills in where `fd`, or the working directory for AT_FDCWD, is when only this process knows, unlike the kernel.
-    // Returns 0 when the kernel knows and -1 with errno on failure, otherwise 1.
+    // Returns 0 when the kernel knows and a negative error code on failure, otherwise 1.
     int (*locate)(const darwin_mounts *mounts, int fd, darwin_node *node);
     directory_bucket directories[DIRECTORY_BUCKETS];
     cwd_cache cwd;

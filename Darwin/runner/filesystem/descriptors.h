@@ -28,6 +28,10 @@ int darwin_fd_enter(void);
 bool darwin_fd_poll_permitted(nfds_t count);
 void darwin_fd_limit_updated(const struct rlimit *limit);
 bool darwin_fd_public(int fd);
+bool darwin_fd_accessible(int fd);
+int darwin_fd_limit(void);
+int darwin_limit_get(int resource, struct rlimit *limit);
+int darwin_limit_set(int resource, const struct rlimit *limit);
 
 // Whether the descriptor is known to belong to the program. Those of host code are never known.
 bool darwin_fd_claimed(int fd);
@@ -35,8 +39,8 @@ void darwin_fd_claim(int fd);
 // darwin_fd_visible for a descriptor of this type that the kernel just listed. Corrects what is known about it.
 bool darwin_fd_listed(int fd, uint32_t type);
 
-// Completes what is known about a descriptor before others learn about it. Returns false with errno to close it.
-typedef bool (^darwin_fd_setup)(int fd);
+// Completes what is known about a descriptor before others learn about it. Returns a negative error code to close it.
+typedef int (^darwin_fd_setup)(int fd);
 int darwin_fd_created_with(int fd, darwin_fd_setup setup);
 int darwin_fd_imported_with(int fd, darwin_fd_setup setup);
 // For a new open file whose number host code relies on.
@@ -48,7 +52,7 @@ int darwin_fd_copy(int source, int target, int fd_flags);
 // The same for an open file that `setup` puts in place of the one that the kernel has.
 int darwin_fd_placed_with(int source, int target, int fd_flags, darwin_fd_setup setup);
 // shim_close for a descriptor that is known to be visible, without telling the host about listeners.
-void darwin_fd_discard(int fd);
+int darwin_fd_discard(int fd);
 
 int darwin_fd_replace(int source_fd, int target_fd);
 void darwin_fd_unlimited_enter(void);

@@ -113,18 +113,19 @@ static const char *class_string(uint32_t offset) {
 static const class_record *class_definition(const char *library, const char *name) {
     if (hierarchy == nullptr) {
         static const char path[] = "/usr/share/objc-classes";
-        int fd = darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC);
+        int fd = HOST_CALL(darwin_namespace_open(&darwin_runtime, path, O_RDONLY | O_CLOEXEC));
         struct stat info;
         void *data = MAP_FAILED;
-        int error = fd < 0                                                                              ? errno
-                    : (darwin_vfd_is_virtual(fd) ? darwin_vfd_fstat(fd, &info) : fstat(fd, &info)) != 0 ? errno
-                                                                                                        : 0;
+        int error = fd < 0                      ? -fd
+                    : darwin_vfd_is_virtual(fd) ? -darwin_vfd_fstat(fd, &info)
+                                                : -HOST_CALL(fstat(fd, &info));
         if (error == 0) {
-            data = info.st_size > 0 ? darwin_fd_map(fd, (size_t)info.st_size) : MAP_FAILED;
-            error = data == MAP_FAILED ? (errno ?: EINVAL) : 0;
+            error = info.st_size > 0
+                        ? -HOST_CALL((data = darwin_fd_map(fd, (size_t)info.st_size)) == MAP_FAILED ? -1 : 0)
+                        : EINVAL;
         }
         if (fd >= 0) {
-            shim_close(fd);
+            HOST_CALL(shim_close(fd));
         }
         if (error) {
             darwin_log("dyld: cannot read %s: %s\n", path, strerror(error));

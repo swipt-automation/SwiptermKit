@@ -223,7 +223,8 @@ static ssize_t call_pwrite(int fd, const void *buffer, size_t size, off_t offset
     if (!is_opened(fd)) {
         return ORIGINAL(CALL_PWRITE, ssize_t (*)(int, const void *, size_t, off_t), fd, buffer, size, offset);
     }
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_pwrite(fd, buffer, size, offset) : pwrite(fd, buffer, size, offset);
+    return darwin_vfd_is_virtual(fd) ? shim_result(darwin_vfd_pwrite(fd, buffer, size, offset))
+                                     : pwrite(fd, buffer, size, offset);
 }
 
 static int call_fchmod(int fd, mode_t mode) {

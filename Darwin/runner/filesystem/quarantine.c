@@ -35,21 +35,19 @@ void darwin_quarantine_created(int fd) {
     if (flags == 0) {
         return;
     }
-    int saved = errno;
     char identifier[DARWIN_QUARANTINE_IDENTIFIER_SIZE], label[DARWIN_QUARANTINE_IDENTIFIER_SIZE * 4 + 96];
     darwin_label_writer writer = {.buffer = label, .capacity = sizeof(label)};
     struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    snprintf(identifier, sizeof(identifier), "%04x;%08llx;", flags, (unsigned long long)now.tv_sec);
+    HOST_CALL(clock_gettime(CLOCK_REALTIME, &now));
+    HOST_CALL(snprintf(identifier, sizeof(identifier), "%04x;%08llx;", flags, (unsigned long long)now.tv_sec));
     darwin_label_add_string(&writer, identifier);
     darwin_quarantine_identifier(identifier, sizeof(identifier));
     darwin_label_encode(&writer, identifier, strlen(identifier));
     // The event is a random UUID.
     uint16_t event[8];
-    getentropy(event, sizeof(event));
-    snprintf(identifier, sizeof(identifier), ";%04X%04X-%04X-4%03X-%04X-%04X%04X%04X", event[0], event[1], event[2],
-             event[3] & 0xfff, (event[4] & 0x3fff) | 0x8000, event[5], event[6], event[7]);
+    HOST_CALL(getentropy(event, sizeof(event)));
+    HOST_CALL(snprintf(identifier, sizeof(identifier), ";%04X%04X-%04X-4%03X-%04X-%04X%04X%04X", event[0], event[1],
+                       event[2], event[3] & 0xfff, (event[4] & 0x3fff) | 0x8000, event[5], event[6], event[7]));
     darwin_label_add_string(&writer, identifier);
-    shim_fsetxattr(fd, "com.apple.quarantine", label, writer.length, 0, XATTR_CREATE);
-    errno = saved;
+    HOST_CALL(shim_fsetxattr(fd, "com.apple.quarantine", label, writer.length, 0, XATTR_CREATE));
 }

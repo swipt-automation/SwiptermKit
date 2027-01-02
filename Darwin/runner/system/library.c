@@ -165,12 +165,10 @@ DARWIN_SHIM(sysctlnametomib)
 // MARK: - System calls
 
 void darwin_system_call_make(darwin_system_call *call) {
-    int saved = errno;
     darwin_system_call_prepare(call);
     if (!call->error) {
         darwin_system_call_invoke(call);
     }
-    errno = saved;
 }
 
 static intptr_t shim_syscall(int number, ...) {
@@ -185,7 +183,6 @@ static intptr_t shim_syscall(int number, ...) {
     if (number == SYS_syscall) {
         return shim_fail(ENOSYS);
     }
-    int saved = errno;
     darwin_system_call_prepare(&call);
     if (!call.target) {
         return gate_wait(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
@@ -194,7 +191,6 @@ static intptr_t shim_syscall(int number, ...) {
     if (!call.error) {
         darwin_system_call_invoke(&call);
     }
-    errno = saved;
     return call.error ? shim_fail(call.error) : (intptr_t)call.values[0];
 }
 DARWIN_SHIM(syscall)

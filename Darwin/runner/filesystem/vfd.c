@@ -7,14 +7,13 @@
 #include "runner/filesystem/root.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
-#include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/allocation.h"
 #include "shared/copy.h"
 #include "shared/fs_client.h"
+#include "shared/gate.h"
 #include "shared/lock.h"
 #include "shared/volume.h"
-#include "shared/wait.h"
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
 #include "worker/program.h"
@@ -24,6 +23,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <os/lock.h>
 #include <poll.h>
 #include <stdarg.h>
@@ -40,7 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern int fdatasync(int);
+#include "shared/kernel_errno.h"
 
 enum : size_t {
     VFD_INLINE_SLOTS = 2048,
@@ -106,6 +106,7 @@ typedef struct {
     uintptr_t thread;
     bool active;
     darwin_vfd_file file;
+    char resource[DARWIN_PATH_MAX];
 } vfd_thread_cwd;
 
 static os_unfair_lock vfd_lock = OS_UNFAIR_LOCK_INIT;
@@ -127,6 +128,7 @@ static size_t ofd_chunk_count;
 
 // Without a client the kernel knows the working directory, and the same for that of a thread.
 static darwin_vfd_file cwd_file;
+static char cwd_resource[DARWIN_PATH_MAX];
 static vfd_thread_cwd thread_cwds[VFD_THREAD_CWD_SLOTS];
 static uint32_t thread_cwd_active;
 static vfd_path_cache_entry path_cache[VFD_PATH_CACHE_SLOTS];
@@ -188,7 +190,8 @@ static vfd_slot *slot_ensure(int fd) {
         if (next > VFD_MAX_SLOTS - VFD_INLINE_SLOTS) {
             next = VFD_MAX_SLOTS - VFD_INLINE_SLOTS;
         }
-        vfd_slot *grown = runtime_realloc(vfd_ext, next * sizeof(*grown));
+        vfd_slot *grown;
+        HOST_CALL((grown = runtime_realloc(vfd_ext, next * sizeof(*grown))) ? 0 : -1);
         if (!grown) {
             return nullptr;
         }
@@ -233,7 +236,8 @@ static uint16_t ofd_alloc(const darwin_vfd_file *file) {
         if (ofd_chunk_count >= VFD_OFD_MAX_CHUNKS || index + VFD_OFD_CHUNK_SIZE > UINT16_MAX) {
             return 0;
         }
-        vfd_local_ofd *chunk = runtime_calloc(VFD_OFD_CHUNK_SIZE, sizeof(*chunk));
+        vfd_local_ofd *chunk;
+        HOST_CALL((chunk = runtime_calloc(VFD_OFD_CHUNK_SIZE, sizeof(*chunk))) ? 0 : -1);
         if (chunk == nullptr) {
             return 0;
         }
@@ -253,7 +257,7 @@ static uint16_t ofd_alloc(const darwin_vfd_file *file) {
 static int null_descriptor(void) {
     os_unfair_lock_lock(&vfd_lock);
     if (null_fd < 0) {
-        null_fd = darwin_fd_private((open)("/dev/null", O_RDWR | O_CLOEXEC));
+        null_fd = darwin_fd_private(HOST_CALL((open)("/dev/null", O_RDWR | O_CLOEXEC)));
     }
     int fd = null_fd;
     os_unfair_lock_unlock(&vfd_lock);
@@ -266,11 +270,9 @@ static vfd_slot *slot_virtual_locked(int fd) {
     if (slot == nullptr || slot->kind != VFD_KIND_VIRTUAL || (slot->flags & VFD_FLAG_HOST) == 0) {
         return slot != nullptr && slot->kind == VFD_KIND_VIRTUAL ? slot : nullptr;
     }
-    int saved = errno;
     struct stat info;
     const vfd_local_ofd *ofd = ofd_get(slot->local_idx);
-    bool same = (fstat)(fd, &info) == 0 && info.st_dev == ofd->host_device && info.st_ino == ofd->host_inode;
-    errno = saved;
+    bool same = HOST_CALL((fstat)(fd, &info)) == 0 && info.st_dev == ofd->host_device && info.st_ino == ofd->host_inode;
     return same ? slot : nullptr;
 }
 
@@ -384,11 +386,7 @@ static int path_in_container(const darwin_mounts *mounts, fs_client *client, apf
 int darwin_vfd_inode_path(const darwin_mounts *mounts, fs_client *client, apfs_ino_t ino, char guest[DARWIN_PATH_MAX]) {
     bool removed;
     int err = path_in_container(mounts, client, ino, false, guest, &removed);
-    if (err != 0 || removed) {
-        errno = err != 0 ? -err : ENOENT;
-        return -1;
-    }
-    return 0;
+    return err ?: (removed ? -ENOENT : 0);
 }
 
 static darwin_vfd_file cwd_locked(void) {
@@ -404,17 +402,28 @@ bool darwin_vfd_get_cwd(darwin_vfd_file *file) {
 }
 DARWIN_ENTRY(darwin_vfd_get_cwd)
 
-bool darwin_vfd_locate(const darwin_mounts *mounts, int fd, bool need_path, darwin_node *node) {
+bool darwin_vfd_resource_cwd(char path[DARWIN_PATH_MAX]) {
+    os_unfair_lock_lock(&vfd_lock);
+    const vfd_thread_cwd *thread = thread_cwd_active ? thread_cwd_find_locked(darwin_thread_storage(), false) : nullptr;
+    const char *resource = thread ? thread->resource : cwd_resource;
+    bool found = *resource != '\0';
+    if (found) {
+        strlcpy(path, resource, DARWIN_PATH_MAX);
+    }
+    os_unfair_lock_unlock(&vfd_lock);
+    return found;
+}
+
+int darwin_vfd_locate(const darwin_mounts *mounts, int fd, bool need_path, darwin_node *node) {
     darwin_vfd_file file;
     if (fd == AT_FDCWD ? darwin_vfd_get_cwd(&file) : darwin_vfd_get_file(fd, &file)) {
         return darwin_vfd_locate_file(mounts, &file, need_path, node);
     }
-    errno = EBADF;
-    return false;
+    return -EBADF;
 }
 
-bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *file, bool need_path,
-                            darwin_node *node) {
+int darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *file, bool need_path,
+                           darwin_node *node) {
     apfs_stat stat = {};
     int err = fs_client_getattr(file->client, file->ino, &stat);
     if (err == 0) {
@@ -432,8 +441,7 @@ bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *
         }
     }
     if (err != 0) {
-        errno = -err;
-        return false;
+        return err;
     }
     node->guest[0] = '\0';
     node->rel[0] = '\0';
@@ -447,19 +455,19 @@ bool darwin_vfd_locate_file(const darwin_mounts *mounts, const darwin_vfd_file *
     }
     darwin_image_found(node, &stat);
     node->parent_ino = stat.parent_ino;
-    return true;
+    return 0;
 }
 
 static int locate(const darwin_mounts *mounts, int fd, darwin_node *node) {
     if (!(fd == AT_FDCWD ? darwin_vfd_get_cwd(&(darwin_vfd_file){}) : darwin_vfd_is_virtual(fd))) {
         return 0;
     }
-    if (!darwin_vfd_locate(mounts, fd, true, node)) {
-        return -1;
+    int error = darwin_vfd_locate(mounts, fd, true, node);
+    if (error) {
+        return error;
     }
     if (node->rel[0] == '\0' && S_ISDIR(node->host.st_mode)) {
-        errno = ENOENT;
-        return -1;
+        return -ENOENT;
     }
     return 1;
 }
@@ -502,7 +510,7 @@ static void drain_all(void) {
 
 static void null_close(void) {
     if (null_fd >= 0) {
-        (close)(null_fd);
+        HOST_CALL((close)(null_fd));
         null_fd = -1;
     }
 }
@@ -525,6 +533,7 @@ void darwin_vfd_reset(void) {
     }
 
     cwd_file = (darwin_vfd_file){};
+    cwd_resource[0] = '\0';
     host_standard = 0;
     vfd_high = -1;
     process_locks = false;
@@ -576,7 +585,7 @@ DARWIN_ENTRY(darwin_vfd_get_file)
 int darwin_vfd_get_fd_flags(int fd) {
     os_unfair_lock_lock(&vfd_lock);
     vfd_slot *s = slot_virtual_locked(fd);
-    int res = s != nullptr ? (int)(s->flags & (FD_CLOEXEC | FD_CLOFORK)) : -1;
+    int res = s != nullptr ? (int)(s->flags & (FD_CLOEXEC | FD_CLOFORK)) : -EBADF;
     os_unfair_lock_unlock(&vfd_lock);
     return res;
 }
@@ -587,12 +596,11 @@ int darwin_vfd_set_fd_flags(int fd, int flags) {
     vfd_slot *s = slot_virtual_locked(fd);
     if (s == nullptr) {
         os_unfair_lock_unlock(&vfd_lock);
-        errno = EBADF;
-        return -1;
+        return -EBADF;
     }
     flags &= FD_CLOEXEC | FD_CLOFORK;
     s->flags = (uint8_t)((s->flags & VFD_FLAG_HOST) | flags);
-    fcntl(fd, F_SETFD, flags);
+    HOST_CALL(fcntl(fd, F_SETFD, flags));
     os_unfair_lock_unlock(&vfd_lock);
     return 0;
 }
@@ -601,49 +609,49 @@ DARWIN_ENTRY(darwin_vfd_set_fd_flags)
 int darwin_vfd_get_status_flags(int fd) {
     os_unfair_lock_lock(&vfd_lock);
     darwin_vfd_file file;
-    int flags = file_locked(fd, &file) ? (int)fs_client_status_flags(file.client, file.ofd_id) : -1;
+    int flags = file_locked(fd, &file) ? (int)fs_client_status_flags(file.client, file.ofd_id) : -EBADF;
     os_unfair_lock_unlock(&vfd_lock);
     return flags;
 }
 DARWIN_ENTRY(darwin_vfd_get_status_flags)
 
 // Places an open file at a number that the kernel has reserved.
-static bool install(int fd, const darwin_vfd_file *file, uint8_t flags) {
+static int install(int fd, const darwin_vfd_file *file, uint8_t flags) {
     os_unfair_lock_lock(&vfd_lock);
     uint16_t local_idx = slot_ensure(fd) != nullptr ? ofd_alloc(file) : 0;
     if (local_idx != 0) {
         slot_fill_locked(fd, local_idx, flags);
     }
     os_unfair_lock_unlock(&vfd_lock);
-    if (local_idx == 0) {
-        errno = ENOMEM;
-    }
-    return local_idx != 0;
+    return local_idx ? 0 : -ENOMEM;
 }
 
 int darwin_vfd_install(const darwin_vfd_file *file, bool cloexec, bool clofork) {
     int null = null_descriptor();
     uint8_t flags = slot_flags(cloexec, clofork);
-    int number = null < 0 ? -1 : fcntl(null, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
-    int result = darwin_fd_created_with(number, ^bool(int fd) {
+    int number = null < 0 ? null : HOST_CALL(fcntl(null, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, 0));
+    return darwin_fd_created_with(number, ^int(int fd) {
         if (clofork) {
-            fcntl(fd, F_SETFD, flags);
+            HOST_CALL(fcntl(fd, F_SETFD, flags));
         }
         return install(fd, file, flags);
     });
-    return result;
 }
 
 int darwin_vfd_install_at(int target, const darwin_vfd_file *file, bool cloexec, bool clofork) {
     uint8_t flags = slot_flags(cloexec, clofork);
-    return darwin_fd_placed_with(null_descriptor(), target, flags, ^bool(int fd) {
-        if (!install(fd, file, flags)) {
-            return false;
-        }
+    int null = null_descriptor();
+    if (null < 0) {
+        return null;
+    }
+    return darwin_fd_placed_with(null, target, flags, ^int(int fd) {
+        int error = install(fd, file, flags);
 #ifdef DARWIN_WORKER
-        terminal_mark_non_terminal(fd);
+        if (!error) {
+            terminal_mark_non_terminal(fd);
+        }
 #endif
-        return true;
+        return error;
     });
 }
 DARWIN_ENTRY(darwin_vfd_install_at)
@@ -658,27 +666,23 @@ bool darwin_vfd_release(int fd, int *error_out) {
         *slot = (vfd_slot){};
     }
     os_unfair_lock_unlock(&vfd_lock);
-    *error_out = -descriptor_finish_close(&work);
+    *error_out = descriptor_finish_close(&work);
     return virtual;
 }
 
 // Lets go of the open file whose number the kernel gave to something else.
 void darwin_vfd_replaced(int fd) {
-    int saved = errno;
     int error;
     darwin_vfd_release(fd, &error);
-    errno = saved;
 }
 
 void darwin_vfd_use_host(int fd) {
-    int saved = errno;
     if (fd >= 0 && fd <= STDERR_FILENO) {
         host_standard |= (uint8_t)(1 << fd);
     }
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        errno = saved;
         return;
     }
     os_unfair_lock_lock(&vfd_lock);
@@ -687,23 +691,22 @@ void darwin_vfd_use_host(int fd) {
     os_unfair_lock_unlock(&vfd_lock);
     int host = -1;
     struct stat info;
-    if (needed && fs_client_open_host(ofd->client, ofd->ofd_id, &host) == 0 && (fstat)(host, &info) == 0) {
+    if (needed && fs_client_open_host(ofd->client, ofd->ofd_id, &host) == 0 && HOST_CALL((fstat)(host, &info)) == 0) {
         os_unfair_lock_lock(&vfd_lock);
         ofd->host_device = info.st_dev;
         ofd->host_inode = info.st_ino;
         vfd_slot *used = slot_virtual_locked(fd);
         if (used != nullptr && used->local_idx == local_idx && (used->flags & VFD_FLAG_HOST) == 0 &&
-            (dup2)(host, fd) == fd) {
-            fcntl(fd, F_SETFD, used->flags & (FD_CLOEXEC | FD_CLOFORK));
+            HOST_CALL((dup2)(host, fd)) == fd) {
+            HOST_CALL(fcntl(fd, F_SETFD, used->flags & (FD_CLOEXEC | FD_CLOFORK)));
             used->flags |= VFD_FLAG_HOST;
         }
         os_unfair_lock_unlock(&vfd_lock);
     }
     if (host >= 0) {
-        (close)(host);
+        HOST_CALL((close)(host));
     }
     release_ofd(local_idx);
-    errno = saved;
 }
 DARWIN_ENTRY(darwin_vfd_use_host)
 
@@ -728,14 +731,13 @@ int darwin_vfd_send(int fd) {
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     int token = -1;
     int err = fs_client_scm_export(ofd->client, ofd->ofd_id, &token);
     release_ofd(local_idx);
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     return token;
 }
@@ -744,28 +746,27 @@ void darwin_vfd_sent(int token, bool delivered) {
     if (!delivered) {
         fs_scm_abort(token);
     }
-    (close)(token);
+    HOST_CALL((close)(token));
 }
 
 int darwin_vfd_receive(int token) {
     darwin_vfd_file file = {};
     int error = fs_scm_redeem(token, &file.client, &file.ofd_id, &file.ino);
     if (error == -EFTYPE) {
-        return -ENOENT;
+        return error;
     }
-    (close)(token);
+    HOST_CALL((close)(token));
     if (error != 0) {
-        return shim_fail(-error);
+        return error;
     }
     int fd = darwin_vfd_install(&file, false, false);
     if (fd < 0) {
         fs_client_close(file.client, file.ofd_id);
-        return -1;
     }
     return fd;
 }
 
-bool darwin_vfd_share(int fd, int target, uint8_t flags) {
+int darwin_vfd_share(int fd, int target, uint8_t flags) {
     os_unfair_lock_lock(&vfd_lock);
     const vfd_slot *source = slot_virtual_locked(fd);
     int error = source == nullptr ? EBADF : slot_ensure(target) == nullptr ? ENOMEM : 0;
@@ -776,11 +777,7 @@ bool darwin_vfd_share(int fd, int target, uint8_t flags) {
         slot_fill_locked(target, source->local_idx, flags | (source->flags & VFD_FLAG_HOST));
     }
     os_unfair_lock_unlock(&vfd_lock);
-    if (error != 0) {
-        errno = error;
-        return false;
-    }
-    return true;
+    return -error;
 }
 
 void darwin_vfd_close_all(bool only_close_on_exec) {
@@ -823,11 +820,11 @@ int darwin_vfd_snapshot(int **fds_out) {
             *fds_out = fds;
             return count;
         }
-        runtime_free(fds);
-        fds = runtime_calloc((size_t)count, sizeof(*fds));
+        HOST_CALL((runtime_free(fds), 0));
+        HOST_CALL((fds = runtime_calloc((size_t)count, sizeof(*fds))) ? 0 : -1);
         if (!fds) {
             *fds_out = nullptr;
-            return -1;
+            return -ENOMEM;
         }
         capacity = count;
     }
@@ -843,7 +840,6 @@ static vfd_local_ofd *acquire_ofd(int fd, bool need_read, bool need_write, uint1
     uint32_t access = ofd != nullptr ? fs_client_status_flags(ofd->client, ofd->ofd_id) & O_ACCMODE : 0;
     if (ofd == nullptr || (need_read && access == O_WRONLY) || (need_write && access == O_RDONLY)) {
         os_unfair_lock_unlock(&vfd_lock);
-        errno = EBADF;
         return nullptr;
     }
     ofd->refs++;
@@ -970,24 +966,23 @@ static int seek(const vfd_local_ofd *ofd, int64_t distance, int whence, int64_t 
 // would have to wait.
 static ssize_t io_result(fs_io io) {
     if (io.error != 0 && (io.done == 0 || (io.error != -EINTR && io.error != -EWOULDBLOCK))) {
-        return shim_fail(-io.error);
+        return io.error;
     }
     return (ssize_t)io.done;
 }
 
-static bool vectors_in(const struct iovec *program, struct iovec *vectors, int count, size_t *total) {
-    if (!copyin(program, vectors, (size_t)count * sizeof(*vectors))) {
-        return false;
+static int vectors_in(const struct iovec *program, struct iovec *vectors, int count, size_t *total) {
+    if (copy_bytes(program, vectors, (size_t)count * sizeof(*vectors)).number) {
+        return -EFAULT;
     }
     *total = 0;
     for (int i = 0; i < count; ++i) {
         if (vectors[i].iov_len > INT_MAX - *total) {
-            errno = EINVAL;
-            return false;
+            return -EINVAL;
         }
         *total += vectors[i].iov_len;
     }
-    return true;
+    return 0;
 }
 
 ssize_t darwin_vfd_read(int fd, void *buffer, size_t size) {
@@ -1011,17 +1006,18 @@ DARWIN_ENTRY(darwin_vfd_pwrite)
 
 ssize_t darwin_vfd_readv(int fd, const struct iovec *program, int count) {
     if (count <= 0 || count > IOV_MAX) {
-        return shim_fail(EINVAL);
+        return -EINVAL;
     }
     struct iovec vectors[count];
     size_t size;
-    if (!vectors_in(program, vectors, count, &size)) {
-        return -1;
+    int error = vectors_in(program, vectors, count, &size);
+    if (error) {
+        return error;
     }
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, true, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     fs_io io = read_next(ofd, vectors, count);
     release_ofd(local_idx);
@@ -1030,17 +1026,18 @@ ssize_t darwin_vfd_readv(int fd, const struct iovec *program, int count) {
 
 ssize_t darwin_vfd_writev(int fd, const struct iovec *program, int count) {
     if (count <= 0 || count > IOV_MAX) {
-        return shim_fail(EINVAL);
+        return -EINVAL;
     }
     struct iovec vectors[count];
     size_t size;
-    if (!vectors_in(program, vectors, count, &size)) {
-        return -1;
+    int error = vectors_in(program, vectors, count, &size);
+    if (error) {
+        return error;
     }
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, false, true, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     fs_io io = write_next(ofd, vectors, count, size);
     release_ofd(local_idx);
@@ -1050,17 +1047,18 @@ DARWIN_ENTRY(darwin_vfd_writev)
 
 ssize_t darwin_vfd_preadv(int fd, const struct iovec *program, int count, off_t offset) {
     if (count <= 0 || count > IOV_MAX || offset < 0) {
-        return shim_fail(EINVAL);
+        return -EINVAL;
     }
     struct iovec vectors[count];
     size_t size;
-    if (!vectors_in(program, vectors, count, &size)) {
-        return -1;
+    int error = vectors_in(program, vectors, count, &size);
+    if (error) {
+        return error;
     }
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, true, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     fs_io io = read_at(ofd, vectors, count, offset);
     release_ofd(local_idx);
@@ -1069,17 +1067,18 @@ ssize_t darwin_vfd_preadv(int fd, const struct iovec *program, int count, off_t 
 
 ssize_t darwin_vfd_pwritev(int fd, const struct iovec *program, int count, off_t offset) {
     if (count <= 0 || count > IOV_MAX || offset < 0) {
-        return shim_fail(EINVAL);
+        return -EINVAL;
     }
     struct iovec vectors[count];
     size_t size;
-    if (!vectors_in(program, vectors, count, &size)) {
-        return -1;
+    int error = vectors_in(program, vectors, count, &size);
+    if (error) {
+        return error;
     }
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, false, true, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     fs_io io = fs_client_pwrite(ofd->client, ofd->ino, ofd->ofd_id, vectors, count, (uint64_t)offset);
     release_ofd(local_idx);
@@ -1090,7 +1089,7 @@ off_t darwin_vfd_lseek(int fd, off_t offset, int whence) {
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     const fs_client *client = ofd->client;
     apfs_ino_t ino = ofd->ino;
@@ -1098,8 +1097,7 @@ off_t darwin_vfd_lseek(int fd, off_t offset, int whence) {
     int err = seek(ofd, offset, whence, &result);
     release_ofd(local_idx);
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     darwin_kqueue_moved(client, ino);
     return result;
@@ -1108,13 +1106,12 @@ DARWIN_ENTRY(darwin_vfd_lseek)
 
 int darwin_vfd_ftruncate(int fd, off_t length) {
     if (length < 0) {
-        errno = EINVAL;
-        return -1;
+        return -EINVAL;
     }
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, true, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     apfs_stat stat;
     int err = fs_client_getattr(ofd->client, ofd->ino, &stat);
@@ -1123,36 +1120,26 @@ int darwin_vfd_ftruncate(int fd, off_t length) {
     }
     err = err ?: fs_client_truncate(ofd->client, ofd->ino, (uint64_t)length);
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 
 static int punch_hole(int fd, const fpunchhole_t *hole) {
     if (hole->fp_flags != 0 || hole->reserved != 0 || hole->fp_offset < 0 || hole->fp_length < 0 ||
         hole->fp_offset > INT64_MAX - hole->fp_length || hole->fp_offset % APFS_BLOCK_SIZE != 0 ||
         hole->fp_length % APFS_BLOCK_SIZE != 0) {
-        errno = EINVAL;
-        return -1;
+        return -EINVAL;
     }
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, true, &local_idx);
     if (ofd == nullptr) {
         // Unlike for a write.
-        errno = darwin_vfd_is_virtual(fd) ? EPERM : EBADF;
-        return -1;
+        return darwin_vfd_is_virtual(fd) ? -EPERM : -EBADF;
     }
     int err = hole->fp_length == 0 ? 0
                                    : fs_client_punch_hole(ofd->client, ofd->ino, (uint64_t)hole->fp_offset,
                                                           (uint64_t)(hole->fp_offset + hole->fp_length));
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 
 // The image allocates blocks as they are written, so this only answers for the space that there is.
@@ -1160,15 +1147,14 @@ static int preallocate(int fd, fstore_t *store) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, true, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     fs_client *client = ofd->client;
     release_ofd(local_idx);
     store->fst_bytesalloc = 0;
     if ((store->fst_posmode != F_PEOFPOSMODE && store->fst_posmode != F_VOLPOSMODE) || store->fst_offset != 0 ||
         store->fst_length < 0) {
-        errno = EINVAL;
-        return -1;
+        return -EINVAL;
     }
     apfs_statfs_info info = {};
     int err = fs_client_statfs(client, &info);
@@ -1176,8 +1162,7 @@ static int preallocate(int fd, fstore_t *store) {
         err = -ENOSPC;
     }
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     store->fst_bytesalloc = store->fst_length;
     return 0;
@@ -1186,12 +1171,12 @@ static int preallocate(int fd, fstore_t *store) {
 // As APFS does, which does not tell where the blocks are.
 static int device_offset(int fd, struct log2phys *place, bool extended) {
     struct stat info;
-    if (darwin_vfd_fstat(fd, &info) != 0) {
-        return -1;
+    int error = darwin_vfd_fstat(fd, &info);
+    if (error) {
+        return error;
     }
     if (extended && place->l2p_devoffset >= info.st_size) {
-        errno = ERANGE;
-        return -1;
+        return -ERANGE;
     }
     place->l2p_flags = 0;
     place->l2p_devoffset = -1;
@@ -1202,30 +1187,22 @@ int darwin_vfd_sync_volume(int fd, bool full_sync) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     int err = fs_client_sync(ofd->client, full_sync);
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 
 int darwin_vfd_fsync(int fd, bool full_sync) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     int err = fs_client_fsync(ofd->client, ofd->ino, full_sync);
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 DARWIN_ENTRY(darwin_vfd_fsync)
 
@@ -1233,15 +1210,14 @@ int darwin_vfd_remaining(int fd, int64_t *count_out) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     apfs_stat st = {};
     int64_t offset = 0;
     int err = seek(ofd, 0, SEEK_CUR, &offset) ?: fs_client_getattr(ofd->client, ofd->ino, &st);
     release_ofd(local_idx);
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     *count_out = (int64_t)st.size - offset;
     return 0;
@@ -1253,7 +1229,7 @@ int darwin_vfd_flock(int fd, int operation) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     int err = -EBADF;
     if ((operation & LOCK_UN) != 0) {
@@ -1263,11 +1239,7 @@ int darwin_vfd_flock(int fd, int operation) {
                              (operation & LOCK_NB) == 0 ? FS_LOCK_WAIT_FOREVER : FS_LOCK_NO_WAIT);
     }
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 
 // Both ends of the result are part of the range.
@@ -1310,7 +1282,7 @@ static int control_lock(int fd, int command, struct flock *request, uint64_t tim
     vfd_local_ofd *ofd =
         acquire_ofd(fd, !query && request->l_type == F_RDLCK, !query && request->l_type == F_WRLCK, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     int64_t start, end;
     int err = request->l_type == F_UNLCK || request->l_type == F_RDLCK || exclusive
@@ -1341,28 +1313,24 @@ static int control_lock(int fd, int command, struct flock *request, uint64_t tim
         err = fs_client_lock(ofd->client, ofd->ofd_id, kind, exclusive, start, end, timeout);
     }
     release_ofd(local_idx);
-    if (err != 0) {
-        errno = -err;
-        return -1;
-    }
-    return 0;
+    return err;
 }
 
 static int vfd_fcntl_lock(int fd, int command, struct flock *argument, uint64_t timeout) {
     struct flock request;
-    if (!copyin(argument, &request, sizeof(request)) || control_lock(fd, command, &request, timeout) != 0) {
-        return -1;
+    if (copy_bytes(argument, &request, sizeof(request)).number) {
+        return -EFAULT;
     }
+    int error = control_lock(fd, command, &request, timeout);
     bool query = command == F_GETLK || command == F_OFD_GETLK;
-    return !query || copyout(&request, argument, sizeof(request)) ? 0 : -1;
+    return error ?: (query && copy_bytes(&request, argument, sizeof(request)).number ? -EFAULT : 0);
 }
 
 int darwin_vfd_fstat(int fd, struct stat *info) {
     uint16_t local_idx = 0;
     vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
     if (ofd == nullptr) {
-        errno = EBADF;
-        return -1;
+        return -EBADF;
     }
     fs_client *client = ofd->client;
     apfs_ino_t ino = ofd->ino;
@@ -1387,12 +1355,11 @@ int darwin_vfd_fstat(int fd, struct stat *info) {
     }
     release_ofd(local_idx);
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     struct stat found;
     darwin_image_stat(&st, device, &found);
-    return copyout(&found, info, sizeof(found)) ? 0 : -1;
+    return copy_bytes(&found, info, sizeof(found)).number ? -EFAULT : 0;
 }
 DARWIN_ENTRY(darwin_vfd_fstat)
 
@@ -1402,8 +1369,7 @@ int darwin_vfd_get_path(const darwin_vfd_file *file, char guest[DARWIN_PATH_MAX]
     int err = path_in_container(mounts, file->client, file->ino, false, guest, &removed);
     darwin_mounts_release(mounts);
     if (err != 0) {
-        errno = -err;
-        return -1;
+        return err;
     }
     darwin_root_strip(guest);
     return 0;
@@ -1417,48 +1383,32 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
         return darwin_fd_duplicate(fd, (int)argument, FD_CLOEXEC);
     case F_DUPFD_CLOFORK:
         return darwin_fd_duplicate(fd, (int)argument, FD_CLOFORK);
-    case F_GETFD: {
-        int flags = darwin_vfd_get_fd_flags(fd);
-        if (flags < 0) {
-            errno = EBADF;
-            return -1;
-        }
-        return flags;
-    }
+    case F_GETFD:
+        return darwin_vfd_get_fd_flags(fd);
     case F_SETFD:
         return darwin_vfd_set_fd_flags(fd, (int)argument);
-    case F_GETFL: {
-        int flags = darwin_vfd_get_status_flags(fd);
-        if (flags < 0) {
-            errno = EBADF;
-            return -1;
-        }
-        return flags;
-    }
+    case F_GETFL:
+        return darwin_vfd_get_status_flags(fd);
     case F_SETFL: {
         uint16_t local_idx = 0;
         vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
         if (ofd == nullptr) {
-            return -1;
+            return -EBADF;
         }
         int err = fs_client_setfl(ofd->client, ofd->ofd_id, (uint32_t)argument);
         release_ofd(local_idx);
-        if (err != 0) {
-            errno = -err;
-            return -1;
-        }
-        return 0;
+        return err;
     }
     case F_GETPATH:
     case F_GETPATH_MTMINFO:
     case F_GETPATH_NOFIRMLINK: {
         darwin_vfd_file file;
         if (!darwin_vfd_get_file(fd, &file)) {
-            errno = EBADF;
-            return -1;
+            return -EBADF;
         }
         char path[DARWIN_PATH_MAX];
-        return darwin_vfd_get_path(&file, path) == 0 && copyout(path, (char *)argument, strlen(path) + 1) ? 0 : -1;
+        int error = darwin_vfd_get_path(&file, path);
+        return error ?: (copy_bytes(path, (char *)argument, strlen(path) + 1).number ? -EFAULT : 0);
     }
     case F_FULLFSYNC:
         return darwin_vfd_fsync(fd, true);
@@ -1479,53 +1429,51 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
         return 0;
     case F_RDADVISE: {
         struct radvisory advice;
-        if (!copyin((const void *)argument, &advice, sizeof(advice))) {
-            return -1;
+        if (copy_bytes((const void *)argument, &advice, sizeof(advice)).number) {
+            return -EFAULT;
         }
         if (advice.ra_offset < 0 || advice.ra_count < 0) {
-            errno = EINVAL;
-            return -1;
+            return -EINVAL;
         }
         return 0;
     }
     case F_PREALLOCATE: {
         fstore_t store;
-        if (!copyin((const void *)argument, &store, sizeof(store))) {
-            return -1;
+        if (copy_bytes((const void *)argument, &store, sizeof(store)).number) {
+            return -EFAULT;
         }
         int result = preallocate(fd, &store);
-        return copyout(&store, (void *)argument, sizeof(store)) ? result : -1;
+        return copy_bytes(&store, (void *)argument, sizeof(store)).number ? -EFAULT : result;
     }
     case F_PUNCHHOLE: {
         fpunchhole_t hole;
-        return copyin((const void *)argument, &hole, sizeof(hole)) ? punch_hole(fd, &hole) : -1;
+        return copy_bytes((const void *)argument, &hole, sizeof(hole)).number ? -EFAULT : punch_hole(fd, &hole);
     }
     case F_LOG2PHYS:
     case F_LOG2PHYS_EXT: {
         struct log2phys place = {};
         bool extended = command == F_LOG2PHYS_EXT;
-        if ((extended && !copyin((const void *)argument, &place, sizeof(place))) ||
-            device_offset(fd, &place, extended) != 0) {
-            return -1;
+        if (extended && copy_bytes((const void *)argument, &place, sizeof(place)).number) {
+            return -EFAULT;
         }
-        return copyout(&place, (void *)argument, sizeof(place)) ? 0 : -1;
+        int error = device_offset(fd, &place, extended);
+        return error ?: (copy_bytes(&place, (void *)argument, sizeof(place)).number ? -EFAULT : 0);
     }
     case F_GETPROTECTIONCLASS: {
         // See ATTR_CMN_DATA_PROTECT_FLAGS.
         struct stat info;
-        return darwin_vfd_fstat(fd, &info) != 0 ? -1 : S_ISREG(info.st_mode) ? 3 : 0;
+        return darwin_vfd_fstat(fd, &info) ?: (S_ISREG(info.st_mode) ? 3 : 0);
     }
     case F_SETPROTECTIONCLASS:
         // The host protects the image as a whole.
         return 0;
     case F_SETSIZE: {
         off_t size;
-        if (!copyin((const void *)argument, &size, sizeof(size))) {
-            return -1;
+        if (copy_bytes((const void *)argument, &size, sizeof(size)).number) {
+            return -EFAULT;
         }
         if (darwin_cred_current()->uid != 0) {
-            errno = EACCES;
-            return -1;
+            return -EACCES;
         }
         return darwin_vfd_ftruncate(fd, size);
     }
@@ -1540,8 +1488,8 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
     case F_SETLKWTIMEOUT:
     case F_OFD_SETLKWTIMEOUT: {
         struct flocktimeout request;
-        if (!copyin((const void *)argument, &request, sizeof(request))) {
-            return -1;
+        if (copy_bytes((const void *)argument, &request, sizeof(request)).number) {
+            return -EFAULT;
         }
         const struct timespec *limit = &request.timeout;
         uint64_t timeout;
@@ -1555,23 +1503,20 @@ int darwin_vfd_fcntl(int fd, int command, intptr_t argument) {
     case F_TRANSFEREXTENTS:
     case F_GETCODEDIR:
     case F_FINDSIGS:
-        errno = ENOTSUP;
-        return -1;
+        return -ENOTSUP;
     default:
-        errno = command < 0 ? EINVAL : ENOTTY;
-        return -1;
+        return command < 0 ? -EINVAL : -ENOTTY;
     }
 }
 DARWIN_ENTRY(darwin_vfd_fcntl)
 
-static int control_file(int fd, unsigned long request, void *argument) {
+int darwin_vfd_control(int fd, unsigned long request, void *argument) {
     switch (request) {
     case FIOCLEX:
     case FIONCLEX: {
         int flags = darwin_vfd_get_fd_flags(fd);
         if (flags < 0) {
-            errno = EBADF;
-            return -1;
+            return flags;
         }
         flags = request == FIOCLEX ? (flags | FD_CLOEXEC) : (flags & ~FD_CLOEXEC);
         return darwin_vfd_set_fd_flags(fd, flags);
@@ -1580,29 +1525,23 @@ static int control_file(int fd, unsigned long request, void *argument) {
         int nonblock = *(const int *)argument;
         int fl = darwin_vfd_get_status_flags(fd);
         if (fl < 0) {
-            errno = EBADF;
-            return -1;
+            return fl;
         }
         return darwin_vfd_fcntl(fd, F_SETFL, nonblock ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
     }
     case FIONREAD: {
         int64_t remaining;
-        if (darwin_vfd_remaining(fd, &remaining) != 0) {
-            return -1;
+        int error = darwin_vfd_remaining(fd, &remaining);
+        if (error) {
+            return error;
         }
         *(int *)argument = (int)MIN(MAX(remaining, 0), INT_MAX);
         return 0;
     }
     default:
-        errno = ENOTTY;
-        return -1;
+        return -ENOTTY;
     }
 }
-
-int darwin_vfd_ioctl(int fd, unsigned long request, void *argument) {
-    return copy_ioctl(request, argument, ^int(void *copy) { return control_file(fd, request, copy); });
-}
-DARWIN_ENTRY(darwin_vfd_ioctl)
 
 // MARK: - Directories (__getdirentries64)
 
@@ -1738,7 +1677,7 @@ ssize_t darwin_vfd_getdirentries(int fd, char *buffer, size_t size, off_t *base)
     uint16_t local_idx = 0;
     const vfd_local_ofd *ofd = acquire_ofd(fd, true, false, &local_idx);
     if (ofd == nullptr) {
-        return -1;
+        return -EBADF;
     }
     _Atomic int64_t *place = fs_client_offset(ofd->client, ofd->ofd_id);
     int64_t offset = atomic_load_explicit(place, memory_order_acquire);
@@ -1750,11 +1689,7 @@ ssize_t darwin_vfd_getdirentries(int fd, char *buffer, size_t size, off_t *base)
         n >= 0 && next != offset &&
         !atomic_compare_exchange_strong_explicit(place, &offset, next, memory_order_acq_rel, memory_order_acquire));
     release_ofd(local_idx);
-    if (n < 0) {
-        errno = -(int)n;
-        return -1;
-    }
-    if (base) {
+    if (n >= 0 && base) {
         *base = offset;
     }
     return n;
@@ -1763,29 +1698,32 @@ DARWIN_ENTRY(darwin_vfd_getdirentries)
 
 // MARK: - Virtual CWD
 
-int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread) {
-    int dup_err = fs_client_dup_ofd(file->client, file->ofd_id);
+int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread, int fd) {
+    int dup_err = file->client ? fs_client_dup_ofd(file->client, file->ofd_id) : 0;
     if (dup_err != 0) {
-        errno = -dup_err;
-        return -1;
+        return dup_err;
     }
     os_unfair_lock_lock(&vfd_lock);
     darwin_vfd_file *cwd = &cwd_file;
+    char *resource = cwd_resource;
     if (thread) {
         vfd_thread_cwd *tc = thread_cwd_find_locked(darwin_thread_storage(), true);
         cwd = tc ? &tc->file : nullptr;
+        resource = tc ? tc->resource : nullptr;
     }
     darwin_vfd_file old = cwd ? *cwd : *file;
     if (cwd) {
         *cwd = *file;
+        if (fd < 0 || !darwin_resource_path(fd, resource)) {
+            resource[0] = '\0';
+        }
     }
     os_unfair_lock_unlock(&vfd_lock);
     if (old.client != nullptr) {
         fs_client_close(old.client, old.ofd_id);
     }
     if (!cwd) {
-        errno = ENOMEM;
-        return -1;
+        return -ENOMEM;
     }
     return 0;
 }
@@ -1804,6 +1742,7 @@ void darwin_vfd_clear_cwd(bool thread) {
     } else {
         old = cwd_file;
         cwd_file = (darwin_vfd_file){};
+        cwd_resource[0] = '\0';
     }
     os_unfair_lock_unlock(&vfd_lock);
     if (old.client != nullptr) {
@@ -1819,6 +1758,7 @@ bool darwin_vfd_hand_over_cwd(void) {
     if (own) {
         old = cwd_file;
         cwd_file = own->file;
+        strlcpy(cwd_resource, own->resource, sizeof(cwd_resource));
         *own = (vfd_thread_cwd){};
         --thread_cwd_active;
     }
@@ -1839,14 +1779,13 @@ int darwin_vfd_getcwd(char *buffer, size_t size) {
     bool removed;
     int err = path_in_container(mounts, file.client, file.ino, true, guest, &removed);
     darwin_mounts_release(mounts);
-    if (err == 0 && removed) {
-        err = -ENOENT;
+    if (err || removed) {
+        return -ENOENT;
     }
     darwin_root_strip(guest);
     size_t length = strlen(guest) + 1;
-    if (err != 0 || size < length) {
-        errno = err != 0 ? ENOENT : ERANGE;
-        return -1;
+    if (size < length) {
+        return -ERANGE;
     }
     memcpy(buffer, guest, length);
     return 0;
@@ -1883,7 +1822,8 @@ static bool transfer_add_locked(int fd, int target, uint8_t fd_flags, vfd_transf
 
 static int transfer_prepare_locked(fs_transfer_kind kind, const darwin_vfd_file *cwd, const vfd_transfer_file *files,
                                    uint32_t count, fs_transfer_ref *transfer) {
-    fs_inherited_fd *selected = count > 0 ? runtime_malloc(count * sizeof(*selected)) : nullptr;
+    fs_inherited_fd *selected;
+    HOST_CALL((selected = count > 0 ? runtime_malloc(count * sizeof(*selected)) : nullptr) ? 0 : -1);
     if (count > 0 && selected == nullptr) {
         return ENOMEM;
     }
@@ -1902,7 +1842,7 @@ static int transfer_prepare_locked(fs_transfer_kind kind, const darwin_vfd_file 
             err = fs_client_transfer_prepare(client, kind, cwd_ofd, selected, used, transfer);
         }
     }
-    runtime_free(selected);
+    HOST_CALL((runtime_free(selected), 0));
     if (err != 0) {
         fs_transfer_abort(*transfer);
         *transfer = (fs_transfer_ref){};
@@ -1916,7 +1856,8 @@ int darwin_vfd_export_transfer(bool for_fork, fs_transfer_ref *transfer) {
     os_unfair_lock_lock(&vfd_lock);
     darwin_vfd_file cwd = cwd_locked();
     size_t capacity = (size_t)(vfd_high + 1);
-    vfd_transfer_file *files = capacity > 0 ? runtime_malloc(capacity * sizeof(*files)) : nullptr;
+    vfd_transfer_file *files;
+    HOST_CALL((files = capacity > 0 ? runtime_malloc(capacity * sizeof(*files)) : nullptr) ? 0 : -1);
     int err = capacity > 0 && files == nullptr ? ENOMEM : 0;
     uint32_t count = 0;
     for (int fd = 0; err == 0 && fd <= vfd_high; ++fd) {
@@ -1929,14 +1870,16 @@ int darwin_vfd_export_transfer(bool for_fork, fs_transfer_ref *transfer) {
     err =
         err ?: transfer_prepare_locked(for_fork ? FS_TRANSFER_FORK : FS_TRANSFER_REPLACE, &cwd, files, count, transfer);
     os_unfair_lock_unlock(&vfd_lock);
-    runtime_free(files);
+    HOST_CALL((runtime_free(files), 0));
     return err;
 }
 DARWIN_ENTRY(darwin_vfd_export_transfer)
 
 int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_transfer_ref *transfer) {
     *transfer = (fs_transfer_ref){};
-    vfd_transfer_file *passed = files->file_count > 0 ? runtime_malloc(files->file_count * sizeof(*passed)) : nullptr;
+    vfd_transfer_file *passed;
+    HOST_CALL((passed = files->file_count > 0 ? runtime_malloc(files->file_count * sizeof(*passed)) : nullptr) ? 0
+                                                                                                               : -1);
     int err = files->file_count > 0 && passed == nullptr ? ENOMEM : 0;
     uint32_t count = 0;
     os_unfair_lock_lock(&vfd_lock);
@@ -1957,7 +1900,7 @@ int darwin_vfd_export_spawn(const darwin_spawn_files *files, short flags, fs_tra
               ?: transfer_prepare_locked(flags & POSIX_SPAWN_SETEXEC ? FS_TRANSFER_REPLACE : FS_TRANSFER_SPAWN, &cwd,
                                          passed, count, transfer);
     os_unfair_lock_unlock(&vfd_lock);
-    runtime_free(passed);
+    HOST_CALL((runtime_free(passed), 0));
     return err;
 }
 DARWIN_ENTRY(darwin_vfd_export_spawn)
@@ -1981,9 +1924,12 @@ int darwin_vfd_import(pid_t pid, fs_transfer_ref transfer) {
             for (uint32_t i = 0; i < header->fd_count; ++i) {
                 file = (darwin_vfd_file){
                     .client = client, .ino = fs_client_ofd_ino(client, fds[i].ofd_id), .ofd_id = fds[i].ofd_id};
-                darwin_fd_claim(fds[i].fd);
-                darwin_vfd_install_at(fds[i].fd, &file, (fds[i].fd_flags & FD_CLOEXEC) != 0,
-                                      (fds[i].fd_flags & FD_CLOFORK) != 0);
+                int fd = fds[i].fd;
+                darwin_fd_claim(fd);
+                darwin_resource_restore(fd, ^{
+                    return darwin_vfd_install_at(fd, &file, (fds[i].fd_flags & FD_CLOEXEC) != 0,
+                                                 (fds[i].fd_flags & FD_CLOFORK) != 0);
+                });
             }
         });
 }
@@ -1991,6 +1937,7 @@ DARWIN_ENTRY(darwin_vfd_import)
 
 struct darwin_vfd_saved {
     darwin_vfd_file cwd;
+    char resource[DARWIN_PATH_MAX];
     bool process_locks;
     uint32_t count;
 
@@ -2013,14 +1960,17 @@ darwin_vfd_saved *darwin_vfd_save_for_replace(void) {
             ++count;
         }
     }
-    darwin_vfd_saved *saved = process_calloc(1, sizeof(*saved) + count * sizeof(saved->items[0]));
+    darwin_vfd_saved *saved;
+    HOST_CALL((saved = process_calloc(1, sizeof(*saved) + count * sizeof(saved->items[0]))) ? 0 : -1);
     if (!saved) {
         os_unfair_lock_unlock(&vfd_lock);
         return nullptr;
     }
     saved->process_locks = process_locks;
     saved->cwd = cwd_file;
+    strlcpy(saved->resource, cwd_resource, sizeof(saved->resource));
     cwd_file = (darwin_vfd_file){};
+    cwd_resource[0] = '\0';
     uint32_t pos = 0;
     for (int fd = 0; fd <= vfd_high; ++fd) {
         const vfd_slot *s = slot_virtual_locked(fd);
@@ -2062,6 +2012,7 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
     path_cache_clear_locked();
     process_locks = saved->process_locks;
     cwd_file = saved->cwd;
+    strlcpy(cwd_resource, saved->resource, sizeof(cwd_resource));
     // The kernel still has the numbers, of which some can be above a limit that the program lowered.
     for (uint32_t i = 0; i < saved->count; ++i) {
         const typeof(saved->items[0]) *item = &saved->items[i];
@@ -2081,387 +2032,20 @@ void darwin_vfd_restore_after_replace(darwin_vfd_saved *saved) {
 #endif
     }
     os_unfair_lock_unlock(&vfd_lock);
-    process_free(saved);
+    HOST_CALL((process_free(saved), 0));
 }
 DARWIN_ENTRY(darwin_vfd_restore_after_replace)
 
-// MARK: - Any descriptor
-
-ssize_t darwin_fd_read(int fd, void *buffer, size_t size) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_read(fd, buffer, size) : wait_read(fd, buffer, size);
-}
-DARWIN_ENTRY(darwin_fd_read)
-
-ssize_t darwin_fd_write(int fd, const void *buffer, size_t size) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_write(fd, buffer, size) : wait_write(fd, buffer, size);
-}
-DARWIN_ENTRY(darwin_fd_write)
-
-ssize_t darwin_fd_pread(int fd, void *buffer, size_t size, off_t offset) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_pread(fd, buffer, size, offset)
-                                     : wait_pread(fd, buffer, size, offset);
-}
-DARWIN_ENTRY(darwin_fd_pread)
-
-off_t darwin_fd_seek(int fd, off_t offset, int whence) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_lseek(fd, offset, whence) : lseek(fd, offset, whence);
-}
-DARWIN_ENTRY(darwin_fd_seek)
-
-int darwin_fd_truncate(int fd, off_t size) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_ftruncate(fd, size) : ftruncate(fd, size);
-}
-DARWIN_ENTRY(darwin_fd_truncate)
-
-// MARK: - Calls
-
-// A worker has its own of those that it leaves out.
-
-static ssize_t shim_read(int fd, void *buffer, size_t size) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_read(fd, buffer, size);
-    }
-    return darwin_fd_visible(fd) ? wait_read(fd, buffer, size) : -1;
-}
-DARWIN_CALL_CANCELABLE(read)
-
-static ssize_t shim_write(int fd, const void *buffer, size_t size) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_write(fd, buffer, size);
-    }
-    if (!darwin_fd_visible(fd)) {
-        return -1;
-    }
-    return wait_write(fd, buffer, size);
-}
-DARWIN_CALL_CANCELABLE(write)
-
-static ssize_t shim_pread(int fd, void *buffer, size_t size, off_t offset) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_pread(fd, buffer, size, offset);
-    }
-    return darwin_fd_visible(fd) ? wait_pread(fd, buffer, size, offset) : -1;
-}
-DARWIN_CALL_CANCELABLE(pread)
-
-static ssize_t shim_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_pwrite(fd, buffer, size, offset);
-    }
-    return darwin_fd_visible(fd) ? wait_pwrite(fd, buffer, size, offset) : -1;
-}
 #ifndef DARWIN_WORKER
-DARWIN_CALL_CANCELABLE(pwrite)
-
-static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_readv(fd, vectors, count);
-    }
-    return darwin_fd_visible(fd) ? wait_readv(fd, vectors, count) : -1;
-}
-DARWIN_CALL_CANCELABLE(readv)
-#endif
-
-static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_writev(fd, vectors, count);
-    }
-    if (!darwin_fd_visible(fd)) {
-        return -1;
-    }
-    return wait_writev(fd, vectors, count);
-}
-#ifndef DARWIN_WORKER
-DARWIN_CALL_CANCELABLE(writev)
-#endif
-
-// The guard is only a check.
-static ssize_t shim_guarded_write_np(int fd, const void *, const void *buffer, size_t size) {
-    return shim_write(fd, buffer, size);
-}
-DARWIN_CALL(guarded_write_np)
-
-static ssize_t shim_guarded_pwrite_np(int fd, const void *, const void *buffer, size_t size, off_t offset) {
-    return shim_pwrite(fd, buffer, size, offset);
-}
-DARWIN_CALL(guarded_pwrite_np)
-
-static ssize_t shim_guarded_writev_np(int fd, const void *, const struct iovec *vectors, int count) {
-    return shim_writev(fd, vectors, count);
-}
-DARWIN_CALL(guarded_writev_np)
-
-static ssize_t shim_preadv(int fd, const struct iovec *vectors, int count, off_t offset) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_preadv(fd, vectors, count, offset);
-    }
-    return darwin_fd_visible(fd) ? wait_preadv(fd, vectors, count, offset) : -1;
-}
-DARWIN_CALL_CANCELABLE(preadv)
-
-static ssize_t shim_pwritev(int fd, const struct iovec *vectors, int count, off_t offset) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_pwritev(fd, vectors, count, offset);
-    }
-    return darwin_fd_visible(fd) ? wait_pwritev(fd, vectors, count, offset) : -1;
-}
-DARWIN_CALL_CANCELABLE(pwritev)
-
-static off_t shim_lseek(int fd, off_t offset, int whence) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_lseek(fd, offset, whence);
-    }
-    return darwin_fd_visible(fd) ? (lseek)(fd, offset, whence) : -1;
-}
-DARWIN_CALL(lseek)
-
-static int shim_ftruncate(int fd, off_t length) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_ftruncate(fd, length);
-    }
-    return darwin_fd_visible(fd) ? (ftruncate)(fd, length) : -1;
-}
-DARWIN_CALL(ftruncate)
-
-static int shim_fsync(int fd) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_fsync(fd, false);
-    }
-    return darwin_fd_visible(fd) ? wait_fsync(fd) : -1;
-}
-DARWIN_CALL_CANCELABLE(fsync)
-
-static int shim_fdatasync(int fd) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_fsync(fd, false);
-    }
-    return darwin_fd_visible(fd) ? wait_fdatasync(fd) : -1;
-}
-DARWIN_CALL(fdatasync)
-
-static int shim_flock(int fd, int operation) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_flock(fd, operation);
-    }
-    if (!darwin_fd_visible(fd)) {
-        return -1;
-    }
-    return wait_flock(fd, operation);
-}
-DARWIN_CALL(flock)
-
-static int control(int fd, int command, intptr_t argument) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_fcntl(fd, command, argument)
-                                     : wait_fcntl(fd, command, (uintptr_t)argument);
-}
-
-static int shim_lockf(int fd, int operation, off_t size) {
-    if (!darwin_fd_visible(fd)) {
-        return -1;
-    }
-    struct flock range = {.l_type = operation == F_ULOCK ? F_UNLCK : F_WRLCK, .l_whence = SEEK_CUR, .l_len = size};
-    switch (operation) {
-    case F_ULOCK:
-    case F_TLOCK:
-        return control(fd, F_SETLK, (intptr_t)&range);
-    case F_LOCK:
-        return control(fd, F_SETLKW, (intptr_t)&range);
-    case F_TEST:
-        if (control(fd, F_GETLK, (intptr_t)&range) != 0) {
-            return -1;
-        }
-        return range.l_type == F_UNLCK ? 0 : shim_fail(EAGAIN);
-    default:
-        return shim_fail(EINVAL);
-    }
-}
-DARWIN_CALL_CANCELABLE(lockf)
-
-static long shim_fpathconf(int fd, int name) {
-    DARWIN_NODE(node);
-    return darwin_fd_find(fd, &node, false) ? darwin_node_ops(&node)->pathconf(&node, fd, name) : -1;
-}
-DARWIN_CALL(fpathconf)
-
-#ifndef DARWIN_WORKER
-// MARK: - Waiting
-
-static int poll_files(struct pollfd *files, nfds_t count, int timeout) {
-    bool any_virtual = false;
-    bool any_ready = false;
-    for (nfds_t i = 0; i < count; ++i) {
-        if (files[i].fd >= 0 && darwin_vfd_is_virtual(files[i].fd)) {
-            any_virtual = true;
-            if (darwin_vfd_poll_events(files[i].fd, files[i].events) != 0) {
-                any_ready = true;
-            }
-        }
-    }
-    if (!any_virtual) {
-        return wait_poll(files, count, timeout);
-    }
-    struct pollfd *host = runtime_calloc(count, sizeof(*host));
-    if (!host) {
-        errno = ENOMEM;
-        return -1;
-    }
-    for (nfds_t i = 0; i < count; ++i) {
-        host[i] = files[i];
-        if (host[i].fd >= 0 && darwin_vfd_is_virtual(host[i].fd)) {
-            host[i].fd = -1;
-            host[i].revents = 0;
-        }
-    }
-    int n = wait_poll(host, count, any_ready ? 0 : timeout);
-    if (n < 0) {
-        int saved = errno;
-        runtime_free(host);
-        errno = saved;
-        return -1;
-    }
-    int ready = 0;
-    for (nfds_t i = 0; i < count; ++i) {
-        if (files[i].fd >= 0 && darwin_vfd_is_virtual(files[i].fd)) {
-            files[i].revents = darwin_vfd_poll_events(files[i].fd, files[i].events);
-        } else {
-            files[i].revents = host[i].revents;
-        }
-        if (files[i].revents != 0) {
-            ++ready;
-        }
-    }
-    runtime_free(host);
-    return ready;
-}
-
-static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
-    if (!darwin_fd_poll_permitted(count)) {
-        return -1;
-    }
-    return copy_poll(files, count, ^int(struct pollfd *copy) { return poll_files(copy, count, timeout); });
-}
-DARWIN_CALL_CANCELABLE(poll)
-
-static int runner_pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
-                          const struct timespec *timeout, const sigset_t *mask) {
-    size_t words = (size_t)howmany(nfds, NFDBITS);
-    bool any_virtual = false;
-    bool any_ready = false;
-    for (int fd = 0; fd < nfds; ++fd) {
-        if (!darwin_vfd_is_virtual(fd)) {
-            continue;
-        }
-        bool r = readfds && FD_ISSET(fd, readfds);
-        bool w = writefds && FD_ISSET(fd, writefds);
-        bool e = exceptfds && FD_ISSET(fd, exceptfds);
-        if (r || w || e) {
-            any_virtual = true;
-            if (r || w) {
-                any_ready = true;
-            }
-        }
-    }
-    if (!any_virtual) {
-        return wait_pselect(nfds, readfds, writefds, exceptfds, timeout, mask);
-    }
-    fd_mask *ar = runtime_calloc(words, sizeof(fd_mask));
-    fd_mask *aw = runtime_calloc(words, sizeof(fd_mask));
-    if (!ar || !aw) {
-        runtime_free(ar);
-        runtime_free(aw);
-        errno = ENOMEM;
-        return -1;
-    }
-    int host_max = 0;
-    for (int fd = 0; fd < nfds; ++fd) {
-        if (darwin_vfd_is_virtual(fd)) {
-            if (readfds && FD_ISSET(fd, readfds)) {
-                FD_SET(fd, (fd_set *)ar);
-                FD_CLR(fd, readfds);
-            }
-            if (writefds && FD_ISSET(fd, writefds)) {
-                FD_SET(fd, (fd_set *)aw);
-                FD_CLR(fd, writefds);
-            }
-            if (exceptfds && FD_ISSET(fd, exceptfds)) {
-                FD_CLR(fd, exceptfds);
-            }
-        } else if ((readfds && FD_ISSET(fd, readfds)) || (writefds && FD_ISSET(fd, writefds)) ||
-                   (exceptfds && FD_ISSET(fd, exceptfds))) {
-            host_max = fd + 1;
-        }
-    }
-    struct timespec zero = {};
-    int total = 0;
-    if (host_max > 0 || !any_ready) {
-        total = wait_pselect(host_max, readfds, writefds, exceptfds, any_ready ? &zero : timeout, mask);
-        if (total < 0) {
-            int saved = errno;
-            runtime_free(ar);
-            runtime_free(aw);
-            errno = saved;
-            return -1;
-        }
-    }
-    for (int fd = 0; fd < nfds; ++fd) {
-        if (readfds && FD_ISSET(fd, (fd_set *)ar)) {
-            FD_SET(fd, readfds);
-            ++total;
-        }
-        if (writefds && FD_ISSET(fd, (fd_set *)aw)) {
-            FD_SET(fd, writefds);
-            ++total;
-        }
-    }
-    runtime_free(ar);
-    runtime_free(aw);
-    return total;
-}
-
-static int shim_select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout) {
-    struct timeval interval;
-    struct timespec ts;
-    if (timeout) {
-        if (!copyin(timeout, &interval, sizeof(interval))) {
-            return -1;
-        }
-        if (interval.tv_sec < 0 || interval.tv_usec < 0 || interval.tv_usec >= 1000000) {
-            errno = EINVAL;
-            return -1;
-        }
-        TIMEVAL_TO_TIMESPEC(&interval, &ts);
-    }
-    const struct timespec *limit = timeout ? &ts : nullptr;
-    return copy_select(nfds, readfds, writefds, exceptfds,
-                       ^int(int count, fd_set *readable, fd_set *writable, fd_set *failed) {
-                           return runner_pselect(count, readable, writable, failed, limit, nullptr);
-                       });
-}
-DARWIN_CALL_CANCELABLE(select)
-
-static int shim_pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, const struct timespec *timeout,
-                        const sigset_t *mask) {
-    struct timespec ts;
-    sigset_t blocked;
-    if ((timeout && !copyin(timeout, &ts, sizeof(ts))) || (mask && !copyin(mask, &blocked, sizeof(blocked)))) {
-        return -1;
-    }
-    const struct timespec *limit = timeout ? &ts : nullptr;
-    const sigset_t *waiting = mask ? &blocked : nullptr;
-    return copy_select(nfds, readfds, writefds, exceptfds,
-                       ^int(int count, fd_set *readable, fd_set *writable, fd_set *failed) {
-                           return runner_pselect(count, readable, writable, failed, limit, waiting);
-                       });
-}
-DARWIN_CALL_CANCELABLE(pselect)
-
 int darwin_vfd_fork_prepare(fs_transfer_ref *transfer) {
     *transfer = (fs_transfer_ref){};
     os_unfair_lock_lock(&vfd_lock);
     darwin_vfd_file cwd = cwd_locked();
     size_t capacity = ofd_capacity_locked();
-    bool *seen = runtime_calloc(capacity, sizeof(*seen));
-    vfd_transfer_file *files = runtime_malloc(capacity * sizeof(*files));
+    bool *seen;
+    HOST_CALL((seen = runtime_calloc(capacity, sizeof(*seen))) ? 0 : -1);
+    vfd_transfer_file *files;
+    HOST_CALL((files = runtime_malloc(capacity * sizeof(*files))) ? 0 : -1);
     int err = seen == nullptr || files == nullptr ? ENOMEM : 0;
     uint32_t count = 0;
     // The child has the descriptors already, and closes a file that several of them share once.
@@ -2473,8 +2057,8 @@ int darwin_vfd_fork_prepare(fs_transfer_ref *transfer) {
         }
     }
     err = err ?: transfer_prepare_locked(FS_TRANSFER_FORK, &cwd, files, count, transfer);
-    runtime_free(files);
-    runtime_free(seen);
+    HOST_CALL((runtime_free(files), 0));
+    HOST_CALL((runtime_free(seen), 0));
     os_unfair_lock_unlock(&vfd_lock);
     return err;
 }
@@ -2498,10 +2082,15 @@ void darwin_vfd_fork_child(void) {
         vfd_local_ofd *ofd = ofd_get((uint16_t)i);
         ofd->in_use = ofd->refs > 0;
     }
-    cwd_file = cwd_locked();
+    const vfd_thread_cwd *own = thread_cwd_active ? thread_cwd_find_locked(darwin_thread_storage(), false) : nullptr;
+    if (own) {
+        cwd_file = own->file;
+        strlcpy(cwd_resource, own->resource, sizeof(cwd_resource));
+    }
     memset(thread_cwds, 0, sizeof(thread_cwds));
     thread_cwd_active = 0;
     path_cache_clear_locked();
+    darwin_resource_fork_child();
     darwin_kqueue_fork_child();
     fs_clients_fork_child();
 }

@@ -4,6 +4,7 @@
 #include "shared/container.h"
 #include "shared/descriptors.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/lock.h"
 #include "shared/random.h"
 #include "shared/wait.h"
@@ -31,7 +32,7 @@ enum {
 static int socket_type(int fd) {
     int type;
     socklen_t size = sizeof(type);
-    return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) == 0 ? type : 0;
+    return HOST_CALL(getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) == 0 ? type : 0;
 }
 
 static in_port_t *port_of(struct sockaddr *address, socklen_t length) {
@@ -64,7 +65,7 @@ static bool same_host(const struct sockaddr *left, const struct sockaddr *right)
 }
 
 static bool interface_address(const struct sockaddr *address) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    int fd = HOST_CALL(socket(AF_INET, SOCK_DGRAM, 0));
     if (fd < 0) {
         return false;
     }
@@ -72,8 +73,9 @@ static bool interface_address(const struct sockaddr *address) {
     size_t capacity = 4096;
     // The last entry that fits hides whether there are more.
     for (;; capacity *= 2) {
-        list = (struct ifconf){.ifc_len = (int)capacity, .ifc_buf = process_reallocf(list.ifc_buf, capacity)};
-        if (!list.ifc_buf || ioctl(fd, SIOCGIFCONF, &list) != 0) {
+        list.ifc_len = (int)capacity;
+        HOST_CALL((list.ifc_buf = process_reallocf(list.ifc_buf, capacity)) ? 0 : -1);
+        if (!list.ifc_buf || HOST_CALL(ioctl(fd, SIOCGIFCONF, &list)) != 0) {
             list.ifc_len = 0;
             break;
         }
@@ -81,7 +83,7 @@ static bool interface_address(const struct sockaddr *address) {
             break;
         }
     }
-    (close)(fd);
+    HOST_CALL((close)(fd));
     bool found = false;
     for (size_t offset = 0; offset + sizeof(struct ifreq) <= (size_t)list.ifc_len && !found;) {
         struct sockaddr_storage item = {};
@@ -97,7 +99,7 @@ static bool interface_address(const struct sockaddr *address) {
         }
         found = same_host((const struct sockaddr *)&item, address);
     }
-    process_free(list.ifc_buf);
+    HOST_CALL((process_free(list.ifc_buf), 0));
     return found;
 }
 
@@ -190,11 +192,11 @@ static uint16_t unused_port(const darwin_ports *ports) {
     for (;;) {
         struct sockaddr_in6 address = {.sin6_len = sizeof(address), .sin6_family = AF_INET6};
         socklen_t size = sizeof(address);
-        int fd = socket(AF_INET6, SOCK_STREAM, 0);
-        bool found = fd >= 0 && bind(fd, (struct sockaddr *)&address, size) == 0 &&
-                     getsockname(fd, (struct sockaddr *)&address, &size) == 0;
+        int fd = HOST_CALL(socket(AF_INET6, SOCK_STREAM, 0));
+        bool found = fd >= 0 && HOST_CALL(bind(fd, (struct sockaddr *)&address, size)) == 0 &&
+                     HOST_CALL(getsockname(fd, (struct sockaddr *)&address, &size)) == 0;
         if (fd >= 0) {
-            (close)(fd);
+            HOST_CALL((close)(fd));
         }
         if (!found) {
             return 0;
@@ -285,10 +287,12 @@ int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr 
             }
         }
         *port = htons(device);
-        if (bind(fd, address, length) == 0) {
+        int status = HOST_CALL(bind(fd, address, length));
+        if (status == 0) {
             return 0;
         }
-        if (errno != EADDRINUSE || !claimed) {
+        if (status != -EADDRINUSE || !claimed) {
+            errno = -status;
             return -1;
         }
         // Another program of the device has the private port.
@@ -303,7 +307,7 @@ int darwin_port_bind(const darwin_container *container, int fd, struct sockaddr 
 int darwin_port_listen(const darwin_container *container, int fd, int backlog) {
     struct sockaddr_storage address = {};
     socklen_t size = sizeof(address);
-    if (getsockname(fd, (struct sockaddr *)&address, &size) == 0) {
+    if (HOST_CALL(getsockname(fd, (struct sockaddr *)&address, &size)) == 0) {
         const in_port_t *port = port_of((struct sockaddr *)&address, size);
         if (port && !*port && darwin_port_bind(container, fd, (struct sockaddr *)&address, size, nullptr) != 0) {
             return -1;
@@ -315,47 +319,44 @@ int darwin_port_listen(const darwin_container *container, int fd, int backlog) {
 // XNU only updates `so->last_pid` on data/poll paths (soreceive/sopoll), not setsockopt;
 // `pid_shutdown_sockets` on host suspend kills sockets still attributed to the host process.
 void darwin_port_adopt_socket(int fd) {
-    int saved = errno;
     struct sockaddr_storage peer = {};
     socklen_t len = sizeof(peer);
-    if (socket_type(fd) == SOCK_STREAM && getpeername(fd, (struct sockaddr *)&peer, &len) == 0 &&
+    if (socket_type(fd) == SOCK_STREAM && HOST_CALL(getpeername(fd, (struct sockaddr *)&peer, &len)) == 0 &&
         (peer.ss_family == AF_INET || peer.ss_family == AF_INET6)) {
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        (poll)(&pfd, 1, 0);
+        HOST_CALL((poll)(&pfd, 1, 0));
     }
-    errno = saved;
 }
 
 static void copy_bool_opt(int source, int target, int level, int option) {
     int raw = 0;
     socklen_t len = sizeof(raw);
-    if (getsockopt(source, level, option, &raw, &len) == 0) {
+    if (HOST_CALL(getsockopt(source, level, option, &raw, &len)) == 0) {
         int val = raw != 0 ? 1 : 0;
-        setsockopt(target, level, option, &val, sizeof(val));
+        HOST_CALL(setsockopt(target, level, option, &val, sizeof(val)));
     }
 }
 
 static void copy_int_opt(int source, int target, int level, int option) {
     int val = 0;
     socklen_t len = sizeof(val);
-    if (getsockopt(source, level, option, &val, &len) == 0) {
-        setsockopt(target, level, option, &val, sizeof(val));
+    if (HOST_CALL(getsockopt(source, level, option, &val, &len)) == 0) {
+        HOST_CALL(setsockopt(target, level, option, &val, sizeof(val)));
     }
 }
 
 void darwin_port_sync_options(int source_fd, int target_fd) {
-    int saved = errno;
-    int flags = fcntl(source_fd, F_GETFL);
+    int flags = HOST_CALL(fcntl(source_fd, F_GETFL));
     if (flags >= 0) {
-        fcntl(target_fd, F_SETFL, flags & (O_NONBLOCK | O_ASYNC));
+        HOST_CALL(fcntl(target_fd, F_SETFL, flags & (O_NONBLOCK | O_ASYNC)));
     }
     copy_bool_opt(source_fd, target_fd, SOL_SOCKET, SO_KEEPALIVE);
     copy_bool_opt(source_fd, target_fd, SOL_SOCKET, SO_NOSIGPIPE);
     copy_bool_opt(source_fd, target_fd, SOL_SOCKET, SO_OOBINLINE);
     struct linger linger = {};
     socklen_t linger_len = sizeof(linger);
-    if (getsockopt(source_fd, SOL_SOCKET, SO_LINGER, &linger, &linger_len) == 0) {
-        setsockopt(target_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+    if (HOST_CALL(getsockopt(source_fd, SOL_SOCKET, SO_LINGER, &linger, &linger_len)) == 0) {
+        HOST_CALL(setsockopt(target_fd, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger)));
     }
     copy_bool_opt(source_fd, target_fd, IPPROTO_TCP, TCP_NODELAY);
     copy_bool_opt(source_fd, target_fd, IPPROTO_TCP, TCP_NOPUSH);
@@ -366,8 +367,8 @@ void darwin_port_sync_options(int source_fd, int target_fd) {
 
     struct sockaddr_storage src_addr = {}, dst_addr = {};
     socklen_t src_len = sizeof(src_addr), dst_len = sizeof(dst_addr);
-    if (getsockname(source_fd, (struct sockaddr *)&src_addr, &src_len) == 0 &&
-        getsockname(target_fd, (struct sockaddr *)&dst_addr, &dst_len) == 0 &&
+    if (HOST_CALL(getsockname(source_fd, (struct sockaddr *)&src_addr, &src_len)) == 0 &&
+        HOST_CALL(getsockname(target_fd, (struct sockaddr *)&dst_addr, &dst_len)) == 0 &&
         src_addr.ss_family == dst_addr.ss_family) {
         if (dst_addr.ss_family == AF_INET) {
             copy_int_opt(source_fd, target_fd, IPPROTO_IP, IP_TOS);
@@ -377,7 +378,6 @@ void darwin_port_sync_options(int source_fd, int target_fd) {
             copy_int_opt(source_fd, target_fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS);
         }
     }
-    errno = saved;
 }
 
 static bool read_doorbell_frame(int fd, darwin_doorbell_frame *frame) {
@@ -385,7 +385,7 @@ static bool read_doorbell_frame(int fd, darwin_doorbell_frame *frame) {
     size_t remaining = sizeof(*frame);
     uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + (uint64_t)DOORBELL_READ_TIMEOUT_MS * 1000000ULL;
     while (remaining > 0) {
-        ssize_t n = (read)(fd, cursor, remaining);
+        ssize_t n = HOST_CALL((read)(fd, cursor, remaining));
         if (n > 0) {
             cursor += n;
             remaining -= (size_t)n;
@@ -394,10 +394,10 @@ static bool read_doorbell_frame(int fd, darwin_doorbell_frame *frame) {
         if (n == 0) {
             return false;
         }
-        if (errno == EINTR) {
+        if (n == -EINTR) {
             continue;
         }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        if (n != -EAGAIN && n != -EWOULDBLOCK) {
             return false;
         }
         uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -406,9 +406,9 @@ static bool read_doorbell_frame(int fd, darwin_doorbell_frame *frame) {
         }
         int timeout_ms = (int)((deadline - now + 999999ULL) / 1000000ULL);
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int ready = (poll)(&pfd, 1, timeout_ms);
+        int ready = HOST_CALL((poll)(&pfd, 1, timeout_ms));
         if (ready <= 0) {
-            if (ready < 0 && errno == EINTR) {
+            if (ready == -EINTR) {
                 continue;
             }
             return false;
@@ -427,7 +427,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
         }
         struct sockaddr_storage own = {};
         socklen_t own_size = sizeof(own);
-        const in_port_t *own_port = getsockname(connection, (struct sockaddr *)&own, &own_size) == 0
+        const in_port_t *own_port = HOST_CALL(getsockname(connection, (struct sockaddr *)&own, &own_size)) == 0
                                         ? port_of((struct sockaddr *)&own, own_size)
                                         : nullptr;
         if (!own_port || !container->registry->ports.guest[ntohs(*own_port)]) {
@@ -435,7 +435,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
         }
         const in_port_t *peer_port = port_of((struct sockaddr *)peer, *length);
         if (!peer_port || !darwin_port_is_local((struct sockaddr *)peer)) {
-            (close)(connection);
+            HOST_CALL((close)(connection));
             continue;
         }
         uint16_t source_port = ntohs(*peer_port);
@@ -444,29 +444,27 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
         }
         darwin_doorbell_frame frame;
         if (!read_doorbell_frame(connection, &frame)) {
-            (close)(connection);
+            HOST_CALL((close)(connection));
             continue;
         }
         struct sockaddr_storage claimed_peer = {};
         socklen_t claimed_len = 0;
         int real_fd = darwin_port_claim_handoff(container, frame.token, &claimed_peer, &claimed_len);
         if (real_fd < 0) {
-            (close)(connection);
+            HOST_CALL((close)(connection));
             continue;
         }
         darwin_port_sync_options(connection, real_fd);
-        darwin_port_adopt_socket(real_fd);
         int replaced = darwin_port_replace_fd(real_fd, connection);
         if (replaced < 0) {
-            int saved = errno;
-            (close)(real_fd);
-            (close)(connection);
-            errno = saved;
+            HOST_CALL((close)(connection));
+            errno = -replaced;
             return -1;
         }
+        darwin_port_adopt_socket(replaced);
         *peer = (struct sockaddr_storage){};
         *length = sizeof(*peer);
-        if (getpeername(replaced, (struct sockaddr *)peer, length) != 0 && claimed_len > 0 &&
+        if (HOST_CALL(getpeername(replaced, (struct sockaddr *)peer, length)) != 0 && claimed_len > 0 &&
             claimed_len <= sizeof(*peer)) {
             memcpy(peer, &claimed_peer, claimed_len);
             *length = claimed_len;
@@ -479,7 +477,7 @@ bool darwin_port_describe(const darwin_container *container, int fd, ipc_listene
     const darwin_ports *ports = &container->registry->ports;
     struct sockaddr_storage address = {};
     socklen_t size = sizeof(address);
-    if (getsockname(fd, (struct sockaddr *)&address, &size) != 0) {
+    if (HOST_CALL(getsockname(fd, (struct sockaddr *)&address, &size)) != 0) {
         return false;
     }
     in_port_t *port = port_of((struct sockaddr *)&address, size);
@@ -492,14 +490,14 @@ bool darwin_port_describe(const darwin_container *container, int fd, ipc_listene
         // XNU does not answer SO_ACCEPTCONN.
         struct tcp_connection_info info;
         socklen_t length = sizeof(info);
-        if (getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length) != 0 ||
+        if (HOST_CALL(getsockopt(fd, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length)) != 0 ||
             info.tcpi_state != XNU_TCPS_LISTEN) {
             return false;
         }
     } else if (type == SOCK_DGRAM) {
         struct sockaddr_storage peer;
         socklen_t length = sizeof(peer);
-        if (getpeername(fd, (struct sockaddr *)&peer, &length) == 0) {
+        if (HOST_CALL(getpeername(fd, (struct sockaddr *)&peer, &length)) == 0) {
             return false;
         }
     } else {
@@ -509,7 +507,7 @@ bool darwin_port_describe(const darwin_container *container, int fd, ipc_listene
     if (address.ss_family == AF_INET6) {
         int raw = 0;
         socklen_t length = sizeof(raw);
-        if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &raw, &length) == 0) {
+        if (HOST_CALL(getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &raw, &length)) == 0) {
             v6only = raw != 0;
         }
     }
@@ -536,7 +534,7 @@ bool darwin_port_udp_is_private(const darwin_container *container, int fd, uint1
     }
     struct sockaddr_storage own = {};
     socklen_t size = sizeof(own);
-    if (getsockname(fd, (struct sockaddr *)&own, &size) != 0) {
+    if (HOST_CALL(getsockname(fd, (struct sockaddr *)&own, &size)) != 0) {
         return false;
     }
     const in_port_t *port = port_of((struct sockaddr *)&own, size);

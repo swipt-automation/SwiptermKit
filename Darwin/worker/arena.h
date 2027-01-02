@@ -66,7 +66,7 @@ void arena_lock(void);
 void arena_unlock(void);
 
 void *arena_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset);
-void *arena_mmap_host(void *address, size_t size, int protection, int flags, int fd, off_t offset);
+void *arena_mmap_host(void *address, size_t size, int protection, int flags, int fd, off_t offset, bool file);
 void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flags);
 int arena_munmap(void *address, size_t size);
 // Reserves a range that something is about to be mapped at.

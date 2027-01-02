@@ -2,8 +2,8 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/allocation.h"
-#include "shared/files.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/ipc.h"
 
 #include <dirent.h>
@@ -92,13 +92,7 @@ typedef struct {
 
 static bool distributed_path(const char *name, char path[PATH_MAX]) {
     const char *directory = darwin_runtime.registry->socket_dir;
-    return snprintf(path, PATH_MAX, "%s/notify/%s", *directory ? directory : darwin_runtime.run_path, name) < PATH_MAX;
-}
-
-static int distributed_socket(const char *name, bool listening) {
-    char socket[NAME_MAX + 8];
-    snprintf(socket, sizeof(socket), "notify/%s", name);
-    return ipc_socket(&darwin_runtime, socket, listening);
+    return snprintf(path, PATH_MAX, "%s/%s", *directory ? directory : darwin_runtime.run_path, name) < PATH_MAX;
 }
 
 static void *distributed_main(void *context) {
@@ -148,14 +142,14 @@ static void distributed_listen(distributed_handler handler) {
         return;
     }
     char path[PATH_MAX];
-    if (!distributed_path("", path) || (mkdir(path, 0700) != 0 && errno != EEXIST)) {
+    if (!distributed_path("notify", path) || (mkdir(path, 0700) != 0 && errno != EEXIST)) {
         return;
     }
-    char name[16];
-    snprintf(name, sizeof(name), "%d", self);
+    char name[24];
+    snprintf(name, sizeof(name), "notify/%d", self);
     distributed_path(name, path);
     unlink(path);
-    int server = distributed_socket(name, true);
+    int server = ipc_socket(&darwin_runtime, name, true);
     if (server < 0) {
         return;
     }
@@ -174,10 +168,10 @@ DARWIN_SHIM_AS(swipterm_distributed_listen, distributed_listen)
 static void distributed_post(const void *bytes, size_t length) {
     DARWIN_HOST_BYPASS;
     char path[PATH_MAX];
-    if (bytes == nullptr || length == 0 || !distributed_path("", path)) {
+    if (bytes == nullptr || length == 0 || !distributed_path("notify", path)) {
         return;
     }
-    int fd = darwin_fd_private(open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    int fd = darwin_fd_private(HOST_CALL(open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
     if (fd < 0) {
         return;
     }
@@ -190,11 +184,10 @@ static void distributed_post(const void *bytes, size_t length) {
         if (entry->d_name[0] == '.') {
             continue;
         }
-        int client = distributed_socket(entry->d_name, false);
-        if (client >= 0) {
-            darwin_write_all(client, bytes, length);
-            close(client);
-        } else if ((errno == ECONNREFUSED || errno == ENOENT) && distributed_path(entry->d_name, path)) {
+        char name[NAME_MAX + 8];
+        snprintf(name, sizeof(name), "notify/%s", entry->d_name);
+        int error = ipc_post(&darwin_runtime, name, bytes, length);
+        if ((error == ECONNREFUSED || error == ENOENT) && distributed_path(name, path)) {
             unlink(path);
         }
     }

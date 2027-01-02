@@ -63,7 +63,7 @@ static int stream_write(void *cookie, const char *buffer, int size) {
 static fpos_t stream_seek(void *cookie, fpos_t offset, int whence) {
     int fd = ((FILE *)cookie)->_file;
     if (darwin_vfd_is_virtual(fd)) {
-        return (fpos_t)darwin_vfd_lseek(fd, (off_t)offset, whence);
+        return (fpos_t)shim_result(darwin_vfd_lseek(fd, (off_t)offset, whence));
     }
     return (fpos_t)lseek(fd, (off_t)offset, whence);
 }
@@ -149,9 +149,10 @@ void stdio_discard(void) {
 
 static void set_buffer(size_t index, int mode, size_t size) {
     stdio_state *stdio = state();
-    void *buffer = runtime_malloc(size);
+    void *buffer;
+    HOST_CALL((buffer = runtime_malloc(size)) ? 0 : -1);
     void *previous = stdio->buffers[index];
-    if (buffer && setvbuf(&stdio->streams[index], buffer, mode, size) == 0) {
+    if (buffer && HOST_CALL(setvbuf(&stdio->streams[index], buffer, mode, size)) == 0) {
         stdio->buffers[index] = buffer;
         runtime_free(previous);
     } else {
@@ -162,9 +163,9 @@ static void set_buffer(size_t index, int mode, size_t size) {
 static void attach_buffer(size_t index) {
     int fd = state()->streams[index]._file;
     struct stat info;
-    bool known = fd >= 0 && shim_fstat(fd, &info) == 0;
+    bool known = fd >= 0 && HOST_CALL(shim_fstat(fd, &info)) == 0;
     size_t size = known && info.st_blksize > 0 ? (size_t)info.st_blksize : BUFSIZ;
-    bool terminal = known && (S_ISCHR(info.st_mode) || S_ISSOCK(info.st_mode)) && guest_isatty(fd);
+    bool terminal = known && (S_ISCHR(info.st_mode) || S_ISSOCK(info.st_mode)) && HOST_CALL((int)guest_isatty(fd));
     set_buffer(index, terminal ? _IOLBF : _IOFBF, MIN(size, 128 << 10));
 }
 
@@ -192,14 +193,12 @@ void stdio_start(void) {
 }
 
 void stdio_reopened(void) {
-    int saved = errno;
     for (size_t index = 0; index < 3; ++index) {
         const FILE *stream = &state()->streams[index];
         if (!state()->used[index] && stream->_file >= 0 && stream->_p == stream->_bf._base && !stream->_r) {
             attach_buffer(index);
         }
     }
-    errno = saved;
 }
 
 void stdio_capture(void) {
@@ -271,8 +270,10 @@ static int parse_mode(const char *mode, int *access) {
 FILE *stdio_open(int fd, const char *mode) {
     int access = 0;
     int flags = parse_mode(mode, &access);
-    int status = flags ? (darwin_vfd_is_virtual(fd) ? darwin_vfd_fcntl(fd, F_GETFL, 0) : fcntl(fd, F_GETFL)) : 0;
+    int status =
+        flags ? (darwin_vfd_is_virtual(fd) ? darwin_vfd_get_status_flags(fd) : HOST_CALL(fcntl(fd, F_GETFL))) : 0;
     if (status < 0) {
+        errno = -status;
         return nullptr;
     }
     if (!flags || fd > SHRT_MAX || ((status & O_ACCMODE) != O_RDWR && (status & O_ACCMODE) != access)) {
@@ -287,7 +288,7 @@ FILE *stdio_open(int fd, const char *mode) {
         if (darwin_vfd_is_virtual(fd)) {
             darwin_vfd_fcntl(fd, F_SETFD, FD_CLOEXEC);
         } else {
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
+            HOST_CALL(fcntl(fd, F_SETFD, FD_CLOEXEC));
         }
     }
     if (status & O_APPEND) {
@@ -305,7 +306,7 @@ WORKER_SHIM(fdopen)
 
 static void retire(size_t index, void *buffer) {
     clear_stream(index);
-    runtime_free(buffer);
+    HOST_CALL((runtime_free(buffer), 0));
 }
 
 int stdio_close(FILE *stream) {
@@ -315,9 +316,7 @@ int stdio_close(FILE *stream) {
     }
     void *buffer = state()->buffers[index];
     int result = fclose(stream);
-    int saved = errno;
     retire((size_t)index, buffer);
-    errno = saved;
     return result;
 }
 WORKER_SHIM_AS(fclose, stdio_close)

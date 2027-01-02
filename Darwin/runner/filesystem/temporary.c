@@ -31,12 +31,12 @@ static int create_unique(char *name, int suffix, int (^create)(void)) {
         for (size_t index = start; index < end; ++index) {
             name[index] = alphabet[arc4random_uniform(sizeof(alphabet) - 1)];
         }
-        int result = create();
-        if (result >= 0 || errno != EEXIST) {
-            return result;
+        int result = HOST_CALL(create());
+        if (result != -EEXIST) {
+            return shim_result(result);
         }
     }
-    return -1;
+    return shim_fail(EEXIST);
 }
 
 static int shim_mkostempsat_np(int dirfd, char *name, int suffix, int flags) {
@@ -63,19 +63,6 @@ static int shim_mkstemp(char *name) {
     return shim_mkostemps(name, 0, 0);
 }
 DARWIN_SHIM(mkstemp)
-
-static int shim_mkstemp_dprotected_np(char *name, int protection_class, int protection_flags) {
-    int fd = shim_mkstemp(name);
-    if (fd >= 0 && darwin_fd_protect(fd, protection_class, protection_flags) != 0) {
-        int saved = errno;
-        shim_unlink(name);
-        shim_close(fd);
-        errno = saved;
-        return -1;
-    }
-    return fd;
-}
-DARWIN_SHIM(mkstemp_dprotected_np)
 
 static int shim_mkostemp(char *name, int flags) {
     return shim_mkostemps(name, 0, flags);
@@ -132,21 +119,22 @@ static char *shim_tempnam(const char *directory, const char *prefix) {
     prefix = prefix == nullptr ? "tmp." : prefix;
     darwin_environment();
     const char *candidates[] = {directory, P_tmpdir, getenv("TMPDIR"), _PATH_TMP};
+    int result = -ENOENT;
     for (size_t index = 0; index < sizeof(candidates) / sizeof(candidates[0]); ++index) {
         const char *candidate = candidates[index];
         if (candidate == nullptr || *candidate == '\0' ||
-            (index < 3 && shim_faccessat(AT_FDCWD, candidate, W_OK, 0) != 0)) {
+            (index < 3 && (result = HOST_CALL(shim_faccessat(AT_FDCWD, candidate, W_OK, 0))) < 0)) {
             continue;
         }
         snprintf(name, MAXPATHLEN, "%s%s%sXXXXXX", candidate, candidate[strlen(candidate) - 1] == '/' ? "" : "/",
                  prefix);
-        if (shim_mktemp(name) != nullptr) {
+        result = HOST_CALL(shim_mktemp(name) ? 0 : -1);
+        if (result == 0) {
             return name;
         }
     }
-    int saved = errno;
-    guest_free(name);
-    errno = saved;
+    HOST_CALL((guest_free(name), 0));
+    errno = -result;
     return nullptr;
 }
 DARWIN_SHIM(tempnam)
@@ -157,10 +145,10 @@ static FILE *shim_tmpfile(void) {
     if (fd < 0) {
         return nullptr;
     }
-    shim_unlink(path);
+    HOST_CALL(shim_unlink(path));
     FILE *stream = darwin_fdopen(fd, "w+");
     if (stream == nullptr) {
-        darwin_close_keep_errno(fd);
+        HOST_CALL(shim_close(fd));
     }
     return stream;
 }

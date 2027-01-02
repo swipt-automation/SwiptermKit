@@ -373,7 +373,7 @@ void process_end(int status, bool alone) {
         worker_taint();
     }
     bool recycle;
-    int error = darwin_client_exit(worker_process.broker, status, !worker_tainted, &recycle);
+    int error = darwin_client_exit(worker_process.broker, status, worker_reusable(), &recycle);
     if (error || !recycle) {
         (_exit)(0);
     }

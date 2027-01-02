@@ -114,11 +114,8 @@ bool terminal_is_non_terminal(int fd) {
     if (found) {
         return found == &not_terminal;
     }
-    int saved = errno;
     struct stat info;
-    bool excluded = fstat(fd, &info) == 0 && !S_ISSOCK(info.st_mode);
-    errno = saved;
-    return excluded;
+    return HOST_CALL(fstat(fd, &info)) == 0 && !S_ISSOCK(info.st_mode);
 }
 
 void terminal_mark_non_terminal(int fd) {
@@ -142,15 +139,12 @@ static bool enter(int fd, darwin_pty_handle *handle) {
     ++users;
     terminal *found = atomic_load_explicit(&terminals[fd], memory_order_acquire);
     if (!found) {
-        int saved = errno;
-        if (!darwin_fd_visible(fd)) {
-            errno = saved;
+        if (!darwin_fd_accessible(fd)) {
             --users;
             return false;
         }
         darwin_pty_handle identified;
         int error = darwin_client_pty_identify(worker_process.broker, fd, &identified);
-        errno = saved;
         if (error && error != ENOTTY) {
             --users;
             return false;
@@ -263,11 +257,12 @@ void terminals_reset(void) {
 DARWIN_ENTRY(terminals_reset)
 
 static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
-    int adopted = darwin_fd_imported_with(fd, ^bool(int number) {
-        if ((flags & O_NONBLOCK) && fcntl(number, F_SETFL, O_NONBLOCK) != 0) {
-            return false;
+    int adopted = darwin_fd_imported_with(fd, ^int(int number) {
+        int error = (flags & O_NONBLOCK) ? HOST_CALL(fcntl(number, F_SETFL, O_NONBLOCK)) : 0;
+        if (error) {
+            return error;
         }
-        fcntl(number, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
+        HOST_CALL(fcntl(number, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0));
         terminal *item = process_malloc(sizeof(*item));
         *item = (terminal){.refs = 1, .handle = *handle};
         terminal *previous = atomic_exchange_explicit(&terminals[number], item, memory_order_release);
@@ -275,15 +270,13 @@ static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
         if (previous && previous != &not_terminal) {
             retire_terminal(previous);
         }
-        return true;
+        return 0;
     });
     if (adopted < 0) {
-        int saved = errno;
         darwin_pty_handle copy = *handle;
         darwin_client_pty_release(&copy);
-        errno = saved;
     }
-    return adopted;
+    return shim_result(adopted);
 }
 
 // The broker fails with EINTR as well, once it stopped the process.
@@ -499,7 +492,7 @@ int guest_openpty(int *master, int *slave, const struct termios *termios, const 
     }
     int secondary = open_slave(handle.endpoint.pty, O_NOCTTY);
     if (secondary < 0) {
-        darwin_close_keep_errno(primary);
+        HOST_CALL(shim_close(primary));
         return -1;
     }
     *master = primary;
@@ -550,7 +543,7 @@ static ssize_t read_terminal(const darwin_pty_handle *handle, int fd, void *buff
 
 ssize_t guest_read(int fd, void *buffer, size_t size) {
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_read(fd, buffer, size);
+        return shim_result(darwin_vfd_read(fd, buffer, size));
     }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
@@ -593,15 +586,13 @@ static ssize_t read_vectors(const darwin_pty_handle *handle, int fd, const struc
         }
         offset += length;
     }
-    int saved = errno;
     runtime_free(bytes);
-    errno = saved;
     return result;
 }
 
 static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_readv(fd, vectors, count);
+        return shim_result(darwin_vfd_readv(fd, vectors, count));
     }
     darwin_pty_handle handle;
     if (count <= 0 || !enter(fd, &handle)) {
@@ -644,7 +635,7 @@ static ssize_t written(int fd, ssize_t result) {
 
 ssize_t guest_write(int fd, const void *buffer, size_t size) {
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_write(fd, buffer, size);
+        return shim_result(darwin_vfd_write(fd, buffer, size));
     }
     return may_write(fd) ? written(fd, wait_write(fd, buffer, size)) : -1;
 }
@@ -653,7 +644,7 @@ WORKER_CALL_CANCELABLE_AS(write, guest_write)
 
 static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_writev(fd, vectors, count);
+        return shim_result(darwin_vfd_writev(fd, vectors, count));
     }
     return may_write(fd) ? written(fd, wait_writev(fd, vectors, count)) : -1;
 }
@@ -661,7 +652,7 @@ WORKER_CALL_CANCELABLE(writev)
 
 static ssize_t shim_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
     if (darwin_vfd_is_virtual(fd)) {
-        return darwin_vfd_pwrite(fd, buffer, size, offset);
+        return shim_result(darwin_vfd_pwrite(fd, buffer, size, offset));
     }
     return may_write(fd) ? wait_pwrite(fd, buffer, size, offset) : -1;
 }

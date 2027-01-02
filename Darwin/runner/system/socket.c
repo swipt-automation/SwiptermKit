@@ -500,7 +500,10 @@ static ssize_t receive_into(int fd, struct msghdr *message, int flags, void *con
                 int *fds = (int *)CMSG_DATA(c);
                 for (size_t i = 0; i < n; ++i) {
                     int received = darwin_vfd_receive(fds[i]);
-                    fds[i] = received == -ENOENT ? darwin_fd_imported(fds[i]) : received;
+                    if (received == -EFTYPE) {
+                        received = darwin_fd_imported_with(fds[i], nullptr);
+                    }
+                    fds[i] = received < 0 ? -1 : received;
                 }
             }
         }
@@ -529,9 +532,7 @@ static ssize_t receive(int fd, struct msghdr *message, int flags) {
         return shim_fail(ENOMEM);
     }
     ssize_t count = receive_into(fd, message, flags, larger, message->msg_controllen);
-    int saved = errno;
-    runtime_free(larger);
-    errno = saved;
+    HOST_CALL((runtime_free(larger), 0));
     return count;
 }
 
@@ -652,11 +653,9 @@ typedef struct {
 } sent_rights;
 
 static void sent_rights_finish(const sent_rights *rights, bool delivered) {
-    int saved = errno;
     for (size_t i = 0; i < rights->count; ++i) {
         darwin_vfd_sent(rights->sent[i], delivered);
     }
-    errno = saved;
 }
 
 // Changes the control data in place.
@@ -670,6 +669,7 @@ static bool send_rights(struct msghdr *message, sent_rights *rights) {
             }
             int sent = darwin_vfd_send(fds[i]);
             if (sent < 0) {
+                errno = -sent;
                 return false;
             }
             rights->sent[rights->count++] = sent;
@@ -686,38 +686,10 @@ static void multicast_sent(int fd, const darwin_socket_address *target) {
     }
 }
 
-// Whether a signal came before the call waits. One that does not have to wait still goes through then, as otherwise
-// signals that keep coming would start it over forever.
-static bool sends_before_signal(void) {
-    const darwin_gate *gate = darwin_gate_current();
-    return gate->signaled && !gate->kicked;
-}
-
-static ssize_t send_message(int fd, const struct msghdr *message, int flags) {
-    if (flags & MSG_DONTWAIT) {
-        return sendmsg(fd, message, flags);
-    }
-    if (sends_before_signal()) {
-        ssize_t count = sendmsg(fd, message, flags | MSG_DONTWAIT);
-        if (count >= 0 || errno != EWOULDBLOCK) {
-            return count;
-        }
-    }
-    return wait_sendmsg(fd, message, flags);
-}
-
 static ssize_t send_bytes(int fd, const void *buffer, size_t size, int flags, const struct sockaddr *address,
                           socklen_t length) {
-    if (flags & MSG_DONTWAIT) {
-        return sendto(fd, buffer, size, flags, address, length);
-    }
-    if (sends_before_signal()) {
-        ssize_t count = sendto(fd, buffer, size, flags | MSG_DONTWAIT, address, length);
-        if (count >= 0 || errno != EWOULDBLOCK) {
-            return count;
-        }
-    }
-    return wait_sendto(fd, buffer, size, flags, address, length);
+    return flags & MSG_DONTWAIT ? sendto(fd, buffer, size, flags, address, length)
+                                : wait_sendto(fd, buffer, size, flags, address, length);
 }
 
 static ssize_t shim_sendmsg(int fd, const struct msghdr *program, int flags) {
@@ -767,15 +739,15 @@ static ssize_t shim_sendmsg(int fd, const struct msghdr *program, int flags) {
             ready = send_rights(&message, &rights);
         }
     }
-    ssize_t count = ready ? send_message(fd, &message, flags) : -1;
-    int saved = errno;
+    ssize_t count = !ready                 ? -1
+                    : flags & MSG_DONTWAIT ? sendmsg(fd, &message, flags)
+                                           : wait_sendmsg(fd, &message, flags);
     if (named) {
         if (count >= 0) {
             multicast_sent(fd, &target);
         }
         darwin_socket_address_leave(&target);
     }
-    errno = saved;
     sent_rights_finish(&rights, count >= 0);
     return count;
 }

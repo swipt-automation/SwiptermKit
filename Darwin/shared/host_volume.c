@@ -3,6 +3,7 @@
 #include "shared/descriptors.h"
 #include "shared/files.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 #include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
@@ -19,13 +20,6 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
-static int close_keep_errno(int fd) {
-    int saved = errno;
-    (close)(fd);
-    errno = saved;
-    return -1;
-}
-
 // MARK: - Mounts
 
 static int host_attach(darwin_mount *mount, char **error_message) {
@@ -38,18 +32,22 @@ static int host_attach(darwin_mount *mount, char **error_message) {
         mount->leaf = mount->host;
         struct stat file;
         // The sandbox of an app extension denies this for devices that it can open.
-        if (statfs(mount->host, &info) != 0 &&
-            ((errno != EPERM && errno != EACCES) || lstat(mount->host, &file) != 0)) {
-            return darwin_error(error_message, "statfs", mount->host, errno);
+        int result = HOST_CALL(statfs(mount->host, &info));
+        if (result == -EPERM || result == -EACCES) {
+            result = HOST_CALL(lstat(mount->host, &file));
+        }
+        if (result < 0) {
+            return darwin_error(error_message, "statfs", mount->host, -result);
         }
     } else {
         mount->leaf = ".";
-        mount->fd = darwin_fd_private(open(mount->host, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        mount->fd = darwin_fd_private(HOST_CALL(open(mount->host, O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
         if (mount->fd < 0) {
-            return darwin_error(error_message, "open", mount->host, errno);
+            return darwin_error(error_message, "open", mount->host, -mount->fd);
         }
-        if (fstatfs(mount->fd, &info) != 0) {
-            return darwin_error(error_message, "statfs", mount->host, errno);
+        int result = HOST_CALL(fstatfs(mount->fd, &info));
+        if (result < 0) {
+            return darwin_error(error_message, "statfs", mount->host, -result);
         }
     }
     mount->host_fsid = info.f_fsid;
@@ -94,7 +92,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
     };
     directory_bucket *bucket = &node->mounts->directories[(parent.inode ^ (path_inode(name) >> 1)) % DIRECTORY_BUCKETS];
     if (strlen(name) > NAME_MAX || !darwin_flag_trylock(&bucket->busy)) {
-        return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
+        return HOST_CALL(fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW));
     }
     directory_entry *matched = nullptr;
     directory_entry *oldest = nullptr;
@@ -110,21 +108,21 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
                     return 0;
                 }
                 if (entry->fd < 0) {
-                    entry->fd =
-                        darwin_fd_private(openat(at.fd, at.name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY));
+                    entry->fd = darwin_fd_private(
+                        HOST_CALL(openat(at.fd, at.name, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY)));
                     if (entry->fd < 0) {
                         darwin_flag_unlock(&bucket->busy);
-                        return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
+                        return HOST_CALL(fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW));
                     }
                 }
                 atomic_fetch_add_explicit(&entry->readers, 1, memory_order_relaxed);
                 darwin_flag_unlock(&bucket->busy);
-                if (fstat(entry->fd, &node->host) == 0 && node->host.st_nlink != 0) {
+                if (HOST_CALL(fstat(entry->fd, &node->host)) == 0 && node->host.st_nlink != 0) {
                     *opened = entry;
                     return 0;
                 }
                 atomic_fetch_sub_explicit(&entry->readers, 1, memory_order_release);
-                return fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
+                return HOST_CALL(fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW));
             }
             matched = entry;
             break;
@@ -135,11 +133,11 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
         }
     }
     struct stat info;
-    int status = fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW);
+    int status = HOST_CALL(fstatat(at.fd, at.name, &info, AT_SYMLINK_NOFOLLOW));
     if (matched != nullptr) {
         if (status == 0 && S_ISDIR(info.st_mode) && matched->fd >= 0) {
             struct stat current;
-            if (fstat(matched->fd, &current) == 0 && darwin_same_directory(&current, &info)) {
+            if (HOST_CALL(fstat(matched->fd, &current)) == 0 && darwin_same_directory(&current, &info)) {
                 matched->parent = parent;
                 matched->used = ++bucket->clock;
                 atomic_fetch_add_explicit(&matched->readers, 1, memory_order_relaxed);
@@ -152,7 +150,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
         oldest = atomic_load_explicit(&matched->readers, memory_order_acquire) == 0 ? matched : nullptr;
         if (oldest != nullptr && (status != 0 || (!S_ISDIR(info.st_mode) && !S_ISLNK(info.st_mode)))) {
             if (oldest->fd >= 0) {
-                (close)(oldest->fd);
+                HOST_CALL((close)(oldest->fd));
                 oldest->fd = -1;
             }
             oldest->mount = nullptr;
@@ -162,7 +160,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
     }
     if (status == 0 && oldest != nullptr && (S_ISDIR(info.st_mode) || S_ISLNK(info.st_mode))) {
         if (oldest->fd >= 0) {
-            (close)(oldest->fd);
+            HOST_CALL((close)(oldest->fd));
             oldest->fd = -1;
         }
         oldest->mount = node->mount;
@@ -171,7 +169,7 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
         strcpy(oldest->name, name);
         oldest->target[0] = '\0';
         if (S_ISLNK(info.st_mode)) {
-            ssize_t length = readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1);
+            ssize_t length = HOST_CALL(readlinkat(at.fd, at.name, walk->target, sizeof(walk->target) - 1));
             if (length > 0) {
                 walk->target[length] = '\0';
                 strcpy(oldest->target, walk->target);
@@ -190,7 +188,6 @@ static int directory_stat_cached(darwin_node *node, darwin_at at, const char *na
 
 static int host_find(darwin_node *node, darwin_walk *walk) {
     const darwin_mount *mount = node->mount;
-    int saved = errno;
     int status = -1;
     directory_entry *opened = nullptr;
     darwin_at at = {.fd = mount->fd, .name = node->rel};
@@ -205,7 +202,7 @@ static int host_find(darwin_node *node, darwin_walk *walk) {
         if (!walk->last && mount->options.metadata == DARWIN_METADATA_XATTR) {
             status = directory_stat_cached(node, at, name, walk, &opened);
         } else if (!walk->creating || (mount->options.flags & MNT_RDONLY) != 0) {
-            status = fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
+            status = HOST_CALL(fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW));
         }
         if (walk->last && walk->has_base_fd) {
             node->base_fd = walk->base_fd;
@@ -214,14 +211,11 @@ static int host_find(darwin_node *node, darwin_walk *walk) {
         }
     } else {
         status = node->guest[mount->guest_length] == '\0' && mount->directory
-                     ? fstat(mount->fd, &node->host)
-                     : fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW);
+                     ? HOST_CALL(fstat(mount->fd, &node->host))
+                     : HOST_CALL(fstatat(at.fd, at.name, &node->host, AT_SYMLINK_NOFOLLOW));
     }
     node->exists = status == 0;
     walk->link = node->exists && (walk->target[0] != '\0' || S_ISLNK(node->host.st_mode));
-    if (!node->exists) {
-        errno = saved;
-    }
     // What a link names starts from the same directory.
     if (walk->link) {
         return 0;
@@ -391,9 +385,7 @@ static ssize_t host_listxattr(const darwin_node *node, int fd, char *names, size
             memcpy(names, all, (size_t)kept);
         }
     }
-    int saved = errno;
     runtime_free(all);
-    errno = saved;
     return kept;
 }
 
@@ -410,7 +402,7 @@ static ssize_t host_read(const darwin_node *node, void *buffer, size_t size, off
         return -1;
     }
     ssize_t length = wait_pread(fd, buffer, size, offset);
-    close_keep_errno(fd);
+    HOST_CALL((close)(fd));
     return length;
 }
 
@@ -420,7 +412,7 @@ static ssize_t host_write(const darwin_node *node, const void *buffer, size_t si
         return -1;
     }
     ssize_t length = wait_pwrite(fd, buffer, size, offset);
-    close_keep_errno(fd);
+    HOST_CALL((close)(fd));
     return length;
 }
 
@@ -430,7 +422,7 @@ static ssize_t host_append(const darwin_node *node, const void *buffer, size_t s
         return -1;
     }
     ssize_t length = wait_write(fd, buffer, size);
-    close_keep_errno(fd);
+    HOST_CALL((close)(fd));
     return length;
 }
 
@@ -443,13 +435,17 @@ static int host_lock(const darwin_node *node, off_t start, void (^locked)(void))
     struct flock range = {.l_start = start, .l_type = F_WRLCK, .l_whence = SEEK_SET};
     int result;
     do {
-        result = fcntl(fd, F_OFD_SETLKW, &range);
-    } while (result != 0 && errno == EINTR);
+        result = HOST_CALL(fcntl(fd, F_OFD_SETLKW, &range));
+    } while (result == -EINTR);
     if (result == 0) {
         locked();
     }
-    close_keep_errno(fd);
-    return result;
+    HOST_CALL((close)(fd));
+    if (result < 0) {
+        errno = -result;
+        return -1;
+    }
+    return 0;
 }
 
 static int host_truncate(const darwin_node *node, off_t size) {
@@ -458,7 +454,7 @@ static int host_truncate(const darwin_node *node, off_t size) {
         return -1;
     }
     int result = ftruncate(fd, size);
-    close_keep_errno(fd);
+    HOST_CALL((close)(fd));
     return result;
 }
 
@@ -483,8 +479,9 @@ static ssize_t host_readlink(const darwin_node *node, int fd, char *target, size
 extern ssize_t __getdirentries64(int fd, void *buffer, size_t size, off_t *base);
 
 static int host_list(const darwin_node *node, bool (^entry)(const char *name, uint8_t type)) {
-    int fd = darwin_fd_private(open_node(node, O_RDONLY | O_DIRECTORY));
+    int fd = darwin_fd_private(HOST_CALL(open_node(node, O_RDONLY | O_DIRECTORY)));
     if (fd < 0) {
+        errno = -fd;
         return -1;
     }
 
@@ -501,7 +498,7 @@ static int host_list(const darwin_node *node, bool (^entry)(const char *name, ui
                    entry(item->d_name, item->d_type);
         }
     }
-    close_keep_errno(fd);
+    HOST_CALL((close)(fd));
     process_free(buffer);
     return length < 0 ? -1 : 0;
 }
@@ -545,7 +542,7 @@ static int host_make(darwin_node *node, const darwin_attr *attr) {
     default:
         result = openat(at.fd, at.name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY, mode);
         if (result >= 0) {
-            (close)(result);
+            HOST_CALL((close)(result));
             result = 0;
         }
     }
@@ -602,9 +599,9 @@ static int host_remove(const darwin_node *node, bool directory) {
 static int open_location(darwin_at at, int flags, mode_t mode, const darwin_protection *protection) {
     // The caller did what these ask for, except for O_EXEC, which the host does not permit.
     flags &= ~(O_RESOLVE_BENEATH | O_NOFOLLOW | O_EXEC);
-    return protection == nullptr
-               ? wait_openat(at.fd, at.name, flags, mode)
-               : openat_dprotected_np(at.fd, at.name, flags, protection->protection_class, protection->flags, mode);
+    return protection == nullptr ? wait_openat(at.fd, at.name, flags, mode)
+                                 : wait_openat_dprotected_np(at.fd, at.name, flags, protection->protection_class,
+                                                             protection->flags, mode);
 }
 
 static int host_open(const darwin_node *node, int flags, const darwin_protection *protection) {

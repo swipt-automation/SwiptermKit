@@ -15,6 +15,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 // The parent waits until the child has what is only there while it does.
 static int barrier[2];
 static fs_transfer_ref pending_transfer;
@@ -26,27 +28,25 @@ void darwin_fork_begin(void) {
     darwin_gate_enter();
     darwin_gates_close(false);
     parent = getpid();
-    if (pipe(barrier) < 0) {
-        failure = errno;
+    failure = -HOST_CALL(pipe(barrier));
+    if (failure) {
         return;
     }
     failure = darwin_vfd_fork_prepare(&pending_transfer);
     if (failure) {
-        (close)(barrier[0]);
-        (close)(barrier[1]);
+        HOST_CALL((close)(barrier[0]));
+        HOST_CALL((close)(barrier[1]));
     }
 }
 DARWIN_UNGATED(darwin_fork_begin)
 
 static void end(bool child) {
-    int saved = errno;
-    (close)(barrier[1]);
+    HOST_CALL((close)(barrier[1]));
     if (!child) {
         char byte;
-        while (read(barrier[0], &byte, 1) < 0 && errno == EINTR) {}
+        while (HOST_CALL(read(barrier[0], &byte, 1)) == -EINTR) {}
     }
-    (close)(barrier[0]);
-    errno = saved;
+    HOST_CALL((close)(barrier[0]));
 }
 
 int darwin_fork_parent(void) {
@@ -63,8 +63,8 @@ DARWIN_UNGATED(darwin_fork_parent)
 void darwin_fork_cancel(pid_t child) {
     // Nobody else that waits for a child takes this one meanwhile.
     darwin_gates_close(false);
-    kill(child, SIGKILL);
-    while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+    HOST_CALL(kill(child, SIGKILL));
+    while (HOST_CALL(waitpid(child, nullptr, 0)) == -EINTR) {}
     darwin_gates_open();
 }
 DARWIN_ENTRY(darwin_fork_cancel)

@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 static int notify(mach_port_t broker, const broker_message *message) {
     broker_destination destination = {
         .port = broker, .type = MACH_MSG_TYPE_COPY_SEND, .port_type = MACH_MSG_TYPE_COPY_SEND, .wait = true};
@@ -384,22 +386,28 @@ int darwin_client_fs_attach(mach_port_t broker, dev_t device, darwin_fs_attachme
         broker_fs_attachment reply;
         memcpy(&reply, packet.message.data, sizeof(reply));
         mach_port_t *ports = packet.message.ports;
-        *out = (darwin_fs_attachment){
-            .shm_ro_entry = ports[0],
-            .shm_size = reply.shm_size,
-            .ring_rw_entry = ports[1],
-            .ring_size = reply.ring_size,
-            .offsets_entry = ports[2],
-            .doorbell_fd = fileport_makefd(ports[3]),
-            .vnode_fd = fileport_makefd(ports[4]),
-            .image_ro_fd = fileport_makefd(ports[5]),
-        };
-        if (out->doorbell_fd < 0 || out->vnode_fd < 0 || out->image_ro_fd < 0) {
-            error = errno;
-            close(out->doorbell_fd);
-            close(out->vnode_fd);
-            close(out->image_ro_fd);
-        } else {
+        int fds[3];
+        for (size_t i = 0; i < 3; ++i) {
+            fds[i] = HOST_CALL(fileport_makefd(ports[i + 3]));
+            if (fds[i] < 0) {
+                error = -fds[i];
+                while (i > 0) {
+                    HOST_CALL(close(fds[--i]));
+                }
+                break;
+            }
+        }
+        if (!error) {
+            *out = (darwin_fs_attachment){
+                .shm_ro_entry = ports[0],
+                .shm_size = reply.shm_size,
+                .ring_rw_entry = ports[1],
+                .ring_size = reply.ring_size,
+                .offsets_entry = ports[2],
+                .doorbell_fd = fds[0],
+                .vnode_fd = fds[1],
+                .image_ro_fd = fds[2],
+            };
             ports[0] = ports[1] = ports[2] = MACH_PORT_NULL;
         }
     }
@@ -411,8 +419,11 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, dev_t device, 
                                size_t slice_size, size_t vmsize, darwin_prepared_image *out, char **error_message) {
     *out = (darwin_prepared_image){.fd = -1};
     mach_port_t port = MACH_PORT_NULL;
-    if (source_fd >= 0 && fileport_makeport(source_fd, &port) < 0) {
-        return errno;
+    if (source_fd >= 0) {
+        int result = HOST_CALL(fileport_makeport(source_fd, &port));
+        if (result < 0) {
+            return -result;
+        }
     }
     broker_sign_prepare options = {
         .offset = slice_offset,
@@ -440,8 +451,8 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, dev_t device, 
         out->image_id = reply.image_id;
         out->slot_base = reply.slot_base;
         out->slot_size = reply.slot_size;
-        out->fd = fileport_makefd(packet.message.ports[0]);
-        error = out->fd < 0 ? errno : 0;
+        out->fd = HOST_CALL(fileport_makefd(packet.message.ports[0]));
+        error = out->fd < 0 ? -out->fd : 0;
     }
     packet_free(&packet);
     if (source_fd >= 0) {
@@ -505,8 +516,8 @@ static int take_handle(broker_message *message, darwin_pty_handle *handle, int *
                        VM_PROT_READ, VM_PROT_READ, VM_INHERIT_SHARE) == KERN_SUCCESS
                     ? 0
                     : ENOMEM;
-    if (!error && fd_out && (*fd_out = fileport_makefd(message->ports[1])) < 0) {
-        error = errno;
+    if (!error && fd_out && (*fd_out = HOST_CALL(fileport_makefd(message->ports[1]))) < 0) {
+        error = -*fd_out;
         vm_deallocate(mach_task_self(), address, vm_page_size);
     }
     for (size_t index = 0; index < message->port_count; ++index) {
@@ -551,8 +562,9 @@ int darwin_client_pty_open_slave(mach_port_t broker, uint32_t pty, bool no_contr
 
 int darwin_client_pty_identify(mach_port_t broker, int fd, darwin_pty_handle *handle) {
     struct stat status;
-    if (fstat(fd, &status) < 0) {
-        return errno;
+    int result = HOST_CALL(fstat(fd, &status));
+    if (result < 0) {
+        return -result;
     }
     if (!S_ISSOCK(status.st_mode)) {
         return ENOTTY;
@@ -600,7 +612,7 @@ bool darwin_client_pty_readable(mach_port_t broker, const darwin_pty_handle *han
         return true;
     }
     uint8_t markers[64];
-    ssize_t size = recv(fd, markers, sizeof(markers), MSG_DONTWAIT);
+    ssize_t size = HOST_CALL(recv(fd, markers, sizeof(markers), MSG_DONTWAIT));
     if (!readable(broker, handle)) {
         return false;
     }
@@ -632,7 +644,7 @@ int darwin_client_pty_read(mach_port_t broker, const darwin_pty_handle *handle, 
     if (packet.message.size >= sizeof(*head)) {
         clear = head->clear_marker;
         *size_out = packet.message.size - sizeof(*head);
-        if (!copyout(head + 1, buffer, *size_out)) {
+        if (copy_bytes(head + 1, buffer, *size_out).number) {
             error = EFAULT;
         }
     }

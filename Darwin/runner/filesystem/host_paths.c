@@ -6,6 +6,7 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "shared/gate.h"
+#include "shared/host_call.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -77,16 +78,19 @@ static bool host_resource(const char *path) {
 
 bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow) {
     DARWIN_NODE(node);
-    bool resolved = resolve_path(path, follow, &node);
-    int error = resolved ? 0 : errno;
-    if ((resolved ? !node.exists : error == ENOENT) && host_resource(path)) {
-        return strlcpy(host, path, PATH_MAX) < PATH_MAX;
+    int status = HOST_CALL(resolve_path(path, follow, &node) ? 0 : -1);
+    if ((status == 0 ? !node.exists : status == -ENOENT) && HOST_CALL((int)host_resource(path))) {
+        if (strlcpy(host, path, PATH_MAX) >= PATH_MAX) {
+            errno = ENAMETOOLONG;
+            return false;
+        }
+        return true;
     }
-    errno = error;
-    if (resolved) {
+    if (status == 0) {
         return darwin_node_translate(&node, "", host);
     }
-    if (errno != ENOENT) {
+    if (status != -ENOENT) {
+        errno = -status;
         return false;
     }
     // Host code that tail-calls a routed method passes a host path with the return address of the guest.
@@ -112,10 +116,12 @@ bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow) {
             break;
         }
         *slash = '\0';
-        if (!resolve_path(prefix, true, &node)) {
-            if (errno == ENOENT) {
-                continue;
-            }
+        status = HOST_CALL(resolve_path(prefix, true, &node) ? 0 : -1);
+        if (status == -ENOENT) {
+            continue;
+        }
+        if (status < 0) {
+            errno = -status;
             return false;
         }
         if (node.exists && !S_ISDIR(node.host.st_mode)) {
@@ -127,6 +133,7 @@ bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow) {
         snprintf(rest, sizeof(rest), "%.*s", (int)(end - start), path + start);
         return darwin_node_translate(&node, rest, host);
     }
+    errno = ENOENT;
     return false;
 }
 

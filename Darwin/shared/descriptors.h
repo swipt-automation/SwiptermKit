@@ -14,6 +14,8 @@ typedef struct {
     darwin_fd_state state;
 } launch_fd;
 
+// Takes ownership, preserving negative errors. The result is above the program's soft limit. Use blocking I/O
+// directly. Registering it with poll, select or kevent requires raising the limit first.
 int darwin_fd_private(int fd);
 bool darwin_fd_visible(int fd);
 // These hand a descriptor to the program, which can give it another number.

@@ -33,7 +33,7 @@ DARWIN_SHIM(openpty)
 static pid_t shim_forkpty(int *master, char *name, struct termios *termios, struct winsize *size) {
     pid_t child = forkpty(master, name, termios, size), pid = darwin_forked(child);
     if (pid < 0 && child > 0) {
-        darwin_close_keep_errno(*master);
+        HOST_CALL(shim_close(*master));
     } else if (pid == 0) {
         darwin_terminal_opened(STDIN_FILENO);
     } else if (pid > 0) {

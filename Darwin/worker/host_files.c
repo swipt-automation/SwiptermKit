@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 struct rlimit program_limits[RLIM_NLIMITS];
 DARWIN_UNGATED(program_limits)
 bool program_limits_changed;
@@ -42,7 +44,7 @@ static bool fd_flavor_guarded(int fd, int flavor, bool *known) {
         uint8_t bytes[1280];
     } info;
 
-    if (proc_pidfdinfo((getpid)(), fd, flavor, &info, sizeof(info)) < (int)sizeof(info.file)) {
+    if (HOST_CALL(proc_pidfdinfo((getpid)(), fd, flavor, &info, sizeof(info))) < (int)sizeof(info.file)) {
         if (known) {
             *known = false;
         }
@@ -81,26 +83,19 @@ bool program_guarded_fd_type(int fd, uint32_t type) {
     default:
         return true;
     }
-    int saved = errno;
-    bool guarded = fd_flavor_guarded(fd, flavor, nullptr);
-    errno = saved;
-    return guarded;
+    return fd_flavor_guarded(fd, flavor, nullptr);
 }
 DARWIN_ENTRY(program_guarded_fd_type)
 
 bool program_guarded_fd(int fd) {
-    if (fd < 0) {
-        return false;
-    }
-    int saved = errno;
-    if (fcntl(fd, F_GETFD) < 0) {
-        errno = saved;
+    if (fd < 0 || HOST_CALL(fcntl(fd, F_GETFD)) < 0) {
         return false;
     }
     struct stat info;
     bool guarded = false;
-    if (fstat(fd, &info) < 0) {
-        guarded = errno == EBADF;
+    int result = HOST_CALL(fstat(fd, &info));
+    if (result < 0) {
+        guarded = result == -EBADF;
     } else if (S_ISSOCK(info.st_mode)) {
         guarded = fd_flavor_guarded(fd, XNU_PROC_PIDFDSOCKETINFO, nullptr);
     } else if (S_ISFIFO(info.st_mode)) {
@@ -122,7 +117,6 @@ bool program_guarded_fd(int fd) {
             guarded = fd_flavor_guarded(fd, XNU_PROC_PIDFDPSEMINFO, nullptr);
         }
     }
-    errno = saved;
     return guarded;
 }
 DARWIN_ENTRY(program_guarded_fd)

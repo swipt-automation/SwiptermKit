@@ -18,6 +18,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 // MARK: - Descriptors
 
 static uint64_t idle_fd_mask;
@@ -33,10 +35,9 @@ static uint64_t host_files_mask_64(void) {
 }
 
 uint64_t program_host_fd_mask(void) {
-    int saved = errno;
     uint64_t mask = host_files_mask_64();
     darwin_fd_info files[256];
-    int size = proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, sizeof(files));
+    int size = HOST_CALL(proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, sizeof(files)));
     for (int index = 0; index < size / (int)sizeof(*files); ++index) {
         int fd = files[index].fd;
         if ((unsigned)fd >= 64) {
@@ -47,7 +48,6 @@ uint64_t program_host_fd_mask(void) {
         }
     }
     idle_fd_mask = mask;
-    errno = saved;
     return mask;
 }
 DARWIN_ENTRY(program_host_fd_mask)
@@ -62,32 +62,27 @@ static int list_process_fds(darwin_fd_info stack_files[256], darwin_fd_info **fi
     int capacity = 256 * (int)sizeof(*files);
     int size;
     for (;;) {
-        size = proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, capacity);
+        size = HOST_CALL(proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, capacity));
         if (size < capacity) {
             *files_out = files;
             return size > 0 ? size / (int)sizeof(*files) : 0;
         }
         capacity *= 2;
-        darwin_fd_info *grown =
-            files == stack_files ? runtime_malloc((size_t)capacity) : runtime_reallocf(files, (size_t)capacity);
+        darwin_fd_info *grown;
+        HOST_CALL((grown = runtime_reallocf(files == stack_files ? nullptr : files, (size_t)capacity)) ? 0 : -1);
         if (!grown) {
-            if (files != stack_files) {
-                runtime_free(files);
-            }
             *files_out = nullptr;
-            return -1;
+            return -ENOMEM;
         }
         files = grown;
     }
 }
 
 bool program_has_guarded_files(void) {
-    int saved = errno;
     darwin_fd_info stack_files[256];
     darwin_fd_info *files = nullptr;
     int count = list_process_fds(stack_files, &files);
     if (count < 0) {
-        errno = saved;
         return true;
     }
     bool found = false;
@@ -99,9 +94,8 @@ bool program_has_guarded_files(void) {
         }
     }
     if (files != stack_files) {
-        runtime_free(files);
+        HOST_CALL((runtime_free(files), 0));
     }
-    errno = saved;
     return found;
 }
 
@@ -112,7 +106,7 @@ void program_close_files(bool only_close_on_exec) {
     bool found;
     do {
         found = false;
-        int size = proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, sizeof(files));
+        int size = HOST_CALL(proc_pidinfo((getpid)(), XNU_PROC_PIDLISTFDS, 0, files, sizeof(files)));
         for (int index = 0; index < size / (int)sizeof(*files); ++index) {
             int fd = files[index].fd;
             if (!darwin_fd_public(fd) || program_host_file(fd) || darwin_vfd_is_virtual(fd)) {
@@ -125,7 +119,7 @@ void program_close_files(bool only_close_on_exec) {
                 }
                 continue;
             }
-            int flags = only_close_on_exec ? fcntl(fd, F_GETFD) : FD_CLOEXEC;
+            int flags = only_close_on_exec ? HOST_CALL(fcntl(fd, F_GETFD)) : FD_CLOEXEC;
             if (flags >= 0 && (flags & FD_CLOEXEC)) {
                 darwin_fd_discard(fd);
                 found |= size == sizeof(files);
@@ -143,7 +137,7 @@ DARWIN_ENTRY(program_close_files)
 void payload_add_port(payload_ports *ports, mach_port_t port) {
     if (ports->count == ports->capacity) {
         ports->capacity = MAX(ports->capacity * 2, 16);
-        ports->items = process_realloc(ports->items, ports->capacity * sizeof(*ports->items));
+        HOST_CALL((ports->items = process_realloc(ports->items, ports->capacity * sizeof(*ports->items))) ? 0 : -1);
     }
     ports->items[ports->count++] = port;
 }
@@ -152,30 +146,31 @@ void payload_ports_free(payload_ports *ports) {
     for (size_t index = 0; index < ports->count; ++index) {
         mach_port_deallocate(mach_task_self(), ports->items[index]);
     }
-    process_free(ports->items);
+    HOST_CALL((process_free(ports->items), 0));
     *ports = (payload_ports){};
 }
 
 int payload_add_file(payload_ports *ports, int fd) {
     mach_port_t port;
-    if (fileport_makeport(fd, &port) != 0) {
-        return errno;
+    int result = HOST_CALL(fileport_makeport(fd, &port));
+    if (result < 0) {
+        return -result;
     }
     payload_add_port(ports, port);
     return 0;
 }
 
 int payload_directory(payload_ports *ports, int fd) {
-    int directory = fd == AT_FDCWD ? open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : fd;
+    int directory = fd == AT_FDCWD ? HOST_CALL(open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)) : fd;
     if (directory < 0) {
-        directory = open(".", O_SEARCH | O_CLOEXEC);
+        directory = HOST_CALL(open(".", O_SEARCH | O_CLOEXEC));
     }
     if (directory < 0) {
-        return errno;
+        return -directory;
     }
     int error = payload_add_file(ports, directory);
     if (directory != fd) {
-        close(directory);
+        HOST_CALL(close(directory));
     }
     return error;
 }
@@ -184,16 +179,21 @@ int payload_open_files(payload_ports *ports, launch_fd **fds_out, uint32_t *coun
     darwin_fd_info *files;
     int count = darwin_fd_list(&files);
     if (count < 0) {
-        return errno;
+        return -count;
     }
-    launch_fd *fds = process_malloc((size_t)count * sizeof(*fds));
+    launch_fd *fds;
+    HOST_CALL((fds = process_malloc((size_t)count * sizeof(*fds))) ? 0 : -1);
+    if (count && !fds) {
+        HOST_CALL((runtime_free(files), 0));
+        return ENOMEM;
+    }
     uint32_t used = 0;
     for (int index = 0; index < count; ++index) {
         int fd = files[index].fd;
         if (darwin_vfd_is_virtual(fd)) {
             continue;
         }
-        int flags = fcntl(fd, F_GETFD);
+        int flags = HOST_CALL(fcntl(fd, F_GETFD));
         if (flags < 0 || (flags & (forking ? FD_CLOFORK : FD_CLOEXEC))) {
             continue;
         }
@@ -206,7 +206,7 @@ int payload_open_files(payload_ports *ports, launch_fd **fds_out, uint32_t *coun
             };
         }
     }
-    runtime_free(files);
+    HOST_CALL((runtime_free(files), 0));
     *fds_out = fds;
     *count_out = used;
     return 0;
@@ -222,12 +222,12 @@ void payload_state(launch_state *state, const darwin_slot *slot, sigset_t mask) 
     *state = (launch_state){
         .slot = (uint32_t)darwin_slot_index(&darwin_runtime, slot),
         .mask = mask,
-        .umask = umask(0),
+        .umask = (mode_t)HOST_CALL((int)umask(0)),
         .qos_clamp = threads_qos_clamp,
         .has_limits = program_limits_changed,
     };
     strlcpy(state->name, slot->name, sizeof(state->name));
-    umask(state->umask);
+    HOST_CALL((int)umask(state->umask));
     if (program_limits_changed) {
         memcpy(state->limits, program_limits, sizeof(state->limits));
     }

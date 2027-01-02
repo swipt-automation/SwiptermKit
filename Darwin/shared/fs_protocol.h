@@ -2,6 +2,7 @@
 
 #include "apfs/apfs.h"
 #include "shared/common.h"
+#include "shared/host_call.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -377,16 +378,15 @@ static inline fs_shm_header fs_shm_layout(uint32_t cache_slots, uint64_t file_co
 
 // Where the server of a volume keeps what programs reach by path.
 static inline void fs_volume_directory(const char *run_path, dev_t device, char path[PATH_MAX]) {
-    snprintf(path, PATH_MAX, "%s/volumes/%x", run_path, (unsigned)device);
+    HOST_CALL(snprintf(path, PATH_MAX, "%s/volumes/%x", run_path, (unsigned)device));
 }
 
 // The host file that stands for a socket or a pipe of the volume. Its name alone tells which file it is, as a socket
 // can only know it by that. A pipe gets it when someone opens it for the first time.
 static inline int fs_endpoint_path(const char *volume_directory, dev_t device, apfs_ino_t ino, char path[PATH_MAX]) {
-    return snprintf(path, PATH_MAX, "%s/endpoints/%x-%llx", volume_directory, (unsigned)device,
-                    (unsigned long long)ino) < PATH_MAX
-               ? 0
-               : -ENAMETOOLONG;
+    int length = HOST_CALL(
+        snprintf(path, PATH_MAX, "%s/endpoints/%x-%llx", volume_directory, (unsigned)device, (unsigned long long)ino));
+    return length < 0 ? length : length < PATH_MAX ? 0 : -ENAMETOOLONG;
 }
 
 // The only attribute that macOS lets programs access in parts. Writing to it keeps the rest.
@@ -401,7 +401,7 @@ static inline bool fs_xattr_hidden(const char *name) {
 
 // The pipe that ends when the wait for a lock does.
 static inline void fs_wait_path(const char *volume_directory, uint64_t wait, char path[PATH_MAX]) {
-    snprintf(path, PATH_MAX, "%s/waits/%llx", volume_directory, (unsigned long long)wait);
+    HOST_CALL(snprintf(path, PATH_MAX, "%s/waits/%llx", volume_directory, (unsigned long long)wait));
 }
 
 static inline bool fs_endpoint_parse(const char *path, dev_t *device, apfs_ino_t *ino) {

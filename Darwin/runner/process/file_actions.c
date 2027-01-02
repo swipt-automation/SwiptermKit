@@ -15,6 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "shared/kernel_errno.h"
+
 #ifndef DARWIN_WORKER
 // What a posix_spawn_file_actions_t points to, bsd/sys/spawn_internal.h in xnu-12377.1.9.
 typedef struct {
@@ -55,7 +57,7 @@ typedef struct {
     char *path;
 } spawn_action;
 
-typedef struct spawn_actions {
+typedef struct {
     spawn_action *items;
     size_t count;
     size_t capacity;
@@ -67,12 +69,13 @@ static int append_action(posix_spawn_file_actions_t *actions, spawn_action actio
         return EBADF;
     }
     spawn_actions *list;
-    if (!copyin(actions, &list, sizeof(list))) {
-        return errno;
+    if (copy_bytes(actions, &list, sizeof(list)).number) {
+        return EFAULT;
     }
     if (list->count == list->capacity) {
         size_t capacity = list->capacity ? list->capacity * 2 : 4;
-        spawn_action *items = runtime_realloc(list->items, capacity * sizeof(*items));
+        spawn_action *items;
+        HOST_CALL((items = runtime_realloc(list->items, capacity * sizeof(*items))) ? 0 : -1);
         if (!items) {
             return ENOMEM;
         }
@@ -80,9 +83,9 @@ static int append_action(posix_spawn_file_actions_t *actions, spawn_action actio
         list->capacity = capacity;
     }
     if (action.path) {
-        action.path = copyin_text(action.path);
+        int result = HOST_CALL((action.path = copyin_text(action.path)) ? 0 : -1);
         if (!action.path) {
-            return errno;
+            return -result;
         }
     }
     list->items[list->count++] = action;
@@ -90,13 +93,14 @@ static int append_action(posix_spawn_file_actions_t *actions, spawn_action actio
 }
 
 int shim_posix_spawn_file_actions_init(posix_spawn_file_actions_t *actions) {
-    spawn_actions *list = runtime_calloc(1, sizeof(*list));
+    spawn_actions *list;
+    HOST_CALL((list = runtime_calloc(1, sizeof(*list))) ? 0 : -1);
     if (!list) {
         return ENOMEM;
     }
-    if (!copyout(&list, actions, sizeof(list))) {
-        runtime_free(list);
-        return errno;
+    if (copy_bytes(&list, actions, sizeof(list)).number) {
+        HOST_CALL((runtime_free(list), 0));
+        return EFAULT;
     }
     return 0;
 }
@@ -104,14 +108,14 @@ DARWIN_CALL(posix_spawn_file_actions_init)
 
 int shim_posix_spawn_file_actions_destroy(posix_spawn_file_actions_t *actions) {
     spawn_actions *list;
-    if (!copyin(actions, &list, sizeof(list)) || !copyout_zeros(actions, sizeof(list))) {
-        return errno;
+    if (copy_bytes(actions, &list, sizeof(list)).number || copy_zeros(actions, sizeof(list)).number) {
+        return EFAULT;
     }
     for (size_t i = 0; i < list->count; i++) {
-        runtime_free(list->items[i].path);
+        HOST_CALL((runtime_free(list->items[i].path), 0));
     }
-    runtime_free(list->items);
-    runtime_free(list);
+    HOST_CALL((runtime_free(list->items), 0));
+    HOST_CALL((runtime_free(list), 0));
     return 0;
 }
 DARWIN_CALL(posix_spawn_file_actions_destroy)
@@ -208,13 +212,13 @@ static int collect_open_files(darwin_spawn_files *files, size_t actions, short f
     darwin_fd_info *open;
     int count = darwin_fd_list(&open);
     if (count < 0) {
-        return errno;
+        return -count;
     }
-    files->files = runtime_malloc(((size_t)count + actions) * sizeof(*files->files));
+    HOST_CALL((files->files = runtime_malloc(((size_t)count + actions) * sizeof(*files->files))) ? 0 : -1);
     for (int i = 0; files->files && i < count; ++i) {
-        add_open_file(files, open[i].fd, shim_fcntl(open[i].fd, F_GETFD), flags);
+        add_open_file(files, open[i].fd, HOST_CALL(shim_fcntl(open[i].fd, F_GETFD)), flags);
     }
-    runtime_free(open);
+    HOST_CALL((runtime_free(open), 0));
     return files->files ? 0 : ENOMEM;
 }
 
@@ -233,14 +237,14 @@ static int temporary_fd(const spawn_actions *list, int fd, int fd_flags) {
             return fd;
         }
         int next = darwin_fd_duplicate(fd, fd + 1, fd_flags);
-        darwin_close_keep_errno(fd);
+        HOST_CALL(shim_close(fd));
         fd = next;
     }
-    return -1;
+    return fd;
 }
 
 #ifdef DARWIN_WORKER
-static int record_action(darwin_spawn_files *files, const spawn_action *action) {
+static int record_action(darwin_spawn_files *files, const spawn_actions *list, const spawn_action *action) {
     darwin_spawn_file *file = find_file(files, action->fd);
     switch (action->kind) {
     case ACTION_CLOSE:
@@ -253,7 +257,7 @@ static int record_action(darwin_spawn_files *files, const spawn_action *action) 
         if (!file) {
             return EBADF;
         }
-        if (action->other >= shim_getdtablesize()) {
+        if (action->other >= darwin_fd_limit()) {
             return EBADF;
         }
         copy_file(files, file, action->other);
@@ -267,19 +271,19 @@ static int record_action(darwin_spawn_files *files, const spawn_action *action) 
     case ACTION_FCHDIR:
         // XNU looks for the directory in the calling process, whatever the actions before did to the new one.
         files->dirfd = action->fd;
-        return darwin_directory_permitted(files->dirfd) ? 0 : errno;
+        return -HOST_CALL(darwin_directory_permitted(files->dirfd) ? 0 : -1);
     case ACTION_CHDIR:
     case ACTION_OPEN: {
         bool directory = action->kind == ACTION_CHDIR;
         int open_flags = directory ? O_SEARCH : action->flags;
-        int fd = darwin_open_at(files->dirfd, action->path, open_flags | O_CLOEXEC, action->mode);
-        if (fd < 0 || (fd = temporary_fd(files->actions, fd, FD_CLOEXEC)) < 0) {
-            return errno;
+        int fd = HOST_CALL(darwin_open_at(files->dirfd, action->path, open_flags | O_CLOEXEC, action->mode));
+        if (fd < 0 || (fd = temporary_fd(list, fd, FD_CLOEXEC)) < 0) {
+            return -fd;
         }
         files->temporary[files->count++] = fd;
         if (directory) {
             files->dirfd = fd;
-        } else if (action->fd >= shim_getdtablesize()) {
+        } else if (action->fd >= darwin_fd_limit()) {
             return EBADF;
         } else {
             set_file(files, action->fd, fd);
@@ -292,61 +296,26 @@ static int record_action(darwin_spawn_files *files, const spawn_action *action) 
 int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags, darwin_spawn_files *files) {
     const spawn_actions *list = nullptr;
     *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
-    if (guest && !copyin(guest, &list, sizeof(list))) {
-        return errno;
+    if (guest && copy_bytes(guest, &list, sizeof(list)).number) {
+        return EFAULT;
     }
-    files->actions = list;
     size_t actions = list ? list->count : 0;
-    files->temporary = runtime_malloc(actions * sizeof(int));
+    HOST_CALL((files->temporary = runtime_malloc(actions * sizeof(int))) ? 0 : -1);
     if (!files->temporary) {
         return ENOMEM;
     }
     int error = collect_open_files(files, actions, flags);
     for (size_t i = 0; i < actions && !error; ++i) {
-        error = record_action(files, &list->items[i]);
+        error = record_action(files, list, &list->items[i]);
     }
     return error;
-}
-
-int darwin_spawn_files_apply(const darwin_spawn_files *files, short flags) {
-    const int *opened = files->temporary;
-    for (size_t i = 0; files->actions && i < files->actions->count; ++i) {
-        const spawn_action *action = &files->actions->items[i];
-        int result = 0;
-        switch (action->kind) {
-        case ACTION_CLOSE:
-            darwin_fd_discard(action->fd);
-            break;
-        case ACTION_DUP2:
-            result = darwin_fd_copy(action->fd, action->other, 0);
-            break;
-        case ACTION_OPEN:
-            result = darwin_fd_copy(*opened++, action->fd, 0);
-            break;
-        case ACTION_CHDIR:
-            ++opened;
-            break;
-        case ACTION_INHERIT:
-        case ACTION_FCHDIR:
-            break;
-        }
-        if (result < 0) {
-            return errno;
-        }
-    }
-    for (size_t i = 0; i < files->file_count; ++i) {
-        if (!darwin_spawn_file_passes(&files->files[i], flags)) {
-            darwin_fd_discard(files->files[i].target);
-        }
-    }
-    return 0;
 }
 #else
 int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags, darwin_spawn_files *files) {
     const spawn_actions *list = nullptr;
     *files = (darwin_spawn_files){.dirfd = AT_FDCWD};
-    if (guest && !copyin(guest, &list, sizeof(list))) {
-        return errno;
+    if (guest && copy_bytes(guest, &list, sizeof(list)).number) {
+        return EFAULT;
     }
     int error = collect_open_files(files, list ? list->count : 0, flags);
     if (error || !list || !list->count) {
@@ -354,9 +323,10 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
     }
     // An action of the program takes two of the host at most.
     int capacity = (int)list->count * 2;
-    host_actions *host = runtime_malloc(sizeof(*host) + (size_t)capacity * sizeof(host_action));
+    host_actions *host;
+    HOST_CALL((host = runtime_malloc(sizeof(*host) + (size_t)capacity * sizeof(host_action))) ? 0 : -1);
     files->actions = host;
-    files->temporary = runtime_malloc(list->count * sizeof(int));
+    HOST_CALL((files->temporary = runtime_malloc(list->count * sizeof(int))) ? 0 : -1);
     if (!host || !files->temporary) {
         return ENOMEM;
     }
@@ -373,7 +343,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
             add_host_action(files, (host_action){.kind = HOST_CLOSE, .fd = action->fd});
             break;
         case ACTION_DUP2:
-            if (!file || action->other >= shim_getdtablesize()) {
+            if (!file || action->other >= darwin_fd_limit()) {
                 return EBADF;
             }
             copy_file(files, file, action->other);
@@ -387,8 +357,9 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
             add_host_action(files, (host_action){.kind = HOST_INHERIT, .fd = action->fd});
             break;
         case ACTION_FCHDIR:
-            if (!darwin_directory_permitted(action->fd)) {
-                return errno;
+            error = -HOST_CALL(darwin_directory_permitted(action->fd) ? 0 : -1);
+            if (error) {
+                return error;
             }
             files->dirfd = action->fd;
             if (!darwin_vfd_is_virtual(action->fd)) {
@@ -402,9 +373,10 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
             int fd_flags = flags & POSIX_SPAWN_SETEXEC ? 0 : FD_CLOEXEC;
             // The new process opens the file only after it lost what is close-on-fork.
             int open_flags = (directory ? O_SEARCH : action->flags) & ~(O_CLOEXEC | O_CLOFORK);
-            int fd = darwin_open_at(files->dirfd, action->path, open_flags | (fd_flags ? O_CLOEXEC : 0), action->mode);
+            int fd = HOST_CALL(
+                darwin_open_at(files->dirfd, action->path, open_flags | (fd_flags ? O_CLOEXEC : 0), action->mode));
             if (fd < 0) {
-                return errno;
+                return -fd;
             }
             bool virtual = darwin_vfd_is_virtual(fd);
             if (directory && virtual) {
@@ -413,7 +385,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
                 darwin_vfd_set_fd_flags(fd, fd_flags);
             }
             if ((fd = temporary_fd(list, fd, fd_flags)) < 0) {
-                return errno;
+                return -fd;
             }
             files->temporary[files->count++] = fd;
             if (directory) {
@@ -422,7 +394,7 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
                     break;
                 }
                 add_host_action(files, (host_action){.kind = HOST_FCHDIR, .fd = fd});
-            } else if (action->fd >= shim_getdtablesize()) {
+            } else if (action->fd >= darwin_fd_limit()) {
                 return EBADF;
             } else {
                 set_file(files, action->fd, fd);
@@ -438,12 +410,12 @@ int darwin_spawn_files_open(const posix_spawn_file_actions_t *guest, short flags
 #endif
 
 void darwin_spawn_files_close(darwin_spawn_files *files) {
-    runtime_free(files->files);
+    HOST_CALL((runtime_free(files->files), 0));
 #ifndef DARWIN_WORKER
-    runtime_free(files->actions);
+    HOST_CALL((runtime_free(files->actions), 0));
 #endif
     for (size_t i = 0; i < files->count; ++i) {
-        shim_close(files->temporary[i]);
+        HOST_CALL(shim_close(files->temporary[i]));
     }
-    runtime_free(files->temporary);
+    HOST_CALL((runtime_free(files->temporary), 0));
 }
