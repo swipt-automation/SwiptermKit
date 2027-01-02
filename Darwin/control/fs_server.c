@@ -29,7 +29,6 @@ extern int pthread_fchdir_np(int fd);
 
 enum : uint32_t {
     FS_FLUSH_INTERVAL_SEC = 2u,
-    FS_SCM_TOKEN_TTL_SEC = 60u,
     FS_TRANSFER_TTL_SEC = 60u,
     FS_WAKE_USER_IDENT = 1u,
     FS_ACCEPT_WAKE_IDENT = 2u,
@@ -44,9 +43,6 @@ typedef struct {
     uint32_t total_refs;
     // Whether it had locks of its own.
     bool locked;
-    // What host code uses for the open file, or -1, and what that leases. Unless it is a stand-in, it has the offset.
-    int descriptor;
-    darwin_fs_lease lease;
 } fs_ofd;
 
 typedef struct {
@@ -54,10 +50,15 @@ typedef struct {
     uint32_t count;
 } fs_owned_ofd;
 
-typedef struct {
-    uint64_t phys_block;
-    uint64_t block_count;
-} fs_owned_pin;
+// What a program has for each mmap of a file, until the last part of it is gone.
+typedef struct fs_mapping {
+    struct fs_mapping *next;
+    uint64_t id;
+    darwin_fs_mapping file;
+    apfs_extent *pins;
+    size_t pin_count;
+    size_t pin_capacity;
+} fs_mapping;
 
 // See FS_OP_VALUE_PUT.
 typedef struct {
@@ -83,9 +84,7 @@ struct fs_client_session {
     size_t ofd_live;
     size_t ofd_tomb;
     size_t ofd_cap;
-    fs_owned_pin *pins;
-    size_t pin_count;
-    size_t pin_cap;
+    fs_mapping *mappings;
     darwin_fs_lease *leases;
     size_t lease_count;
     size_t lease_cap;
@@ -103,8 +102,7 @@ typedef struct fs_transfer {
     fs_inherited_fd *fds;
     darwin_fs_lease *leases;
     size_t lease_count;
-    fs_owned_pin *pins;
-    size_t pin_count;
+    fs_mapping *mappings;
     uint64_t created_ns;
     // The process that is about to replace its program, which keeps its locks, or 0.
     pid_t replacing;
@@ -114,14 +112,12 @@ typedef struct fs_scm_entry {
     struct fs_scm_entry *next;
     uint64_t token;
     uint32_t ofd_id;
-    uint64_t created_ns;
+    int fd;
 } fs_scm_entry;
 
 struct darwin_fs_server {
     bool worker_mode;
     bool stopping;
-    bool storing;
-    bool committing;
     void (*failed)(void *context, int error);
     void *context;
 
@@ -160,6 +156,8 @@ struct darwin_fs_server {
     size_t client_cap;
 
     fs_transfer *transfers;
+    // The writable ones of programs that ended while the volume was suspended.
+    fs_mapping *ended_mappings;
     fs_scm_entry *scm_entries;
     // Those of the volume.
     fs_locks *locks;
@@ -383,7 +381,6 @@ static uint32_t ofd_alloc(darwin_fs_server *s, apfs_ino_t ino, uint32_t open_fla
                 .ino = ino,
                 .status_flags = open_flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_SYNC | O_DSYNC | O_EVTONLY),
                 .total_refs = 1,
-                .descriptor = -1,
             };
             atomic_store_explicit(&s->offsets[id], 0, memory_order_relaxed);
             shm_publish_ofd(s, id);
@@ -408,10 +405,6 @@ static void ofd_drop(darwin_fs_server *s, uint32_t ofd_id, uint32_t count) {
             fs_locks_release(s->locks, &(fs_lock){.owner = {.kind = kind, .id = ofd_id}, .ino = ino, .end = INT64_MAX});
         }
         darwin_fs_unlocked(s->volume, ino);
-    }
-    if (ofd->descriptor >= 0) {
-        close(ofd->descriptor);
-        darwin_fs_lease_release(s->volume, &ofd->lease);
     }
     ofd->in_use = false;
     ofd->total_refs = 0;
@@ -501,27 +494,93 @@ static bool client_release_ofd(fs_client_session *c, uint32_t ofd_id) {
     }
 }
 
-static int client_record_pin(fs_client_session *c, uint64_t phys_block, uint64_t block_count) {
-    if (c->pin_count == c->pin_cap) {
-        size_t cap = c->pin_cap ? c->pin_cap * 2 : 16;
-        fs_owned_pin *grown = realloc(c->pins, cap * sizeof(*grown));
-        if (grown == nullptr) {
-            return -ENOMEM;
-        }
-        c->pins = grown;
-        c->pin_cap = cap;
+// An open file of its own, which doesn't keep the locks of `fd`.
+static int open_image(int fd, int flags) {
+    char path[PATH_MAX];
+    int opened = fcntl(fd, F_GETPATH, path) == 0 ? open(path, flags | O_CLOEXEC) : -1;
+    return opened >= 0 ? opened : -errno;
+}
+
+static int mapping_add(darwin_fs_server *s, fs_mapping **list, fs_mapping values) {
+    fs_mapping *mapping = malloc(sizeof(*mapping));
+    if (mapping == nullptr) {
+        return -ENOMEM;
     }
-    c->pins[c->pin_count++] = (fs_owned_pin){.phys_block = phys_block, .block_count = block_count};
+    int err = darwin_fs_add_mapping(s->volume, &values.file);
+    if (err != 0) {
+        free(mapping);
+        return err;
+    }
+    values.next = *list;
+    *mapping = values;
+    *list = mapping;
     return 0;
 }
 
-static void client_remove_pin(fs_client_session *c, uint64_t phys_block, uint64_t block_count) {
-    for (size_t i = 0; i < c->pin_count; ++i) {
-        if (c->pins[i].phys_block == phys_block && c->pins[i].block_count == block_count) {
-            c->pins[i] = c->pins[--c->pin_count];
-            return;
+// Takes over the pins of `extents`, also when it fails.
+static int mapping_own_pins(darwin_fs_server *s, fs_mapping *mapping, const apfs_extent *extents, size_t count) {
+    if (count > mapping->pin_capacity - mapping->pin_count) {
+        size_t capacity = MAX(mapping->pin_capacity * 2, mapping->pin_count + count);
+        apfs_extent *grown = realloc(mapping->pins, capacity * sizeof(*grown));
+        if (grown == nullptr) {
+            for (size_t i = 0; i < count; ++i) {
+                darwin_fs_unpin_extent(s->volume, &extents[i], mapping->file.shared);
+            }
+            return -ENOMEM;
+        }
+        mapping->pins = grown;
+        mapping->pin_capacity = capacity;
+    }
+    if (count > 0) {
+        memcpy(mapping->pins + mapping->pin_count, extents, count * sizeof(*extents));
+        mapping->pin_count += count;
+    }
+    return 0;
+}
+
+static fs_mapping **mapping_find(fs_client_session *c, uint64_t id) {
+    fs_mapping **link = &c->mappings;
+    while (*link != nullptr && (*link)->id != id) {
+        link = &(*link)->next;
+    }
+    return link;
+}
+
+static void mapping_remove(darwin_fs_server *s, fs_mapping **link) {
+    fs_mapping *mapping = *link;
+    *link = mapping->next;
+    for (size_t i = 0; i < mapping->pin_count; ++i) {
+        darwin_fs_unpin_extent(s->volume, &mapping->pins[i], mapping->file.shared);
+    }
+    darwin_fs_remove_mapping(s->volume, &mapping->file);
+    free(mapping->pins);
+    free(mapping);
+}
+
+static int mappings_copy(darwin_fs_server *s, const fs_mapping *mappings, fs_mapping **copies) {
+    for (const fs_mapping *mapping = mappings; mapping != nullptr; mapping = mapping->next) {
+        int err = mapping_add(s, copies, (fs_mapping){.id = mapping->id, .file = mapping->file});
+        for (size_t i = 0; err == 0 && i < mapping->pin_count; ++i) {
+            err = darwin_fs_pin_extent(s->volume, &mapping->pins[i], mapping->file.shared)
+                      ?: mapping_own_pins(s, *copies, &mapping->pins[i], 1);
+        }
+        if (err != 0) {
+            return err;
         }
     }
+    return 0;
+}
+
+static int finish_mappings(darwin_fs_server *s) {
+    int err = 0;
+    while (s->ended_mappings != nullptr) {
+        if (!darwin_fs_volume_suspended(s->volume)) {
+            int failed = darwin_fs_mapping_record(s->volume, &s->ended_mappings->file);
+            err = err ?: failed;
+        }
+        mapping_remove(s, &s->ended_mappings);
+    }
+    return err;
 }
 
 static void client_own_lease(darwin_fs_server *s, fs_client_session *client, uint32_t session,
@@ -533,7 +592,7 @@ static void client_own_lease(darwin_fs_server *s, fs_client_session *client, uin
     for (size_t i = 0; i < client->lease_count; ++i) {
         if (client->leases[i].ino == lease->ino) {
             client->leases[i].readers += lease->readers;
-            client->leases[i].writers += lease->writers;
+            client->leases[i].stand_ins += lease->stand_ins;
             return;
         }
     }
@@ -550,12 +609,12 @@ static int client_release_lease(darwin_fs_server *s, fs_client_session *client, 
         if (owned->ino != lease->ino) {
             continue;
         }
-        if (owned->readers < lease->readers || owned->writers < lease->writers) {
+        if (owned->readers < lease->readers || owned->stand_ins < lease->stand_ins) {
             break;
         }
         owned->readers -= lease->readers;
-        owned->writers -= lease->writers;
-        if (owned->readers + owned->writers == 0) {
+        owned->stand_ins -= lease->stand_ins;
+        if (owned->readers + owned->stand_ins == 0) {
             *owned = client->leases[--client->lease_count];
         }
         darwin_fs_lease_release(s->volume, lease);
@@ -589,7 +648,8 @@ static void client_drop_value(fs_client_session *c, uint32_t slot_idx) {
     c->values[slot_idx] = (fs_value){};
 }
 
-static void client_release_session_resources(darwin_fs_server *s, fs_client_session *c) {
+// Returns why files did not get a new time.
+static int client_release_session_resources(darwin_fs_server *s, fs_client_session *c) {
     for (size_t i = 0; i < c->ofd_cap; ++i) {
         uint32_t id = c->ofds[i].ofd_id;
         if (id != 0 && id != UINT32_MAX) {
@@ -601,10 +661,20 @@ static void client_release_session_resources(darwin_fs_server *s, fs_client_sess
     c->ofd_live = 0;
     c->ofd_tomb = 0;
 
-    for (size_t i = 0; i < c->pin_count; ++i) {
-        darwin_fs_unpin_extent(s->volume, c->pins[i].phys_block, c->pins[i].block_count);
+    int err = 0;
+    while (c->mappings != nullptr) {
+        fs_mapping *mapping = c->mappings;
+        if (mapping->file.writable && darwin_fs_volume_suspended(s->volume)) {
+            c->mappings = mapping->next;
+            mapping->next = s->ended_mappings;
+            s->ended_mappings = mapping;
+            wake_server(s);
+            continue;
+        }
+        int failed = darwin_fs_mapping_record(s->volume, &mapping->file);
+        err = err ?: failed;
+        mapping_remove(s, &c->mappings);
     }
-    c->pin_count = 0;
 
     for (size_t i = 0; i < c->lease_count; ++i) {
         darwin_fs_lease_release(s->volume, &c->leases[i]);
@@ -624,6 +694,7 @@ static void client_release_session_resources(darwin_fs_server *s, fs_client_sess
         writer_end(s, &c->writers[i]);
     }
     darwin_fs_watcher_clear(&c->watcher);
+    return err;
 }
 
 static void client_free(fs_client_session *c) {
@@ -635,14 +706,13 @@ static void client_free(fs_client_session *c) {
         }
     }
     free(c->ofds);
-    free(c->pins);
     free(c->leases);
     free(c);
 }
 
-static void client_destroy(darwin_fs_server *s, fs_client_session *c) {
+static int client_destroy(darwin_fs_server *s, fs_client_session *c) {
     c->dead = true;
-    client_release_session_resources(s, c);
+    int err = client_release_session_resources(s, c);
     if (c->doorbell_fd >= 0) {
         close(c->doorbell_fd);
     }
@@ -652,6 +722,7 @@ static void client_destroy(darwin_fs_server *s, fs_client_session *c) {
     if (c->deferred == 0) {
         client_free(c);
     }
+    return err;
 }
 
 static void transfer_free_entry(darwin_fs_server *s, fs_transfer *t, bool drop_refs) {
@@ -663,8 +734,8 @@ static void transfer_free_entry(darwin_fs_server *s, fs_transfer *t, bool drop_r
         for (size_t i = 0; i < t->lease_count; ++i) {
             darwin_fs_lease_release(s->volume, &t->leases[i]);
         }
-        for (size_t i = 0; i < t->pin_count; ++i) {
-            darwin_fs_unpin_extent(s->volume, t->pins[i].phys_block, t->pins[i].block_count);
+        while (t->mappings != nullptr) {
+            mapping_remove(s, &t->mappings);
         }
         if (t->replacing != 0) {
             process_ended(s, t->replacing, nullptr);
@@ -672,7 +743,6 @@ static void transfer_free_entry(darwin_fs_server *s, fs_transfer *t, bool drop_r
     }
     free(t->fds);
     free(t->leases);
-    free(t->pins);
     free(t);
 }
 
@@ -709,11 +779,7 @@ static void transfer_adopt(darwin_fs_server *s, fs_client_session *c, fs_transfe
     for (size_t i = 0; i < t->lease_count; ++i) {
         client_own_lease(s, c, c->session, &t->leases[i]);
     }
-    for (size_t i = 0; i < t->pin_count; ++i) {
-        if (client_record_pin(c, t->pins[i].phys_block, t->pins[i].block_count) < 0) {
-            darwin_fs_unpin_extent(s->volume, t->pins[i].phys_block, t->pins[i].block_count);
-        }
-    }
+    c->mappings = t->mappings;
 }
 
 static void sweep_stale_leases(darwin_fs_server *s, uint64_t now) {
@@ -728,18 +794,22 @@ static void sweep_stale_leases(darwin_fs_server *s, uint64_t now) {
             tlink = &t->next;
         }
     }
-    uint64_t s_ttl = (uint64_t)FS_SCM_TOKEN_TTL_SEC * NSEC_PER_SEC;
-    fs_scm_entry **slink = &s->scm_entries;
-    while (*slink != nullptr) {
-        fs_scm_entry *e = *slink;
-        if (now > e->created_ns && now - e->created_ns > s_ttl) {
-            *slink = e->next;
-            ofd_drop(s, e->ofd_id, 1);
-            free(e);
-        } else {
-            slink = &e->next;
-        }
+}
+
+static fs_scm_entry **scm_entry_find_by_fd(darwin_fs_server *s, int fd) {
+    fs_scm_entry **link = &s->scm_entries;
+    while (*link != nullptr && (*link)->fd != fd) {
+        link = &(*link)->next;
     }
+    return *link != nullptr ? link : nullptr;
+}
+
+static void scm_entry_remove(darwin_fs_server *s, fs_scm_entry **link) {
+    fs_scm_entry *e = *link;
+    *link = e->next;
+    close(e->fd);
+    ofd_drop(s, e->ofd_id, 1);
+    free(e);
 }
 
 // MARK: - RPC Dispatch
@@ -794,33 +864,6 @@ static int read_value(fs_client_session *c, uint32_t slot_idx, ssize_t (^get)(vo
     return 0;
 }
 
-// The descriptor with the offset of the open file, or -1 if that is in the shared memory.
-static int ofd_descriptor(const fs_ofd *ofd) {
-    return ofd->lease.stand_ins == 0 ? ofd->descriptor : -1;
-}
-
-static int ofd_open_host(darwin_fs_server *s, uint32_t ofd_id) {
-    fs_ofd *ofd = &s->ofds[ofd_id];
-    if (ofd->descriptor >= 0) {
-        return 0;
-    }
-    ++ofd->total_refs;
-    darwin_fs_lease lease;
-    int fd = darwin_fs_open_host(s->volume, ofd->ino, ofd->status_flags, &lease);
-    if (fd >= 0 && ofd->descriptor < 0) {
-        ofd->descriptor = fd;
-        ofd->lease = lease;
-        if (ofd_descriptor(ofd) >= 0) {
-            lseek(fd, atomic_exchange_explicit(&s->offsets[ofd_id], FS_OFFSET_HOST, memory_order_acq_rel), SEEK_SET);
-        }
-    } else if (fd >= 0) {
-        close(fd);
-        darwin_fs_lease_release(s->volume, &lease);
-    }
-    ofd_drop(s, ofd_id, 1);
-    return fd < 0 ? fd : 0;
-}
-
 // Ends a write that returned `written`, unless there is more to come.
 static int part_written(darwin_fs_server *s, darwin_fs_writer *writer, apfs_ino_t ino, uint32_t status_flags,
                         ssize_t written, bool more) {
@@ -857,9 +900,6 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
     }
 
     switch (slot->op) {
-    case FS_OP_NOP:
-        break;
-
     case FS_OP_SESSION_BEGIN: {
         c->pid = (pid_t)slot->arg0;
         fs_transfer *t = transfer_take(s, slot->arg1);
@@ -942,18 +982,10 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
                     t->leases[t->lease_count++] = c->leases[i];
                 }
             }
-            if (c->pin_count > 0) {
-                t->pins = malloc(c->pin_count * sizeof(*t->pins));
-                if (t->pins == nullptr) {
-                    transfer_free_entry(s, t, true);
-                    err = -ENOMEM;
-                    break;
-                }
-                for (size_t i = 0; i < c->pin_count; ++i) {
-                    if (darwin_fs_pin_extent(v, c->pins[i].phys_block, c->pins[i].block_count) == 0) {
-                        t->pins[t->pin_count++] = c->pins[i];
-                    }
-                }
+            err = mappings_copy(s, c->mappings, &t->mappings);
+            if (err != 0) {
+                transfer_free_entry(s, t, true);
+                break;
             }
         }
         t->next = s->transfers;
@@ -1066,9 +1098,6 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         }
         uint32_t changeable = O_APPEND | O_NONBLOCK | O_SYNC | O_DSYNC;
         s->ofds[ofd_id].status_flags = (s->ofds[ofd_id].status_flags & ~changeable) | (slot->flags & changeable);
-        if (ofd_descriptor(&s->ofds[ofd_id]) >= 0) {
-            fcntl(s->ofds[ofd_id].descriptor, F_SETFL, s->ofds[ofd_id].status_flags & changeable);
-        }
         shm_publish_ofd(s, ofd_id);
         break;
     }
@@ -1097,43 +1126,6 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         break;
     }
 
-    case FS_OP_READ_HOST: {
-        uint32_t ofd_id = (uint32_t)slot->arg0;
-        if (ofd_id == 0 || ofd_id >= FS_OFD_SLOTS || !s->ofds[ofd_id].in_use) {
-            err = -EBADF;
-            break;
-        }
-        ssize_t n = read(ofd_descriptor(&s->ofds[ofd_id]), data, MIN((size_t)slot->arg2, FS_RING_SLOT_DATA));
-        if (n < 0) {
-            err = -errno;
-        } else {
-            slot->out_len = (uint32_t)n;
-        }
-        break;
-    }
-
-    case FS_OP_SEEK_HOST: {
-        uint32_t ofd_id = (uint32_t)slot->arg0;
-        if (ofd_id == 0 || ofd_id >= FS_OFD_SLOTS || !s->ofds[ofd_id].in_use) {
-            err = -EBADF;
-            break;
-        }
-        const fs_ofd *ofd = &s->ofds[ofd_id];
-        off_t offset = (off_t)slot->arg1;
-        int whence = (int)slot->arg3;
-        if (whence == SEEK_DATA || whence == SEEK_HOLE) {
-            uint64_t found = 0;
-            err = offset < 0 ? -EINVAL : darwin_fs_seek(v, ofd->ino, (uint64_t)offset, whence == SEEK_HOLE, &found);
-            offset = (off_t)found;
-            whence = SEEK_SET;
-        }
-        if (err == 0 && (offset = lseek(ofd_descriptor(ofd), offset, whence)) < 0) {
-            err = -errno;
-        }
-        slot->res0 = (uint64_t)offset;
-        break;
-    }
-
     case FS_OP_WRITE: {
         uint32_t ofd_id = (uint32_t)slot->arg0;
         if (ofd_id == 0 || ofd_id >= FS_OFD_SLOTS || !s->ofds[ofd_id].in_use) {
@@ -1142,15 +1134,13 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         }
         apfs_ino_t ino = s->ofds[ofd_id].ino;
         uint32_t flags = s->ofds[ofd_id].status_flags;
-        int descriptor = ofd_descriptor(&s->ofds[ofd_id]);
         apfs_stat stat = {};
-        ssize_t n = descriptor >= 0 ? darwin_fs_write_host(v, ino, descriptor, data, in_len, nullptr)
-                                    : darwin_fs_getattr(v, ino, &stat);
-        if (descriptor < 0 && n == 0) {
+        ssize_t n = darwin_fs_getattr(v, ino, &stat);
+        if (n == 0) {
             n = darwin_fs_write(v, ino, data, in_len, stat.size, nullptr);
         }
         more = (slot->flags & FS_WRITE_MORE) != 0 && n == (ssize_t)in_len;
-        if (descriptor < 0 && !more && (n > 0 || writer->ino != 0)) {
+        if (!more && (n > 0 || writer->ino != 0)) {
             atomic_store_explicit(&s->offsets[ofd_id], (int64_t)stat.size + MAX(n, 0), memory_order_release);
         }
         err = part_written(s, writer, ino, flags, n, more);
@@ -1167,8 +1157,7 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         break;
 
     case FS_OP_SYNC:
-        darwin_fs_volume_store_copies(v);
-        err = darwin_fs_sync(v, APFS_ROOT_INO, (slot->flags & 1u) != 0);
+        err = darwin_fs_sync(v, DARWIN_FS_ALL_FILES, (slot->flags & 1u) != 0);
         break;
 
     case FS_OP_FSYNC:
@@ -1315,35 +1304,58 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         break;
     }
 
+    case FS_OP_MAP:
+        err = mapping_add(s, &c->mappings,
+                          (fs_mapping){.id = ++s->next_token,
+                                       .file = {.ino = slot->arg0,
+                                                .shared = (slot->flags & FS_MAP_SHARED) != 0,
+                                                .writable = (slot->flags & FS_MAP_WRITABLE) != 0}});
+        slot->res0 = s->next_token;
+        break;
+
     case FS_OP_MAP_EXTENTS: {
+        fs_mapping *mapping = *mapping_find(c, slot->arg0);
+        if (mapping == nullptr) {
+            err = -EINVAL;
+            break;
+        }
+        apfs_map_request request = {
+            .start = slot->arg1, .end = slot->arg2, .kind = mapping->file.shared ? APFS_MAP_SHARED : APFS_MAP_PRIVATE};
+        if ((slot->flags & FS_MAP_RESOLVE) != 0) {
+            request.kind = APFS_MAP_FAULT;
+            memcpy(&request.fault, data, sizeof(request.fault));
+        }
         apfs_extent *extents = (apfs_extent *)data;
-        size_t count = 0;
-        err = (slot->flags & FS_MAP_ALIGN) != 0 ? darwin_fs_align(v, slot->arg0, slot->arg1, slot->arg2) : 0;
+        size_t capacity = MIN((size_t)slot->arg3, FS_RING_SLOT_DATA / sizeof(*extents));
+        apfs_map_batch batch;
+        err = darwin_fs_map_extents(v, mapping->file.ino, request, extents, capacity, &batch)
+                  ?: mapping_own_pins(s, mapping, extents, batch.count);
         if (err == 0) {
-            err = darwin_fs_map_extents(v, slot->arg0, slot->arg1, slot->arg2, extents,
-                                        MIN(slot->arg3, FS_RING_SLOT_DATA / sizeof(*extents)), &count, &slot->res1);
-        }
-        size_t recorded = 0;
-        while (recorded < count &&
-               client_record_pin(c, extents[recorded].phys_block, extents[recorded].length / APFS_BLOCK_SIZE) == 0) {
-            ++recorded;
-        }
-        for (size_t i = recorded; i < count; ++i) {
-            darwin_fs_unpin_extent(v, extents[i].phys_block, extents[i].length / APFS_BLOCK_SIZE);
-        }
-        if (err == 0) {
-            slot->res0 = recorded;
-            slot->out_len = (uint32_t)(recorded * sizeof(*extents));
+            slot->res0 = batch.next;
+            slot->res1 = batch.done;
+            slot->out_len = (uint32_t)(batch.count * sizeof(*extents));
         }
         break;
     }
 
-    case FS_OP_UNMAP_EXTENT:
-        err = darwin_fs_unpin_extent(v, slot->arg0, slot->arg1);
-        if (err == 0) {
-            client_remove_pin(c, slot->arg0, slot->arg1);
+    case FS_OP_MAP_WRITABLE:
+    case FS_OP_MAP_RECORD:
+    case FS_OP_UNMAP: {
+        fs_mapping **link = mapping_find(c, slot->arg0);
+        if (*link == nullptr || (slot->op == FS_OP_MAP_WRITABLE && !(*link)->file.shared)) {
+            err = -EINVAL;
+            break;
+        }
+        if (slot->op == FS_OP_MAP_WRITABLE) {
+            err = darwin_fs_mapping_set_writable(v, &(*link)->file);
+            break;
+        }
+        err = darwin_fs_mapping_record(v, &(*link)->file);
+        if (slot->op == FS_OP_UNMAP) {
+            mapping_remove(s, link);
         }
         break;
+    }
 
     case FS_OP_VALUE_PUT: {
         fs_value *value = &c->values[slot_idx];
@@ -1470,38 +1482,37 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
         break;
     }
 
-    case FS_OP_MATERIALIZE: {
-        bool writable = (slot->flags & 1u) != 0;
-        err = darwin_fs_materialize(v, slot->arg0, writable, (char *)data, &slot->res0);
+    case FS_OP_MATERIALIZE:
+        err = darwin_fs_materialize(v, slot->arg0, (char *)data, &slot->res0);
         if (err == 0) {
-            client_own_lease(s, c, session,
-                             &(darwin_fs_lease){.ino = slot->arg0, .readers = !writable, .writers = writable});
+            client_own_lease(s, c, session, &(darwin_fs_lease){.ino = slot->arg0, .readers = 1});
             slot->out_len = (uint32_t)strlen(name);
         }
         break;
-    }
 
-    case FS_OP_MATERIALIZED_SYNC:
-        err = darwin_fs_materialized_sync(v, slot->arg0);
+    case FS_OP_STAND_IN:
+        err = darwin_fs_stand_in(v, slot->arg0, (char *)data);
+        if (err == 0) {
+            client_own_lease(s, c, session, &(darwin_fs_lease){.ino = slot->arg0, .stand_ins = 1});
+            slot->out_len = (uint32_t)strlen(name);
+        }
         break;
 
     case FS_OP_LEASE_RELEASE:
         err = client_release_lease(
             s, c,
-            &(darwin_fs_lease){.ino = slot->arg0, .readers = (uint32_t)slot->arg1, .writers = (uint32_t)slot->arg2});
+            &(darwin_fs_lease){.ino = slot->arg0, .readers = (uint32_t)slot->arg1, .stand_ins = (uint32_t)slot->arg2});
         break;
 
-    case FS_OP_OPEN_HOST: {
-        uint32_t ofd_id = (uint32_t)slot->arg0;
-        if (ofd_id == 0 || ofd_id >= FS_OFD_SLOTS || !s->ofds[ofd_id].in_use) {
-            err = -EBADF;
+    case FS_OP_OPEN_IMAGE: {
+        int image_fd = s->shm->read_only != 0 ? -EROFS : open_image(s->image_ro_fd, O_RDWR);
+        if (image_fd < 0) {
+            err = image_fd;
             break;
         }
-        err = ofd_open_host(s, ofd_id);
-        if (err == 0 && !c->dead) {
-            uint8_t byte = (uint8_t)slot_idx;
-            err = send_with_descriptors(c->doorbell_fd, &byte, sizeof(byte), &s->ofds[ofd_id].descriptor, 1);
-        }
+        uint8_t byte = (uint8_t)slot_idx;
+        err = send_with_descriptors(c->doorbell_fd, &byte, sizeof(byte), &image_fd, 1);
+        close(image_fd);
         break;
     }
 
@@ -1511,61 +1522,81 @@ static void dispatch_slot(darwin_fs_server *s, fs_client_session *c, uint32_t sl
             err = -EBADF;
             break;
         }
+        int sp[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) {
+            err = -errno;
+            break;
+        }
+        int one = 1;
+        for (int i = 0; i < 2; ++i) {
+            fcntl(sp[i], F_SETFD, FD_CLOEXEC);
+            setsockopt(sp[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        }
+        fcntl(sp[0], F_SETFL, O_NONBLOCK);
         fs_scm_entry *e = calloc(1, sizeof(*e));
         if (e == nullptr) {
+            close(sp[0]);
+            close(sp[1]);
             err = -ENOMEM;
             break;
         }
         e->token = ++s->next_token;
         e->ofd_id = ofd_id;
-        e->created_ns = now_ns();
+        e->fd = sp[0];
+        fs_scm_wire_token wire = {
+            .magic0 = FS_SCM_MAGIC_0,
+            .magic1 = FS_SCM_MAGIC_1,
+            .token = e->token,
+            .device = darwin_fs_volume_device(v),
+        };
+        err = write_all(sp[0], &wire, sizeof(wire));
+        if (err == 0) {
+            struct kevent ev;
+            EV_SET(&ev, (uintptr_t)sp[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, e);
+            if (kevent(s->kq, &ev, 1, nullptr, 0, nullptr) < 0) {
+                err = -errno;
+            }
+        }
+        if (err == 0 && !c->dead) {
+            uint8_t byte = (uint8_t)slot_idx;
+            err = send_with_descriptors(c->doorbell_fd, &byte, sizeof(byte), &sp[1], 1);
+        } else if (err == 0) {
+            err = -EIO;
+        }
+        close(sp[1]);
+        if (err != 0) {
+            close(sp[0]);
+            free(e);
+            break;
+        }
         ++s->ofds[ofd_id].total_refs;
         e->next = s->scm_entries;
         s->scm_entries = e;
-        slot->res0 = e->token;
         break;
     }
 
     case FS_OP_SCM_REDEEM: {
         uint64_t token = slot->arg0;
-        fs_scm_entry **link = &s->scm_entries;
-        while (*link != nullptr && (*link)->token != token) {
-            link = &(*link)->next;
+        const fs_scm_entry *e = s->scm_entries;
+        while (e != nullptr && e->token != token) {
+            e = e->next;
         }
-        if (*link == nullptr) {
+        if (e == nullptr) {
             err = -ENOENT;
             break;
         }
-        fs_scm_entry *e = *link;
-        *link = e->next;
         uint32_t ofd_id = e->ofd_id;
-        free(e);
         if (!s->ofds[ofd_id].in_use) {
             err = -EBADF;
             break;
         }
         if (client_own_ofd(c, ofd_id, 1) < 0) {
-            ofd_drop(s, ofd_id, 1);
             err = -ENOMEM;
             break;
         }
+        ++s->ofds[ofd_id].total_refs;
         slot->res0 = ofd_id;
         slot->stat_buf.ino = s->ofds[ofd_id].ino;
-        break;
-    }
-
-    case FS_OP_SCM_ABORT: {
-        uint64_t token = slot->arg0;
-        fs_scm_entry **link = &s->scm_entries;
-        while (*link != nullptr && (*link)->token != token) {
-            link = &(*link)->next;
-        }
-        if (*link != nullptr) {
-            fs_scm_entry *e = *link;
-            *link = e->next;
-            ofd_drop(s, e->ofd_id, 1);
-            free(e);
-        }
         break;
     }
 
@@ -1604,51 +1635,27 @@ static const fs_ofd *slot_ofd(const darwin_fs_server *s, uint64_t ofd_id) {
     return ofd_id != 0 && ofd_id < FS_OFD_SLOTS && s->ofds[ofd_id].in_use ? &s->ofds[ofd_id] : nullptr;
 }
 
-// Whether the operation waits for the disk, or copies the content of a file between the image and the host.
+// Whether the operation waits for the disk, or copies the content of a file from the image to the host.
 static bool takes_long(const darwin_fs_server *s, const fs_ring_slot_hdr *slot) {
     enum : uint32_t { SYNCHRONOUS = O_SYNC | O_DSYNC };
 
-    apfs_ino_t ino = slot->arg0;
-    const fs_ofd *ofd = nullptr;
     switch (slot->op) {
     case FS_OP_MATERIALIZE:
-        return !darwin_fs_materialized(s->volume, ino, (slot->flags & 1u) != 0);
-    case FS_OP_MAP_EXTENTS:
-        return (slot->flags & FS_MAP_ALIGN) != 0;
+        return !darwin_fs_materialized(s->volume, slot->arg0);
     case FS_OP_FSYNC:
     case FS_OP_SYNC:
         return true;
-    case FS_OP_OPEN_HOST:
-        ofd = slot_ofd(s, slot->arg0);
-        return ofd != nullptr && ofd->descriptor < 0;
-    case FS_OP_MATERIALIZED_SYNC:
-    case FS_OP_SEEK_DATA_HOLE:
-        break;
     case FS_OP_CLONEFILE:
         // A directory can have any number of files.
-        if (slot->arg2 != 0) {
-            return true;
-        }
-        break;
-    case FS_OP_SETATTR:
-        if ((slot->arg2 & APFS_SETATTR_MTIME) == 0) {
-            return false;
-        }
-        break;
+        return slot->arg2 != 0;
     case FS_OP_PWRITE:
-    case FS_OP_WRITE:
-        ofd = slot_ofd(s, slot->op == FS_OP_WRITE ? slot->arg0 : slot->arg3);
+    case FS_OP_WRITE: {
+        const fs_ofd *ofd = slot_ofd(s, slot->op == FS_OP_WRITE ? slot->arg0 : slot->arg3);
         return ofd != nullptr && (ofd->status_flags & SYNCHRONOUS) != 0 && (slot->flags & FS_WRITE_MORE) == 0;
-    case FS_OP_SEEK_HOST:
-        ofd = slot_ofd(s, slot->arg0);
-        if (ofd == nullptr || ((int)slot->arg3 != SEEK_DATA && (int)slot->arg3 != SEEK_HOLE)) {
-            return false;
-        }
-        break;
+    }
     default:
         return false;
     }
-    return darwin_fs_materialized(s->volume, ofd != nullptr ? ofd->ino : ino, true);
 }
 
 // Returns true when the operation has to wait until another client wrote everything to the file.
@@ -1667,9 +1674,7 @@ static bool wait_writable(darwin_fs_server *s, fs_client_session *c, uint32_t sl
     case FS_OP_SETATTR:
         ino = (slot->arg2 & APFS_SETATTR_SIZE) != 0 ? slot->arg0 : 0;
         break;
-    case FS_OP_WRITE:
-    case FS_OP_READ_HOST:
-    case FS_OP_SEEK_HOST: {
+    case FS_OP_WRITE: {
         const fs_ofd *ofd = slot_ofd(s, slot->arg0);
         ino = ofd != nullptr ? ofd->ino : 0;
         break;
@@ -1713,24 +1718,6 @@ static bool dispatch_later(darwin_fs_server *s, fs_client_session *c, uint32_t s
     ++c->deferred;
     dispatch_group_async_f(s->group, s->queue, operation, dispatch_deferred);
     return true;
-}
-
-static void store_copies(void *context) {
-    darwin_fs_server *s = context;
-    darwin_fs_volume_lock_suspended(s->volume);
-    darwin_fs_volume_wait_resumed(s->volume);
-    darwin_fs_volume_store_copies(s->volume);
-    s->storing = false;
-    darwin_fs_volume_unlock(s->volume);
-}
-
-static void commit(void *context) {
-    darwin_fs_server *s = context;
-    darwin_fs_volume_lock_suspended(s->volume);
-    darwin_fs_volume_wait_resumed(s->volume);
-    darwin_fs_volume_commit(s->volume);
-    s->committing = false;
-    darwin_fs_volume_unlock(s->volume);
 }
 
 // MARK: - Client Management & Server Event Loop
@@ -1840,10 +1827,14 @@ static void accept_runner_client(darwin_fs_server *s) {
         darwin_fs_watcher_init(&c->watcher, vsp[0]);
         darwin_fs_volume_unlock(s->volume);
 
-        fs_hello_rsp rsp = {.shm_size = s->shm_size, .ring_size = FS_RING_TOTAL_SIZE};
+        fs_hello_rsp rsp = {
+            .shm_size = s->shm_size,
+            .ring_size = FS_RING_TOTAL_SIZE,
+        };
         // A process that forked shares the rest with its parent.
-        int send_fds[] = {ring_rw_fd, vsp[1], s->shm_ro_fd, s->image_ro_fd, s->offsets_fd};
-        int send_err = send_with_descriptors(sock, &rsp, sizeof(rsp), send_fds, req.kind == FS_HELLO_FORK ? 2 : 5);
+        int send_fds[] = {ring_rw_fd, vsp[1], s->shm_ro_fd, s->offsets_fd, s->image_ro_fd};
+        size_t send_count = req.kind == FS_HELLO_FORK ? 2 : 5;
+        int send_err = send_with_descriptors(sock, &rsp, sizeof(rsp), send_fds, send_count);
         close(ring_rw_fd);
         close(vsp[1]);
         struct timeval zero_tv = {};
@@ -1951,8 +1942,11 @@ static void drain_kq_events(darwin_fs_server *s, const struct kevent *events, in
             fs_locks_time_out(s->locks, events[i].ident);
             continue;
         }
-        if ((int)events[i].ident == darwin_fs_volume_host_events(s->volume)) {
-            darwin_fs_volume_take_host_events(s->volume);
+        fs_scm_entry **scm = scm_entry_find_by_fd(s, (int)events[i].ident);
+        if (scm != nullptr && *scm == events[i].udata) {
+            if ((events[i].flags & EV_EOF) != 0) {
+                scm_entry_remove(s, scm);
+            }
             continue;
         }
         fs_client_session *c = find_client_by_event(s, (uint32_t)(uintptr_t)events[i].udata, (int)events[i].ident);
@@ -1994,14 +1988,10 @@ static void *serve_loop(void *arg) {
             darwin_fs_volume_wait_resumed(v);
             continue;
         }
-        if (!s->committing && darwin_fs_volume_commit_due(v)) {
-            s->committing = true;
-            dispatch_group_async_f(s->group, s->queue, s, commit);
+        if (s->ended_mappings != nullptr && !darwin_fs_volume_suspended(v)) {
+            finish_mappings(s);
         }
-        if (!s->storing && darwin_fs_volume_copies_due(v)) {
-            s->storing = true;
-            dispatch_group_async_f(s->group, s->queue, s, store_copies);
-        }
+        darwin_fs_volume_commit_when_due(v);
         if (poll_all_rings(s)) {
             spin_iters = 0;
             last_active = now_ns();
@@ -2051,12 +2041,12 @@ static void *serve_loop(void *arg) {
         }
 
         const struct timespec timeout = {.tv_sec = FS_FLUSH_INTERVAL_SEC};
-        bool idle = darwin_fs_volume_idle(v);
+        bool indefinite = darwin_fs_volume_prepare_wait(v);
         darwin_fs_volume_unlock(v);
-        int count = kevent(s->kq, nullptr, 0, events, 64, idle ? nullptr : &timeout);
+        int count = kevent(s->kq, nullptr, 0, events, 64, indefinite ? nullptr : &timeout);
+        atomic_store_explicit(&s->shm->server_sleeping, 0, memory_order_relaxed);
         darwin_fs_volume_lock_suspended(v);
 
-        atomic_store_explicit(&s->shm->server_sleeping, 0, memory_order_relaxed);
         last_kq_poll = now_ns();
         if (count > 0) {
             drain_kq_events(s, events, count);
@@ -2128,7 +2118,7 @@ int darwin_fs_server_create(const darwin_fs_server_options *options, int fd, dar
     if (options->read_only && (err = darwin_fs_volume_count_files(fd, &file_count)) < 0) {
         goto fail;
     }
-    fs_shm_header layout = fs_shm_layout(FS_CACHE_DEFAULT_SLOTS, file_count);
+    fs_shm_header layout = fs_shm_layout(file_count);
     s->shm_size = layout.total_size;
     void *map = nullptr;
     err = s->worker_mode ? create_mach_shm(s->shm_size, VM_PROT_READ, &map, &s->shm_ro_entry)
@@ -2145,10 +2135,9 @@ int darwin_fs_server_create(const darwin_fs_server_options *options, int fd, dar
     }
     s->offsets = map;
 
-    // Programs read the image on their own, but never write to it.
-    char image_path[PATH_MAX];
-    if (fcntl(fd, F_GETPATH, image_path) != 0 || (s->image_ro_fd = open(image_path, O_RDONLY | O_CLOEXEC)) < 0) {
-        err = -errno;
+    s->image_ro_fd = open_image(fd, O_RDONLY);
+    if (s->image_ro_fd < 0) {
+        err = s->image_ro_fd;
         goto fail;
     }
     s->kq = kqueue();
@@ -2171,15 +2160,6 @@ int darwin_fs_server_create(const darwin_fs_server_options *options, int fd, dar
         goto fail;
     }
     s->locks = darwin_fs_volume_locks(s->volume);
-    int host_events_fd = darwin_fs_volume_host_events(s->volume);
-    if (host_events_fd >= 0) {
-        struct kevent host_events;
-        EV_SET(&host_events, (uintptr_t)host_events_fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
-        if (kevent(s->kq, &host_events, 1, nullptr, 0, nullptr) < 0) {
-            err = -errno;
-            goto fail;
-        }
-    }
     if (!s->worker_mode) {
         s->listen_fd = bind_fs_sock(darwin_fs_volume_directory(s->volume));
         if (s->listen_fd < 0) {
@@ -2233,10 +2213,17 @@ int darwin_fs_server_destroy(darwin_fs_server *s) {
     dispatch_release(s->group);
     dispatch_release(s->queue);
 
+    if (s->volume != nullptr) {
+        darwin_fs_volume_lock_suspended(s->volume);
+    }
+    int err = 0;
     while (s->client_count > 0) {
-        client_destroy(s, s->clients[--s->client_count]);
+        int failed = client_destroy(s, s->clients[--s->client_count]);
+        err = err ?: failed;
     }
     free(s->clients);
+    int unfinished = finish_mappings(s);
+    err = err ?: unfinished;
 
     while (s->transfers != nullptr) {
         fs_transfer *t = s->transfers;
@@ -2244,12 +2231,13 @@ int darwin_fs_server_destroy(darwin_fs_server *s) {
         transfer_free_entry(s, t, true);
     }
     while (s->scm_entries != nullptr) {
-        fs_scm_entry *e = s->scm_entries;
-        s->scm_entries = e->next;
-        ofd_drop(s, e->ofd_id, 1);
-        free(e);
+        scm_entry_remove(s, &s->scm_entries);
     }
-    int err = s->volume != nullptr ? darwin_fs_volume_close(s->volume) : 0;
+    if (s->volume != nullptr) {
+        darwin_fs_volume_unlock(s->volume);
+        int failed = darwin_fs_volume_close(s->volume);
+        err = err ?: failed;
+    }
     if (s->accept_kq >= 0) {
         close(s->accept_kq);
     }
@@ -2392,7 +2380,9 @@ int darwin_fs_server_attach_worker(darwin_fs_server *s, uint64_t worker_id, darw
         close(dsp[1]);
         close(vsp[0]);
         close(vsp[1]);
-        close(img_dup);
+        if (img_dup >= 0) {
+            close(img_dup);
+        }
         mach_port_deallocate(mach_task_self(), ring_entry);
         mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)ring_map, FS_RING_TOTAL_SIZE);
         return -ENOMEM;
@@ -2404,7 +2394,9 @@ int darwin_fs_server_attach_worker(darwin_fs_server *s, uint64_t worker_id, darw
         close(dsp[1]);
         close(vsp[0]);
         close(vsp[1]);
-        close(img_dup);
+        if (img_dup >= 0) {
+            close(img_dup);
+        }
         mach_port_deallocate(mach_task_self(), s->shm_ro_entry);
         mach_port_deallocate(mach_task_self(), s->offsets_entry);
         mach_port_deallocate(mach_task_self(), ring_entry);
@@ -2436,7 +2428,9 @@ int darwin_fs_server_attach_worker(darwin_fs_server *s, uint64_t worker_id, darw
         darwin_fs_volume_unlock(s->volume);
         close(dsp[1]);
         close(vsp[1]);
-        close(img_dup);
+        if (img_dup >= 0) {
+            close(img_dup);
+        }
         mach_port_deallocate(mach_task_self(), s->shm_ro_entry);
         mach_port_deallocate(mach_task_self(), s->offsets_entry);
         mach_port_deallocate(mach_task_self(), ring_entry);
@@ -2458,10 +2452,10 @@ int darwin_fs_server_attach_worker(darwin_fs_server *s, uint64_t worker_id, darw
 
 void darwin_fs_server_worker_ended(darwin_fs_server *s, uint64_t worker_id) {
     darwin_fs_volume_lock_suspended(s->volume);
-    for (size_t i = 0; i < s->client_count; ++i) {
-        if (s->clients[i]->is_worker && s->clients[i]->worker_id == worker_id) {
-            remove_client(s, s->clients[i]);
-            break;
+    for (size_t i = s->client_count; i > 0; --i) {
+        fs_client_session *client = s->clients[i - 1];
+        if (client->is_worker && client->worker_id == worker_id) {
+            remove_client(s, client);
         }
     }
     darwin_fs_volume_unlock(s->volume);
@@ -2492,6 +2486,9 @@ pid_t darwin_fs_server_user_of(darwin_fs_server *s, const char *directory) {
         }
         for (size_t j = 0; !uses && j < client->lease_count; ++j) {
             uses = inode_within(s, client->leases[j].ino, directory);
+        }
+        for (const fs_mapping *mapping = client->mappings; !uses && mapping != nullptr; mapping = mapping->next) {
+            uses = inode_within(s, mapping->file.ino, directory);
         }
         user = uses ? client->pid : 0;
     }

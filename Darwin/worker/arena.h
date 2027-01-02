@@ -68,7 +68,10 @@ void arena_unlock(void);
 void *arena_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset);
 void *arena_mmap_host(void *address, size_t size, int protection, int flags, int fd, off_t offset, bool file);
 void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flags);
+void arena_unmap_heap(void *address, size_t size);
 int arena_munmap(void *address, size_t size);
+// Takes away what is mapped in a range of the program that ends, which has no code. arena_reset still has to follow.
+void arena_clear(uintptr_t address, size_t size);
 // Reserves a range that something is about to be mapped at.
 bool arena_claim(uintptr_t address, size_t size);
 

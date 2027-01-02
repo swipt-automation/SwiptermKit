@@ -279,12 +279,6 @@ static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
     return shim_result(adopted);
 }
 
-// The broker fails with EINTR as well, once it stopped the process.
-static bool interrupted(void) {
-    const darwin_gate *gate = darwin_gate_current();
-    return gate->signaled || gate->kicked;
-}
-
 // MARK: - Names
 
 static void slave_name(uint32_t pty, char name[TERMINAL_NAME_SIZE]) {
@@ -525,20 +519,13 @@ static ssize_t read_terminal(const darwin_pty_handle *handle, int fd, void *buff
     if (flags < 0) {
         return -1;
     }
-    for (;;) {
-        size_t count = 0;
-        int error = darwin_client_pty_read(worker_process.broker, handle, fd, buffer, size, (flags & O_NONBLOCK) != 0,
-                                           signals_blocked(SIGTTIN), &count);
-        if (!error) {
-            return (ssize_t)count;
-        }
-        if (error != EINTR) {
-            return shim_fail(error);
-        }
-        if (interrupted()) {
-            return wait_interrupted();
-        }
+    size_t count = 0;
+    int error = darwin_client_pty_read(worker_process.broker, handle, fd, buffer, size, (flags & O_NONBLOCK) != 0,
+                                       signals_blocked(SIGTTIN), &count);
+    if (error) {
+        return error == EINTR ? wait_interrupted() : shim_fail(error);
     }
+    return (ssize_t)count;
 }
 
 ssize_t guest_read(int fd, void *buffer, size_t size) {
@@ -610,12 +597,9 @@ static bool may_write(int fd) {
         return true;
     }
     int error = 0;
-    while (!handle.endpoint.master) {
+    if (!handle.endpoint.master) {
         error = darwin_client_pty_prepare_write(worker_process.broker, &handle, worker_process.group,
                                                 signals_blocked(SIGTTOU));
-        if (error != EINTR || interrupted()) {
-            break;
-        }
     }
     terminal_leave();
     if (error == EINTR) {
@@ -661,18 +645,11 @@ WORKER_CALL_CANCELABLE(pwrite)
 // MARK: - Control
 
 static int control(const darwin_pty_handle *handle, const darwin_pty_control *request) {
-    for (;;) {
-        int error = darwin_client_pty_control(worker_process.broker, handle, request, signals_blocked(SIGTTOU));
-        if (!error) {
-            return 0;
-        }
-        if (error != EINTR) {
-            return shim_fail(error);
-        }
-        if (interrupted()) {
-            return wait_interrupted();
-        }
+    int error = darwin_client_pty_control(worker_process.broker, handle, request, signals_blocked(SIGTTOU));
+    if (error) {
+        return error == EINTR ? wait_interrupted() : shim_fail(error);
     }
+    return 0;
 }
 
 static bool revoked(const darwin_pty_handle *handle) {

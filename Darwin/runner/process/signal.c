@@ -42,7 +42,7 @@ darwin_signal_verdict darwin_signal_receive(int *arrived, siginfo_t *info, ucont
     int sig = *arrived;
     int saved = errno;
     const darwin_gate *gate = darwin_gate_current();
-    darwin_gate_recall(sig, info, context);
+    darwin_gate_recall(sig, info);
     if (gate && gate->reporting) {
         return DARWIN_SIGNAL_TERMINATES;
     }
@@ -71,6 +71,7 @@ darwin_signal_verdict darwin_signal_receive(int *arrived, siginfo_t *info, ucont
         }
         return DARWIN_SIGNAL_DONE;
     }
+    sigset_t blocked = darwin_gate_catch(context);
     if (action->sa_handler == SIG_IGN) {
         return DARWIN_SIGNAL_DONE;
     }
@@ -84,7 +85,7 @@ darwin_signal_verdict darwin_signal_receive(int *arrived, siginfo_t *info, ucont
             sigaction(sig, &reset, nullptr);
         }
     }
-    sigset_t blocked = context->uc_sigmask | action->sa_mask | (action->sa_flags & SA_NODEFER ? 0 : sigmask(sig));
+    blocked |= action->sa_mask | (action->sa_flags & SA_NODEFER ? 0 : sigmask(sig));
     __pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     errno = saved;
     return DARWIN_SIGNAL_RUNS;

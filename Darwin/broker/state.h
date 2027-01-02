@@ -104,6 +104,8 @@ struct worker {
     // Whether it ran another process already, whose code it keeps.
     bool recycled;
     bool killed;
+    // Belongs to reserve_workers.
+    bool reserved;
     bool fs_attached;
     mach_port_t channel;
     mach_port_t control;
@@ -124,6 +126,8 @@ struct worker {
     mach_port_t events;
     process *process;
     claim *claim;
+    // Whether the assignment cannot go to another worker anymore.
+    bool begun;
     darwin_jit_traits jit;
     uint64_t jit_started;
     // When to give up on the debugger, or 0.
@@ -165,6 +169,12 @@ struct claim {
     uint8_t emfile_retries;
     // Whether the code of a recycled worker was in the way.
     bool needs_new_worker;
+    // How many workers were launched because those of the pool have another layout than the parent.
+    uint8_t layout_launches;
+    // How many workers turned out to be dead when they got this.
+    uint8_t lost_workers;
+    // Belongs to reserve_workers.
+    bool supplied;
     pid_t assigned_parent;
 };
 

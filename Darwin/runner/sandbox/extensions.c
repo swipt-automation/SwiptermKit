@@ -13,8 +13,9 @@
 extern int sandbox_query_approval_policy_for_path(const char *, const char *, char **);
 extern char *sandbox_extension_issue_file(const char *, const char *, uint32_t);
 extern char *sandbox_extension_issue_file_to_process(const char *, const char *, uint32_t, const audit_token_t *);
+extern char *sandbox_extension_issue_file_to_process_by_pid(const char *, const char *, uint32_t, pid_t);
 
-static bool extension_path(const char *path, char host[PATH_MAX]) {
+static bool extension_path(const char *extension, const char *path, char host[PATH_MAX]) {
     const char *guest = path == nullptr ? nullptr : darwin_host_path_alias(path) ?: path;
     DARWIN_NODE(node);
     if (guest == nullptr || !darwin_node_resolve_at(AT_FDCWD, guest, true, &node) ||
@@ -22,7 +23,11 @@ static bool extension_path(const char *path, char host[PATH_MAX]) {
         return false;
     }
     char published[PATH_MAX];
-    if (darwin_host_path_publish(host, published)) {
+    int result = darwin_host_path_publish(extension, host, published);
+    if (result < 0) {
+        return false;
+    }
+    if (result > 0) {
         strlcpy(host, published, PATH_MAX);
     }
     return true;
@@ -58,7 +63,7 @@ DARWIN_SHIM(sandbox_query_approval_policy_for_path)
 
 static char *shim_sandbox_extension_issue_file(const char *extension, const char *path, uint32_t flags) {
     char host[PATH_MAX];
-    if (!extension_path(path, host)) {
+    if (!extension_path(extension, path, host)) {
         return nullptr;
     }
     return sandbox_extension_issue_file(extension, host, flags);
@@ -68,9 +73,19 @@ DARWIN_SHIM(sandbox_extension_issue_file)
 static char *shim_sandbox_extension_issue_file_to_process(const char *extension, const char *path, uint32_t flags,
                                                           const audit_token_t *process) {
     char host[PATH_MAX];
-    if (!extension_path(path, host)) {
+    if (!extension_path(extension, path, host)) {
         return nullptr;
     }
     return sandbox_extension_issue_file_to_process(extension, host, flags, process);
 }
 DARWIN_SHIM(sandbox_extension_issue_file_to_process)
+
+static char *shim_sandbox_extension_issue_file_to_process_by_pid(const char *extension, const char *path,
+                                                                 uint32_t flags, pid_t pid) {
+    char host[PATH_MAX];
+    if (!extension_path(extension, path, host)) {
+        return nullptr;
+    }
+    return sandbox_extension_issue_file_to_process_by_pid(extension, host, flags, pid);
+}
+DARWIN_SHIM(sandbox_extension_issue_file_to_process_by_pid)

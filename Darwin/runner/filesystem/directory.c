@@ -166,7 +166,7 @@ void darwin_leave_host_directory(bool thread) {
 }
 DARWIN_ENTRY(darwin_leave_host_directory)
 
-int darwin_directory_enter(int fd, bool thread) {
+static int darwin_directory_enter(int fd, bool thread) {
     darwin_vfd_file file;
     if (darwin_vfd_get_file(fd, &file)) {
         int result = darwin_vfd_set_cwd(&file, thread, fd);

@@ -15,8 +15,10 @@ enum : uint32_t {
     FS_SHM_MAGIC = 0x53574653u,
     FS_SHM_VERSION = 1u,
     FS_RING_MAGIC = 0x53574652u,
-    FS_RING_VERSION = 1u,
-    FS_RING_SLOTS = 4u,
+    FS_RING_VERSION = 4u,
+    FS_RING_FAULT_SLOT = 4u,
+    FS_RING_SLOTS = FS_RING_FAULT_SLOT + 1u,
+    FS_RING_NORMAL_MASK = (1u << FS_RING_FAULT_SLOT) - 1u,
     FS_RING_SLOT_DATA = 131072u,
     FS_RING_DATA_OFFSET = DARWIN_PAGE_SIZE,
     FS_RING_TOTAL_SIZE = FS_RING_DATA_OFFSET + FS_RING_SLOTS * FS_RING_SLOT_DATA,
@@ -27,15 +29,13 @@ enum : uint32_t {
     FS_DENTRY_WAYS = 4u,
     FS_DENTRY_NAME_MAX = 111u,
     FS_OFD_SLOTS = 8192u,
-    FS_CACHE_DEFAULT_SLOTS = 16384u,
     FS_SERVER_SPIN_US = 150u,
     FS_CLIENT_SPIN_US = 30u,
 };
 
 enum : uint32_t {
-    FS_INO_MATERIALIZED = 1u << 0,
-    FS_INO_EXTENTS_COMPLETE = 1u << 1,
-    FS_INO_NO_XATTR = 1u << 2,
+    FS_INO_EXTENTS_COMPLETE = 1u << 0,
+    FS_INO_NO_XATTR = 1u << 1,
 };
 
 enum : uint64_t {
@@ -75,9 +75,6 @@ typedef struct {
 // entry before it.
 enum : size_t { FS_OFFSETS_SIZE = DARWIN_PAGE_ROUND(FS_OFD_SLOTS * sizeof(_Atomic int64_t)) };
 
-// In place of an offset, after host code got a descriptor for the open file, which has the offset from then on.
-enum : int64_t { FS_OFFSET_HOST = -1 };
-
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -88,11 +85,8 @@ typedef struct {
     uint32_t dentry_buckets;
     _Atomic uint32_t server_sleeping;
     uint32_t reserved;
-    _Atomic uint64_t global_gen;
     _Atomic uint64_t path_gen;
     _Atomic uint64_t dir_path_gen;
-    uint64_t block_cache_offset;
-    uint64_t block_cache_size;
     uint64_t inode_offset;
     uint64_t dentry_offset;
     uint64_t ofd_offset;
@@ -106,8 +100,7 @@ typedef enum : uint32_t {
 } fs_slot_state;
 
 typedef enum : uint32_t {
-    FS_OP_NOP = 0,
-    FS_OP_SESSION_BEGIN,
+    FS_OP_SESSION_BEGIN = 1,
     FS_OP_SESSION_END,
     FS_OP_TRANSFER_PREPARE,
     FS_OP_TRANSFER_ABORT,
@@ -122,10 +115,7 @@ typedef enum : uint32_t {
     FS_OP_SETFL,
     FS_OP_PREAD,
     FS_OP_PWRITE,
-    // For an open file with FS_OFFSET_HOST.
-    FS_OP_READ_HOST,
-    FS_OP_SEEK_HOST,
-    // The same, or at the end of the file.
+    // At the end of the file.
     FS_OP_WRITE,
     FS_OP_TRUNCATE,
     FS_OP_FSYNC,
@@ -141,8 +131,14 @@ typedef enum : uint32_t {
     FS_OP_RENAME,
     FS_OP_CLONEFILE,
     FS_OP_STATFS,
+    FS_OP_MAP,
+    // Has an apfs_map_request, which is in pages.
     FS_OP_MAP_EXTENTS,
-    FS_OP_UNMAP_EXTENT,
+    // The program can write through the mapping from now on. Nobody knows whether it does, so the next two and the end
+    // of the program give the file a new time regardless.
+    FS_OP_MAP_WRITABLE,
+    FS_OP_MAP_RECORD,
+    FS_OP_UNMAP,
     // The slot keeps a value that is larger than itself until an operation without a use for it.
     FS_OP_VALUE_PUT,
     FS_OP_VALUE_GET,
@@ -155,16 +151,16 @@ typedef enum : uint32_t {
     FS_OP_UNLOCK,
     FS_OP_LOCK_QUERY,
     FS_OP_MATERIALIZE,
-    FS_OP_MATERIALIZED_SYNC,
+    FS_OP_STAND_IN,
     FS_OP_LEASE_RELEASE,
-    // The descriptor comes through the doorbell, along with a byte for the slot.
-    FS_OP_OPEN_HOST,
+    // The descriptor of these comes through the doorbell, along with a byte for the slot.
+    // One of the image that can be written to.
+    FS_OP_OPEN_IMAGE,
     FS_OP_SCM_EXPORT,
     FS_OP_SCM_REDEEM,
     FS_OP_VNODE_WATCH,
     FS_OP_VNODE_UNWATCH,
     FS_OP_VNODE_EVENTS,
-    FS_OP_SCM_ABORT,
     FS_OP_PUNCH_HOLE,
     // Stores everything on the volume.
     FS_OP_SYNC,
@@ -230,6 +226,8 @@ typedef struct {
     fs_hello_kind kind;
 } fs_hello_req;
 
+// Comes with the descriptors of the ring and for the events of watches, and for FS_HELLO_NEW also with those of the
+// shared memory, of the offsets and of the image, which can only be read.
 typedef struct {
     int32_t error;
     uint32_t reserved;
@@ -259,7 +257,7 @@ typedef struct {
 // Values for the flags of FS_OP_TRANSFER_PREPARE.
 typedef enum : uint32_t {
     FS_TRANSFER_SPAWN,
-    // Hands over leases as well.
+    // Hands over leases and mappings as well.
     FS_TRANSFER_FORK,
     // The program is about to be replaced.
     FS_TRANSFER_REPLACE,
@@ -303,8 +301,14 @@ typedef enum : uint32_t {
     FS_LOCK_APP,
 } fs_lock_kind;
 
-// The flag of FS_OP_MAP_EXTENTS that makes all of the range mappable before.
-enum : uint32_t { FS_MAP_ALIGN = 1u };
+// The flags of FS_OP_MAP. Without FS_MAP_WRITABLE, FS_OP_MAP_WRITABLE has to come before the program can write.
+enum : uint32_t {
+    FS_MAP_SHARED = 1u << 0,
+    FS_MAP_WRITABLE = 1u << 1,
+};
+
+// A flag of FS_OP_MAP_EXTENTS, which then gets a fault.
+enum : uint32_t { FS_MAP_RESOLVE = 1u << 0 };
 
 // The flags of the operations on locks, besides the kind.
 enum : uint32_t {
@@ -352,7 +356,7 @@ static inline uint8_t *fs_ring_slot_data(fs_ring_header *ring, uint32_t slot) {
 }
 
 // `file_count` is UINT64_MAX for a volume that can get any number of files.
-static inline fs_shm_header fs_shm_layout(uint32_t cache_slots, uint64_t file_count) {
+static inline fs_shm_header fs_shm_layout(uint64_t file_count) {
     uint32_t inode_buckets = FS_INODE_BUCKETS_MIN;
     while (inode_buckets < FS_INODE_BUCKETS_MAX && (uint64_t)inode_buckets * FS_INODE_WAYS / 2 < file_count) {
         inode_buckets *= 2;
@@ -364,10 +368,8 @@ static inline fs_shm_header fs_shm_layout(uint32_t cache_slots, uint64_t file_co
         .dentry_buckets = inode_buckets * 2,
         .path_gen = 1,
         .dir_path_gen = 1,
-        .block_cache_offset = DARWIN_PAGE_SIZE,
-        .block_cache_size = apfs_cache_shm_size(cache_slots),
+        .inode_offset = DARWIN_PAGE_SIZE,
     };
-    layout.inode_offset = DARWIN_PAGE_ROUND(layout.block_cache_offset + layout.block_cache_size);
     layout.dentry_offset =
         DARWIN_PAGE_ROUND(layout.inode_offset + (size_t)layout.inode_buckets * FS_INODE_WAYS * sizeof(fs_shm_inode));
     layout.ofd_offset = DARWIN_PAGE_ROUND(layout.dentry_offset +

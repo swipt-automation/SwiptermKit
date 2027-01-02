@@ -59,8 +59,6 @@ static struct {
     size_t window_count;
     // Set once the broker knows that the program needs a debugger.
     bool used;
-    // Set when nothing receives the faults of such pages.
-    bool disabled;
     // Blocks that the program wrote to since it mapped them.
     uint64_t written[BLOCKS / 64];
     const uint32_t *stubs;
@@ -245,16 +243,12 @@ static window *reserve_window(size_t size, size_t alignment) {
 }
 
 static bool reserve_shared(void) {
-    if (jit.disabled) {
-        return false;
-    }
     if (!jit.shared) {
         const window *shared = reserve_window(SHARED_SIZE, DARWIN_PAGE_SIZE);
         if (!shared) {
             return false;
         }
         jit.shared = shared->range.address;
-        // For jit_listen.
         darwin_gate_follow_up();
     }
     return true;
@@ -509,17 +503,6 @@ void jit_detach(void) {
     }
     jit_unlock();
 }
-
-void jit_disable(void) {
-    worker_taint();
-    sigset_t mask;
-    enter(&mask);
-    jit.disabled = true;
-    detach();
-    jit.used = false;
-    leave(&mask);
-}
-DARWIN_ENTRY(jit_disable)
 
 static void clear(uintptr_t address, size_t size) {
     code_range part;

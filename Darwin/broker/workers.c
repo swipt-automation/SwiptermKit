@@ -15,8 +15,16 @@ enum : uint64_t {
     WORKER_IDLE_TIMEOUT_NS = 25ULL * NSEC_PER_SEC,
 };
 
+enum {
+    MAX_LAYOUT_LAUNCHES = 2,
+    MAX_LOST_WORKERS = 3,
+};
+
 static void worker_account(darwin_broker *broker, const worker *item, int delta) {
-    if (item->state == WORKER_IDLE && !item->killed) {
+    if (item->killed) {
+        return;
+    }
+    if (item->state == WORKER_IDLE) {
         broker->idle_workers_count = (size_t)((ptrdiff_t)broker->idle_workers_count + delta);
     } else if (item->state == WORKER_LAUNCHING) {
         broker->launching_workers_count = (size_t)((ptrdiff_t)broker->launching_workers_count + delta);
@@ -59,6 +67,7 @@ static void end_assignment(darwin_broker *broker, worker *worker) {
     worker_account(broker, worker, +1);
     worker->process = nullptr;
     worker->claim = nullptr;
+    worker->begun = false;
     if (worker->port) {
         broker_map_remove(&broker->workers_by_port, worker->port);
     }
@@ -170,16 +179,157 @@ void worker_leave(darwin_broker *broker, worker *worker, request *request, bool 
     broker_reply(request, 0, &worker->recycling, sizeof(worker->recycling));
 }
 
-// Each failure ends one waiting claim, so that as many launches as there are claims show whether others succeed.
+static bool same_layout(const worker *left, const worker *right) {
+    return left->identity.cache_base == right->identity.cache_base &&
+           left->identity.arena_base == right->identity.arena_base &&
+           left->identity.arena_size == right->identity.arena_size &&
+           left->identity.file_base == right->identity.file_base &&
+           uuid_compare(left->identity.cache_uuid, right->identity.cache_uuid) == 0;
+}
+
+// Lower is better. A program that does not generate code runs without a debugger, which every signal goes through.
+static unsigned rank(const worker *worker, const claim *claim) {
+    static const unsigned with_jit[] = {[DEBUGGER_ATTACHED] = 0, [DEBUGGER_ATTACHING] = 1, [DEBUGGER_NONE] = 2};
+    static const unsigned without_jit[] = {[DEBUGGER_NONE] = 0, [DEBUGGER_ATTACHED] = 1, [DEBUGGER_ATTACHING] = 5};
+    bool conflict = worker->identity.host_fd_mask & claim->fd_mask;
+    return conflict * 3 + (claim->wants_jit ? with_jit : without_jit)[worker->debugger];
+}
+
+// Whether the worker is idle or going to be.
+static bool is_pooled(const worker *worker) {
+    return !worker->killed && (worker->state == WORKER_IDLE || worker->state == WORKER_LAUNCHING || worker->recycling);
+}
+
+// A fork restores pointers into the shared cache, which moves when the system replaces it. The layout of a worker is
+// unknown until its hello.
+static bool has_other_layout(const worker *worker, const claim *claim) {
+    return claim->kind == DARWIN_ASSIGNMENT_FORK && worker->control && !same_layout(worker, claim->requester->worker);
+}
+
+static bool can_supply(const worker *worker, const claim *claim) {
+    return is_pooled(worker) && !(claim->needs_new_worker && (worker->recycled || worker->recycling)) &&
+           !has_other_layout(worker, claim);
+}
+
+static worker *find_idle(const darwin_broker *broker, const claim *claim) {
+    worker *item, *candidate = nullptr;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        if (item->state == WORKER_IDLE && can_supply(item, claim) &&
+            (!candidate || rank(item, claim) < rank(candidate, claim))) {
+            candidate = item;
+        }
+    }
+    return candidate;
+}
+
+static bool expects_worker(const darwin_broker *broker, const claim *claim) {
+    const worker *item;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        if (item->state != WORKER_IDLE && can_supply(item, claim)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool meets_other_layout(const darwin_broker *broker, const claim *claim) {
+    const worker *item;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        if (is_pooled(item) && has_other_layout(item, claim)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t count_attaching(const darwin_broker *broker) {
+    size_t count = 0;
+    const worker *item;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        count += item->state == WORKER_IDLE && !item->killed && item->debugger == DEBUGGER_ATTACHING;
+    }
+    return count;
+}
+
+// Lower is better. Keeps the workers that suit more claims for the others.
+static unsigned reserve_rank(const worker *worker) {
+    return !worker->control ? 2 : !(worker->recycled || worker->recycling);
+}
+
+// Sets aside a worker of its own for each queued claim that one can supply. Forks choose first, as they are particular.
+static void reserve_workers(darwin_broker *broker, bool attaching) {
+    worker *item;
+    TAILQ_FOREACH(item, &broker->workers, entry) {
+        item->reserved = false;
+    }
+    for (int others = 0; others <= 1; ++others) {
+        claim *queued;
+        TAILQ_FOREACH(queued, &broker->claims, entry) {
+            if (queued->state != CLAIM_QUEUED || (queued->kind != DARWIN_ASSIGNMENT_FORK) != others) {
+                continue;
+            }
+            worker *chosen = nullptr;
+            TAILQ_FOREACH(item, &broker->workers, entry) {
+                if (item->reserved || !can_supply(item, queued) ||
+                    (!attaching && item->state == WORKER_IDLE && item->debugger == DEBUGGER_ATTACHING)) {
+                    continue;
+                }
+                if (!chosen || reserve_rank(item) < reserve_rank(chosen)) {
+                    chosen = item;
+                }
+            }
+            queued->supplied = chosen;
+            if (chosen) {
+                chosen->reserved = true;
+            }
+        }
+    }
+}
+
+// Each failure ends one claim that no worker is left for, so that as many launches as there are claims show whether
+// others succeed.
 static void launch_failed(darwin_broker *broker, int error, const char *message) {
     broker->launch_paused = true;
+    broker->dirty |= BROKER_DIRTY_WORKERS;
+    reserve_workers(broker, true);
     claim *queued;
     TAILQ_FOREACH(queued, &broker->claims, entry) {
-        if (queued->state == CLAIM_QUEUED) {
+        if (queued->state == CLAIM_QUEUED && !queued->supplied) {
             claim_fail(broker, queued, error, message);
             break;
         }
     }
+}
+
+// The end of a worker can arrive before what it sent.
+static bool has_begun(const worker *worker) {
+    if (worker->begun) {
+        return true;
+    }
+    for (mach_port_seqno_t sequence = 0;; ++sequence) {
+        mach_msg_size_t size;
+        mach_msg_id_t kind;
+        mach_msg_max_trailer_t trailer;
+        mach_msg_type_number_t trailer_size = sizeof(trailer);
+        if (mach_port_peek(mach_task_self(), worker->port, MACH_MSG_TRAILER_FORMAT_0, &sequence, &size, &kind,
+                           (mach_msg_trailer_info_t)&trailer, &trailer_size) != KERN_SUCCESS) {
+            return false;
+        }
+        if (kind == BROKER_BEGIN) {
+            return true;
+        }
+    }
+}
+
+static void worker_lost(darwin_broker *broker, claim *claim, bool begun, const char *message) {
+    claim->worker = nullptr;
+    if (begun || claim->lost_workers == MAX_LOST_WORKERS) {
+        claim_fail(broker, claim, EAGAIN, message);
+        return;
+    }
+    ++claim->lost_workers;
+    claim->state = CLAIM_QUEUED;
+    broker->dirty |= BROKER_DIRTY_WORKERS;
 }
 
 void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
@@ -188,6 +338,7 @@ void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
     slots_worker_drop(broker, worker);
     bool launching = worker->state == WORKER_LAUNCHING;
     claim *assigned = worker->claim;
+    bool begun = assigned && has_begun(worker);
     process *running = assigned ? nullptr : worker->process;
     end_assignment(broker, worker);
     if (worker->channel) {
@@ -206,8 +357,7 @@ void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
     broker_callback(broker, CALLBACK_ENDED, worker->id, 0);
     broker->dirty |= BROKER_DIRTY_WORKERS;
     if (assigned) {
-        assigned->worker = nullptr;
-        claim_fail(broker, assigned, EAGAIN, reason ?: "the worker ended before the process started");
+        worker_lost(broker, assigned, begun, reason ?: "the worker ended before the process started");
     } else if (running) {
         running->worker = nullptr;
         running->registry_slot = 0;
@@ -261,7 +411,6 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
         end_assignment(broker, worker);
         launch_failed(broker, error, text);
         free(text);
-        broker->dirty |= BROKER_DIRTY_WORKERS;
         broker_reply(&request, 0, nullptr, 0);
     } else if (message->kind == BROKER_WORKER_IDLE && worker->recycling) {
         if (message->size >= sizeof(uint64_t)) {
@@ -325,73 +474,60 @@ static void assign(darwin_broker *broker, claim *claim, worker *worker) {
     kern_return_t result = broker_send(destination, &message);
     broker_right_release(&claim->ports[0]);
     if (result != KERN_SUCCESS) {
-        claim_fail(broker, claim, EAGAIN, nullptr);
+        worker_kill(broker, worker);
+        end_assignment(broker, worker);
+        worker_lost(broker, claim, false, nullptr);
     }
-}
-
-static bool same_layout(const worker *left, const worker *right) {
-    return left->identity.cache_base == right->identity.cache_base &&
-           left->identity.arena_base == right->identity.arena_base &&
-           left->identity.arena_size == right->identity.arena_size &&
-           left->identity.file_base == right->identity.file_base &&
-           uuid_compare(left->identity.cache_uuid, right->identity.cache_uuid) == 0;
-}
-
-// Lower is better. A program that does not generate code runs without a debugger, which every signal goes through.
-static unsigned rank(const worker *worker, const claim *claim) {
-    static const unsigned with_jit[] = {[DEBUGGER_ATTACHED] = 0, [DEBUGGER_ATTACHING] = 1, [DEBUGGER_NONE] = 2};
-    static const unsigned without_jit[] = {[DEBUGGER_NONE] = 0, [DEBUGGER_ATTACHED] = 1, [DEBUGGER_ATTACHING] = 2};
-    bool conflict = worker->identity.host_fd_mask & claim->fd_mask;
-    return conflict * 3 + (claim->wants_jit ? with_jit : without_jit)[worker->debugger];
 }
 
 void workers_replenish(darwin_broker *broker) {
     if (broker->stopping) {
         return;
     }
-    size_t queued = 0, need_new = 0;
     claim *claim, *next;
+    TAILQ_FOREACH_SAFE(claim, &broker->claims, entry, next) {
+        worker *candidate = claim->state == CLAIM_QUEUED ? find_idle(broker, claim) : nullptr;
+        if (candidate && (claim->wants_jit || candidate->debugger != DEBUGGER_ATTACHING || broker->launch_paused ||
+                          !broker->idle_target || claim->layout_launches == MAX_LAYOUT_LAUNCHES ||
+                          (meets_other_layout(broker, claim) && !expects_worker(broker, claim)))) {
+            assign(broker, claim, candidate);
+        }
+    }
+    jit_attach_idle(broker);
+    reserve_workers(broker, false);
+    static const char launch_error[] = "cannot create the port of a worker";
+    size_t queued = 0;
     TAILQ_FOREACH_SAFE(claim, &broker->claims, entry, next) {
         if (claim->state != CLAIM_QUEUED) {
             continue;
         }
-        worker *candidate = nullptr;
-        bool incompatible = false;
-        worker *item;
-        TAILQ_FOREACH(item, &broker->workers, entry) {
-            if (item->state != WORKER_IDLE || item->killed || (claim->needs_new_worker && item->recycled)) {
+        if (!claim->supplied) {
+            bool other_layout = meets_other_layout(broker, claim);
+            if (other_layout && claim->layout_launches == MAX_LAYOUT_LAUNCHES) {
+                claim_fail(broker, claim, EAGAIN, nullptr);
                 continue;
             }
-            // A fork restores pointers into the shared cache, which moves when the system replaces it.
-            if (claim->kind == DARWIN_ASSIGNMENT_FORK && !same_layout(item, claim->requester->worker)) {
-                incompatible = true;
-                continue;
+            if (!launch(broker)) {
+                launch_failed(broker, EAGAIN, launch_error);
+                return;
             }
-            if (!candidate || rank(item, claim) < rank(candidate, claim)) {
-                candidate = item;
-            }
+            claim->layout_launches += other_layout;
         }
-        if (candidate) {
-            assign(broker, claim, candidate);
-        } else if (incompatible && broker->launching_workers_count == 0) {
-            claim_fail(broker, claim, EAGAIN, nullptr);
-        } else {
-            ++queued;
-            need_new += claim->needs_new_worker;
-        }
+        ++queued;
     }
     size_t wanted = queued + (broker->launch_paused ? 0 : broker->idle_target);
-    for (size_t have = broker->idle_workers_count + broker->launching_workers_count + broker->recycling_workers_count;
-         have < wanted || broker->launching_workers_count < need_new; ++have) {
+    for (size_t have = broker->idle_workers_count - count_attaching(broker) + broker->launching_workers_count +
+                       broker->recycling_workers_count;
+         have < wanted; ++have) {
         if (!launch(broker)) {
-            break;
+            launch_failed(broker, EAGAIN, launch_error);
+            return;
         }
     }
-    jit_attach_idle(broker);
 }
 
 uint64_t workers_trim(darwin_broker *broker, uint64_t now) {
-    size_t target = broker->idle_target;
+    size_t target = broker->idle_target ? broker->idle_target + count_attaching(broker) : 0;
     if (broker->idle_workers_count <= target) {
         return UINT64_MAX;
     }

@@ -4,6 +4,7 @@
 #include "shared/fs_protocol.h"
 #include "shared/mounts.h"
 
+#include <mach/mach.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -40,11 +41,11 @@ int darwin_vfd_install(const darwin_vfd_file *file, bool cloexec, bool clofork);
 int darwin_vfd_install_at(int target, const darwin_vfd_file *file, bool cloexec, bool clofork);
 // For a descriptor that the kernel just gave out.
 void darwin_vfd_replaced(int fd);
-// Lets host code use the descriptor, which reaches the same open file. For a standard one that also applies to what
-// takes its place later.
-void darwin_vfd_use_host(int fd);
-// After host code may have closed a descriptor.
-void darwin_vfd_host_closed(int fd);
+// Returns a private descriptor of the host for what the file has now, or a negative error code.
+int darwin_vfd_open_copy(int fd);
+// Returns a private O_EVTONLY descriptor of the host stand-in for `fd`, or a negative error code.
+int darwin_vfd_open_stand_in(int fd, dev_t *device_out, apfs_ino_t *ino_out);
+void darwin_vfd_close_stand_in(int stand_in_fd, dev_t device, apfs_ino_t ino);
 // Returns a descriptor of the host that stands for `fd` in a message, until darwin_vfd_sent.
 int darwin_vfd_send(int fd);
 void darwin_vfd_sent(int token, bool delivered);
@@ -55,8 +56,6 @@ int darwin_vfd_receive(int token);
 bool darwin_vfd_release(int fd, int *error_out);
 // Makes `target`, for which the kernel has the same as for `fd` already, the same open file.
 int darwin_vfd_share(int fd, int target, uint8_t flags);
-// darwin_vfd_use_host for a standard descriptor that host code used before it got another open file.
-void darwin_vfd_use_standard(int fd);
 void darwin_vfd_close_all(bool only_close_on_exec);
 
 ssize_t darwin_vfd_read(int fd, void *buffer, size_t size);
@@ -116,8 +115,18 @@ int darwin_vfd_snapshot(int **fds_out);
 short darwin_vfd_poll_events(int fd, short events);
 
 void *darwin_vfd_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset);
-// Forgets the mappings of files in the range, which the caller unmaps.
+void *darwin_vfd_map_host(void *address, size_t size, int protection, int flags, int fd, off_t offset);
+// Forgets the mappings of files in the range, which something else took the place of.
 void darwin_vfd_munmap(void *address, size_t size);
+// The same after `unmap`, unless that fails.
+bool darwin_vfd_unmap(uintptr_t address, size_t size, bool (^unmap)(void));
+
+bool darwin_vfd_resolve(uintptr_t address, int access);
+#ifdef DARWIN_WORKER
+int darwin_vfd_mappings_forked(void);
+bool darwin_vfd_shared_range(uintptr_t start, uintptr_t *end);
+#endif
+bool darwin_vfd_protect(uintptr_t address, size_t size, bool set_maximum, vm_prot_t protection, kern_return_t *result);
 int darwin_vfd_map(void *address, size_t size, int protection, int flags, int fd, off_t offset, void **out);
 int darwin_map_host(void *address, size_t size, int protection, int flags, int fd, off_t offset, void **out);
 int darwin_reserve_file(void *address, size_t size, int protection, int flags, void **out);

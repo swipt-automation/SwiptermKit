@@ -26,6 +26,7 @@
 #include "shared/descriptors.h"
 #include "shared/directory.h"
 #include "shared/fs_client.h"
+#include "shared/gate.h"
 #include "shared/log.h"
 #include "worker/control.h"
 #include "worker/glue.h"
@@ -92,6 +93,7 @@ static int take_file(mach_port_t port, const launch_fd *file) {
 
 int payload_take_files(const mach_port_t *ports, const launch_fd *fds, size_t count, bool has_virtual_cwd,
                        char **error_message) {
+    DARWIN_HOST_BYPASS;
     size_t base = 0;
     if (!has_virtual_cwd) {
         int directory = fileport_makefd(ports[0]);
@@ -335,9 +337,13 @@ static int enter_program(sigset_t mask, sigset_t ignored, bool replacing) {
 int program_launch(darwin_assignment *assignment, char **error_message) {
     const launch_program *launch = assignment->data;
     int error = payload_take_files(assignment->ports, launch->fds, launch->state.fd_count,
-                                   launch->state.has_virtual_cwd, error_message)
-                    ?: darwin_error(error_message, "receive", "the open files",
-                                    darwin_vfd_import(worker_process.id, launch->state.transfer));
+                                   launch->state.has_virtual_cwd, error_message);
+    if (error) {
+        return error;
+    }
+    darwin_client_begin(worker_process.broker);
+    error = darwin_error(error_message, "receive", "the open files",
+                         darwin_vfd_import(worker_process.id, launch->state.transfer));
     if (error) {
         return error;
     }

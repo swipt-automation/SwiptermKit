@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -10,8 +11,7 @@
 
 enum {
     DEFAULT_VOLUME_BLOCKS = 65536u,
-    // Freed blocks that are worth a barrier to give them back to the host.
-    RECLAIM_BLOCKS = 4096u,
+    WRITEBACK_THRESHOLD = 16u << 20,
 };
 
 uint64_t apfs_now_ns(void) {
@@ -27,41 +27,11 @@ void apfs_random_uuid(uint8_t uuid[16]) {
 }
 
 static int pwrite_block(int fd, uint64_t paddr, const void *buf) {
-    const uint8_t *p = (const uint8_t *)buf;
-    size_t done = 0;
-    off_t off = (off_t)(paddr * APFS_BLOCK_SIZE);
-    while (done < APFS_BLOCK_SIZE) {
-        ssize_t n = pwrite(fd, p + done, APFS_BLOCK_SIZE - done, off + (off_t)done);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        done += (size_t)n;
-    }
-    return 0;
+    return apfs_image_write(fd, buf, APFS_BLOCK_SIZE, paddr * APFS_BLOCK_SIZE);
 }
 
 static int pread_block(int fd, uint64_t paddr, void *buf) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t done = 0;
-    off_t off = (off_t)(paddr * APFS_BLOCK_SIZE);
-    while (done < APFS_BLOCK_SIZE) {
-        ssize_t n = pread(fd, p + done, APFS_BLOCK_SIZE - done, off + (off_t)done);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        if (n == 0) {
-            memset(p + done, 0, APFS_BLOCK_SIZE - done);
-            break;
-        }
-        done += (size_t)n;
-    }
-    return 0;
+    return apfs_image_read(fd, buf, APFS_BLOCK_SIZE, paddr * APFS_BLOCK_SIZE);
 }
 
 static int sync_fd(int fd, bool full_sync) {
@@ -899,14 +869,79 @@ static int load_volume(apfs_volume *vol, const apfs_mapping_list *mappings) {
     return vol->read_only ? 0 : apfs_fs_collect_orphans(vol);
 }
 
+// Host APFS holds the image's shared I/O lock while a barrier pushes dirty pages. An exclusive write waits for
+// the whole batch.
+void apfs_note_cached_write(apfs_volume *vol, size_t size) {
+    apfs_writeback *wb = &vol->writeback;
+    uint64_t before = atomic_fetch_add_explicit(&wb->bytes, size, memory_order_relaxed);
+    if (before < WRITEBACK_THRESHOLD && before + size >= WRITEBACK_THRESHOLD) {
+        pthread_mutex_lock(&wb->lock);
+        pthread_cond_signal(&wb->changed);
+        pthread_mutex_unlock(&wb->lock);
+    }
+}
+
+static void *writeback_loop(void *context) {
+    apfs_volume *vol = context;
+    apfs_writeback *wb = &vol->writeback;
+    pthread_setname_np("darwin-volume-writeback");
+    pthread_mutex_lock(&wb->lock);
+    while (!wb->closing) {
+        if (wb->paused || wb->committing ||
+            atomic_load_explicit(&wb->bytes, memory_order_relaxed) < WRITEBACK_THRESHOLD) {
+            pthread_cond_wait(&wb->changed, &wb->lock);
+            continue;
+        }
+        atomic_store_explicit(&wb->bytes, 0, memory_order_relaxed);
+        wb->running = true;
+        pthread_mutex_unlock(&wb->lock);
+        int err = fsync(vol->fd) == 0 ? 0 : errno == ENOSPC ? -EIO : -errno;
+        if (err != 0) {
+            atomic_store_explicit(&wb->error, err, memory_order_relaxed);
+            if (vol->hooks.on_failed) {
+                vol->hooks.on_failed(vol->hooks_ctx);
+            }
+        }
+        pthread_mutex_lock(&wb->lock);
+        wb->running = false;
+        pthread_cond_broadcast(&wb->changed);
+    }
+    pthread_mutex_unlock(&wb->lock);
+    return nullptr;
+}
+
+void apfs_set_writeback_paused(apfs_volume *vol, bool paused) {
+    apfs_writeback *wb = &vol->writeback;
+    pthread_mutex_lock(&wb->lock);
+    wb->paused = paused;
+    if (paused) {
+        while (wb->running) {
+            pthread_cond_wait(&wb->changed, &wb->lock);
+        }
+    } else if (atomic_load_explicit(&wb->bytes, memory_order_relaxed) >= WRITEBACK_THRESHOLD) {
+        pthread_cond_signal(&wb->changed);
+    }
+    pthread_mutex_unlock(&wb->lock);
+}
+
 void apfs_abandon(apfs_volume *vol) {
+    apfs_writeback *wb = &vol->writeback;
+    if (wb->thread) {
+        pthread_mutex_lock(&wb->lock);
+        wb->closing = true;
+        pthread_cond_signal(&wb->changed);
+        pthread_mutex_unlock(&wb->lock);
+        pthread_join(wb->thread, nullptr);
+        pthread_cond_destroy(&wb->changed);
+        pthread_mutex_destroy(&wb->lock);
+    }
     apfs_sm_destroy(vol);
     apfs_cache_destroy(&vol->cache);
     apfs_op_destroy(vol);
     free(vol);
 }
 
-static int store_boot_superblock(apfs_volume *vol, bool full_sync);
+static void set_superblock(apfs_volume *vol);
 
 int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
     *out = nullptr;
@@ -998,7 +1033,6 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
     if (!opts->read_only) {
         uint8_t zero_blk[APFS_BLOCK_SIZE];
         memset(zero_blk, 0, sizeof(zero_blk));
-        bool cleaned = false;
         for (uint32_t i = 0; i < desc_blocks; i++) {
             uint64_t p = (uint64_t)boot_nx.nx_xp_desc_base + i;
             if (pread_block(fd, p, blk) != 0) {
@@ -1021,11 +1055,13 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
             memcpy(&ox, blk + 16, sizeof(ox));
             if (!valid || ox > best_xid) {
                 (void)pwrite_block(fd, p, zero_blk);
-                cleaned = true;
             }
         }
-        if (cleaned) {
-            (void)sync_fd(fd, false);
+        // The last checkpoint can be one that a process left behind before it was durable.
+        err = sync_fd(fd, false);
+        if (err != 0) {
+            free(best_mappings.items);
+            return err;
         }
     }
 
@@ -1040,6 +1076,7 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
     vol->hooks_ctx = opts->hooks_ctx;
     vol->nx = best_nx;
     vol->nx_cksum = best_cksum;
+    set_superblock(vol);
     vol->boot_block_count = boot_nx.nx_block_count;
     vol->boot_stale = boot_stale || boot_nx.nx_block_count != best_nx.nx_block_count;
     vol->committed_xid = best_xid;
@@ -1056,17 +1093,30 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
         vol->omap_locks[i] = OS_UNFAIR_LOCK_INIT;
     }
 
-    err =
-        apfs_cache_init(&vol->cache, fd, opts->cache_shm, opts->cache_shm_size,
-                        opts->cache_slots ? opts->cache_slots : 8192u, vol->committed_xid, vol->tx_xid, vol->read_only);
+    err = apfs_cache_init(&vol->cache, fd, opts->cache_slots, vol->read_only);
     if (err == 0) {
         err = load_volume(vol, &best_mappings);
     }
     free(best_mappings.items);
     if (err == 0 && vol->boot_stale && !vol->read_only) {
-        err = store_boot_superblock(vol, false);
-        if (err == -ENOSPC) {
+        err = sync_fd(fd, false) ?: pwrite_block(fd, 0, vol->superblock);
+        if (err == 0) {
+            vol->boot_block_count = vol->superblock_block_count;
+            vol->boot_stale = false;
+        } else if (err == -ENOSPC) {
+            apfs_failed(vol, err);
             err = 0;
+        }
+    }
+    if (err == 0 && !vol->read_only) {
+        apfs_writeback *wb = &vol->writeback;
+        pthread_mutex_init(&wb->lock, nullptr);
+        pthread_cond_init(&wb->changed, nullptr);
+        err = -pthread_create(&wb->thread, nullptr, writeback_loop, vol);
+        if (err != 0) {
+            wb->thread = nullptr;
+            pthread_cond_destroy(&wb->changed);
+            pthread_mutex_destroy(&wb->lock);
         }
     }
     if (err != 0) {
@@ -1077,19 +1127,10 @@ int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out) {
     return 0;
 }
 
-int apfs_sync_barrier(apfs_volume *vol) {
-    int err = sync_fd(vol->fd, false);
-    if (err != 0) {
-        return apfs_failed(vol, err);
-    }
-    vol->durable_xid = vol->committed_xid;
-    return 0;
-}
-
 static int write_meta_page(apfs_volume *vol, uint64_t paddr, const void *content, size_t size) {
     uint8_t *page = nullptr;
     uint32_t slot = 0;
-    int err = apfs_cache_alloc_begin(vol, paddr, true, true, &page, &slot);
+    int err = apfs_cache_alloc_begin(vol, paddr, true, &page, &slot);
     if (err != 0) {
         return err;
     }
@@ -1200,7 +1241,7 @@ static int store_checkpoint(apfs_volume *vol) {
         uint64_t paddr = (uint64_t)nx.nx_xp_desc_base + desc_cur;
         uint8_t *page = nullptr;
         uint32_t slot = 0;
-        err = apfs_cache_alloc_begin(vol, paddr, true, true, &page, &slot);
+        err = apfs_cache_alloc_begin(vol, paddr, true, &page, &slot);
         if (err != 0) {
             break;
         }
@@ -1225,9 +1266,18 @@ static int store_checkpoint(apfs_volume *vol) {
     nx.nx_omap_oid = vol->nx_omap_paddr;
     nx.nx_o.o_xid = vol->tx_xid;
     nx.nx_next_xid = vol->tx_xid + 1u;
-    vol->prev_data_len = vol->nx.nx_xp_data_len;
     vol->nx = nx;
     return 0;
+}
+
+static void set_superblock(apfs_volume *vol) {
+    const apfs_nx_superblock_t *nx = &vol->nx;
+    memset(vol->superblock, 0, sizeof(vol->superblock));
+    memcpy(vol->superblock, nx, sizeof(*nx));
+    stamp_cksum(vol->superblock);
+    vol->superblock_paddr =
+        (uint64_t)nx->nx_xp_desc_base + (nx->nx_xp_desc_index + nx->nx_xp_desc_len - 1u) % nx->nx_xp_desc_blocks;
+    vol->superblock_block_count = nx->nx_block_count;
 }
 
 static int seal(apfs_volume *vol) {
@@ -1235,82 +1285,34 @@ static int seal(apfs_volume *vol) {
     if (err != 0) {
         return err;
     }
-    err = apfs_op_close(vol, store_volume(vol));
+    err = apfs_op_close(vol, store_volume(vol)) ?: store_checkpoint(vol);
     if (err != 0) {
         return apfs_failed(vol, err);
     }
-    err = store_checkpoint(vol);
-    if (err != 0) {
-        return apfs_failed(vol, err);
-    }
-    vol->sealed = true;
-    return 0;
-}
-
-static int write_superblock(apfs_volume *vol, uint64_t paddr) {
-    uint8_t block[APFS_BLOCK_SIZE] = {};
-    memcpy(block, &vol->nx, sizeof(vol->nx));
-    stamp_cksum(block);
-    int err = pwrite_block(vol->fd, paddr, block);
-    if (err != 0) {
-        return apfs_failed(vol, err);
-    }
-    vol->nx_cksum = block_cksum(block);
-    return 0;
-}
-
-static int write_transaction(apfs_volume *vol) {
-    int err = vol->sealed ? 0 : seal(vol);
-    if (err != 0) {
-        return err;
-    }
-    err = apfs_cache_flush_dirty(&vol->cache);
-    if (err != 0) {
-        return apfs_failed(vol, err);
-    }
-    err = apfs_sync_barrier(vol);
-    if (err != 0) {
-        return err;
-    }
-    const apfs_nx_superblock_t *nx = &vol->nx;
-    err = write_superblock(vol, (uint64_t)nx->nx_xp_desc_base +
-                                    (nx->nx_xp_desc_index + nx->nx_xp_desc_len - 1u) % nx->nx_xp_desc_blocks);
-    if (err != 0) {
-        return err;
-    }
-    vol->sealed = false;
+    apfs_cache_seal(&vol->cache);
+    set_superblock(vol);
+    vol->superblock_pending = true;
     vol->committed_xid = vol->tx_xid;
     vol->tx_xid++;
     vol->dirty_tx = false;
-    vol->boot_stale = nx->nx_block_count != vol->boot_block_count;
-    atomic_store_explicit(&vol->cache.hdr->committed_xid, vol->committed_xid, memory_order_release);
-    atomic_store_explicit(&vol->cache.hdr->tx_xid, vol->tx_xid, memory_order_release);
+    vol->boot_stale = vol->superblock_block_count != vol->boot_block_count;
     apfs_sm_finish_commit(vol);
-    if (vol->hooks.on_commit) {
-        vol->hooks.on_commit(vol->hooks_ctx, vol->committed_xid);
-    }
     return 0;
 }
 
-static int store_boot_superblock(apfs_volume *vol, bool full_sync) {
-    int err = apfs_sync_barrier(vol);
-    if (err == 0) {
-        err = write_superblock(vol, 0);
-    }
-    if (err != 0) {
-        return err;
-    }
-    err = sync_fd(vol->fd, full_sync);
-    if (err != 0) {
-        return apfs_failed(vol, err);
-    }
-    vol->boot_block_count = vol->nx.nx_block_count;
-    vol->boot_stale = false;
-    apfs_sm_post_commit(vol);
-    return 0;
+static bool has_open_changes(const apfs_volume *vol) {
+    return vol->dirty_tx || vol->vsb_dirty || vol->vol_omap_dirty || vol->nx_omap_dirty || vol->cache.dirty_count > 0;
 }
 
-int apfs_commit(apfs_volume *vol, bool full_sync) {
+apfs_xid_t apfs_last_change(const apfs_volume *vol) {
+    return has_open_changes(vol) ? vol->tx_xid : vol->committed_xid;
+}
+
+bool apfs_is_committed(const apfs_volume *vol, apfs_xid_t xid) {
+    return vol->durable_xid >= xid;
+}
+
+int apfs_commit_begin(apfs_volume *vol, bool exclusive) {
     if (vol->read_only) {
         return -EROFS;
     }
@@ -1319,29 +1321,99 @@ int apfs_commit(apfs_volume *vol, bool full_sync) {
         return failure;
     }
     vol->error = 0;
-    if (vol->boot_stale) {
-        int err = store_boot_superblock(vol, false);
+    if (vol->durable_xid < vol->committed_xid || vol->reclaim.blocks) {
+        return 0;
+    }
+    if (has_open_changes(vol) || (exclusive && apfs_sm_has_dirty(vol))) {
+        int err = seal(vol);
         if (err != 0) {
             return err;
         }
     }
-    if (!vol->sealed) {
-        apfs_sm_post_commit(vol);
+    apfs_sm_prepare_reclaim(vol);
+    return 0;
+}
+
+static apfs_commit_result sync_sealed(apfs_volume *vol, bool full_sync) {
+    apfs_commit_result result = {.error = atomic_load_explicit(&vol->writeback.error, memory_order_relaxed)};
+    if (result.error != 0) {
+        return result;
     }
-    if (apfs_has_changes(vol) || apfs_sm_has_dirty(vol)) {
-        int err = write_transaction(vol);
+    if (vol->superblock_pending) {
+        result.error = sync_fd(vol->fd, false) ?: pwrite_block(vol->fd, vol->superblock_paddr, vol->superblock);
+        if (result.error != 0) {
+            return result;
+        }
+        result.superblock_written = true;
+    }
+    result.error = sync_fd(vol->fd, full_sync && !vol->boot_stale);
+    if (result.error == 0 && vol->boot_stale) {
+        result.error = pwrite_block(vol->fd, 0, vol->superblock) ?: sync_fd(vol->fd, full_sync);
+    }
+    return result;
+}
+
+apfs_commit_result apfs_commit_write(apfs_volume *vol, bool full_sync) {
+    if (vol->superblock_pending) {
+        int err = apfs_cache_write_sealed(&vol->cache);
+        if (err != 0) {
+            return (apfs_commit_result){.error = err};
+        }
+    }
+    // What the thread is writing is neither on disk yet nor part of another sync, which would not fail with it.
+    apfs_writeback *wb = &vol->writeback;
+    pthread_mutex_lock(&wb->lock);
+    wb->committing = true;
+    while (wb->running) {
+        pthread_cond_wait(&wb->changed, &wb->lock);
+    }
+    atomic_store_explicit(&wb->bytes, 0, memory_order_relaxed);
+    pthread_mutex_unlock(&wb->lock);
+    apfs_commit_result result = sync_sealed(vol, full_sync);
+    pthread_mutex_lock(&wb->lock);
+    wb->committing = false;
+    pthread_cond_signal(&wb->changed);
+    pthread_mutex_unlock(&wb->lock);
+    return result;
+}
+
+int apfs_commit_end(apfs_volume *vol, apfs_commit_result result) {
+    if (result.superblock_written) {
+        vol->nx_cksum = block_cksum(vol->superblock);
+        vol->superblock_pending = false;
+    }
+    if (result.error != 0) {
+        return apfs_failed(vol, result.error);
+    }
+    vol->boot_block_count = vol->superblock_block_count;
+    vol->boot_stale = false;
+    apfs_sm_set_durable(vol);
+    apfs_cache_release_sealed(&vol->cache);
+    apfs_sm_finish_reclaim(vol);
+    return 0;
+}
+
+int apfs_commit(apfs_volume *vol, bool full_sync) {
+    apfs_xid_t xid = apfs_last_change(vol);
+    int err;
+    do {
+        err = apfs_commit_begin(vol, true);
         if (err != 0) {
             return err;
         }
-    }
-    return full_sync || vol->boot_stale ? store_boot_superblock(vol, full_sync) : 0;
+        vol->boot_stale |= full_sync;
+        apfs_commit_result result = apfs_commit_write(vol, full_sync);
+        err = apfs_commit_end(vol, result);
+    } while (err == 0 && !apfs_is_committed(vol, xid));
+    return err;
 }
 
 int apfs_error(const apfs_volume *vol) {
-    return vol->error;
+    return atomic_load_explicit(&vol->writeback.error, memory_order_relaxed) ?: vol->error;
 }
 
 int apfs_check_unchanged(const apfs_volume *vol) {
+    const apfs_xid_t written_xid = vol->committed_xid - (vol->superblock_pending ? 1u : 0u);
     uint8_t block[APFS_BLOCK_SIZE];
     bool found = false;
     for (uint32_t i = 0; i < vol->nx.nx_xp_desc_blocks; i++) {
@@ -1350,11 +1422,11 @@ int apfs_check_unchanged(const apfs_volume *vol) {
             return err;
         }
         const apfs_obj_phys_t *obj = (const apfs_obj_phys_t *)block;
-        if ((obj->o_type & APFS_OBJ_TYPE_MASK) != APFS_OBJECT_TYPE_NX_SUPERBLOCK || obj->o_xid < vol->committed_xid ||
+        if ((obj->o_type & APFS_OBJ_TYPE_MASK) != APFS_OBJECT_TYPE_NX_SUPERBLOCK || obj->o_xid < written_xid ||
             !apfs_fletcher64_verify(block, APFS_BLOCK_SIZE)) {
             continue;
         }
-        if (obj->o_xid > vol->committed_xid) {
+        if (obj->o_xid > written_xid) {
             return -ESTALE;
         }
         found = found || block_cksum(block) == vol->nx_cksum;
@@ -1365,6 +1437,7 @@ int apfs_check_unchanged(const apfs_volume *vol) {
 int apfs_close(apfs_volume *vol) {
     int err = 0;
     if (!vol->read_only) {
+        apfs_set_writeback_paused(vol, true);
         err = apfs_commit(vol, true);
         if (err == 0 && apfs_sm_has_dirty(vol)) {
             err = apfs_commit(vol, true);
@@ -1379,9 +1452,7 @@ size_t apfs_shrink_cache(apfs_volume *vol, uint32_t target_clean_slots) {
 }
 
 bool apfs_has_changes(const apfs_volume *vol) {
-    return vol->sealed || vol->dirty_tx || vol->vsb_dirty || vol->vol_omap_dirty || vol->nx_omap_dirty ||
-           vol->cache.dirty_count > 0 ||
-           (vol->durable_xid < vol->committed_xid && vol->sm.sfq_main_blocks >= RECLAIM_BLOCKS);
+    return has_open_changes(vol) || vol->durable_xid < vol->committed_xid;
 }
 
 bool apfs_is_case_sensitive(const apfs_volume *vol) {

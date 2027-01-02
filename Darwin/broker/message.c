@@ -91,14 +91,17 @@ static kern_return_t receive_interruptibly(mach_port_t port, mach_msg_option_t o
     // half of an argument and the capacity in the low half of the next (mach_msg2 in osfmk/mach/message.h).
     enum { MESSAGE_TRAP = -31, MESSAGE2_TRAP = -47 };
 
+    const darwin_gate *gate = darwin_gate_current();
     kern_return_t result;
-    if (mach_msg2_trap) {
-        result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, 0, 0, (uint64_t)port << 32, capacity,
-                                          MACH_MSG_TIMEOUT_NONE, MESSAGE2_TRAP);
-    } else {
-        result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, capacity, port, MACH_MSG_TIMEOUT_NONE,
-                                          MACH_PORT_NULL, 0, MESSAGE_TRAP);
-    }
+    do {
+        if (mach_msg2_trap) {
+            result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, 0, 0, (uint64_t)port << 32,
+                                              capacity, MACH_MSG_TIMEOUT_NONE, MESSAGE2_TRAP);
+        } else {
+            result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, capacity, port,
+                                              MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL, 0, MESSAGE_TRAP);
+        }
+    } while (result == MACH_RCV_INTERRUPTED && gate && !gate_was_interrupted(gate));
     return result == KERN_ABORTED ? MACH_RCV_INTERRUPTED : result;
 }
 

@@ -38,6 +38,8 @@ struct fs_client {
     bool doorbell_reading;
     // What came through the doorbell for a slot, -1 before that, or -2 if there was no room for it.
     int passed_fds[FS_RING_SLOTS];
+    // -1 until someone maps a file to write to it.
+    int image_rw_fd;
 };
 
 static struct {
@@ -91,10 +93,6 @@ static void close_fd_if(int *fd) {
 }
 
 // MARK: - SHM Lock-Free Readers
-
-static inline const apfs_cache_shm_header *shm_block_cache(const fs_client *client) {
-    return (const apfs_cache_shm_header *)((const uint8_t *)client->link.shm + client->link.shm->block_cache_offset);
-}
 
 static inline const fs_shm_inode *shm_inodes(const fs_client *client) {
     return (const fs_shm_inode *)((const uint8_t *)client->link.shm + client->link.shm->inode_offset);
@@ -228,7 +226,7 @@ static int take_slot(fs_client *client, uint32_t *slot_out) {
             return -EIO;
         }
         reap_async_slots_locked(client);
-        uint32_t free_mask = ((1u << FS_RING_SLOTS) - 1u) & ~client->used_slots;
+        uint32_t free_mask = FS_RING_NORMAL_MASK & ~client->used_slots;
         if (free_mask != 0) {
             uint32_t idx = (uint32_t)__builtin_ctz(free_mask);
             client->used_slots |= 1u << idx;
@@ -504,6 +502,7 @@ fs_client *fs_client_of(dev_t device) {
     if (client == nullptr && HOST_CALL((client = process_calloc(1, sizeof(*client))) != nullptr)) {
         client->device = device;
         client->link = (fs_link){.doorbell_fd = -1, .vnode_fd = -1, .image_fd = -1};
+        client->image_rw_fd = -1;
         for (uint32_t i = 0; i < FS_RING_SLOTS; ++i) {
             client->passed_fds[i] = -1;
         }
@@ -585,11 +584,6 @@ uint64_t fs_client_dir_path_gen(fs_client *client) {
     return atomic_load_explicit(&client->link.shm->dir_path_gen, memory_order_acquire);
 }
 
-int fs_client_image_ro_fd(fs_client *client) {
-    return client->link.image_fd;
-}
-DARWIN_ENTRY(fs_client_image_ro_fd)
-
 int fs_client_vnode_fd(const fs_client *client) {
     return client->link.vnode_fd;
 }
@@ -644,19 +638,13 @@ _Atomic int64_t *fs_client_offset(const fs_client *client, uint32_t ofd_id) {
     return &client->link.offsets[ofd_id];
 }
 
-bool fs_client_materialized(fs_client *client, apfs_ino_t ino) {
-    fs_shm_inode snap;
-    return shm_read_inode(client, ino, &snap, nullptr) && (snap.flags & FS_INO_MATERIALIZED) != 0;
-}
-DARWIN_ENTRY(fs_client_materialized)
-
 bool fs_client_read_only(fs_client *client) {
     return fs_client_ready(client) && client->link.shm->read_only != 0;
 }
 DARWIN_ENTRY(fs_client_read_only)
 
 bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, int *image_fd_out, off_t *offset_out) {
-    if (size <= APFS_BLOCK_SIZE || !fs_client_read_only(client) || client->link.image_fd < 0) {
+    if (size <= APFS_BLOCK_SIZE || !fs_client_read_only(client)) {
         return false;
     }
     fs_shm_inode snap;
@@ -668,15 +656,12 @@ bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, i
         }
         found = shm_read_inode(client, ino, &snap, nullptr);
     }
-    if (!found || (snap.flags & FS_INO_MATERIALIZED) != 0 || (snap.flags & FS_INO_EXTENTS_COMPLETE) == 0 ||
-        snap.extent_count != 1) {
+    if (!found || (snap.flags & FS_INO_EXTENTS_COMPLETE) == 0 || snap.extent_count != 1) {
         return false;
     }
     const apfs_extent *ext = &snap.extents[0];
     uint64_t physical = ext->phys_block * APFS_BLOCK_SIZE;
-    const apfs_cache_shm_header *cache = shm_block_cache(client);
-    uint64_t committed = atomic_load_explicit(&cache->committed_xid, memory_order_acquire);
-    if (ext->logical_offset != 0 || ext->length < size || ext->xid > committed || (physical % DARWIN_PAGE_SIZE) != 0) {
+    if (ext->logical_offset != 0 || ext->length < size || (physical % DARWIN_PAGE_SIZE) != 0) {
         return false;
     }
     *image_fd_out = client->link.image_fd;
@@ -705,7 +690,9 @@ int fs_client_transfer_prepare(fs_client *client, fs_transfer_kind kind, uint32_
     uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
     memcpy(data, &(fs_session_header){.next = *transfer, .cwd_ofd = cwd_ofd, .fd_count = count},
            sizeof(fs_session_header));
-    memcpy(data + sizeof(fs_session_header), files, count * sizeof(*files));
+    if (count) {
+        memcpy(data + sizeof(fs_session_header), files, count * sizeof(*files));
+    }
     err = submit_slot(client, idx);
     if (err == 0) {
         *transfer = (fs_transfer_ref){.device = client->device, .token = slot->res0};
@@ -760,7 +747,7 @@ int fs_client_lookup(fs_client *client, apfs_ino_t dir_ino, const char *name, si
         }
         if (out_stat != nullptr) {
             fs_shm_inode snap;
-            if (!shm_read_inode(client, target, &snap, nullptr) || (snap.flags & FS_INO_MATERIALIZED) != 0) {
+            if (!shm_read_inode(client, target, &snap, nullptr)) {
                 goto rpc;
             }
             *out_stat = snap.st;
@@ -808,7 +795,7 @@ rpc:
 
 int fs_client_getattr(fs_client *client, apfs_ino_t ino, apfs_stat *out) {
     fs_shm_inode snap;
-    if (shm_read_inode(client, ino, &snap, nullptr) && (snap.flags & FS_INO_MATERIALIZED) == 0) {
+    if (shm_read_inode(client, ino, &snap, nullptr)) {
         *out = snap.st;
         return 0;
     }
@@ -942,7 +929,7 @@ void fs_client_close_async(fs_client *client, uint32_t ofd_id) {
         return;
     }
     reap_async_slots_locked(client);
-    uint32_t free_mask = ((1u << FS_RING_SLOTS) - 1u) & ~client->used_slots;
+    uint32_t free_mask = FS_RING_NORMAL_MASK & ~client->used_slots;
     if (free_mask != 0 && __builtin_popcount(free_mask) >= 2) {
         uint32_t idx = (uint32_t)__builtin_ctz(free_mask);
         client->used_slots |= 1u << idx;
@@ -982,50 +969,14 @@ int fs_client_setfl(fs_client *client, uint32_t ofd_id, uint32_t status_flags) {
     return err;
 }
 
-// Returns 1, or 0 when the block is not there, or -1 when the destination is not.
-static int cache_read(const apfs_cache_shm_header *hdr, uint64_t paddr, uint32_t off, void *dst, uint32_t len) {
-    const apfs_cache_slot_pub *slots = (const apfs_cache_slot_pub *)((const uint8_t *)hdr + hdr->meta_offset);
-    const uint8_t *pages = (const uint8_t *)hdr + hdr->pages_offset;
-    uint64_t base = apfs_cache_bucket_index(paddr, hdr->bucket_count) * APFS_CACHE_WAYS;
-    for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
-        uint64_t idx = base + w;
-        const apfs_cache_slot_pub *s = &slots[idx];
-        if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
-            continue;
-        }
-        for (int tries = 0; tries < 8; tries++) {
-            uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
-            if (s1 & 1u) {
-                continue;
-            }
-            if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
-                break;
-            }
-            if (!copyout(pages + idx * APFS_BLOCK_SIZE + off, dst, len)) {
-                return -1;
-            }
-            atomic_thread_fence(memory_order_acquire);
-            if (atomic_load_explicit(&s->seq, memory_order_relaxed) == s1) {
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
 // Returns -1 when it takes the server, or the destination is not all there.
 static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, size_t count, uint64_t offset) {
     if (!fs_client_ready(client)) {
         return -1;
     }
-    const apfs_cache_shm_header *cache = shm_block_cache(client);
-    uint64_t x0 = atomic_load_explicit(&cache->committed_xid, memory_order_acquire);
     fs_shm_inode snap;
     uint64_t seq = 0;
     if (!shm_read_inode(client, ino, &snap, &seq)) {
-        return -1;
-    }
-    if ((snap.flags & FS_INO_MATERIALIZED) != 0) {
         return -1;
     }
     if (offset >= snap.st.size) {
@@ -1066,35 +1017,13 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
             continue;
         }
         uint64_t rel = cur - ext->logical_offset;
-        uint64_t paddr = ext->phys_block + rel / APFS_BLOCK_SIZE;
-        uint32_t boff = (uint32_t)(rel % APFS_BLOCK_SIZE);
-        uint32_t blen = APFS_BLOCK_SIZE - boff;
-        if (blen > want - done) {
-            blen = (uint32_t)(want - done);
+        size_t run = MIN(want - done, (size_t)(ext->length - rel));
+        ssize_t n = HOST_CALL(
+            (pread)(client->link.image_fd, dst + done, run, (off_t)(ext->phys_block * APFS_BLOCK_SIZE + rel)));
+        if (n != (ssize_t)run) {
+            return -1;
         }
-        int cached = cache_read(cache, paddr, boff, dst + done, blen);
-        if (cached < 0) {
-            return cached;
-        }
-        if (cached > 0) {
-            done += blen;
-            continue;
-        }
-        if (ext->xid <= x0 && client->link.image_fd >= 0) {
-            size_t ext_rem = (size_t)(ext->length - rel);
-            size_t run = want - done < ext_rem ? want - done : ext_rem;
-            ssize_t n =
-                HOST_CALL((pread)(client->link.image_fd, dst + done, run, (off_t)(paddr * APFS_BLOCK_SIZE + boff)));
-            if (n != (ssize_t)run) {
-                return -1;
-            }
-            if (atomic_load_explicit(&cache->committed_xid, memory_order_acquire) > x0 + 1) {
-                return -1;
-            }
-            done += run;
-            continue;
-        }
-        return -1;
+        done += run;
     }
     if (!shm_verify_inode_seq(client, ino, seq)) {
         return -1;
@@ -1213,75 +1142,8 @@ fs_io fs_client_pwrite(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, const
     return write_parts(client, FS_OP_PWRITE, ino, ofd_id, vectors, count, offset);
 }
 
-static int seek_host(fs_client *client, uint32_t idx, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos) {
-    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){
-        .op = FS_OP_SEEK_HOST,
-        .arg0 = ofd_id,
-        .arg1 = (uint64_t)offset,
-        .arg3 = (uint64_t)whence,
-    };
-    int err = submit_slot(client, idx);
-    if (err == 0) {
-        *out_pos = (int64_t)slot->res0;
-    }
-    return err;
-}
-
-// Copies what the slot has got from the file, and has the file go on behind what could be copied.
-static fs_io copyout_host(fs_client *client, uint32_t idx, uint32_t ofd_id, void *buf, size_t size) {
-    const uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
-    if (!copy_bytes(data, buf, size).number) {
-        return (fs_io){.done = size};
-    }
-    int64_t start, reached;
-    int err = seek_host(client, idx, ofd_id, -(int64_t)size, SEEK_CUR, &start);
-    if (err < 0) {
-        return (fs_io){.error = err};
-    }
-    size_t copied = copy_pages(data, buf, size, (uint64_t)start);
-    err = seek_host(client, idx, ofd_id, (int64_t)copied, SEEK_CUR, &reached);
-    return (fs_io){.done = copied, .error = err < 0 ? err : -EFAULT};
-}
-
-fs_io fs_client_read_host(fs_client *client, uint32_t ofd_id, void *buf, size_t count) {
-    fs_io io = {};
-    while (io.error == 0 && io.done < count) {
-        size_t chunk = MIN(count - io.done, FS_RING_SLOT_DATA);
-        uint32_t idx;
-        io.error = acquire_slot(client, &idx);
-        if (io.error < 0) {
-            break;
-        }
-        fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-        *slot = (fs_ring_slot_hdr){.op = FS_OP_READ_HOST, .arg0 = ofd_id, .arg2 = chunk};
-        io.error = submit_slot(client, idx);
-        size_t got = io.error < 0 ? 0 : slot->out_len;
-        if (got > 0) {
-            fs_io copied = copyout_host(client, idx, ofd_id, (uint8_t *)buf + io.done, got);
-            io = (fs_io){.done = io.done + copied.done, .error = copied.error};
-        }
-        release_slot(client, idx);
-        if (got < chunk) {
-            break;
-        }
-    }
-    return io;
-}
-
 fs_io fs_client_write(fs_client *client, uint32_t ofd_id, const struct iovec *vectors, int count) {
     return write_parts(client, FS_OP_WRITE, ofd_id, ofd_id, vectors, count, 0);
-}
-
-int fs_client_seek_host(fs_client *client, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
-    }
-    err = seek_host(client, idx, ofd_id, offset, whence, out_pos);
-    release_slot(client, idx);
-    return err;
 }
 
 int fs_client_truncate(fs_client *client, apfs_ino_t ino, uint64_t new_size) {
@@ -1827,7 +1689,7 @@ ssize_t fs_client_listxattr(fs_client *client, apfs_ino_t ino, char *names, size
     return length;
 }
 
-// MARK: - Locks, Extents, Shadow/Staging, SCM_RIGHTS, Vnode Watches
+// MARK: - Locks, Extents, Materialized Files, SCM_RIGHTS, Vnode Watches
 
 // Returns the error of the operation, which leaves its result in `result` if that is not NULL.
 static int lock_operation(fs_client *client, const fs_ring_slot_hdr *operation, uint64_t *wait, fs_lock *result) {
@@ -1902,58 +1764,80 @@ int fs_client_lock_query(fs_client *client, uint32_t ofd_id, fs_lock_kind kind, 
     return lock_operation(client, &operation, nullptr, conflict);
 }
 
-int fs_client_map_extents(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end, bool align, apfs_extent *out,
-                          size_t capacity, size_t *count, uint64_t *unmapped) {
-    *count = 0;
-    *unmapped = 0;
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
+int fs_client_map_begin(fs_client *client, bool fault, fs_map_slot *slot) {
+    slot->client = client;
+    if (fault) {
+        slot->index = FS_RING_FAULT_SLOT;
+        return fs_client_ready(client) ? 0 : -EIO;
     }
-    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){
-        .op = FS_OP_MAP_EXTENTS,
-        .flags = align ? FS_MAP_ALIGN : 0,
-        .arg0 = ino,
-        .arg1 = start,
-        .arg2 = end,
-        .arg3 = capacity,
-    };
-    err = submit_slot(client, idx);
+    return acquire_slot(client, &slot->index);
+}
+
+void fs_client_map_end(fs_map_slot slot) {
+    if (slot.index == FS_RING_FAULT_SLOT) {
+        atomic_store_explicit(&slot.client->link.ring->slots[slot.index].state, FS_SLOT_FREE, memory_order_release);
+    } else {
+        release_slot(slot.client, slot.index);
+    }
+}
+
+static int map_operation(fs_map_slot map, fs_ring_slot_hdr operation) {
+    map.client->link.ring->slots[map.index] = operation;
+    return submit_slot(map.client, map.index);
+}
+
+int fs_client_map(fs_map_slot map, apfs_ino_t ino, bool shared, bool writable, uint64_t *mapping) {
+    int err =
+        map_operation(map, (fs_ring_slot_hdr){.op = FS_OP_MAP,
+                                              .flags = (shared ? FS_MAP_SHARED : 0) | (writable ? FS_MAP_WRITABLE : 0),
+                                              .arg0 = ino});
     if (err == 0) {
-        *count = slot->res0;
-        *unmapped = slot->res1;
-        memcpy(out, fs_ring_slot_data(client->link.ring, idx), *count * sizeof(*out));
+        *mapping = map.client->link.ring->slots[map.index].res0;
     }
-    release_slot(client, idx);
     return err;
 }
-DARWIN_ENTRY(fs_client_map_extents)
 
-int fs_client_unmap_extent(fs_client *client, const apfs_extent *extent) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
+int fs_client_map_extents(fs_map_slot map, uint64_t mapping, apfs_map_request request, size_t capacity,
+                          const apfs_extent **extents, apfs_map_batch *batch) {
+    fs_ring_header *ring = map.client->link.ring;
+    uint8_t *data = fs_ring_slot_data(ring, map.index);
+    fs_ring_slot_hdr operation = {
+        .op = FS_OP_MAP_EXTENTS, .arg0 = mapping, .arg1 = request.start, .arg2 = request.end, .arg3 = capacity};
+    if (request.kind == APFS_MAP_FAULT) {
+        operation.flags = FS_MAP_RESOLVE;
+        operation.in_len = sizeof(request.fault);
+        memcpy(data, &request.fault, sizeof(request.fault));
     }
-    client->link.ring->slots[idx] = (fs_ring_slot_hdr){
-        .op = FS_OP_UNMAP_EXTENT, .arg0 = extent->phys_block, .arg1 = extent->length / APFS_BLOCK_SIZE};
-    err = submit_slot(client, idx);
-    release_slot(client, idx);
+    int err = map_operation(map, operation);
+    if (err == 0) {
+        const fs_ring_slot_hdr *slot = &ring->slots[map.index];
+        *extents = (const apfs_extent *)data;
+        *batch =
+            (apfs_map_batch){.next = slot->res0, .count = slot->out_len / sizeof(**extents), .done = slot->res1 != 0};
+    }
     return err;
 }
-DARWIN_ENTRY(fs_client_unmap_extent)
 
-int fs_client_materialize(fs_client *client, apfs_ino_t ino, bool writable, char host_path_out[PATH_MAX],
-                          uint64_t *size_out) {
+int fs_client_map_writable(fs_map_slot map, uint64_t mapping) {
+    return map_operation(map, (fs_ring_slot_hdr){.op = FS_OP_MAP_WRITABLE, .arg0 = mapping});
+}
+
+int fs_client_map_record(fs_map_slot map, uint64_t mapping) {
+    return map_operation(map, (fs_ring_slot_hdr){.op = FS_OP_MAP_RECORD, .arg0 = mapping});
+}
+
+int fs_client_unmap(fs_map_slot map, uint64_t mapping) {
+    return map_operation(map, (fs_ring_slot_hdr){.op = FS_OP_UNMAP, .arg0 = mapping});
+}
+
+static int lease_path(fs_client *client, fs_op op, apfs_ino_t ino, char host_path_out[PATH_MAX], uint64_t *size_out) {
     uint32_t idx;
     int err = acquire_slot(client, &idx);
     if (err < 0) {
         return err;
     }
     fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){.op = FS_OP_MATERIALIZE, .flags = writable ? 1u : 0u, .arg0 = ino};
+    *slot = (fs_ring_slot_hdr){.op = op, .arg0 = ino};
     err = submit_slot(client, idx);
     if (err == 0) {
         if (slot->out_len >= PATH_MAX) {
@@ -1970,38 +1854,43 @@ int fs_client_materialize(fs_client *client, apfs_ino_t ino, bool writable, char
     return err;
 }
 
-int fs_client_materialized_sync(fs_client *client, apfs_ino_t ino) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
-    }
-    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_MATERIALIZED_SYNC, .arg0 = ino};
-    err = submit_slot(client, idx);
-    release_slot(client, idx);
-    return err;
+int fs_client_materialize(fs_client *client, apfs_ino_t ino, char host_path_out[PATH_MAX], uint64_t *size_out) {
+    return lease_path(client, FS_OP_MATERIALIZE, ino, host_path_out, size_out);
 }
 
-int fs_client_lease_release(fs_client *client, apfs_ino_t ino, bool writable) {
+int fs_client_stand_in(fs_client *client, apfs_ino_t ino, char host_path_out[PATH_MAX]) {
+    return lease_path(client, FS_OP_STAND_IN, ino, host_path_out, nullptr);
+}
+
+static int release_lease(fs_client *client, apfs_ino_t ino, uint32_t readers, uint32_t stand_ins) {
     uint32_t idx;
     int err = acquire_slot(client, &idx);
     if (err < 0) {
         return err;
     }
     client->link.ring->slots[idx] =
-        (fs_ring_slot_hdr){.op = FS_OP_LEASE_RELEASE, .arg0 = ino, .arg1 = !writable, .arg2 = writable};
+        (fs_ring_slot_hdr){.op = FS_OP_LEASE_RELEASE, .arg0 = ino, .arg1 = readers, .arg2 = stand_ins};
     err = submit_slot(client, idx);
     release_slot(client, idx);
     return err;
 }
 
-int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out) {
+int fs_client_lease_release(fs_client *client, apfs_ino_t ino) {
+    return release_lease(client, ino, 1, 0);
+}
+
+int fs_client_stand_in_release(fs_client *client, apfs_ino_t ino) {
+    return release_lease(client, ino, 0, 1);
+}
+
+// Makes an operation whose result is a descriptor.
+static int receive_fd(fs_client *client, const fs_ring_slot_hdr *operation, int *fd_out) {
     uint32_t idx;
     int err = acquire_slot(client, &idx);
     if (err < 0) {
         return err;
     }
-    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_OPEN_HOST, .arg0 = ofd_id};
+    client->link.ring->slots[idx] = *operation;
     err = submit_slot(client, idx);
     if (err == 0) {
         os_unfair_lock_lock(&client->lock);
@@ -2017,76 +1906,52 @@ int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out) {
     return err;
 }
 
-static int scm_abort(fs_client *client, uint64_t token) {
-    if (token == 0) {
+int fs_client_image_fd(fs_client *client, bool writable, int *fd_out) {
+    if (!writable) {
+        *fd_out = client->link.image_fd;
         return 0;
     }
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
+    os_unfair_lock_lock(&client->lock);
+    int fd = client->image_rw_fd;
+    os_unfair_lock_unlock(&client->lock);
+    if (fd < 0) {
+        int err = receive_fd(client, &(fs_ring_slot_hdr){.op = FS_OP_OPEN_IMAGE}, &fd);
+        if (err < 0) {
+            return err;
+        }
+        os_unfair_lock_lock(&client->lock);
+        if (client->image_rw_fd < 0) {
+            client->image_rw_fd = fd;
+        } else {
+            // Another thread was faster.
+            HOST_CALL((close)(fd));
+            fd = client->image_rw_fd;
+        }
+        os_unfair_lock_unlock(&client->lock);
     }
-    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_SCM_ABORT, .arg0 = token};
-    err = submit_slot(client, idx);
-    release_slot(client, idx);
-    return err;
+    *fd_out = fd;
+    return 0;
 }
 
 // `wire` is what identifies a descriptor in a message to a process that receives `token_fd`.
 static bool read_scm_token(int token_fd, fs_scm_wire_token *wire) {
-    struct stat st;
-    return HOST_CALL(fstat(token_fd, &st)) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 0 &&
-           st.st_size == (off_t)sizeof(*wire) &&
-           HOST_CALL((pread)(token_fd, wire, sizeof(*wire), 0)) == (ssize_t)sizeof(*wire) &&
-           wire->magic0 == FS_SCM_MAGIC_0 && wire->magic1 == FS_SCM_MAGIC_1;
-}
-
-void fs_scm_abort(int token_fd) {
-    fs_scm_wire_token wire;
-    fs_client *client = read_scm_token(token_fd, &wire) ? fs_client_of(wire.device) : nullptr;
-    if (client != nullptr) {
-        scm_abort(client, wire.token);
+    struct sockaddr_storage sa;
+    socklen_t sa_len = sizeof(sa);
+    int type = 0;
+    socklen_t type_len = sizeof(type);
+    if (HOST_CALL(getsockname(token_fd, (struct sockaddr *)&sa, &sa_len)) != 0 || sa.ss_family != AF_UNIX ||
+        HOST_CALL(getsockopt(token_fd, SOL_SOCKET, SO_TYPE, &type, &type_len)) != 0 || type != SOCK_STREAM) {
+        return false;
     }
+    ssize_t n;
+    do {
+        n = HOST_CALL(recv(token_fd, wire, sizeof(*wire), MSG_PEEK | MSG_DONTWAIT));
+    } while (n == -EINTR);
+    return n == (ssize_t)sizeof(*wire) && wire->magic0 == FS_SCM_MAGIC_0 && wire->magic1 == FS_SCM_MAGIC_1;
 }
 
 int fs_client_scm_export(fs_client *client, uint32_t ofd_id, int *token_fd_out) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
-    }
-    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){.op = FS_OP_SCM_EXPORT, .arg0 = ofd_id};
-    err = submit_slot(client, idx);
-    uint64_t token = slot->res0;
-    release_slot(client, idx);
-    if (err < 0) {
-        return err;
-    }
-    char path[PATH_MAX];
-    int n = HOST_CALL(snprintf(path, sizeof(path), "%s/scm/%u.%llu", client->run_path, client->link.ring->client_id,
-                               (unsigned long long)token));
-    if (n <= 0 || n >= PATH_MAX) {
-        scm_abort(client, token);
-        return -ENAMETOOLONG;
-    }
-    // Unlinked regular file avoids XNU unp_gc dropping peer-closed AF_UNIX socket buffers in flight over SCM_RIGHTS.
-    int fd = HOST_CALL(open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
-    if (fd < 0) {
-        scm_abort(client, token);
-        return fd;
-    }
-    HOST_CALL(unlink(path));
-    fs_scm_wire_token wire = {
-        .magic0 = FS_SCM_MAGIC_0, .magic1 = FS_SCM_MAGIC_1, .token = token, .device = client->device};
-    ssize_t w = HOST_CALL((pwrite)(fd, &wire, sizeof(wire), 0));
-    if (w != (ssize_t)sizeof(wire)) {
-        HOST_CALL((close)(fd));
-        scm_abort(client, token);
-        return w < 0 ? (int)w : -EIO;
-    }
-    *token_fd_out = fd;
-    return 0;
+    return receive_fd(client, &(fs_ring_slot_hdr){.op = FS_OP_SCM_EXPORT, .arg0 = ofd_id}, token_fd_out);
 }
 
 int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, apfs_ino_t *ino_out) {

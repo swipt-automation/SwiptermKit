@@ -218,6 +218,9 @@ int darwin_client_idle_fds(mach_port_t bootstrap, uint64_t host_fd_mask);
 int darwin_client_start_failed(mach_port_t bootstrap, int error, const char *message);
 int darwin_client_receive_assignment(mach_port_t control, darwin_assignment *assignment);
 void darwin_client_assignment_dispose(darwin_assignment *assignment);
+// Reports, without waiting, that the worker is about to do what no other worker can repeat for the assignment, which
+// includes to run code of the guest. The broker does not hand it to another worker afterwards.
+int darwin_client_begin(mach_port_t broker);
 // Reports that the image of an assignment is in place and waits until it may run. `events_out` receives the port whose
 // events darwin_client_receive_event returns. `jit` is NULL for a fork.
 int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_port_t *events_out);

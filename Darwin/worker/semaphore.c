@@ -261,7 +261,8 @@ static int take(sem_t *handle, bool wait) {
             error = EAGAIN;
             break;
         }
-        if (DARWIN_WAIT(SYS_ulock_wait, UL_COMPARE_AND_WAIT_SHARED, count) == -1 && errno == EINTR) {
+        intptr_t result = DARWIN_WAIT(SYS_ulock_wait, UL_COMPARE_AND_WAIT_SHARED, count);
+        if (result == -1 && errno == EINTR && !wait_disturbed(result)) {
             error = EINTR;
             break;
         }

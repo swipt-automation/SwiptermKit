@@ -77,7 +77,6 @@ void darwin_fork_child(void) {
         }
         _exit(127);
     }
-    darwin_gates_forked();
     darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
     if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot) || darwin_memory_init()) {
         _exit(127);
@@ -95,9 +94,6 @@ void darwin_fork_child(void) {
     if (fs_clients_begin(getpid(), pending_transfer,
                          ^(fs_client *, const fs_session_header *, const fs_inherited_fd *){}) != 0) {
         _exit(127);
-    }
-    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; ++fd) {
-        darwin_vfd_use_standard(fd);
     }
     darwin_ports_forked();
     darwin_gate_leave();

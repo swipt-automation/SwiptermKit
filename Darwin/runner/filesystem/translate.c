@@ -1,6 +1,5 @@
 #include "runner/filesystem/resolve.h"
 
-#include "runner/filesystem/nodes.h"
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
@@ -87,7 +86,6 @@ typedef struct {
     // Unlike a client, it stays valid in a fork that another worker runs.
     dev_t device;
     apfs_ino_t ino;
-    bool writable;
 } lease;
 
 static os_unfair_lock leases_lock = OS_UNFAIR_LOCK_INIT;
@@ -98,18 +96,26 @@ static bool lease_add(const lease *added) {
     bool found = false;
     os_unfair_lock_lock(&leases_lock);
     for (size_t i = 0; i < lease_count && !found; ++i) {
-        found =
-            leases[i].device == added->device && leases[i].ino == added->ino && leases[i].writable == added->writable;
+        found = leases[i].device == added->device && leases[i].ino == added->ino;
     }
     if (!found) {
-        leases = runtime_reallocf(leases, (lease_count + 1) * sizeof(*leases));
-        leases[lease_count++] = *added;
+        lease *grown = runtime_realloc(leases, (lease_count + 1) * sizeof(*leases));
+        if (grown != nullptr) {
+            leases = grown;
+            leases[lease_count++] = *added;
+        } else {
+            found = true;
+        }
     }
     os_unfair_lock_unlock(&leases_lock);
     return !found;
 }
 
-bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
+static bool is_writable_extension(const char *extension) {
+    return extension != nullptr && strstr(extension, "write") != nullptr;
+}
+
+int darwin_host_path_publish(const char *extension, const char *host, char published[PATH_MAX]) {
     const char *guest = host == nullptr ? nullptr : darwin_host_path_alias(host);
     char backing[DARWIN_PATH_MAX];
     if (guest == nullptr && host != nullptr && *host == '/' && !darwin_host_path_to_guest(host, backing) &&
@@ -118,35 +124,65 @@ bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
     }
     DARWIN_NODE(node);
     if (guest == nullptr || !HOST_CALL((int)darwin_node_resolve_at(AT_FDCWD, guest, true, &node)) || !node.exists) {
-        return false;
+        return 0;
+    }
+    bool virtual = !darwin_node_ops(&node)->host_files;
+    if (virtual && is_writable_extension(extension)) {
+        errno = ENOTSUP;
+        return -1;
     }
     const char *tail = strcmp(guest, "/") == 0 ? "" : guest;
     int prefix_len = HOST_CALL(snprintf(published, PATH_MAX, "%s%s", darwin_runtime.run_path, published_prefix));
     if (prefix_len < 0 || prefix_len >= PATH_MAX || strlcat(published, tail, PATH_MAX) >= PATH_MAX) {
-        return false;
+        if (virtual) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        return 0;
     }
     char content[PATH_MAX];
     for (char *slash = published + prefix_len; (slash = strchr(slash + 1, '/')) != nullptr; *slash = '/') {
         *slash = '\0';
         HOST_CALL((mkdir)(published, 0700));
     }
-    lease used = {node.mount->options.image_device, node.ino, darwin_node_permits(&node, DARWIN_ACCESS_WRITE)};
-    bool ok = false;
     if (S_ISDIR(node.host.st_mode)) {
         int result = HOST_CALL((mkdir)(published, 0700));
-        ok = result == 0 || result == -EEXIST;
-    } else if (HOST_CALL(darwin_node_ops(&node)->host_path(&node, content)) == 0) {
-        HOST_CALL((unlink)(published));
-        ok = HOST_CALL((symlink)(content, published)) == 0;
-    } else if (S_ISREG(node.host.st_mode) &&
-               HOST_CALL(darwin_node_ops(&node)->materialize(&node, used.writable, content)) == 0) {
-        HOST_CALL((unlink)(published));
-        ok = HOST_CALL((symlink)(content, published)) == 0;
-        if (!ok || !lease_add(&used)) {
-            fs_client_lease_release(fs_client_of(used.device), used.ino, used.writable);
+        if (result == 0 || result == -EEXIST) {
+            return 1;
         }
+        if (virtual) {
+            errno = -result;
+            return -1;
+        }
+        return 0;
     }
-    return ok;
+    if (!virtual) {
+        if (HOST_CALL(darwin_node_ops(&node)->host_path(&node, content)) == 0) {
+            HOST_CALL((unlink)(published));
+            return HOST_CALL((symlink)(content, published)) == 0 ? 1 : 0;
+        }
+        return 0;
+    }
+    if (!S_ISREG(node.host.st_mode)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    int result = HOST_CALL(darwin_node_ops(&node)->materialize(&node, content));
+    if (result != 0) {
+        errno = -result;
+        return -1;
+    }
+    HOST_CALL((unlink)(published));
+    result = HOST_CALL((symlink)(content, published));
+    lease used = {node.mount->options.image_device, node.ino};
+    if (result != 0 || !lease_add(&used)) {
+        fs_client_lease_release(fs_client_of(used.device), used.ino);
+    }
+    if (result != 0) {
+        errno = -result;
+        return -1;
+    }
+    return 1;
 }
 DARWIN_ENTRY(darwin_host_path_publish)
 
@@ -158,7 +194,7 @@ void darwin_host_paths_reset(void) {
     lease_count = 0;
     os_unfair_lock_unlock(&leases_lock);
     for (size_t i = 0; i < count; ++i) {
-        fs_client_lease_release(fs_client_of(released[i].device), released[i].ino, released[i].writable);
+        fs_client_lease_release(fs_client_of(released[i].device), released[i].ino);
     }
     runtime_free(released);
 }

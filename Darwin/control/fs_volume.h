@@ -8,8 +8,8 @@
 #include <sys/queue.h>
 #include <sys/types.h>
 
-// The only writer of an APFS image. Every change to the files of the image is one of the operations here, whether a
-// program of the container, the app or a tool without a running container asks for it.
+// An APFS image. Every change to its files is one of the operations here, whether a program of the container, the app
+// or a tool without a running container asks for it, except for what programs write to shared mappings.
 typedef struct darwin_fs_volume darwin_fs_volume;
 
 // They are called without the lock, except for `wake`.
@@ -34,7 +34,7 @@ typedef struct {
 
 typedef void (*darwin_fs_watch_fn)(void *context, apfs_ino_t ino, uint32_t events);
 
-// Of an image that is not open.
+// Of a volume that is not open.
 int darwin_fs_volume_count_files(int fd, uint64_t *count);
 // Takes over `fd` on success.
 int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwin_fs_volume **out);
@@ -51,11 +51,11 @@ void darwin_fs_volume_unlock(darwin_fs_volume *volume);
 // Why changes to files cannot be stored at the moment, as a negative error code, or 0.
 int darwin_fs_volume_error(const darwin_fs_volume *volume);
 
-// Stores all changes, after which another process can use the image. The volume is suspended even if this fails. With a
-// `deadline` other than UINT64_MAX, as of CLOCK_UPTIME_RAW, this also makes sure that they are on the disk and gives up
-// memory. Changes that host code made and that are not stored by then follow once the volume resumes.
+// Stores all changes, after which another process can use the volume. The volume is suspended even if this fails. With
+// a `deadline` other than UINT64_MAX, as of CLOCK_UPTIME_RAW, this also makes sure that they are on the disk and gives
+// up memory.
 int darwin_fs_volume_suspend(darwin_fs_volume *volume, uint64_t deadline);
-// Fails with -ESTALE once another process has changed the image. The volume stays suspended then.
+// Fails with -ESTALE once another process has changed the volume. The volume stays suspended then.
 int darwin_fs_volume_resume(darwin_fs_volume *volume);
 void darwin_fs_volume_memory_pressure(darwin_fs_volume *volume, bool critical);
 
@@ -72,7 +72,8 @@ int darwin_fs_lock_file(darwin_fs_volume *volume, apfs_ino_t ino, int64_t start,
 // MARK: - Operations
 
 // They need the lock, and return a negative error code on failure. A `stat` can be NULL unless stated otherwise. Those
-// that copy the content of a file between the image and the host let others use the volume meanwhile.
+// that copy the content of a file between the volume and the host, or wait for the disk, let others use the volume
+// meanwhile.
 
 int darwin_fs_lookup(darwin_fs_volume *volume, apfs_ino_t dir, const char *name, size_t length, apfs_ino_t *ino,
                      uint8_t *type, apfs_stat *stat);
@@ -135,50 +136,61 @@ int darwin_fs_removexattr(darwin_fs_volume *volume, apfs_ino_t ino, const char *
 ssize_t darwin_fs_listxattr(darwin_fs_volume *volume, apfs_ino_t ino, char *names, size_t size);
 
 int darwin_fs_statfs(darwin_fs_volume *volume, apfs_statfs_info *info);
+
+// In place of a file, for what concerns all of them.
+enum : apfs_ino_t { DARWIN_FS_ALL_FILES = 0 };
+
+// Makes what was written to the file so far durable, in whichever way that happened, and with it what the file needs to
+// have it: with `full_sync` on the disk, and otherwise before anything that is written later. Every other operation
+// that stores changes comes down to this one.
 int darwin_fs_sync(darwin_fs_volume *volume, apfs_ino_t ino, bool full_sync);
 int darwin_fs_endpoint_path(const darwin_fs_volume *volume, apfs_ino_t ino, char path[PATH_MAX]);
 
 // MARK: - Materialized files
 
-// Host code that needs a host file gets a copy of the file, of which the volume has at most one per inode, and which
-// holders lease. While one of them can write to it, it is what the file contains. Its changes reach the image at the
-// latest when the last of these is gone, and it stays until that succeeds.
+// Host code that needs a read-only host file gets a snapshot copy of the file, of which the volume has at most one per
+// inode, and which holders lease. Event-only watchers get an empty stand-in instead.
 typedef struct {
     apfs_ino_t ino;
     uint32_t readers;
-    uint32_t writers;
-    // Of the file that darwin_fs_open_host opens in place of the copy. A lease has either these or the ones above.
     uint32_t stand_ins;
 } darwin_fs_lease;
 
-int darwin_fs_materialize(darwin_fs_volume *volume, apfs_ino_t ino, bool writable, char path[PATH_MAX], uint64_t *size);
-// Opens the file for host code, and leases what that needs. A directory, or a file that is opened with O_EVTONLY, gets
-// a host file without the content, but with the same events. Returns the descriptor.
-int darwin_fs_open_host(darwin_fs_volume *volume, apfs_ino_t ino, uint32_t flags, darwin_fs_lease *lease);
-// Writes at the offset of a descriptor that darwin_fs_open_host opened for writing.
-ssize_t darwin_fs_write_host(darwin_fs_volume *volume, apfs_ino_t ino, int descriptor, const void *buffer, size_t size,
-                             uint64_t *file_size);
+int darwin_fs_materialize(darwin_fs_volume *volume, apfs_ino_t ino, char path[PATH_MAX], uint64_t *size);
+// Leases an empty host file or directory that receives the vnode events of `ino`.
+int darwin_fs_stand_in(darwin_fs_volume *volume, apfs_ino_t ino, char path[PATH_MAX]);
 void darwin_fs_lease_retain(darwin_fs_volume *volume, const darwin_fs_lease *lease);
 void darwin_fs_lease_release(darwin_fs_volume *volume, const darwin_fs_lease *lease);
-int darwin_fs_materialized_sync(darwin_fs_volume *volume, apfs_ino_t ino);
-// Whether the file has a copy already, and for `writable` one that is what the file contains.
-bool darwin_fs_materialized(const darwin_fs_volume *volume, apfs_ino_t ino, bool writable);
+// Whether the file has an up-to-date read-only copy already.
+bool darwin_fs_materialized(const darwin_fs_volume *volume, apfs_ino_t ino);
 
 // MARK: - For the server
 
 // Keeps the file while it has no name.
 int darwin_fs_hold(darwin_fs_volume *volume, apfs_ino_t ino);
 void darwin_fs_unhold(darwin_fs_volume *volume, apfs_ino_t ino);
-// Lets clients read the extents of `ino` from the image.
+// Lets clients read `ino` on their own.
 void darwin_fs_publish_extents(darwin_fs_volume *volume, apfs_ino_t ino);
-// Pins the parts between `start` and `end` that programs can map from the image. Leaves out what is not aligned to
-// pages in the image, or not committed, and returns how much data that is up to where it got.
-int darwin_fs_map_extents(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end, apfs_extent *extents,
-                          size_t capacity, size_t *count, uint64_t *unmapped);
-// Moves what darwin_fs_map_extents would leave out in the image, and commits.
-int darwin_fs_align(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end);
-int darwin_fs_pin_extent(darwin_fs_volume *volume, uint64_t block, uint64_t count);
-int darwin_fs_unpin_extent(darwin_fs_volume *volume, uint64_t block, uint64_t count);
+
+// Holds the file.
+typedef struct {
+    apfs_ino_t ino;
+    bool shared;
+    // Whether the program was ever allowed to write to it.
+    bool writable;
+} darwin_fs_mapping;
+
+int darwin_fs_add_mapping(darwin_fs_volume *volume, const darwin_fs_mapping *mapping);
+// The extents of the mapping are no longer pinned.
+void darwin_fs_remove_mapping(darwin_fs_volume *volume, const darwin_fs_mapping *mapping);
+int darwin_fs_mapping_set_writable(darwin_fs_volume *volume, darwin_fs_mapping *mapping);
+// Gives the file a new time if the mapping is writable.
+int darwin_fs_mapping_record(darwin_fs_volume *volume, const darwin_fs_mapping *mapping);
+// Pins what it finds.
+int darwin_fs_map_extents(darwin_fs_volume *volume, apfs_ino_t ino, apfs_map_request request, apfs_extent *extents,
+                          size_t capacity, apfs_map_batch *batch);
+int darwin_fs_pin_extent(darwin_fs_volume *volume, const apfs_extent *extent, bool shared);
+void darwin_fs_unpin_extent(darwin_fs_volume *volume, const apfs_extent *extent, bool shared);
 // Someone who watches files. Its socket `fd` gets a byte when there are events after there were none.
 typedef struct darwin_fs_watch darwin_fs_watch;
 
@@ -195,10 +207,6 @@ size_t darwin_fs_watcher_take(darwin_fs_watcher *watcher, fs_vnode_event *events
 int darwin_fs_watch_add(darwin_fs_volume *volume, darwin_fs_watcher *watcher, apfs_ino_t ino, uint32_t events,
                         uint64_t id);
 void darwin_fs_watch_remove(darwin_fs_volume *volume, darwin_fs_watcher *watcher, apfs_ino_t ino, uint64_t id);
-// Becomes readable when host code wrote to a copy, which darwin_fs_volume_take_host_events tells the watchers, or is
-// -1.
-int darwin_fs_volume_host_events(const darwin_fs_volume *volume);
-void darwin_fs_volume_take_host_events(darwin_fs_volume *volume);
 // Tells watchers that a lock of an open file is gone.
 void darwin_fs_unlocked(darwin_fs_volume *volume, apfs_ino_t ino);
 const char *darwin_fs_volume_directory(const darwin_fs_volume *volume);
@@ -209,11 +217,8 @@ void darwin_fs_volume_wait_resumed(darwin_fs_volume *volume);
 // Makes operations fail, including those that wait for the end of a suspension, until the volume resumes.
 void darwin_fs_volume_stop(darwin_fs_volume *volume);
 bool darwin_fs_volume_stopped(const darwin_fs_volume *volume);
-bool darwin_fs_volume_copies_due(const darwin_fs_volume *volume);
-void darwin_fs_volume_store_copies(darwin_fs_volume *volume);
-bool darwin_fs_volume_commit_due(darwin_fs_volume *volume);
-void darwin_fs_volume_commit(darwin_fs_volume *volume);
+void darwin_fs_volume_commit_when_due(darwin_fs_volume *volume);
 // Whether there is nothing to do in the background until the `wake` of the volume, which happens then.
-bool darwin_fs_volume_idle(darwin_fs_volume *volume);
+bool darwin_fs_volume_prepare_wait(darwin_fs_volume *volume);
 // Deletes some of what is left of large files without a name. Returns whether to continue right away.
 bool darwin_fs_volume_reap(darwin_fs_volume *volume);

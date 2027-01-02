@@ -91,16 +91,22 @@ static int undo(apfs_volume *vol) {
     return err;
 }
 
-// Makes the blocks that the last commits freed available now rather than after the next one.
-static int reclaim(apfs_volume *vol) {
-    int err = apfs_commit(vol, false);
-    if (err == 0) {
-        err = apfs_sync_barrier(vol);
+static int request_commit(apfs_volume *vol, bool wait) {
+    return vol->hooks.request_commit ? vol->hooks.request_commit(vol->hooks_ctx, wait) : apfs_commit(vol, false);
+}
+
+int apfs_op_host_full(apfs_volume *vol, uint64_t blocks) {
+    vol->op.shortage = APFS_SHORTAGE_HOST;
+    vol->op.host_blocks = blocks;
+    return -ENOSPC;
+}
+
+static void request_trim(apfs_volume *vol) {
+    if (vol->hooks.request_trim) {
+        vol->hooks.request_trim(vol->hooks_ctx, vol->op.host_blocks);
+    } else {
+        apfs_trim_for_space(vol, nullptr, vol->op.host_blocks);
     }
-    if (err == 0) {
-        apfs_sm_post_commit(vol);
-    }
-    return err;
 }
 
 static bool grow(apfs_volume *vol) {
@@ -115,7 +121,15 @@ static bool grow(apfs_volume *vol) {
         step = GROWTH_MAX_BLOCKS;
     }
     uint64_t target = (total + step) / APFS_BLOCKS_PER_CHUNK * APFS_BLOCKS_PER_CHUNK;
-    return apfs_sm_grow(vol, target < vol->limit_blocks ? target : vol->limit_blocks) == 0;
+    if (target > vol->limit_blocks) {
+        target = vol->limit_blocks;
+    }
+    int err = apfs_sm_grow(vol, target);
+    if (err == -ENOSPC && vol->op.shortage == APFS_SHORTAGE_HOST) {
+        request_trim(vol);
+        err = apfs_sm_grow(vol, target);
+    }
+    return err == 0;
 }
 
 static bool make_space(apfs_volume *vol) {
@@ -124,16 +138,28 @@ static bool make_space(apfs_volume *vol) {
     }
     vol->making_space = true;
     apfs_op *op = &vol->op;
+    const bool trim = op->shortage == APFS_SHORTAGE_HOST && !op->trimmed;
     bool made = false;
-    if (!op->reclaimed && vol->sm.sfq_main_blocks >= vol->sm.reserve) {
+    if (trim) {
+        request_trim(vol);
+        made = true;
+    } else if (vol->durable_xid < vol->committed_xid &&
+               (op->shortage == APFS_SHORTAGE_CHECKPOINT || vol->reclaim.entries > 0)) {
+        made = request_commit(vol, true) == 0;
+    } else if (op->shortage == APFS_SHORTAGE_CHECKPOINT) {
+        if (!op->reclaimed) {
+            op->reclaimed = true;
+            made = request_commit(vol, true) == 0;
+        }
+    } else if (!op->reclaimed && vol->sm.sfq_main_blocks >= vol->sm.reserve) {
         op->reclaimed = true;
-        made = reclaim(vol) == 0;
+        made = request_commit(vol, true) == 0;
     } else if (op->shortage == APFS_SHORTAGE_IMAGE && grow(vol)) {
         op->reclaimed = false;
         made = true;
     } else if (!op->reclaimed && vol->sm.sfq_main_blocks > 0) {
         op->reclaimed = true;
-        made = reclaim(vol) == 0;
+        made = request_commit(vol, true) == 0;
     } else {
         uint64_t before = vol->sm.free_blocks;
         while (apfs_reap_pending(vol) && vol->sm.sfq_main_blocks < vol->sm.reserve) {
@@ -141,8 +167,9 @@ static bool make_space(apfs_volume *vol) {
                 break;
             }
         }
-        made = vol->sm.sfq_main_blocks > 0 && reclaim(vol) == 0 && vol->sm.free_blocks > before;
+        made = vol->sm.sfq_main_blocks > 0 && request_commit(vol, true) == 0 && vol->sm.free_blocks > before;
     }
+    op->trimmed = trim;
     vol->making_space = false;
     return made;
 }
@@ -150,21 +177,12 @@ static bool make_space(apfs_volume *vol) {
 static void store_when_due(apfs_volume *vol) {
     const apfs_cache *cache = &vol->cache;
     const apfs_spaceman_state *sm = &vol->sm;
-    if (cache->dirty_data_count >= cache->slot_count / 4u) {
-        int err = apfs_cache_flush_dirty_data(&vol->cache);
-        if (err != 0) {
-            apfs_failed(vol, err);
-            return;
-        }
-    }
     if (vol->making_space) {
         return;
     }
-    if (sm->free_blocks < sm->reserve / 4u && sm->sfq_main_blocks >= sm->reserve / 8u) {
-        (void)reclaim(vol);
-    } else if (cache->dirty_count - cache->dirty_data_count >= cache->slot_count / 4u ||
-               sm->sfq_main.len - sm->sfq_main_committed >= sm->sfq_tx_limit) {
-        (void)apfs_commit(vol, false);
+    if ((sm->free_blocks < sm->reserve / 4u && sm->sfq_main_blocks >= sm->reserve / 8u) ||
+        cache->dirty_count >= cache->slot_count / 4u || sm->sfq_main.len - sm->sfq_main_committed >= sm->sfq_tx_limit) {
+        (void)request_commit(vol, false);
     }
 }
 
@@ -183,17 +201,25 @@ bool apfs_op_end(apfs_volume *vol, int *io_err) {
     if (!op->active) {
         return false;
     }
+    if (*io_err == 0 && !apfs_sm_checkpoint_fits(vol)) {
+        op->shortage = APFS_SHORTAGE_CHECKPOINT;
+        *io_err = -ENOSPC;
+    }
     *io_err = apfs_op_close(vol, *io_err);
     if (*io_err == 0) {
         if (op->moved_ino != 0 && vol->hooks.on_extents_changed) {
             vol->hooks.on_extents_changed(vol->hooks_ctx, op->moved_ino);
         }
         store_when_due(vol);
-    } else if (*io_err == -ENOSPC && op->shortage != APFS_SHORTAGE_NONE && make_space(vol)) {
-        return true;
+    } else if (*io_err == -ENOSPC && op->shortage != APFS_SHORTAGE_NONE) {
+        if (make_space(vol)) {
+            return true;
+        }
+        *io_err = apfs_error(vol) ?: *io_err;
     }
     if (!vol->making_space) {
         op->reclaimed = false;
+        op->trimmed = false;
     }
     return false;
 }

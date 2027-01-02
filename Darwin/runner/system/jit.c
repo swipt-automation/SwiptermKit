@@ -3,6 +3,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/mach_vm_compat.h"
 #include "shared/region.h"
 
 #include <mach/mach.h>
@@ -67,12 +68,12 @@ void *darwin_mmap(void *address, size_t size, int protection, int flags, int fd,
             protection &= ~PROT_EXEC;
         }
     }
-    return mmap(address, size, protection, flags, fd, offset);
+    return darwin_vfd_map_host(address, size, protection, flags, fd, offset);
 }
 DARWIN_ENTRY(darwin_mmap)
 
 void *darwin_mmap_code(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
-    return mmap(address, size, protection, MAP_PRIVATE | (flags & MAP_FIXED), fd, offset);
+    return darwin_vfd_map_host(address, size, protection, MAP_PRIVATE | (flags & MAP_FIXED), fd, offset);
 }
 DARWIN_ENTRY(darwin_mmap_code)
 
@@ -81,9 +82,26 @@ static int shim_mprotect(void *address, size_t size, int protection) {
     if ((protection & WRITE_EXECUTE) == WRITE_EXECUTE && jit_protection((uintptr_t)address, &current)) {
         protection &= ~PROT_EXEC;
     }
+    kern_return_t result;
+    if ((uintptr_t)address % DARWIN_PAGE_SIZE == 0 &&
+        darwin_vfd_protect((uintptr_t)address, size, false, protection, &result)) {
+        return result == KERN_SUCCESS ? 0 : shim_fail(result == KERN_PROTECTION_FAILURE ? EACCES : ENOMEM);
+    }
     return mprotect(address, size, protection);
 }
 DARWIN_CALL(mprotect)
+
+static kern_return_t shim_mach_vm_protect(vm_map_t task, mach_vm_address_t address, mach_vm_size_t size,
+                                          boolean_t set_maximum, vm_prot_t protection) {
+    kern_return_t result;
+    if (task == mach_task_self() && darwin_vfd_protect(address, size, set_maximum, protection, &result)) {
+        return result;
+    }
+    return mach_vm_protect(task, address, size, set_maximum, protection);
+}
+DARWIN_CALL(mach_vm_protect)
+DARWIN_CALL_AS(vm_protect, shim_mach_vm_protect)
+DARWIN_CALL_AS(_kernelrpc_mach_vm_protect_trap, shim_mach_vm_protect)
 
 static int shim_pthread_jit_write_protect_supported_np(void) {
     return 1;

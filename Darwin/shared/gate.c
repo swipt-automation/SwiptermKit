@@ -135,7 +135,7 @@ void gate_test_cancel(darwin_gate *gate) {
     gate->canceled = false;
     bool disabled = darwin_hooks.cancel();
     gate->cancel_disabled = disabled;
-    if (disabled) {
+    if (disabled || gate->canceling) {
         gate->canceled = true;
     }
 }
@@ -233,7 +233,12 @@ bool gate_finish(darwin_gate *gate, intptr_t result) {
     gate->cancelable = false;
     gate->kicked = false;
     if (!gate->signaled) {
+#ifdef DARWIN_WORKER
+        // It was the host that interrupted the call.
+        restarts |= interrupted && kicked;
+#else
         restarts = interrupted && kicked;
+#endif
         gate->masked = false;
         gate->inside = false;
     }
@@ -297,17 +302,23 @@ void darwin_gate_defer(int number, const siginfo_t *info, ucontext_t *context) {
     }
 }
 
-void darwin_gate_recall(int number, siginfo_t *info, ucontext_t *context) {
+void darwin_gate_recall(int number, siginfo_t *info) {
     darwin_gate *gate = darwin_gate_current();
     if (!gate || gate->number != number || gate->signaled) {
         return;
     }
     *info = gate->info;
     gate->number = 0;
-    if (gate->masked) {
+}
+
+sigset_t darwin_gate_catch(ucontext_t *context) {
+    darwin_gate *gate = darwin_gate_current();
+    sigset_t blocked = context->uc_sigmask;
+    if (gate && gate->masked) {
         gate->masked = false;
         context->uc_sigmask = gate->mask;
     }
+    return blocked;
 }
 
 bool darwin_gate_doubts(ucontext_t *context) {
@@ -337,7 +348,7 @@ void darwin_gate_abandon(void) {
     darwin_gate *gate = darwin_gate_current();
     if (gate) {
         gate->inside = gate->restarts = gate->cancelable = false;
-        gate->canceled = gate->cancel_disabled = gate->cancel_pending = false;
+        gate->canceled = gate->canceling = gate->cancel_disabled = gate->cancel_pending = false;
         gate->signaled = gate->kicked = gate->masked = gate->follows = false;
         gate->number = gate->reporting = 0;
         gate->faults = gate->mask = gate->waiting = gate->earlier = 0;
@@ -384,18 +395,22 @@ static void end_wait(mach_port_t thread) {
 }
 
 // Suspends the thread before it looks, so that either sees what the other did.
-void darwin_gate_cancel(mach_port_t thread) {
+void darwin_gate_cancel(mach_port_t thread, darwin_cancel_stage stage) {
     lock_gates();
     for (darwin_gate *gate = gates; gate; gate = gate->next) {
         if (gate->port == thread) {
             const bool other = gate != darwin_gate_current();
-            gate->canceled = gate->cancel_pending = true;
+            gate->canceled = true;
+            gate->canceling = stage == DARWIN_CANCEL_BEGINS;
+            if (stage == DARWIN_CANCEL_SUCCEEDED) {
+                gate->cancel_pending = true;
+            }
             if (other && thread_suspend(thread) != KERN_SUCCESS) {
                 break;
             }
             if (gate->inside && gate->cancelable && !gate->cancel_disabled) {
-                gate->kicked = true;
-                if (other) {
+                gate->kicked = stage != DARWIN_CANCEL_FAILED;
+                if (other && stage == DARWIN_CANCEL_SUCCEEDED) {
                     end_wait(thread);
                 }
             }
@@ -534,4 +549,6 @@ void darwin_gates_forked(void) {
     gate->port = mach_thread_self();
     mach_port_deallocate(mach_task_self(), gate->port);
     gate->reply = MACH_PORT_NULL;
+    gate->canceling = false;
 }
+DARWIN_UNGATED(darwin_gates_forked)

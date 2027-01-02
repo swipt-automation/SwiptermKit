@@ -104,6 +104,8 @@ enter:
     sxtw x10, w0
     csel x0, x10, x0, ne
     leaves_slowly leave
+    ldrb w10, [x9, #GATE_RESTARTS]
+    cbnz w10, leave
     strb wzr, [x9, #GATE_CANCELABLE]
     strb wzr, [x9, #GATE_INSIDE]
     leaves_slowly reenter

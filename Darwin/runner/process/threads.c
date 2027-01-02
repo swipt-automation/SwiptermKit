@@ -44,7 +44,7 @@ static void thread_exits(void *gate) {
 #ifdef DARWIN_WORKER
 static void follow_up(void) {
     stdio_reopened();
-    jit_listen();
+    jit_watch_pressure();
 }
 #endif
 
@@ -64,6 +64,7 @@ int darwin_threads_init(void) {
     int error = pthread_key_create(&gate_key, thread_exits);
     if (!error) {
         darwin_gate_init(gate_key, &hooks);
+        error = darwin_faults_start();
     }
     return error;
 }
@@ -84,10 +85,10 @@ static int shim_pthread_cancel(pthread_t thread) {
 #ifdef DARWIN_WORKER
     thread = thread_native(thread);
 #endif
+    mach_port_t port = pthread_mach_thread_np(thread);
+    darwin_gate_cancel(port, DARWIN_CANCEL_BEGINS);
     int error = pthread_cancel(thread);
-    if (!error) {
-        darwin_gate_cancel(pthread_mach_thread_np(thread));
-    }
+    darwin_gate_cancel(port, error ? DARWIN_CANCEL_FAILED : DARWIN_CANCEL_SUCCEEDED);
     return error;
 }
 DARWIN_SHIM(pthread_cancel)

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 
 static const char k_symlink_xattr[] = "com.apple.fs.symlink";
@@ -233,6 +234,7 @@ static int parse_inode(const uint8_t *vbuf, uint16_t vlen, parsed_inode *out) {
     }
     memcpy(&out->base, vbuf, sizeof(out->base));
     out->stream.id = out->base.private_id;
+    out->stream.is_file = S_ISREG(out->base.mode);
     if (vlen <= sizeof(apfs_j_inode_val_t) + sizeof(apfs_xf_blob_t)) {
         return 0;
     }
@@ -479,7 +481,7 @@ static int delete_orphan_entry(apfs_volume *vol, apfs_ino_t ino) {
 // is unused after that.
 static int delete_stream(apfs_volume *vol, const apfs_stream *stream, bool *out_deleted) {
     apfs_stream rest = *stream;
-    int err = apfs_stream_shrink(vol, &rest, 0, MAX_INLINE_EXTENTS, out_deleted);
+    int err = apfs_stream_trim(vol, &rest, 0, MAX_INLINE_EXTENTS, out_deleted);
     if (err != 0 || *out_deleted) {
         return err;
     }
@@ -512,7 +514,7 @@ static int release_file_stream(apfs_volume *vol, const apfs_stream *stream, bool
         return err;
     }
     if (refs > 1u) {
-        return apfs_stream_set_refs(vol, stream->id, refs - 1u);
+        return apfs_stream_drop_ref(vol, stream->id, refs);
     }
     err = delete_stream(vol, stream, out_deleted);
     return err == 0 && *out_deleted ? apfs_stream_set_refs(vol, stream->id, 0) : err;
@@ -842,7 +844,7 @@ static int reap_part(apfs_volume *vol, apfs_ino_t ino, bool *out_done) {
         uint32_t refs = 0;
         err = apfs_stream_get_refs(vol, in.stream.id, &refs);
         if (err == 0 && refs == 1u) {
-            err = apfs_stream_shrink(vol, &in.stream, 0, MAX_STEP_EXTENTS, out_done);
+            err = apfs_stream_trim(vol, &in.stream, 0, MAX_STEP_EXTENTS, out_done);
         }
         if (err != 0) {
             return err;
@@ -1606,7 +1608,11 @@ static int prepare_stream(apfs_volume *vol, parsed_inode *in, uint64_t size) {
     return apfs_stream_set_refs(vol, in->stream.id, 1u);
 }
 
-static int resize(apfs_volume *vol, parsed_inode *in, uint64_t size, bool *out_done) {
+static bool is_mapped_shared(const apfs_volume *vol, apfs_ino_t ino) {
+    return vol->hooks.is_mapped_shared && vol->hooks.is_mapped_shared(vol->hooks_ctx, ino);
+}
+
+static int resize(apfs_volume *vol, apfs_ino_t ino, parsed_inode *in, uint64_t size, bool *out_done) {
     int err = check_has_contents(in);
     if (err != 0) {
         return err;
@@ -1618,19 +1624,35 @@ static int resize(apfs_volume *vol, parsed_inode *in, uint64_t size, bool *out_d
     if (size == old_size) {
         return 0;
     }
-    if (size == 0) {
+    if (size < old_size && is_mapped_shared(vol, ino)) {
+        // The file can grow again, and mappings have to see what it gets then. The last of them to go has the rest
+        // trimmed.
+        err = prepare_stream(vol, in, size);
+        if (err != 0) {
+            return err;
+        }
+        in->stream.info.size = size;
+    } else if (size == 0) {
         bool deleted = false;
         err = release_file_stream(vol, &in->stream, &deleted);
         in->has_stream = false;
         in->stream = (apfs_stream){.id = deleted ? in->stream.id : new_object_id(vol)};
         return err;
+    } else {
+        err = prepare_stream(vol, in, MIN(size, old_size));
+        if (err != 0) {
+            return err;
+        }
+        if (size > old_size) {
+            return apfs_stream_extend(vol, &in->stream, size);
+        }
+        err = apfs_stream_trim(vol, &in->stream, size, MAX_STEP_EXTENTS, out_done);
+        if (err != 0 || !*out_done) {
+            return err;
+        }
     }
-    err = prepare_stream(vol, in, size < old_size ? size : old_size);
-    if (err != 0) {
-        return err;
-    }
-    return size < old_size ? apfs_stream_shrink(vol, &in->stream, size, MAX_STEP_EXTENTS, out_done)
-                           : apfs_stream_extend(vol, &in->stream, size);
+    bool moved = false;
+    return apfs_stream_clear_last_page(vol, &in->stream, &moved);
 }
 
 static int change_attributes(apfs_volume *vol, apfs_ino_t ino, uint32_t mask, const apfs_stat *attr, bool *out_done) {
@@ -1644,7 +1666,7 @@ static int change_attributes(apfs_volume *vol, apfs_ino_t ino, uint32_t mask, co
     in.base.change_time = now;
     if (mask & APFS_SETATTR_SIZE) {
         in.base.mod_time = now;
-        err = resize(vol, &in, attr->size, out_done);
+        err = resize(vol, ino, &in, attr->size, out_done);
         if (err != 0) {
             return err;
         }
@@ -1722,10 +1744,15 @@ static int write_part(apfs_volume *vol, apfs_ino_t ino, const void *buf, size_t 
     }
     if (count > 0) {
         const uint64_t old_id = in.stream.id;
+        const uint64_t end = offset + count;
+        const bool retained_tail = end > in.stream.info.size && end < in.stream.info.alloced_size;
         err = prepare_stream(vol, &in, in.stream.info.size);
         bool moved = in.stream.id != old_id;
         if (err == 0) {
             err = apfs_stream_write(vol, &in.stream, buf, count, offset, &moved);
+        }
+        if (err == 0 && retained_tail) {
+            err = apfs_stream_clear_last_page(vol, &in.stream, &moved);
         }
         if (err != 0) {
             return err;
@@ -1787,7 +1814,10 @@ static int punch_part(apfs_volume *vol, apfs_ino_t ino, uint64_t *start, uint64_
         return 0;
     }
     err = prepare_stream(vol, &in, in.stream.info.size);
-    if (err == 0) {
+    if (err == 0 && is_mapped_shared(vol, ino)) {
+        err = apfs_stream_clear(vol, &in.stream, *start, end);
+        *start = end;
+    } else if (err == 0) {
         err = apfs_stream_punch(vol, &in.stream, *start, end, start);
     }
     if (err != 0) {
@@ -1817,7 +1847,8 @@ int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t e
     return err;
 }
 
-static int align_part(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end) {
+static int align_part(apfs_volume *vol, apfs_ino_t ino, apfs_map_request request, bool can_move, apfs_extent *out,
+                      size_t capacity, apfs_map_batch *batch) {
     parsed_inode in;
     int err = load_inode(vol, ino, &in);
     if (err == 0) {
@@ -1827,46 +1858,67 @@ static int align_part(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint
         return err;
     }
     if (!in.has_stream) {
-        *io_start = end;
-        return 0;
+        *batch = (apfs_map_batch){.next = request.start, .done = true};
+        return request.kind == APFS_MAP_FAULT ? -EFAULT : 0;
     }
-    uint64_t start = *io_start;
-    uint64_t split_end = end;
-    err = apfs_stream_find_split(vol, &in.stream, &start, &split_end);
-    if (err != 0 || start == split_end) {
-        *io_start = end;
+    bool changed = false;
+    err = apfs_stream_align(vol, &in.stream, request, can_move, out, capacity, batch, &changed);
+    if (err != 0 || !changed) {
         return err;
     }
-    err = prepare_stream(vol, &in, in.stream.info.size);
-    if (err == 0) {
-        err = apfs_stream_join(vol, &in.stream, start, split_end);
-    }
-    if (err != 0) {
-        return err;
-    }
-    *io_start = split_end;
     vol->op.moved_ino = ino;
     return store_inode(vol, ino, &in);
 }
 
-int apfs_align(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end) {
-    if (vol->read_only) {
-        *io_start = end;
+int apfs_align(apfs_volume *vol, apfs_ino_t ino, apfs_map_request request, apfs_extent *out, size_t capacity,
+               apfs_map_batch *batch) {
+    if (!vol->read_only) {
+        int err;
+        do {
+            err = apfs_op_begin(vol, false);
+            if (err == 0) {
+                err = align_part(vol, ino, request, true, out, capacity, batch);
+            }
+        } while (apfs_op_end(vol, &err));
+        if (request.kind != APFS_MAP_PRIVATE || err != -ENOSPC) {
+            return err;
+        }
+    }
+    request.kind = APFS_MAP_PRIVATE;
+    return align_part(vol, ino, request, false, out, capacity, batch);
+}
+
+static int trim_part(apfs_volume *vol, apfs_ino_t ino, bool *out_done) {
+    *out_done = true;
+    parsed_inode in;
+    int err = load_inode(vol, ino, &in);
+    if (err != 0 || !in.has_stream) {
+        return err;
+    }
+    const uint64_t keep = roundup(in.stream.info.size, APFS_PAGE_SIZE);
+    if (in.stream.info.alloced_size <= keep) {
         return 0;
     }
-    uint64_t next = *io_start;
-    int err = 0;
-    do {
-        next = *io_start;
-        err = apfs_op_begin(vol, false);
-        if (err == 0) {
-            err = align_part(vol, ino, &next, end);
-        }
-    } while (apfs_op_end(vol, &err));
-    if (err == 0) {
-        *io_start = next;
+    err = apfs_stream_trim(vol, &in.stream, keep, MAX_STEP_EXTENTS, out_done);
+    if (err != 0) {
+        return err;
     }
-    return err;
+    vol->op.moved_ino = ino;
+    return store_inode(vol, ino, &in);
+}
+
+int apfs_trim(apfs_volume *vol, apfs_ino_t ino) {
+    bool done = vol->read_only;
+    int err = 0;
+    while (err == 0 && !done) {
+        do {
+            err = apfs_op_begin(vol, true);
+            if (err == 0) {
+                err = trim_part(vol, ino, &done);
+            }
+        } while (apfs_op_end(vol, &err));
+    }
+    return err == -ENOENT ? 0 : err;
 }
 
 static int clone_xattrs(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_ino, bool security) {
@@ -1916,7 +1968,12 @@ static int add_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dir_ino, c
     }
     in.base.change_time = now;
     set_name(&in, name, len);
-    if (in.has_stream) {
+    if (in.has_stream && is_mapped_shared(vol, src_ino)) {
+        err = apfs_stream_copy(vol, &in.stream, in.stream.info.size);
+        if (err == 0) {
+            err = apfs_stream_set_refs(vol, in.stream.id, 1u);
+        }
+    } else if (in.has_stream) {
         uint32_t refs = 0;
         err = apfs_stream_get_refs(vol, in.stream.id, &refs);
         if (err == 0) {
@@ -1965,38 +2022,7 @@ int apfs_get_extents(apfs_volume *vol, apfs_ino_t ino, uint64_t start_offset, ap
         return err;
     }
     const uint64_t end = in.stream.info.alloced_size;
-    uint64_t offset = start_offset;
-    while (offset < end && *out_count < max_extents) {
-        apfs_extent exts[32];
-        size_t found = 0;
-        err = apfs_stream_get_extents(vol, in.stream.id, offset, end, true, exts, 32u, &found);
-        if (err != 0) {
-            return err;
-        }
-        for (size_t i = 0; i < found; i++) {
-            // What the open transaction wrote is not in the image yet, and can be a part of an extent.
-            for (uint64_t pos = 0; pos < exts[i].length && *out_count < max_extents;) {
-                const uint64_t paddr = exts[i].phys_block + pos / APFS_BLOCK_SIZE;
-                bool is_new = false;
-                uint64_t run = apfs_sm_tx_data_run(vol, paddr, (exts[i].length - pos) / APFS_BLOCK_SIZE, &is_new);
-                apfs_extent part = {
-                    .logical_offset = exts[i].logical_offset + pos,
-                    .phys_block = paddr,
-                    .length = run * APFS_BLOCK_SIZE,
-                    .xid = is_new ? vol->tx_xid : vol->committed_xid,
-                };
-                pos += part.length;
-                if (part.logical_offset + part.length > start_offset) {
-                    out[(*out_count)++] = part;
-                }
-            }
-        }
-        if (found < 32u) {
-            break;
-        }
-        offset = exts[found - 1u].logical_offset + exts[found - 1u].length;
-    }
-    return 0;
+    return apfs_stream_get_extents(vol, in.stream.id, start_offset, end, true, out, max_extents, out_count);
 }
 
 int apfs_seek_data_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t offset, bool find_hole, uint64_t *out_offset) {

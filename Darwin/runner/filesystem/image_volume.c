@@ -123,9 +123,19 @@ static int image_set_times(const darwin_node *node, int, const struct timespec t
     return change(node, mask, &stat);
 }
 
+// Programs take success for a sign that they can write com.apple.decmpfs instead of data.
+static bool check_flags(uint32_t flags) {
+    if ((flags & UF_COMPRESSED) != 0) {
+        errno = EINVAL;
+        return false;
+    }
+    return true;
+}
+
 static int image_set_flags(const darwin_node *node, int, uint32_t flags) {
-    return change(node, APFS_SETATTR_BSD_FLAGS,
-                  &(apfs_stat){.bsd_flags = flags & ~(uint32_t)(UF_COMPRESSED | SF_DATALESS)});
+    return check_flags(flags)
+               ? change(node, APFS_SETATTR_BSD_FLAGS, &(apfs_stat){.bsd_flags = flags & ~(uint32_t)SF_DATALESS})
+               : -1;
 }
 
 typedef struct {
@@ -698,7 +708,9 @@ static int image_set_attributes(const darwin_node *node, int, struct attrlist *l
     stat.change_ns = darwin_image_time(changed);
     stat.access_ns = darwin_image_time(accessed);
     stat.mode = (uint16_t)((node->host.st_mode & S_IFMT) | (mode & ALLPERMS));
-    stat.bsd_flags &= ~(uint32_t)UF_COMPRESSED;
+    if (!check_flags(stat.bsd_flags)) {
+        return -1;
+    }
     if (security_data != nullptr) {
         const darwin_cred *cred = darwin_cred_current();
         if (cred->uid != 0 && cred->uid != node->host.st_uid) {
@@ -996,12 +1008,12 @@ static int image_host_path(const darwin_node *, char[PATH_MAX]) {
     return -1;
 }
 
-static int image_materialize(const darwin_node *node, bool writable, char host[PATH_MAX]) {
-    return finish(fs_client_materialize(client_of(node), node->ino, writable, host, nullptr));
+static int image_materialize(const darwin_node *node, char host[PATH_MAX]) {
+    return finish(fs_client_materialize(client_of(node), node->ino, host, nullptr));
 }
 
-static void image_release(const darwin_node *node, bool writable) {
-    fs_client_lease_release(client_of(node), node->ino, writable);
+static void image_release(const darwin_node *node) {
+    fs_client_lease_release(client_of(node), node->ino);
 }
 
 const darwin_volume_ops darwin_image_volume = {

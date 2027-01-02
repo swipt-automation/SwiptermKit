@@ -592,7 +592,6 @@ int darwin_fd_duplicate(int source, int minimum, int fd_flags) {
     if (fd < 0) {
         return fd;
     }
-    darwin_vfd_use_standard(fd);
     return publish_fd(fd);
 }
 DARWIN_ENTRY(darwin_fd_duplicate)
@@ -619,7 +618,6 @@ int darwin_fd_placed_with(int source, int target, int fd_flags, darwin_fd_setup 
     forget_state(target);
     result = error ?: set_up(target, setup);
     if (result >= 0) {
-        darwin_vfd_use_standard(target);
         publish_fd(target);
     }
     if (listener) {

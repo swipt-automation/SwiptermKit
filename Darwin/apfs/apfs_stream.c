@@ -3,12 +3,16 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/param.h>
+#include <sys/uio.h>
 
 // The extents of a stream cover it without gaps from 0 to its `alloced_size`, holes included, as Apple's implementation
 // requires.
 //
 // The kernel maps the pages of a stream from the image, so the blocks of a page are in a row there and at the same
 // place in a page. Only streams that are smaller than a page can be anywhere.
+//
+// Blocks that only one stream has are overwritten in place.
 
 enum {
     BLOCK_MASK = APFS_BLOCK_SIZE - 1,
@@ -34,6 +38,14 @@ static uint64_t page_end(uint64_t offset) {
 
 static uint64_t extent_end(const apfs_extent *ext) {
     return ext->logical_offset + ext->length;
+}
+
+static uint64_t block_at(const apfs_extent *ext, uint64_t offset) {
+    return ext->phys_block + (offset - ext->logical_offset) / APFS_BLOCK_SIZE;
+}
+
+static uint64_t image_offset(const apfs_extent *ext, uint64_t offset) {
+    return ext->phys_block * APFS_BLOCK_SIZE + (offset - ext->logical_offset);
 }
 
 static int find_phys_extent(apfs_volume *vol, uint64_t paddr, uint64_t *out_start, apfs_j_phys_ext_val_t *out_val) {
@@ -107,7 +119,12 @@ static int adjust_block_refs(apfs_volume *vol, uint64_t paddr, uint64_t blocks, 
             return err;
         }
         if (val.refcnt + delta > 0) {
-            err = put_phys_extent(vol, paddr, part_len, val.owning_obj_id, val.refcnt + delta);
+            if (delta < 0 && val.refcnt + delta == 1) {
+                err = apfs_sm_keep_blocks(vol, paddr, part_len);
+            }
+            if (err == 0) {
+                err = put_phys_extent(vol, paddr, part_len, val.owning_obj_id, val.refcnt + delta);
+            }
         } else {
             if (paddr == start) {
                 err = delete_phys_extent(vol, paddr);
@@ -291,20 +308,11 @@ static int read_blocks(apfs_volume *vol, uint64_t id, uint8_t *dst, size_t count
                 cur = ext->logical_offset;
             }
             uint64_t part_end = extent_end(ext) < end ? extent_end(ext) : end;
-            while (cur < part_end) {
-                uint64_t block = round_down(cur);
-                uint64_t next = block + APFS_BLOCK_SIZE < part_end ? block + APFS_BLOCK_SIZE : part_end;
-                uint8_t *page = nullptr;
-                uint32_t slot = 0;
-                err = apfs_cache_get_data(vol, ext->phys_block + (block - ext->logical_offset) / APFS_BLOCK_SIZE,
-                                          (round_up(part_end) - block) / APFS_BLOCK_SIZE, &page, &slot);
-                if (err != 0) {
-                    return err;
-                }
-                memcpy(dst + (cur - offset), page + (cur - block), (size_t)(next - cur));
-                apfs_cache_release(&vol->cache, slot);
-                cur = next;
+            err = apfs_image_read(vol->fd, dst + (cur - offset), (size_t)(part_end - cur), image_offset(ext, cur));
+            if (err != 0) {
+                return err;
             }
+            cur = part_end;
         }
         if (len < EXTENT_BATCH) {
             memset(dst + (cur - offset), 0, (size_t)(end - cur));
@@ -411,38 +419,20 @@ static int add_blocks(apfs_volume *vol, uint64_t id, uint64_t offset, uint64_t p
     return err != 0 ? err : put_phys_extent(vol, paddr, blocks, id, 1);
 }
 
-// Gets how many of the blocks belong to the open transaction and to this stream only, so that they can be overwritten.
-static int count_writable(apfs_volume *vol, uint64_t paddr, uint64_t blocks, uint64_t *out) {
-    *out = 0;
-    bool is_new = false;
-    uint64_t run = apfs_sm_tx_data_run(vol, paddr, blocks, &is_new);
-    if (!is_new) {
-        return 0;
-    }
+// Gets whether the first of these blocks belongs to this stream only and can be overwritten, and how many of them are
+// the same in that.
+static int find_writable(apfs_volume *vol, uint64_t id, uint64_t paddr, uint64_t blocks, bool *out_is_writable,
+                         uint64_t *out_run) {
+    *out_is_writable = false;
     uint64_t start = 0;
     apfs_j_phys_ext_val_t val;
     int err = find_phys_extent(vol, paddr, &start, &val);
-    if (err == 0 && val.refcnt == 1) {
-        uint64_t rest = start + (val.len_and_kind & APFS_PEXT_LEN_MASK) - paddr;
-        *out = run < rest ? run : rest;
+    if (err != 0) {
+        return err;
     }
-    return err;
-}
-
-static int overwrite(apfs_volume *vol, uint64_t paddr, uint64_t start, const uint8_t *src, size_t count) {
-    for (size_t done = 0; done < count;) {
-        uint32_t in_block = (uint32_t)((start + done) & BLOCK_MASK);
-        size_t len = APFS_BLOCK_SIZE - in_block < count - done ? APFS_BLOCK_SIZE - in_block : count - done;
-        uint8_t *page = nullptr;
-        uint32_t slot = 0;
-        int err = apfs_cache_get(vol, paddr++, false, &page, &slot);
-        if (err != 0) {
-            return err;
-        }
-        apfs_cache_begin_write(&vol->cache, slot);
-        memcpy(page + in_block, src + done, len);
-        apfs_cache_end_write(&vol->cache, slot, true, false, vol->tx_xid);
-        done += len;
+    *out_run = MIN(blocks, start + (val.len_and_kind & APFS_PEXT_LEN_MASK) - paddr);
+    if (val.refcnt == 1) {
+        *out_run = apfs_sm_writable_run(vol, id, paddr, *out_run, out_is_writable);
     }
     return 0;
 }
@@ -504,7 +494,37 @@ static int alloc_run(apfs_volume *vol, const apfs_stream *stream, new_range *ran
     return apfs_sm_alloc_data(vol, (range->end - range->start) / APFS_BLOCK_SIZE, place, out_paddr, out_blocks);
 }
 
-// Writes what fits into one run of new blocks, and returns where it ends.
+static bool pinned_data(const apfs_volume *vol, uint64_t offset, size_t size) {
+    const uint64_t first = offset / APFS_BLOCK_SIZE;
+    return apfs_sm_is_pinned(vol, first, round_up(offset + size) / APFS_BLOCK_SIZE - first);
+}
+
+static int write_parts(const apfs_volume *vol, uint64_t offset, const struct iovec parts[static 3], size_t size) {
+    if (parts[1].iov_base && pwritev(vol->fd, parts, 3, (off_t)offset) == (ssize_t)size) {
+        return 0;
+    }
+    int err = 0;
+    for (size_t i = 0; i < 3u && err == 0; i++) {
+        const uint64_t end = offset + parts[i].iov_len;
+        err = parts[i].iov_base ? apfs_image_write(vol->fd, parts[i].iov_base, parts[i].iov_len, offset)
+                                : apfs_image_zero(vol->fd, offset, end, true);
+        offset = end;
+    }
+    return err;
+}
+
+static int write_data(apfs_volume *vol, const apfs_stream *stream, uint64_t offset,
+                      const struct iovec parts[static 3]) {
+    const size_t size = parts[0].iov_len + parts[1].iov_len + parts[2].iov_len;
+    int err = parts[1].iov_base && parts[1].iov_len == size ? apfs_image_write(vol->fd, parts[1].iov_base, size, offset)
+                                                            : write_parts(vol, offset, parts, size);
+    if (err == 0 && stream->is_file && parts[1].iov_base) {
+        apfs_note_cached_write(vol, size);
+    }
+    return err == -ENOSPC ? apfs_op_host_full(vol, round_up(size) / APFS_BLOCK_SIZE) : err;
+}
+
+// Writes what fits into one run of new blocks, and returns where it ends. Without `src` that is zeros.
 static int write_new_run(apfs_volume *vol, apfs_stream *stream, const uint8_t *src, uint64_t start, uint64_t end,
                          uint64_t *out_end) {
     const uint64_t limit = page_start(start) + MAX_RUN_BLOCKS * (uint64_t)APFS_BLOCK_SIZE;
@@ -527,16 +547,19 @@ static int write_new_run(apfs_volume *vol, apfs_stream *stream, const uint8_t *s
     if (run_end < end) {
         end = run_end;
     }
-    // The blocks that keep some of what they had.
-    const uint64_t head_end = round_up(start);
-    const uint64_t tail_start = round_down(end);
+    // What the blocks keep.
     uint8_t head[APFS_PAGE_SIZE];
     uint8_t tail[APFS_PAGE_SIZE];
-    if (first < head_end) {
-        err = read_blocks(vol, stream->id, head, (size_t)(head_end - first), first);
+    const size_t head_size = (size_t)(start - first);
+    const size_t tail_size = (size_t)(run_end - end);
+    err = read_blocks(vol, stream->id, head, head_size, first);
+    if (err == 0) {
+        err = read_blocks(vol, stream->id, tail, tail_size, end);
     }
-    if (err == 0 && tail_start < run_end) {
-        err = read_blocks(vol, stream->id, tail, (size_t)(run_end - tail_start), tail_start);
+    if (err == 0) {
+        err = write_data(
+            vol, stream, paddr * APFS_BLOCK_SIZE,
+            (struct iovec[]){{head, head_size}, {(void *)(uintptr_t)src, (size_t)(end - start)}, {tail, tail_size}});
     }
     if (err == 0 && first < stream->info.alloced_size) {
         err = remove_range(vol, stream, first, run_end);
@@ -545,25 +568,6 @@ static int write_new_run(apfs_volume *vol, apfs_stream *stream, const uint8_t *s
         return err;
     }
 
-    for (uint64_t block = first; block < run_end; block += APFS_BLOCK_SIZE) {
-        uint8_t *page = nullptr;
-        uint32_t slot = 0;
-        err = apfs_cache_alloc_begin(vol, paddr + (block - first) / APFS_BLOCK_SIZE, false, false, &page, &slot);
-        if (err != 0) {
-            return err;
-        }
-        if (block < head_end) {
-            memcpy(page, head + (block - first), APFS_BLOCK_SIZE);
-        } else if (block >= tail_start) {
-            memcpy(page, tail + (block - tail_start), APFS_BLOCK_SIZE);
-        }
-        uint64_t from = block > start ? block : start;
-        uint64_t to = block + APFS_BLOCK_SIZE < end ? block + APFS_BLOCK_SIZE : end;
-        if (from < to) {
-            memcpy(page + (from - block), src + (from - start), (size_t)(to - from));
-        }
-        apfs_cache_end_write(&vol->cache, slot, true, false, vol->tx_xid);
-    }
     if (run_end > stream->info.alloced_size) {
         stream->info.alloced_size = run_end;
     }
@@ -571,109 +575,310 @@ static int write_new_run(apfs_volume *vol, apfs_stream *stream, const uint8_t *s
     return add_blocks(vol, stream->id, first, paddr, blocks);
 }
 
-int apfs_stream_write(apfs_volume *vol, apfs_stream *stream, const void *buf, size_t count, uint64_t offset,
-                      bool *out_moved) {
-    const uint8_t *src = buf;
-    const uint64_t end = offset + count;
-    if (round_down(offset) > stream->info.alloced_size) {
-        int err = append_hole(vol, stream, round_down(offset));
-        if (err != 0) {
-            return err;
-        }
-        *out_moved = true;
-    }
-    for (uint64_t cur = offset; cur < end;) {
-        const uint64_t block = round_down(cur);
+// Finds what is the first part of the range: blocks in one piece that can be overwritten, or otherwise where new ones
+// have to go.
+static int find_part(apfs_volume *vol, const apfs_stream *stream, uint64_t start, uint64_t end, bool *out_is_writable,
+                     uint64_t *out_position, uint64_t *out_end) {
+    *out_is_writable = false;
+    *out_end = end;
+    end = MIN(end, stream->info.alloced_size);
+    for (uint64_t cur = start; cur < end;) {
         apfs_extent ext;
         size_t found = 0;
-        int err = 0;
-        if (block < stream->info.alloced_size) {
-            err = apfs_stream_get_extents(vol, stream->id, block, block + 1u, true, &ext, 1u, &found);
+        int err = apfs_stream_get_extents(vol, stream->id, cur, end, true, &ext, 1u, &found);
+        if (err != 0 || found == 0) {
+            return err;
         }
-        uint64_t writable = 0;
-        uint64_t paddr = 0;
-        if (err == 0 && found > 0) {
-            uint64_t mapped_end = round_up(end) < extent_end(&ext) ? round_up(end) : extent_end(&ext);
-            paddr = ext.phys_block + (block - ext.logical_offset) / APFS_BLOCK_SIZE;
-            err = count_writable(vol, paddr, (mapped_end - block) / APFS_BLOCK_SIZE, &writable);
-        }
+        cur = MAX(cur, ext.logical_offset);
+        const uint64_t block = round_down(cur);
+        const uint64_t blocks = (MIN(round_up(end), extent_end(&ext)) - block) / APFS_BLOCK_SIZE;
+        bool is_writable = false;
+        uint64_t run = 0;
+        err = find_writable(vol, stream->id, block_at(&ext, block), blocks, &is_writable, &run);
         if (err != 0) {
             return err;
         }
-        uint64_t next = block + writable * APFS_BLOCK_SIZE;
-        if (writable > 0) {
-            next = next < end ? next : end;
-            err = overwrite(vol, paddr, cur, src + (cur - offset), (size_t)(next - cur));
+        const uint64_t run_end = MIN(block + run * APFS_BLOCK_SIZE, end);
+        if (is_writable && cur == start) {
+            *out_is_writable = true;
+            *out_position = image_offset(&ext, cur);
+            *out_end = run_end;
+            return 0;
+        }
+        if (is_writable) {
+            *out_end = cur;
+            return 0;
+        }
+        cur = run_end;
+    }
+    return 0;
+}
+
+static int write_range(apfs_volume *vol, apfs_stream *stream, const uint8_t *src, uint64_t start, uint64_t end,
+                       bool *out_moved) {
+    for (uint64_t cur = start; cur < end;) {
+        bool is_writable = false;
+        uint64_t position = 0;
+        uint64_t part_end = 0;
+        int err = find_part(vol, stream, cur, end, &is_writable, &position, &part_end);
+        if (err != 0) {
+            return err;
+        }
+        const uint8_t *data = src + (cur - start);
+        if (is_writable) {
+            err = write_data(vol, stream, position,
+                             (struct iovec[]){{}, {(void *)(uintptr_t)data, (size_t)(part_end - cur)}, {}});
+            cur = part_end;
         } else {
-            err = write_new_run(vol, stream, src + (cur - offset), cur, end, &next);
+            err = write_new_run(vol, stream, data, cur, part_end, &cur);
             *out_moved = true;
         }
         if (err != 0) {
             return err;
         }
-        cur = next;
     }
-    if (end > stream->info.size) {
-        stream->info.size = end;
+    return 0;
+}
+
+// Zeros what the stream has in the range, except for holes.
+static int clear(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end, bool *out_moved) {
+    static const uint8_t zeros[APFS_PAGE_SIZE];
+    end = MIN(end, stream->info.alloced_size);
+    while (start < end) {
+        apfs_extent ext;
+        size_t found = 0;
+        int err = apfs_stream_get_extents(vol, stream->id, start, end, true, &ext, 1u, &found);
+        if (err != 0 || found == 0) {
+            return err;
+        }
+        start = MAX(start, ext.logical_offset);
+        bool is_writable = false;
+        uint64_t position = 0;
+        uint64_t part_end = 0;
+        err = find_part(vol, stream, start, MIN(extent_end(&ext), end), &is_writable, &position, &part_end);
+        if (err == 0 && is_writable) {
+            const size_t size = (size_t)(part_end - start);
+            err = apfs_image_zero(vol->fd, position, position + size, !pinned_data(vol, position, size));
+            if (err == -ENOSPC) {
+                return apfs_op_host_full(vol, round_up(size) / APFS_BLOCK_SIZE);
+            }
+        } else if (err == 0) {
+            part_end = MIN(part_end, page_start(start) + APFS_PAGE_SIZE);
+            err = write_range(vol, stream, zeros, start, part_end, out_moved);
+        }
+        if (err != 0) {
+            return err;
+        }
+        start = part_end;
     }
+    return 0;
+}
+
+// Programs can write to what follows the end of the file in the last page of a mapping, and blocks that are there for
+// later can have anything in them.
+static int clear_tail(apfs_volume *vol, apfs_stream *stream, uint64_t end, bool *out_moved) {
+    const uint64_t start = stream->info.size;
+    end = MIN(end, stream->info.alloced_size);
+    if (start < end && end - start <= APFS_PAGE_SIZE) {
+        uint8_t data[APFS_PAGE_SIZE];
+        const size_t size = (size_t)(end - start);
+        int err = read_blocks(vol, stream->id, data, size, start);
+        if (err != 0 || (data[0] == 0 && memcmp(data, data + 1, size - 1u) == 0)) {
+            return err;
+        }
+    }
+    return clear(vol, stream, start, end, out_moved);
+}
+
+int apfs_stream_write(apfs_volume *vol, apfs_stream *stream, const void *buf, size_t count, uint64_t offset,
+                      bool *out_moved) {
+    int err = clear_tail(vol, stream, offset, out_moved);
+    if (err == 0 && round_down(offset) > stream->info.alloced_size) {
+        err = append_hole(vol, stream, round_down(offset));
+        *out_moved = true;
+    }
+    if (err == 0) {
+        err = write_range(vol, stream, buf, offset, offset + count, out_moved);
+    }
+    if (err != 0) {
+        return err;
+    }
+    stream->info.size = MAX(stream->info.size, offset + count);
     stream->info.total_bytes_written += count;
     return 0;
 }
 
-static bool page_is_split(const apfs_extent *exts, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        if (exts[i].phys_block == 0) {
-            return false;
+static int map_run(apfs_volume *vol, const apfs_stream *stream, uint64_t page, uint64_t limit, apfs_map_kind kind,
+                   bool can_move, apfs_extent *run) {
+    apfs_extent exts[APFS_PAGE_BLOCKS];
+    size_t len = 0;
+    int err =
+        apfs_stream_get_extents(vol, stream->id, page, page + APFS_PAGE_SIZE, false, exts, APFS_PAGE_BLOCKS, &len);
+    if (err != 0 || len == 0) {
+        return err != 0 ? err : -EIO;
+    }
+    *run = (apfs_extent){.logical_offset = page};
+    const apfs_extent *ext = &exts[0];
+    const uint64_t end = MIN(page_start(extent_end(ext)), limit);
+    if (ext->phys_block != 0 && end > page && image_offset(ext, page) % APFS_PAGE_SIZE == 0) {
+        uint64_t blocks = (end - page) / APFS_BLOCK_SIZE;
+        const uint64_t block = block_at(ext, page);
+        if (kind != APFS_MAP_PRIVATE) {
+            bool writable = false;
+            err = find_writable(vol, stream->id, block, blocks, &writable, &blocks);
+            if (err != 0 || !writable) {
+                return err;
+            }
+        }
+        run->phys_block = block;
+        run->length = page_start(blocks * APFS_BLOCK_SIZE);
+    } else if (!can_move || (kind == APFS_MAP_PRIVATE && page + APFS_PAGE_SIZE > stream->info.alloced_size)) {
+        run->length = MAX(APFS_PAGE_SIZE, end - page);
+    } else if (kind != APFS_MAP_FAULT) {
+        for (size_t i = 0; i < len; i++) {
+            if (exts[i].phys_block == 0) {
+                const uint64_t hole_end = MIN(page_start(extent_end(&exts[i])), limit);
+                run->length = MAX(APFS_PAGE_SIZE, hole_end - page);
+            }
         }
     }
-    return len > 1u || (exts[0].phys_block - exts[0].logical_offset / APFS_BLOCK_SIZE) % APFS_PAGE_BLOCKS != 0;
-}
-
-int apfs_stream_find_split(apfs_volume *vol, const apfs_stream *stream, uint64_t *io_start, uint64_t *io_end) {
-    const uint64_t end = page_start(*io_end < stream->info.alloced_size ? *io_end : stream->info.alloced_size);
-    uint64_t first = page_end(*io_start);
-    uint64_t last = first;
-    while (last < end && last - first < MAX_RUN_BLOCKS * (uint64_t)APFS_BLOCK_SIZE) {
-        apfs_extent exts[APFS_PAGE_BLOCKS];
-        size_t len = 0;
-        int err =
-            apfs_stream_get_extents(vol, stream->id, last, last + APFS_PAGE_SIZE, false, exts, APFS_PAGE_BLOCKS, &len);
-        if (err != 0 || len == 0) {
-            return err != 0 ? err : -EIO;
-        }
-        if (page_is_split(exts, len)) {
-            last += APFS_PAGE_SIZE;
-        } else if (last > first) {
-            break;
-        } else {
-            first = len == 1u ? page_start(extent_end(&exts[0])) : last + APFS_PAGE_SIZE;
-            last = first;
-        }
-    }
-    *io_start = first;
-    *io_end = last;
     return 0;
 }
 
-int apfs_stream_join(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end) {
+static int apfs_stream_move(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end) {
     uint8_t *buf = malloc((size_t)(end - start));
     if (!buf) {
         return -ENOMEM;
     }
-    int err = read_blocks(vol, stream->id, buf, (size_t)(end - start), start);
-    for (uint64_t cur = start; cur < end && err == 0;) {
-        err = write_new_run(vol, stream, buf + (cur - start), cur, end, &cur);
+    int err = 0;
+    while (start < end && err == 0) {
+        apfs_extent ext;
+        size_t found = 0;
+        err = apfs_stream_get_extents(vol, stream->id, start, end, true, &ext, 1u, &found);
+        const uint64_t data = found > 0 ? MAX(page_start(ext.logical_offset), start) : end;
+        if (err != 0) {
+            break;
+        }
+        if (data > start) {
+            err = write_new_run(vol, stream, nullptr, start, data, &start);
+            continue;
+        }
+        const uint64_t data_end = MIN(page_end(extent_end(&ext)), end);
+        const size_t size = (size_t)(data_end - start);
+        ssize_t n = apfs_stream_read(vol, stream, buf, size, start);
+        if (n < 0) {
+            err = (int)n;
+            break;
+        }
+        memset(buf + n, 0, size - (size_t)n);
+        for (uint64_t from = start; start < data_end && err == 0;) {
+            err = write_new_run(vol, stream, buf + (start - from), start, data_end, &start);
+        }
     }
     free(buf);
     return err;
 }
 
-int apfs_stream_extend(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
-    stream->info.size = size;
-    return round_up(size) > stream->info.alloced_size ? append_hole(vol, stream, round_up(size)) : 0;
+int apfs_stream_align(apfs_volume *vol, apfs_stream *stream, apfs_map_request request, bool can_move, apfs_extent *out,
+                      size_t capacity, apfs_map_batch *batch, bool *out_moved) {
+    const bool shared = request.kind != APFS_MAP_PRIVATE;
+    const uint64_t file_end = page_end(stream->info.size);
+    const uint64_t file_pages = file_end / APFS_PAGE_SIZE;
+    uint64_t next = MIN(request.start, file_pages) * APFS_PAGE_SIZE;
+    uint64_t end = MIN(request.end, file_pages) * APFS_PAGE_SIZE;
+    *batch = (apfs_map_batch){};
+    if (request.kind == APFS_MAP_FAULT) {
+        if (request.fault < request.start || request.fault >= MIN(request.end, file_pages)) {
+            return -EFAULT;
+        }
+        const uint64_t fault = request.fault * APFS_PAGE_SIZE;
+        apfs_extent ext;
+        int err = find_extent_le(vol, stream->id, fault, &ext);
+        if (err != 0) {
+            return err;
+        }
+        next = MAX(next, MIN(fault, page_end(ext.logical_offset)));
+        if (extent_end(&ext) < stream->info.size) {
+            end = MIN(end, MAX(fault + APFS_PAGE_SIZE, page_start(extent_end(&ext))));
+        }
+    }
+    if (shared && next < end) {
+        const uint64_t id = stream->id;
+        int err = apfs_stream_unshare(vol, stream, stream->info.size);
+        if (err != 0) {
+            return err;
+        }
+        *out_moved = stream->id != id;
+    }
+    uint64_t remaining = MAX_RUN_BLOCKS * (uint64_t)APFS_BLOCK_SIZE;
+    uint64_t moved_end = 0;
+    uint64_t limit = end;
+    while (next < limit && batch->count < capacity) {
+        const uint64_t page = next;
+        apfs_extent run;
+        int err = map_run(vol, stream, page, limit, request.kind, can_move, &run);
+        if (err != 0) {
+            return err;
+        }
+        if (run.length != 0) {
+            if (run.phys_block != 0) {
+                out[batch->count++] = run;
+            }
+            next += run.length;
+            continue;
+        }
+        if (!shared && !*out_moved) {
+            err = apfs_stream_unshare(vol, stream, stream->info.size);
+            if (err != 0) {
+                return err;
+            }
+        }
+        const uint64_t pages = MIN(capacity - batch->count, remaining / APFS_PAGE_SIZE);
+        const uint64_t stop = MIN(limit, page + pages * APFS_PAGE_SIZE);
+        moved_end = page + APFS_PAGE_SIZE;
+        while (moved_end < stop) {
+            err = map_run(vol, stream, moved_end, stop, request.kind, can_move, &run);
+            if (err != 0) {
+                return err;
+            }
+            if (run.length != 0) {
+                break;
+            }
+            moved_end += APFS_PAGE_SIZE;
+        }
+        err = apfs_stream_move(vol, stream, page, moved_end);
+        if (err != 0) {
+            return err;
+        }
+        *out_moved = true;
+        remaining -= moved_end - page;
+        if (remaining == 0) {
+            limit = moved_end;
+        }
+    }
+    batch->next = next / APFS_PAGE_SIZE;
+    batch->done = next >= end;
+    if (shared && batch->count != 0 && extent_end(&out[batch->count - 1]) == file_end && moved_end != file_end) {
+        return apfs_stream_clear_last_page(vol, stream, out_moved);
+    }
+    return 0;
 }
 
-int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uint32_t max_extents, bool *out_done) {
+int apfs_stream_clear_last_page(apfs_volume *vol, apfs_stream *stream, bool *out_moved) {
+    return clear_tail(vol, stream, page_end(stream->info.size), out_moved);
+}
+
+int apfs_stream_extend(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
+    bool moved = false;
+    int err = clear_tail(vol, stream, page_end(size), &moved);
+    if (err == 0 && round_up(size) > stream->info.alloced_size) {
+        err = append_hole(vol, stream, round_up(size));
+    }
+    stream->info.size = size;
+    return err;
+}
+
+int apfs_stream_trim(apfs_volume *vol, apfs_stream *stream, uint64_t size, uint32_t max_extents, bool *out_done) {
     *out_done = false;
     const uint64_t keep = round_up(size);
     while (stream->info.alloced_size > keep) {
@@ -685,7 +890,7 @@ int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uin
         if (err != 0) {
             return err == -ENOENT ? -EIO : err;
         }
-        uint64_t start = last.logical_offset > keep ? last.logical_offset : keep;
+        uint64_t start = MAX(last.logical_offset, keep);
         err = remove_part(vol, stream->id, &last, start, extent_end(&last));
         if (err != 0) {
             return err;
@@ -694,26 +899,16 @@ int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uin
             stream->sparse_bytes -= extent_end(&last) - start;
         }
         stream->info.alloced_size = start;
-        if (stream->info.size > start) {
-            stream->info.size = start;
-        }
+        stream->info.size = MIN(stream->info.size, start);
     }
-    if (size < stream->info.size && size < keep) {
-        static const uint8_t zeros[APFS_BLOCK_SIZE];
-        apfs_extent ext;
-        size_t found = 0;
-        int err = apfs_stream_get_extents(vol, stream->id, size, size + 1u, true, &ext, 1u, &found);
-        if (err == 0 && found > 0) {
-            bool moved = false;
-            err = apfs_stream_write(vol, stream, zeros, (size_t)(keep - size), size, &moved);
-        }
-        if (err != 0) {
-            return err;
-        }
-    }
-    stream->info.size = size;
+    stream->info.size = MIN(stream->info.size, size);
     *out_done = true;
     return 0;
+}
+
+int apfs_stream_clear(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end) {
+    bool moved = false;
+    return clear(vol, stream, start, end, &moved);
 }
 
 int apfs_stream_punch(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end, uint64_t *out_end) {
@@ -756,43 +951,76 @@ int apfs_stream_punch(apfs_volume *vol, apfs_stream *stream, uint64_t start, uin
     return err != 0 ? err : put_extent(vol, stream->id, start, end - start, 0);
 }
 
+// Shared mappings go on writing to the blocks of the stream that they have, so the copy gets others.
+static int copy_mapped(apfs_volume *vol, const apfs_stream *stream, apfs_stream *copy, uint64_t end) {
+    int err = 0;
+    while (copy->info.alloced_size < end && err == 0) {
+        const uint64_t start = copy->info.alloced_size;
+        const uint64_t part_end = MIN(end, page_start(start) + MAX_RUN_BLOCKS * (uint64_t)APFS_BLOCK_SIZE);
+        uint8_t *buf = malloc((size_t)(part_end - start));
+        if (!buf) {
+            return -ENOMEM;
+        }
+        err = read_blocks(vol, stream->id, buf, (size_t)(part_end - start), start);
+        bool moved = false;
+        if (err == 0) {
+            err = write_range(vol, copy, buf, start, part_end, &moved);
+        }
+        free(buf);
+    }
+    return err;
+}
+
+static int share_blocks(apfs_volume *vol, apfs_stream *copy, const apfs_extent *ext, uint64_t end) {
+    const uint64_t start = copy->info.alloced_size;
+    const uint64_t paddr = block_at(ext, start);
+    copy->info.alloced_size = end;
+    int err = put_extent(vol, copy->id, start, end - start, paddr);
+    return err != 0 ? err : adjust_block_refs(vol, paddr, (end - start) / APFS_BLOCK_SIZE, 1);
+}
+
 int apfs_stream_copy(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
     const uint64_t end = round_up(size);
-    const uint64_t id = vol->vsb.apfs_next_obj_id++;
+    apfs_stream copy = {.id = vol->vsb.apfs_next_obj_id++, .info = stream->info, .is_file = stream->is_file};
+    copy.info.alloced_size = 0;
     vol->vsb_dirty = true;
-    uint64_t copied = 0;
-    uint64_t sparse = 0;
-    while (copied < end) {
+    while (copy.info.alloced_size < end) {
         apfs_extent exts[EXTENT_BATCH];
         size_t len = 0;
-        int err = apfs_stream_get_extents(vol, stream->id, copied, end, false, exts, EXTENT_BATCH, &len);
+        int err =
+            apfs_stream_get_extents(vol, stream->id, copy.info.alloced_size, end, false, exts, EXTENT_BATCH, &len);
+        for (size_t i = 0; i < len && err == 0; i++) {
+            const uint64_t ext_end = MIN(extent_end(&exts[i]), end);
+            if (exts[i].phys_block == 0) {
+                err = append_hole(vol, &copy, ext_end);
+            }
+            while (copy.info.alloced_size < ext_end && err == 0) {
+                const uint64_t start = copy.info.alloced_size;
+                bool is_mapped = false;
+                const uint64_t run =
+                    apfs_sm_mapped_run(vol, block_at(&exts[i], start), (ext_end - start) / APFS_BLOCK_SIZE, &is_mapped);
+                const uint64_t run_end = start + run * APFS_BLOCK_SIZE;
+                err =
+                    is_mapped ? copy_mapped(vol, stream, &copy, run_end) : share_blocks(vol, &copy, &exts[i], run_end);
+            }
+        }
         if (err != 0) {
             return err;
-        }
-        for (size_t i = 0; i < len; i++) {
-            uint64_t start = exts[i].logical_offset;
-            copied = extent_end(&exts[i]) < end ? extent_end(&exts[i]) : end;
-            err = put_extent(vol, id, start, copied - start, exts[i].phys_block);
-            if (err == 0 && exts[i].phys_block != 0) {
-                err = adjust_block_refs(vol, exts[i].phys_block, (copied - start) / APFS_BLOCK_SIZE, 1);
-            } else if (err == 0) {
-                sparse += copied - start;
-            }
-            if (err != 0) {
-                return err;
-            }
         }
         if (len < EXTENT_BATCH) {
             break;
         }
     }
-    stream->id = id;
-    stream->sparse_bytes = sparse;
-    stream->info.alloced_size = copied;
-    if (stream->info.size > copied) {
-        stream->info.size = copied;
-    }
+    copy.info.size = MIN(copy.info.size, copy.info.alloced_size);
+    *stream = copy;
     return 0;
+}
+
+int apfs_stream_drop_ref(apfs_volume *vol, uint64_t id, uint32_t refs) {
+    if (refs == 2u) {
+        apfs_sm_keep_stream(vol, id);
+    }
+    return apfs_stream_set_refs(vol, id, refs - 1u);
 }
 
 int apfs_stream_unshare(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
@@ -806,5 +1034,5 @@ int apfs_stream_unshare(apfs_volume *vol, apfs_stream *stream, uint64_t size) {
     if (err == 0) {
         err = apfs_stream_set_refs(vol, stream->id, 1u);
     }
-    return err != 0 ? err : apfs_stream_set_refs(vol, id, refs - 1u);
+    return err != 0 ? err : apfs_stream_drop_ref(vol, id, refs);
 }

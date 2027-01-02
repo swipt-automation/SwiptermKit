@@ -38,11 +38,8 @@ void jit_unlock(void);
 
 // Has the debugger detach unless the program needed it by now.
 void jit_detach(void);
-// Makes no more code executable, and has the debugger detach, which would keep the faults of such pages.
-void jit_disable(void);
-
-// Receives the faults of such pages as soon as there are some. Returns whether it does.
-bool jit_listen(void);
+void jit_watch_pressure(void);
+bool jit_handle_exception(uintptr_t address, uint64_t id, thread_t thread, arm_thread_state64_t *state);
 // Whether the system runs out of memory.
 extern _Atomic bool jit_pressure;
 bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *state, thread_t thread,

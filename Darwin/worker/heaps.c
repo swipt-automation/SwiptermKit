@@ -21,6 +21,8 @@ static void arena_unmap(void *address, size_t size) {
 
 const heap_pages heap_arena_pages = {.map = arena_map, .unmap = arena_unmap};
 DARWIN_UNGATED(heap_arena_pages)
+const heap_pages heap_runtime_pages = {.map = arena_map, .unmap = arena_unmap_heap};
+DARWIN_UNGATED(heap_runtime_pages)
 
 static heap_space process_space = {.pages = &heap_kernel_pages};
 static heap process_heap = {.space = &process_space};

@@ -260,8 +260,10 @@ static int call_open_directory(const char *path, int *fd) {
     if (*fd < 0) {
         return SQLITE_CANTOPEN;
     }
-    if (darwin_vfd_is_virtual(*fd)) {
-        darwin_vfd_fsync(*fd, false);
+    // With a descriptor that is not open, the fsync of SQLite fails as well.
+    if (darwin_vfd_is_virtual(*fd) && darwin_vfd_fsync(*fd, false) != 0) {
+        call_close(*fd);
+        *fd = -1;
     }
     return SQLITE_OK;
 }

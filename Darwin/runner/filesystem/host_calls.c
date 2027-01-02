@@ -6,6 +6,7 @@
 #include "runner/filesystem/host_calls.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/filesystem/host_files.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
@@ -26,6 +27,7 @@
 #include <sys/attr.h>
 #include <sys/clonefile.h>
 #include <sys/kauth.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <unistd.h>
@@ -52,8 +54,6 @@ typedef enum : uint8_t {
     ON_FILE,
     // Two of them.
     ON_FILES,
-    // One that the kernel has to know.
-    ON_HOST_FILE,
     // One of a directory to enter.
     ON_DIRECTORY,
     ON_PATH,
@@ -576,30 +576,61 @@ static int host_fchmod_extended(int fd, uid_t owner, gid_t group, int mode, void
     return apply_extended_security(&node, fd, list);
 }
 
+#ifdef DARWIN_WORKER
+// A host library can keep the mapping when the program ends.
+static void *host_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
+    DARWIN_HOST_BYPASS;
+    if ((flags & MAP_ANON) != 0) {
+        return mmap(address, size, protection, flags, fd, offset);
+    }
+    if ((flags & MAP_SHARED) != 0 && (protection & PROT_WRITE) != 0) {
+        shim_fail(ENOTSUP);
+        return MAP_FAILED;
+    }
+    int copy = darwin_vfd_open_copy(fd);
+    if (copy < 0) {
+        shim_fail(copy == -EBADF ? EACCES : -copy);
+        return MAP_FAILED;
+    }
+    void *mapped = mmap(address, size, protection, flags, copy, offset);
+    HOST_CALL(close(copy));
+    return mapped;
+}
+#endif
+
 // MARK: - Extensions
 
 // A process that gets an extension opens the file by itself.
 static char *host_sandbox_extension_issue_file(const char *extension, const char *path, uint32_t flags) {
     DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
-    const char *target = darwin_host_path_publish(path, published) ? published : path;
-    return sandbox_extension_issue_file(extension, target, flags);
+    int status = darwin_host_path_publish(extension, path, published);
+    if (status < 0) {
+        return nullptr;
+    }
+    return sandbox_extension_issue_file(extension, status > 0 ? published : path, flags);
 }
 
 static char *host_sandbox_extension_issue_file_to_process(const char *extension, const char *path, uint32_t flags,
                                                           const audit_token_t *process) {
     DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
-    const char *target = darwin_host_path_publish(path, published) ? published : path;
-    return sandbox_extension_issue_file_to_process(extension, target, flags, process);
+    int status = darwin_host_path_publish(extension, path, published);
+    if (status < 0) {
+        return nullptr;
+    }
+    return sandbox_extension_issue_file_to_process(extension, status > 0 ? published : path, flags, process);
 }
 
 static char *host_sandbox_extension_issue_file_to_process_by_pid(const char *extension, const char *path,
                                                                  uint32_t flags, pid_t pid) {
     DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
-    const char *target = darwin_host_path_publish(path, published) ? published : path;
-    return sandbox_extension_issue_file_to_process_by_pid(extension, target, flags, pid);
+    int status = darwin_host_path_publish(extension, path, published);
+    if (status < 0) {
+        return nullptr;
+    }
+    return sandbox_extension_issue_file_to_process_by_pid(extension, status > 0 ? published : path, flags, pid);
 }
 
 // MARK: - Table
@@ -640,15 +671,15 @@ static const host_call calls[DARWIN_HOST_CALL_COUNT] = {
     [CALL(fsync)] = {ON_FILE, 0, nullptr},
     [CALL(fdatasync)] = {ON_FILE, 0, nullptr},
 #ifdef DARWIN_WORKER
-    // The library can keep the memory when the program ends.
-    [CALL(mmap)] = {ON_HOST_FILE, 4, nullptr},
+    [CALL(mmap)] = {ON_FILE, 4, host_mmap},
 #else
     [CALL(mmap)] = {ON_FILE, 4, nullptr},
     [CALL(munmap)] = {ALWAYS, 0, nullptr},
     [CALL(msync)] = {ALWAYS, 0, nullptr},
 #endif
-    [CALL(sendfile)] = {ON_HOST_FILE, 0, nullptr},
-    [CALL(fileport_makeport)] = {ON_HOST_FILE, 0, nullptr},
+    [CALL(sendfile)] = {ON_FILE, 0, nullptr},
+    [CALL(fileport_makeport)] = {ALWAYS, 0, nullptr},
+    [CALL(fileport_makefd)] = {ALWAYS, 0, host_fileport_makefd},
     [CALL(stat)] = {ON_PATH, 0, nullptr},
     [CALL(lstat)] = {ON_PATH, 0, nullptr},
     [CALL(fstat)] = {ON_FILE, 0, nullptr},
@@ -764,7 +795,6 @@ static bool concerns(uint16_t index, const uintptr_t *arguments) {
     const uintptr_t *argument = &arguments[call->argument];
     switch (call->kind) {
     case UNUSED:
-    case ON_HOST_FILE:
         return false;
     case ON_FILE: {
         int fd = (int)argument[0];
@@ -894,9 +924,6 @@ static uintptr_t dispatch(uint16_t index, call_form form, uintptr_t arguments[AR
     {
         DARWIN_HOST_BYPASS;
         bool concerned = HOST_CALL((int)concerns(index, arguments));
-        if (call->kind == ON_HOST_FILE) {
-            HOST_CALL((darwin_vfd_use_host((int)arguments[call->argument]), 0));
-        }
         if (!concerned) {
             uintptr_t result = invoke(originals[index][form], arguments);
             if ((int)result == 0) {

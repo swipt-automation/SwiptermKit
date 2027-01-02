@@ -245,11 +245,11 @@ static int host_host_path(const darwin_node *node, char host[PATH_MAX]) {
     return 0;
 }
 
-static int host_materialize(const darwin_node *node, bool, char host[PATH_MAX]) {
+static int host_materialize(const darwin_node *node, char host[PATH_MAX]) {
     return host_host_path(node, host);
 }
 
-static void host_release(const darwin_node *, bool) {}
+static void host_release(const darwin_node *) {}
 
 // MARK: - Attributes
 

@@ -138,10 +138,17 @@ static void take_part(snapshot *snapshot, fork_region *run, const arena_region *
         return;
     }
     if (region->inheritance == VM_INHERIT_SHARE && !jit) {
-        add_memory(snapshot, (fork_region){.kind = FORK_REGION_SHARED,
-                                           .protection = region->protection ?: VM_PROT_READ,
-                                           .address = region->address,
-                                           .size = region->size});
+        uintptr_t end = region->address + region->size;
+        for (uintptr_t start = region->address; start < end && !snapshot->error;) {
+            uintptr_t limit = end;
+            if (!darwin_vfd_shared_range(start, &limit)) {
+                add_memory(snapshot, (fork_region){.kind = FORK_REGION_SHARED,
+                                                   .protection = region->protection ?: VM_PROT_READ,
+                                                   .address = start,
+                                                   .size = limit - start});
+            }
+            start = limit;
+        }
         return;
     }
     // The child gets JIT memory as data, and executes it with pages of its own.

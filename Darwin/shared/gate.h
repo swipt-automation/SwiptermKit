@@ -37,7 +37,7 @@ typedef struct darwin_gate {
     // The arguments x0 to x8, the function and where it returns to.
     uintptr_t frame[11];
     volatile bool inside;
-    // Whether the call starts over when a handler with SA_RESTART interrupted its wait.
+    // Whether the call starts over when a handler with SA_RESTART interrupted its wait, or in a worker only the host.
     bool restarts;
     // Only while it is inside.
     volatile bool cancelable;
@@ -62,6 +62,8 @@ typedef struct darwin_gate {
     bool suspended;
     // One of the runtime, which others wait for inside.
     bool serves;
+    // Whether another thread is about to cancel this one, which pthread_testcancel(3) may not know yet.
+    _Atomic bool canceling;
     // Unless it is 0, the hooks in libsystem_kernel leave the calls of the thread to the host outside of the layer too.
     volatile uint32_t host_bypass;
 
@@ -188,7 +190,11 @@ void darwin_gate_serve(void);
 // its wait.
 void darwin_gate_defer(int number, const siginfo_t *info, ucontext_t *context);
 // Fills in the description of a signal that was kept.
-void darwin_gate_recall(int number, siginfo_t *info, ucontext_t *context);
+void darwin_gate_recall(int number, siginfo_t *info);
+// For a signal that arrives outside. Returns what its handler blocks in addition to its own mask, which is the mask of
+// the wait that the signal ended, and has `context` return to the one from before that wait (xnu-12377.121.6,
+// bsd/kern/kern_sig.c, postsig_locked).
+sigset_t darwin_gate_catch(ucontext_t *context);
 // Whether the signal of a fault that came inside may as well be one that another process or the program sent. It may
 // until the instruction keeps coming back, and what it signaled so far is then no longer kept.
 bool darwin_gate_doubts(ucontext_t *context);
@@ -208,8 +214,15 @@ void darwin_gate_mask(int how, const sigset_t *set, sigset_t *old);
 // Has a signal that was kept wait in the kernel for whatever the process becomes. The thread blocks it.
 void darwin_gate_repost(void);
 
-// Has `thread` notice at its next cancellation point that it was canceled.
-void darwin_gate_cancel(mach_port_t thread);
+typedef enum {
+    DARWIN_CANCEL_BEGINS,
+    DARWIN_CANCEL_SUCCEEDED,
+    DARWIN_CANCEL_FAILED,
+} darwin_cancel_stage;
+
+// Has `thread` notice at its next cancellation point that it was canceled. Comes before and after pthread_cancel(3),
+// which may end the wait of the thread itself.
+void darwin_gate_cancel(mach_port_t thread, darwin_cancel_stage stage);
 
 // Tells whether a handler of the program for the signal interrupts system calls.
 extern bool (*darwin_signal_interrupts)(int number);

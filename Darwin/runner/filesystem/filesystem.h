@@ -76,8 +76,6 @@ int shim_chdir(const char *path);
 void darwin_leave_host_directory(bool thread);
 // Whether fchdir(2) may enter what the descriptor stands for. Returns false with errno.
 bool darwin_directory_permitted(int fd);
-// fchdir(2) without this check.
-int darwin_directory_enter(int fd, bool thread);
 // Gives the program that replaces the calling one the directory of the calling thread, which has none of its own
 // afterwards.
 void darwin_directory_hand_over(void);

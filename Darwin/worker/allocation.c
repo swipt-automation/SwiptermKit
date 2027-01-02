@@ -615,7 +615,7 @@ void allocation_reset(void) {
 
     allocation_state *allocation = state();
     memset(allocation, 0, sizeof(*allocation));
-    allocation->runtime_space.pages = &heap_arena_pages;
+    allocation->runtime_space.pages = &heap_runtime_pages;
     allocation->runtime.space = &allocation->runtime_space;
     allocation->program_space.pages = &heap_arena_pages;
     initialize_zone(&allocation->main, name);

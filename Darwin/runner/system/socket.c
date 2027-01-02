@@ -250,7 +250,7 @@ static int shim_connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t 
     }
     return wait_connectx(fd, &copy, association, flags, vectors, count, size, connection);
 }
-DARWIN_CALL(connectx)
+DARWIN_CALL_CANCELABLE(connectx)
 
 static int shim_listen(int fd, int backlog) {
     if (!darwin_sandbox_permits_network("network-inbound", fd, nullptr, nullptr, nullptr)) {

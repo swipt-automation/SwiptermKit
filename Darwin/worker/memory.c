@@ -175,11 +175,7 @@ void *darwin_mmap_code(void *address, size_t size, int protection, int flags, in
 }
 DARWIN_ENTRY(darwin_mmap_code)
 
-static int shim_munmap(void *address, size_t size) {
-    darwin_vfd_munmap(address, size);
-    return arena_munmap(address, size);
-}
-WORKER_CALL(munmap)
+WORKER_CALL_AS(munmap, arena_munmap)
 
 static int shim_madvise(void *address, size_t size, int advice) {
     if (!jit_contains((uintptr_t)address, size)) {
@@ -244,6 +240,9 @@ static kern_return_t protect_part(const code_range *part, bool set_maximum, vm_p
     kern_return_t result;
     switch (part->kind) {
     case CODE_NONE:
+        if (darwin_vfd_protect(part->address, part->size, set_maximum, protection, &result)) {
+            return result;
+        }
         if (executable) {
             return jit_adopt(part->address, part->size, protection, VM_PROT_ALL) == 0 ? KERN_SUCCESS
                                                                                       : KERN_PROTECTION_FAILURE;
@@ -286,6 +285,7 @@ static int shim_mprotect(void *address, size_t size, int protection) {
     case KERN_PROTECTION_FAILURE:
         return shim_fail(EACCES);
     case KERN_INVALID_ADDRESS:
+    case KERN_RESOURCE_SHORTAGE:
         return shim_fail(ENOMEM);
     default:
         return shim_fail(EINVAL);
@@ -347,7 +347,7 @@ static kern_return_t shim_mach_vm_deallocate(vm_map_t task, mach_vm_address_t ad
         return mach_vm_deallocate(task, address, size);
     }
     mach_vm_address_t start = address & ~(mach_vm_address_t)(DARWIN_PAGE_SIZE - 1);
-    return !size || shim_munmap((void *)start, address + size - start) == 0 ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
+    return !size || arena_munmap((void *)start, address + size - start) == 0 ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
 }
 WORKER_CALL(mach_vm_deallocate)
 WORKER_CALL_AS(vm_deallocate, shim_mach_vm_deallocate)
@@ -362,6 +362,14 @@ static kern_return_t place(vm_map_t task, mach_vm_address_t *address, mach_vm_si
                 return KERN_NO_SPACE;
             }
             arena_claim(*address, size);
+            if (flags & VM_FLAGS_OVERWRITE) {
+                uintptr_t start = page_of(*address);
+                kern_return_t result = map(address, flags);
+                if (result == KERN_SUCCESS) {
+                    darwin_vfd_munmap((void *)start, size);
+                }
+                return result;
+            }
         }
         return map(address, flags);
     }

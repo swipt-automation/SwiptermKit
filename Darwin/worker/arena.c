@@ -98,6 +98,13 @@ static bool clear_range(uintptr_t address, size_t size) {
     return mmap((void *)address, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
 }
 
+void arena_clear(uintptr_t address, size_t size) {
+    if (!clear_range(address, size)) {
+        worker_taint();
+        (_exit)(0);
+    }
+}
+
 static arena_page_map *map_for(uintptr_t address, size_t size) {
     if (arena_data_range(address, size)) {
         return &worker_control->data;
@@ -727,7 +734,7 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
     if (!(flags & MAP_ANON) && fd >= 0 && darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_mmap(hint, size, protection, flags, fd, offset);
     }
-    return arena_mmap_host(hint, size, protection, flags, fd, offset, !(flags & MAP_ANON));
+    return darwin_vfd_map_host(hint, size, protection, flags, fd, offset);
 }
 DARWIN_ENTRY(arena_mmap)
 
@@ -751,6 +758,12 @@ void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flag
 }
 DARWIN_ENTRY(arena_mmap_aligned)
 
+void arena_unmap_heap(void *address, size_t size) {
+    arena_lock();
+    release_or_exit(&worker_control->data, (uintptr_t)address, size);
+    arena_unlock();
+}
+
 int arena_munmap(void *start, size_t size) {
     uintptr_t address = (uintptr_t)start;
     size_t length = DARWIN_PAGE_ROUND(size);
@@ -758,30 +771,29 @@ int arena_munmap(void *start, size_t size) {
         errno = EINVAL;
         return -1;
     }
-    darwin_vfd_munmap(start, size);
     if (!arena_contains(start) && !arena_file_range(address, 1)) {
         return munmap(start, size);
     }
+    arena_page_map *map = nullptr;
     if (arena_image_overlaps(address, length)) {
         worker_taint();
-        if (arena_image_range(address, length)) {
-            arena_lock();
-            bool released = release(nullptr, address, length);
-            arena_unlock();
-            return released ? 0 : -1;
+        if (!arena_image_range(address, length)) {
+            errno = EINVAL;
+            return -1;
         }
+    } else if (!(map = map_for(address, length))) {
         errno = EINVAL;
         return -1;
     }
-    arena_page_map *map = map_for(address, length);
-    if (!map) {
-        errno = EINVAL;
-        return -1;
-    }
-    arena_lock();
-    bool released = release(map, address, length);
-    arena_unlock();
-    return released ? 0 : -1;
+    return darwin_vfd_unmap(address, length,
+                            ^bool {
+                                arena_lock();
+                                bool released = release(map, address, length);
+                                arena_unlock();
+                                return released;
+                            })
+               ? 0
+               : -1;
 }
 DARWIN_ENTRY(arena_munmap)
 

@@ -261,21 +261,23 @@ static void invoke(darwin_system_call *call, uintptr_t address, function kind, c
 }
 
 static const char *name_of(int number) {
-#ifdef DARWIN_WORKER
     // osfmk/kern/syscall_sw.c, mach_trap_table
     switch (number) {
+#ifdef DARWIN_WORKER
     case -10:
         return "_kernelrpc_mach_vm_allocate_trap";
+#endif
     case -12:
         return "_kernelrpc_mach_vm_deallocate_trap";
     case -14:
         return "_kernelrpc_mach_vm_protect_trap";
+#ifdef DARWIN_WORKER
     case -15:
         return "_kernelrpc_mach_vm_map_trap";
+#endif
     default:
         break;
     }
-#endif
     return number > 0 && (size_t)number < sizeof(functions) / sizeof(*functions) ? functions[number].name : nullptr;
 }
 

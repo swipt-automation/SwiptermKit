@@ -3,6 +3,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/loader/image.h"
 #include "runner/process/limits.h"
+#include "runner/process/threads.h"
 #include "runner/runtime.h"
 #include "runner/services/control.h"
 #include "runner/shim.h"
@@ -68,6 +69,10 @@ static void fork_parent(void) {
 }
 
 static void fork_child(void) {
+    darwin_gates_forked();
+    if (darwin_faults_start()) {
+        _exit(127);
+    }
     darwin_fork_child();
     fork_done(true);
     darwin_control_forked();

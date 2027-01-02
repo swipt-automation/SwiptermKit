@@ -20,6 +20,7 @@ typedef struct heap_zone {
 
 // Memory of the arena, which belongs to the program.
 extern const heap_pages heap_arena_pages;
+extern const heap_pages heap_runtime_pages;
 
 typedef _Atomic(malloc_zone_t *) zone_entry;
 

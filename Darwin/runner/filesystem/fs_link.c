@@ -53,7 +53,9 @@ static int connect_fs_sock(const char *run_path) {
     return fd;
 }
 
-static int recv_hello(int sock, fs_hello_rsp *rsp, int *fds, size_t expected_fds) {
+enum : size_t { HELLO_FDS = 5 };
+
+static int recv_hello(int sock, bool forked, fs_hello_rsp *rsp, int fds[HELLO_FDS]) {
     struct iovec iov = {rsp, sizeof(*rsp)};
     _Alignas(struct cmsghdr) char cbuf[CMSG_SPACE(8 * sizeof(int))];
     struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf)};
@@ -72,7 +74,7 @@ static int recv_hello(int sock, fs_hello_rsp *rsp, int *fds, size_t expected_fds
         size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
         const int *in = (const int *)CMSG_DATA(c);
         for (size_t i = 0; i < count; ++i) {
-            if (got_fds < expected_fds) {
+            if (got_fds < HELLO_FDS) {
                 fds[got_fds++] = in[i];
             } else {
                 HOST_CALL((close)(in[i]));
@@ -94,7 +96,7 @@ static int recv_hello(int sock, fs_hello_rsp *rsp, int *fds, size_t expected_fds
         }
         return -rsp->error;
     }
-    if (got_fds != expected_fds) {
+    if (got_fds != (forked ? 2 : HELLO_FDS)) {
         for (size_t i = 0; i < got_fds; ++i) {
             HOST_CALL((close)(fds[i]));
         }
@@ -116,9 +118,9 @@ int fs_link_connect(dev_t, const char *run_path, fs_link *link) {
     };
     int err = -darwin_write_all(sock, &req, sizeof(req));
     fs_hello_rsp rsp = {};
-    int fds[5] = {-1, -1, -1, -1, -1};
+    int fds[HELLO_FDS] = {-1, -1, -1, -1, -1};
     if (err == 0) {
-        err = recv_hello(sock, &rsp, fds, mapped ? 2 : 5);
+        err = recv_hello(sock, mapped, &rsp, fds);
     }
     if (err != 0) {
         HOST_CALL((close)(sock));
@@ -133,14 +135,14 @@ int fs_link_connect(dev_t, const char *run_path, fs_link *link) {
     link->ring = err == 0 ? ring : nullptr;
     HOST_CALL((close)(fds[0]));
     if (!mapped) {
-        link->image_fd = fds[3];
+        link->image_fd = fds[4];
         link->shm_size = rsp.shm_size;
         void *shm, *offsets;
         int status =
             HOST_CALL((shm = mmap(nullptr, rsp.shm_size, PROT_READ, MAP_SHARED, fds[2], 0)) == MAP_FAILED ? -1 : 0);
         if (!status) {
             status = HOST_CALL(
-                (offsets = mmap(nullptr, FS_OFFSETS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fds[4], 0)) == MAP_FAILED
+                (offsets = mmap(nullptr, FS_OFFSETS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fds[3], 0)) == MAP_FAILED
                     ? -1
                     : 0);
             if (!status) {
@@ -152,7 +154,7 @@ int fs_link_connect(dev_t, const char *run_path, fs_link *link) {
         }
         err = err ?: status;
         HOST_CALL((close)(fds[2]));
-        HOST_CALL((close)(fds[4]));
+        HOST_CALL((close)(fds[3]));
     }
     return err;
 }

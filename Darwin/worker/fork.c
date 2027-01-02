@@ -238,11 +238,15 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     darwin_fd_unlimited_restored();
     error = payload_take_files(ports, fds, launch->state.fd_count, launch->state.has_virtual_cwd, error_message);
     if (!error) {
+        darwin_client_begin(worker_process.broker);
         error = darwin_error(error_message, "receive", "the open files",
                              darwin_vfd_import(worker_process.id, launch->state.transfer));
     }
     if (!error) {
         darwin_resource_fork_child();
+        error = darwin_error(error_message, "restore", "the shared mappings", darwin_vfd_mappings_forked());
+    }
+    if (!error) {
         error =
             darwin_error(error_message, "publish", "the process", darwin_slot_publish(darwin_self, worker_process.id));
     }

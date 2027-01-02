@@ -186,7 +186,9 @@ static void receive(darwin_broker *broker, broker_packet *packet) {
         if (item->channel == message->local) {
             worker_message(broker, item, message);
         } else if (item->port == message->local) {
-            if (item->claim && (message->kind == BROKER_READY || message->kind == BROKER_FAIL)) {
+            if (message->kind == BROKER_BEGIN) {
+                item->begun = true;
+            } else if (item->claim && (message->kind == BROKER_READY || message->kind == BROKER_FAIL)) {
                 claim_ready(broker, item, message);
             } else if (item->claim && allowed_early(message->kind)) {
                 process_message(broker, item, item->claim->process, message);

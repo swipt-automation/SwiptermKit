@@ -60,8 +60,7 @@ static process_source *process_watch(dispatch_source_t source) {
 static dispatch_source_t shim_dispatch_source_create(dispatch_source_type_t type, uintptr_t handle, uintptr_t mask,
                                                      dispatch_queue_t queue) __attribute__((ns_returns_retained)) {
     if (type != DISPATCH_SOURCE_TYPE_PROC) {
-        darwin_host_file_source(type, handle);
-        return dispatch_source_create(type, handle, mask, queue);
+        return darwin_host_file_source_create(type, handle, mask, queue);
     }
     const uintptr_t flags = NOTE_EXIT | NOTE_FORK | NOTE_EXEC | NOTE_SIGNAL | NOTE_EXITSTATUS;
     if (!handle || !mask || (mask & ~flags)) {
@@ -122,7 +121,11 @@ WORKER_SHIM(dispatch_source_cancel)
 
 static uintptr_t shim_dispatch_source_get_handle(dispatch_source_t source) {
     process_source *watch = process_watch(source);
-    return watch ? watch->handle : dispatch_source_get_handle(source);
+    if (watch) {
+        return watch->handle;
+    }
+    uintptr_t handle;
+    return darwin_host_file_source_handle(source, &handle) ? handle : dispatch_source_get_handle(source);
 }
 WORKER_SHIM(dispatch_source_get_handle)
 

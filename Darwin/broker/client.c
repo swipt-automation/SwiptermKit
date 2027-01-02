@@ -208,6 +208,12 @@ void darwin_client_assignment_dispose(darwin_assignment *assignment) {
 }
 DARWIN_ENTRY(darwin_client_assignment_dispose)
 
+int darwin_client_begin(mach_port_t broker) {
+    broker_message message = {.kind = BROKER_BEGIN};
+    return notify(broker, &message);
+}
+DARWIN_ENTRY(darwin_client_begin)
+
 int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_port_t *events_out) {
     mach_port_t events;
     if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &events) != KERN_SUCCESS) {

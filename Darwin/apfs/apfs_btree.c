@@ -5,7 +5,6 @@
 #include <string.h>
 
 enum {
-    BTREE_MAX_DEPTH = 8,
     BTREE_MAX_KEYS_PER_NODE = 256,
 };
 
@@ -442,7 +441,7 @@ int apfs_omap_lookup(apfs_volume *vol, uint64_t omap_tree_paddr, uint64_t oid, u
     apfs_omap_key_t target = {.ok_oid = oid, .ok_xid = max_xid};
     uint64_t cur_paddr = omap_tree_paddr;
 
-    for (int depth = 0; depth < BTREE_MAX_DEPTH; depth++) {
+    for (int depth = 0; depth < APFS_BTREE_MAX_DEPTH; depth++) {
         uint8_t *page = nullptr;
         uint32_t slot = 0;
         int err = apfs_cache_get(vol, cur_paddr, true, &page, &slot);
@@ -491,7 +490,7 @@ int apfs_btree_lookup_with_next(apfs_volume *vol, const apfs_btree_ctx *bctx, co
                                 void *val_buf, uint16_t *io_vlen, uint64_t *out_next_jkey) {
     uint64_t cur_oid = bctx->root_oid;
     bool is_rightmost = true;
-    for (int depth = 0; depth < BTREE_MAX_DEPTH; depth++) {
+    for (int depth = 0; depth < APFS_BTREE_MAX_DEPTH; depth++) {
         uint64_t paddr = 0;
         int err = resolve_node_paddr(vol, bctx, cur_oid, &paddr);
         if (err != 0) {
@@ -639,7 +638,7 @@ int apfs_btree_lookup_drec(apfs_volume *vol, const apfs_btree_ctx *bctx, const v
                            uint64_t dir_ino, uint32_t hash, const char *name, size_t name_len, uint8_t *out_key,
                            uint16_t *out_klen, uint8_t *out_val, uint16_t *io_vlen) {
     uint64_t cur_oid = bctx->root_oid;
-    for (int depth = 0; depth < BTREE_MAX_DEPTH; depth++) {
+    for (int depth = 0; depth < APFS_BTREE_MAX_DEPTH; depth++) {
         uint64_t paddr = 0;
         int err = resolve_node_paddr(vol, bctx, cur_oid, &paddr);
         if (err != 0) {
@@ -1182,7 +1181,7 @@ static int cow_node(apfs_volume *vol, apfs_btree_ctx *bctx, uint64_t oid, uint64
 
     uint8_t *new_page = nullptr;
     uint32_t new_slot = 0;
-    err = apfs_cache_alloc_begin(vol, new_paddr, false, true, &new_page, &new_slot);
+    err = apfs_cache_alloc_begin(vol, new_paddr, false, &new_page, &new_slot);
     if (err != 0) {
         return err;
     }
@@ -1212,7 +1211,7 @@ static int cow_node(apfs_volume *vol, apfs_btree_ctx *bctx, uint64_t oid, uint64
 }
 
 typedef struct {
-    apfs_btree_path_entry entries[BTREE_MAX_DEPTH];
+    apfs_btree_path_entry entries[APFS_BTREE_MAX_DEPTH];
     int depth;
 } btree_path;
 
@@ -1220,7 +1219,7 @@ static int descend_and_cow(apfs_volume *vol, apfs_btree_ctx *bctx, const void *k
                            btree_path *path, bool *out_exact, uint8_t **out_leaf_page, uint32_t *out_leaf_slot) {
     path->depth = 0;
     uint64_t cur_oid = bctx->root_oid;
-    for (int d = 0; d < BTREE_MAX_DEPTH; d++) {
+    for (int d = 0; d < APFS_BTREE_MAX_DEPTH; d++) {
         uint64_t old_paddr = 0;
         int err = resolve_node_paddr(vol, bctx, cur_oid, &old_paddr);
         if (err != 0) {
@@ -1403,7 +1402,7 @@ static int refind_path_to_oid(apfs_volume *vol, const apfs_btree_ctx *bctx, cons
                               uint16_t search_klen, uint64_t target_oid, btree_path *out) {
     out->depth = 0;
     uint64_t cur_oid = bctx->root_oid;
-    for (int d = 0; d < BTREE_MAX_DEPTH; d++) {
+    for (int d = 0; d < APFS_BTREE_MAX_DEPTH; d++) {
         uint64_t paddr = 0;
         int err = resolve_node_paddr(vol, bctx, cur_oid, &paddr);
         if (err != 0) {
@@ -1535,7 +1534,7 @@ static int update_parent_min_key(apfs_volume *vol, apfs_btree_ctx *bctx, btree_p
 
     uint8_t *rpage = nullptr;
     uint32_t rslot = 0;
-    err = apfs_cache_alloc_begin(vol, right_paddr, false, true, &rpage, &rslot);
+    err = apfs_cache_alloc_begin(vol, right_paddr, false, &rpage, &rslot);
     if (err != 0) {
         return err;
     }
@@ -1562,7 +1561,7 @@ static int update_parent_min_key(apfs_volume *vol, apfs_btree_ctx *bctx, btree_p
 
         uint8_t *lpage = nullptr;
         uint32_t lslot = 0;
-        err = apfs_cache_alloc_begin(vol, left_paddr, false, true, &lpage, &lslot);
+        err = apfs_cache_alloc_begin(vol, left_paddr, false, &lpage, &lslot);
         if (err != 0) {
             return err;
         }
@@ -1680,7 +1679,7 @@ static int insert_into_parent(apfs_volume *vol, apfs_btree_ctx *bctx, btree_path
 
     uint8_t *rpage = nullptr;
     uint32_t rslot = 0;
-    err = apfs_cache_alloc_begin(vol, new_right_paddr, false, true, &rpage, &rslot);
+    err = apfs_cache_alloc_begin(vol, new_right_paddr, false, &rpage, &rslot);
     if (err != 0) {
         return err;
     }
@@ -1707,7 +1706,7 @@ static int insert_into_parent(apfs_volume *vol, apfs_btree_ctx *bctx, btree_path
 
         uint8_t *lpage = nullptr;
         uint32_t lslot = 0;
-        err = apfs_cache_alloc_begin(vol, left_paddr, false, true, &lpage, &lslot);
+        err = apfs_cache_alloc_begin(vol, left_paddr, false, &lpage, &lslot);
         if (err != 0) {
             return err;
         }
@@ -1913,7 +1912,7 @@ static int btree_put_impl(apfs_volume *vol, apfs_btree_ctx *bctx, const void *ke
 
     uint8_t *rpage = nullptr;
     uint32_t rslot = 0;
-    err = apfs_cache_alloc_begin(vol, right_paddr, false, true, &rpage, &rslot);
+    err = apfs_cache_alloc_begin(vol, right_paddr, false, &rpage, &rslot);
     if (err != 0) {
         return err;
     }
@@ -1940,7 +1939,7 @@ static int btree_put_impl(apfs_volume *vol, apfs_btree_ctx *bctx, const void *ke
 
         uint8_t *lpage = nullptr;
         uint32_t lslot = 0;
-        err = apfs_cache_alloc_begin(vol, left_paddr, false, true, &lpage, &lslot);
+        err = apfs_cache_alloc_begin(vol, left_paddr, false, &lpage, &lslot);
         if (err != 0) {
             return err;
         }

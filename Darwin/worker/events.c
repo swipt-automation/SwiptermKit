@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/process/process.h"
 #include "shared/allocation.h"
 #include "shared/copy.h"
 #include "shared/wait.h"
@@ -107,6 +108,9 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
             milliseconds = (int)MIN(left, (uint64_t)INT_MAX);
         }
         int result = wait_poll(host, count, milliseconds);
+        if (wait_disturbed(result)) {
+            continue;
+        }
         if (result < 0) {
             result_out = -1;
             break;
@@ -174,10 +178,25 @@ static void set_change(fd_set *set, int fd, bool present) {
     *word = present ? *word | bit : *word & ~bit;
 }
 
+// XNU leaves the sets alone when it fails.
+static int select_host(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
+                       const sigset_t *mask, sigset_t previous) {
+    wait_limit limit = limit_after(timeout);
+    struct timespec storage;
+    for (;;) {
+        int result = wait_pselect(count, reading, writing, failing, timeout, mask);
+        if (!(mask ? wait_masked_disturbed(result, previous) : wait_disturbed(result))) {
+            return result;
+        }
+        timeout = limit_remaining(&limit, &storage);
+    }
+}
+
+// With `mask`, the thread blocks `previous` before and after.
 static int select_files(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
-                        const sigset_t *mask) {
+                        const sigset_t *mask, sigset_t previous) {
     if (!reading && !writing && !failing) {
-        return wait_pselect(count, reading, writing, failing, timeout, mask);
+        return select_host(count, reading, writing, failing, timeout, mask, previous);
     }
     bool any_virtual = false;
     for (int fd = 0; fd < count; ++fd) {
@@ -189,7 +208,7 @@ static int select_files(int count, fd_set *reading, fd_set *writing, fd_set *fai
         }
     }
     if (!reading && !any_virtual) {
-        return wait_pselect(count, reading, writing, failing, timeout, mask);
+        return select_host(count, reading, writing, failing, timeout, mask, previous);
     }
     size_t size = set_size(count);
     fd_mask wanted_read[size / sizeof(fd_mask)], wanted_write[size / sizeof(fd_mask)],
@@ -238,7 +257,7 @@ static int select_files(int count, fd_set *reading, fd_set *writing, fd_set *fai
             storage = (struct timespec){};
             remaining = &storage;
         }
-        int result = wait_pselect(host_count, reading, writing, failing, remaining, mask);
+        int result = select_host(host_count, reading, writing, failing, remaining, mask, previous);
         if (result < 0) {
             return -1;
         }
@@ -295,7 +314,7 @@ static int shim_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
     const struct timespec *limit = timeout ? &time : nullptr;
     return copy_select(count, reading, writing, failing,
                        ^int(int limited, fd_set *readable, fd_set *writable, fd_set *failed) {
-                           return select_files(limited, readable, writable, failed, limit, nullptr);
+                           return select_files(limited, readable, writable, failed, limit, nullptr, 0);
                        });
 }
 WORKER_CALL_CANCELABLE(select)
@@ -309,13 +328,13 @@ static int shim_pselect(int count, fd_set *reading, fd_set *writing, fd_set *fai
         return -1;
     }
     if (mask) {
-        thread->mask = blocked;
+        thread->mask = blocked = darwin_blockable(blocked);
     }
     const sigset_t *waiting = mask ? &blocked : nullptr;
     const struct timespec *limit = timeout ? &time : nullptr;
     int result = copy_select(count, reading, writing, failing,
                              ^int(int limited, fd_set *readable, fd_set *writable, fd_set *failed) {
-                                 return select_files(limited, readable, writable, failed, limit, waiting);
+                                 return select_files(limited, readable, writable, failed, limit, waiting, previous);
                              });
     thread->mask = previous;
     return result;

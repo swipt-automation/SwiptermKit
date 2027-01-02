@@ -67,16 +67,6 @@ int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]) {
 }
 DARWIN_ENTRY(darwin_node_host_path)
 
-int darwin_node_materialize(const darwin_node *node, bool writable, char host[PATH_MAX]) {
-    return darwin_node_ops(node)->materialize(node, writable, host);
-}
-DARWIN_ENTRY(darwin_node_materialize)
-
-void darwin_node_dematerialize(const darwin_node *node, bool writable) {
-    darwin_node_ops(node)->release(node, writable);
-}
-DARWIN_ENTRY(darwin_node_dematerialize)
-
 static int name_order(const void *left, const void *right) {
     return strcmp(*(char *const *)left, *(char *const *)right);
 }

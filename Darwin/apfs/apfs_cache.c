@@ -9,8 +9,6 @@
 #include <unistd.h>
 
 enum {
-    APFS_CACHE_RA_BLOCKS = 16u,
-    APFS_CACHE_RO_RA_BLOCKS = 4u,
     APFS_CACHE_LOCK_MASK = 63u,
 };
 
@@ -30,154 +28,78 @@ static inline void unlock_bucket(apfs_cache *c, uint64_t bucket) {
     }
 }
 
-static int pread_full(int fd, void *buf, size_t len, off_t off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd, p + done, len - done, off + (off_t)done);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        if (n == 0) {
-            memset(p + done, 0, len - done);
-            break;
-        }
-        done += (size_t)n;
-    }
-    return 0;
-}
-
 static inline void mark_slot_dirty(apfs_cache *c, uint32_t slot) {
-    if (!c->priv[slot].dirty) {
-        c->priv[slot].dirty = 1u;
-        c->priv[slot].dirty_pos = c->dirty_count;
+    if (!c->slots[slot].dirty) {
+        c->slots[slot].dirty = 1u;
+        c->slots[slot].dirty_pos = c->dirty_count;
         c->dirty_slots[c->dirty_count++] = slot;
-        if (!c->priv[slot].is_meta) {
-            c->dirty_data_count++;
-        }
     }
 }
 
 static inline void clear_slot_dirty(apfs_cache *c, uint32_t slot) {
-    if (c->priv[slot].dirty) {
-        uint32_t pos = c->priv[slot].dirty_pos;
+    if (c->slots[slot].dirty) {
+        uint32_t pos = c->slots[slot].dirty_pos;
         uint32_t last = c->dirty_slots[--c->dirty_count];
         if (pos < c->dirty_count) {
             c->dirty_slots[pos] = last;
-            c->priv[last].dirty_pos = pos;
+            c->slots[last].dirty_pos = pos;
         }
-        c->priv[slot].dirty = 0u;
-        if (!c->priv[slot].is_meta && c->dirty_data_count > 0) {
-            c->dirty_data_count--;
-        }
+        c->slots[slot].dirty = 0u;
     }
 }
 
-int apfs_cache_init(apfs_cache *c, int fd, void *shm, size_t shm_size, uint32_t slot_count, uint64_t committed_xid,
-                    uint64_t tx_xid, bool read_only) {
+static inline uint64_t bucket_of(const apfs_cache *c, uint64_t paddr) {
+    uint64_t h = (paddr ^ (paddr >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
+    return (h ^ (h >> 31)) & (uint64_t)(c->bucket_count - 1u);
+}
+
+static inline uint8_t *slot_page(const apfs_cache *c, uint32_t slot) {
+    return slot < c->slot_count ? c->pages + (size_t)slot * APFS_BLOCK_SIZE : c->overflow_pages[slot - c->slot_count];
+}
+
+int apfs_cache_init(apfs_cache *c, int fd, uint32_t slot_count, bool read_only) {
     memset(c, 0, sizeof(*c));
-    if (slot_count == 0) {
-        slot_count = 8192u;
-    }
-    if (slot_count < 64u || !is_power_of_two(slot_count) || (slot_count % APFS_CACHE_WAYS) != 0) {
+    if (slot_count < 64u || !is_power_of_two(slot_count)) {
         return -EINVAL;
     }
-    size_t required = apfs_cache_shm_size(slot_count);
-    void *mem = shm;
-    bool owns = false;
-    if (!mem) {
-        if (posix_memalign(&mem, 16384u, required) != 0) {
-            return -ENOMEM;
-        }
-        owns = true;
-    } else if (shm_size < required) {
-        return -EINVAL;
-    }
-
-    uint32_t bucket_count = slot_count / APFS_CACHE_WAYS;
-    apfs_cache_slot_priv *priv = calloc(slot_count, sizeof(*priv));
-    uint32_t *clock_hand = calloc(bucket_count, sizeof(*clock_hand));
-    uint32_t *dirty_slots = read_only ? nullptr : malloc((size_t)slot_count * sizeof(*dirty_slots));
-    apfs_cache_dirty_entry *flush_buf = read_only ? nullptr : malloc((size_t)slot_count * sizeof(*flush_buf));
-    if (!priv || !clock_hand || (!read_only && (!dirty_slots || !flush_buf))) {
-        free(priv);
-        free(clock_hand);
-        free(dirty_slots);
-        free(flush_buf);
-        if (owns) {
-            free(mem);
-        }
-        return -ENOMEM;
-    }
-
-    size_t pages_off = (128u + (size_t)slot_count * sizeof(apfs_cache_slot_pub) + 16383u) & ~(size_t)16383u;
-    apfs_cache_shm_header *hdr = (apfs_cache_shm_header *)mem;
-    memset(hdr, 0, 128u);
-    hdr->magic = APFS_CACHE_SHM_MAGIC;
-    hdr->version = APFS_CACHE_SHM_VER;
-    hdr->bucket_count = bucket_count;
-    hdr->ways = APFS_CACHE_WAYS;
-    atomic_init(&hdr->committed_xid, committed_xid);
-    atomic_init(&hdr->tx_xid, tx_xid);
-    hdr->meta_offset = 128u;
-    hdr->pages_offset = pages_off;
-    hdr->total_size = required;
-
-    apfs_cache_slot_pub *pub = (apfs_cache_slot_pub *)((uint8_t *)mem + hdr->meta_offset);
-    for (uint32_t i = 0; i < slot_count; i++) {
-        atomic_init(&pub[i].seq, 0u);
-        atomic_init(&pub[i].paddr, UINT64_MAX);
-    }
-
-    c->hdr = hdr;
-    c->pub = pub;
-    c->pages = (uint8_t *)mem + hdr->pages_offset;
-    c->priv = priv;
-    c->clock_hand = clock_hand;
-    c->dirty_slots = dirty_slots;
-    c->flush_buf = flush_buf;
-    c->ra_buf = nullptr;
-    c->bucket_count = bucket_count;
+    c->bucket_count = slot_count / APFS_CACHE_WAYS;
     c->slot_count = slot_count;
-    c->dirty_count = 0;
-    c->dirty_data_count = 0;
-    c->owns_mem = owns;
     c->read_only = read_only;
     c->fd = fd;
     for (size_t i = 0; i < sizeof(c->bucket_locks) / sizeof(c->bucket_locks[0]); i++) {
         c->bucket_locks[i] = OS_UNFAIR_LOCK_INIT;
     }
+    void *pages = nullptr;
+    if (posix_memalign(&pages, APFS_PAGE_SIZE, (size_t)slot_count * APFS_BLOCK_SIZE) == 0) {
+        c->pages = pages;
+    }
+    c->slots = calloc(read_only ? slot_count : 2u * (size_t)slot_count, sizeof(*c->slots));
+    c->clock_hand = calloc(c->bucket_count, sizeof(*c->clock_hand));
+    c->dirty_slots = read_only ? nullptr : malloc((size_t)slot_count * sizeof(*c->dirty_slots));
+    c->flush_buf = read_only ? nullptr : malloc((size_t)slot_count * sizeof(*c->flush_buf));
+    if (!c->pages || !c->slots || !c->clock_hand || (!read_only && (!c->dirty_slots || !c->flush_buf))) {
+        apfs_cache_destroy(c);
+        return -ENOMEM;
+    }
     return 0;
 }
 
 void apfs_cache_destroy(apfs_cache *c) {
-    if (!c) {
-        return;
+    free(c->pages);
+    for (uint32_t i = 0; i < c->overflow_count; i++) {
+        free(c->overflow_pages[i]);
     }
-    free(c->priv);
+    free(c->overflow_pages);
+    free(c->slots);
     free(c->clock_hand);
     free(c->dirty_slots);
     free(c->flush_buf);
-    free(c->ra_buf);
     for (size_t i = 0; i < c->undo.cap; i++) {
         free(c->undo.items[i].page);
     }
     free(c->undo.items);
-    if (c->owns_mem) {
-        free(c->hdr);
-    }
     memset(c, 0, sizeof(*c));
-}
-
-static void begin_seq(apfs_cache *c, uint32_t slot) {
-    uint64_t s = atomic_load_explicit(&c->pub[slot].seq, memory_order_relaxed);
-    atomic_store_explicit(&c->pub[slot].seq, s + 1u, memory_order_relaxed);
-    if (!c->owns_mem) {
-        atomic_thread_fence(memory_order_seq_cst);
-    }
 }
 
 static void undo_capture(apfs_cache *c, uint32_t slot) {
@@ -201,20 +123,18 @@ static void undo_capture(apfs_cache *c, uint32_t slot) {
             return;
         }
     }
-    memcpy(item->page, c->pages + (size_t)slot * APFS_BLOCK_SIZE, APFS_BLOCK_SIZE);
-    item->paddr = atomic_load_explicit(&c->pub[slot].paddr, memory_order_relaxed);
-    item->xid = c->priv[slot].xid;
-    item->has_cksum = c->priv[slot].has_cksum;
-    item->is_meta = c->priv[slot].is_meta;
+    memcpy(item->page, slot_page(c, slot), APFS_BLOCK_SIZE);
+    item->paddr = c->slots[slot].paddr;
+    item->xid = c->slots[slot].xid;
+    item->has_cksum = c->slots[slot].has_cksum;
     undo->len++;
-    c->priv[slot].undo_seq = undo->seq;
+    c->slots[slot].undo_seq = undo->seq;
 }
 
 void apfs_cache_begin_write(apfs_cache *c, uint32_t slot) {
-    if (c->undo.active && c->priv[slot].undo_seq != c->undo.seq) {
+    if (c->undo.active && c->slots[slot].undo_seq != c->undo.seq) {
         undo_capture(c, slot);
     }
-    begin_seq(c, slot);
 }
 
 void apfs_cache_end_write(apfs_cache *c, uint32_t slot, bool mark_dirty, bool has_cksum, uint64_t xid) {
@@ -222,22 +142,20 @@ void apfs_cache_end_write(apfs_cache *c, uint32_t slot, bool mark_dirty, bool ha
         mark_slot_dirty(c, slot);
     }
     if (has_cksum) {
-        c->priv[slot].has_cksum = 1u;
+        c->slots[slot].has_cksum = 1u;
     }
     if (xid != 0) {
-        c->priv[slot].xid = xid;
+        c->slots[slot].xid = xid;
     }
-    uint64_t s = atomic_load_explicit(&c->pub[slot].seq, memory_order_relaxed);
-    atomic_store_explicit(&c->pub[slot].seq, s + 1u, c->owns_mem ? memory_order_relaxed : memory_order_release);
 }
 
 void apfs_cache_pin(apfs_cache *c, uint32_t slot) {
-    c->priv[slot].pin_count++;
+    c->slots[slot].pin_count++;
 }
 
 void apfs_cache_unpin(apfs_cache *c, uint32_t slot) {
-    if (c->priv[slot].pin_count > 0) {
-        c->priv[slot].pin_count--;
+    if (c->slots[slot].pin_count > 0) {
+        c->slots[slot].pin_count--;
     }
 }
 
@@ -247,8 +165,8 @@ void apfs_cache_release(apfs_cache *c, uint32_t slot) {
     }
     uint64_t bucket = slot / APFS_CACHE_WAYS;
     os_unfair_lock_lock(&c->bucket_locks[bucket & APFS_CACHE_LOCK_MASK]);
-    if (c->priv[slot].pin_count > 0) {
-        c->priv[slot].pin_count--;
+    if (c->slots[slot].pin_count > 0) {
+        c->slots[slot].pin_count--;
     }
     os_unfair_lock_unlock(&c->bucket_locks[bucket & APFS_CACHE_LOCK_MASK]);
 }
@@ -259,14 +177,14 @@ static int cmp_dirty_entry(const void *a, const void *b) {
     return (pa > pb) - (pa < pb);
 }
 
-static int write_run(apfs_cache *c, const apfs_cache_dirty_entry *list, size_t count) {
+static int write_run(const apfs_cache *c, const apfs_cache_dirty_entry *list, size_t count) {
     enum { MAX_IOV = 256 };
     struct iovec iov[MAX_IOV];
     for (size_t done = 0; done < count;) {
         int n = 0;
         while (done + (size_t)n < count && n < MAX_IOV) {
             iov[n] = (struct iovec){
-                .iov_base = c->pages + (size_t)list[done + (size_t)n].slot * APFS_BLOCK_SIZE,
+                .iov_base = slot_page(c, list[done + (size_t)n].slot),
                 .iov_len = APFS_BLOCK_SIZE,
             };
             n++;
@@ -299,109 +217,109 @@ static int write_run(apfs_cache *c, const apfs_cache_dirty_entry *list, size_t c
     return 0;
 }
 
-static int write_sorted_blocks(apfs_cache *c, const apfs_cache_dirty_entry *list, size_t count) {
-    for (size_t start = 0; start < count;) {
-        size_t end = start;
-        do {
-            const uint32_t slot = list[end].slot;
-            if (c->priv[slot].has_cksum) {
-                uint8_t *page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
-                uint64_t ck = apfs_fletcher64(page, APFS_BLOCK_SIZE);
-                begin_seq(c, slot);
-                memcpy(page, &ck, sizeof(ck));
-                apfs_cache_end_write(c, slot, false, true, 0);
-            }
-            end++;
-        } while (end < count && list[end].paddr == list[end - 1u].paddr + 1u);
-        int err = write_run(c, list + start, end - start);
-        if (err != 0) {
-            return err;
-        }
-        for (size_t i = start; i < end; i++) {
-            clear_slot_dirty(c, list[i].slot);
-        }
-        start = end;
+static apfs_cache_dirty_entry prepare_write(apfs_cache *c, uint32_t slot) {
+    if (c->slots[slot].has_cksum) {
+        uint8_t *page = slot_page(c, slot);
+        uint64_t ck = apfs_fletcher64(page, APFS_BLOCK_SIZE);
+        memcpy(page, &ck, sizeof(ck));
     }
-    return 0;
+    return (apfs_cache_dirty_entry){.paddr = c->slots[slot].paddr, .slot = slot};
 }
 
 static int flush_single_slot(apfs_cache *c, uint32_t slot) {
-    apfs_cache_dirty_entry entry = {
-        .paddr = atomic_load_explicit(&c->pub[slot].paddr, memory_order_relaxed),
-        .slot = slot,
-    };
-    return write_sorted_blocks(c, &entry, 1u);
+    apfs_cache_dirty_entry entry = prepare_write(c, slot);
+    int err = write_run(c, &entry, 1u);
+    if (err == 0) {
+        clear_slot_dirty(c, slot);
+    }
+    return err;
 }
 
 static int select_victim(apfs_cache *c, uint64_t bucket, uint32_t *out_slot) {
     uint32_t base = (uint32_t)(bucket * APFS_CACHE_WAYS);
     for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
-        if (!c->priv[base + w].valid) {
+        if (!c->slots[base + w].valid) {
             *out_slot = base + w;
             return 0;
         }
     }
 
     uint32_t hand = c->clock_hand[bucket];
-    for (int attempt = 0; attempt < 2; attempt++) {
-        for (int pass = 0; pass < 4; pass++) {
-            for (uint32_t i = 0; i < APFS_CACHE_WAYS; i++) {
-                uint32_t w = (hand + i) & (APFS_CACHE_WAYS - 1u);
-                uint32_t idx = base + w;
-                if (c->priv[idx].pin_count != 0 || c->priv[idx].dirty) {
-                    continue;
-                }
-                if (c->priv[idx].ref == 0 || pass >= 3) {
-                    c->clock_hand[bucket] = (w + 1u) & (APFS_CACHE_WAYS - 1u);
-                    *out_slot = idx;
-                    return 0;
-                }
-                c->priv[idx].ref--;
-            }
-        }
-        if (attempt == 0 && !c->read_only && c->dirty_data_count >= 512u) {
-            int err = apfs_cache_flush_dirty_data(c);
-            if (err != 0) {
-                return err;
-            }
-            continue;
-        }
-        break;
-    }
-
-    if (c->read_only) {
-        return -ENOMEM;
-    }
-
-    for (int meta_pass = 0; meta_pass < 2; meta_pass++) {
+    for (int pass = 0; pass < 4; pass++) {
         for (uint32_t i = 0; i < APFS_CACHE_WAYS; i++) {
             uint32_t w = (hand + i) & (APFS_CACHE_WAYS - 1u);
             uint32_t idx = base + w;
-            if (c->priv[idx].pin_count != 0) {
+            if (c->slots[idx].pin_count != 0 || c->slots[idx].dirty) {
                 continue;
             }
-            if (meta_pass == 0 && c->priv[idx].is_meta) {
-                continue;
+            if (c->slots[idx].ref == 0 || pass >= 3) {
+                c->clock_hand[bucket] = (w + 1u) & (APFS_CACHE_WAYS - 1u);
+                *out_slot = idx;
+                return 0;
             }
-            int err = flush_single_slot(c, idx);
-            if (err != 0) {
-                return err;
-            }
-            c->clock_hand[bucket] = (w + 1u) & (APFS_CACHE_WAYS - 1u);
-            *out_slot = idx;
-            return 0;
+            c->slots[idx].ref--;
         }
     }
-
-    return -ENOMEM;
+    if (c->read_only) {
+        return -ENOMEM;
+    }
+    for (uint32_t i = 0; i < APFS_CACHE_WAYS; i++) {
+        uint32_t w = (hand + i) & (APFS_CACHE_WAYS - 1u);
+        uint32_t idx = base + w;
+        if (c->slots[idx].pin_count != 0) {
+            continue;
+        }
+        int err = flush_single_slot(c, idx);
+        if (err != 0) {
+            return err;
+        }
+        c->clock_hand[bucket] = (w + 1u) & (APFS_CACHE_WAYS - 1u);
+        *out_slot = idx;
+        return 0;
+    }
+    uint32_t victim = 0;
+    for (uint32_t i = 0; i < APFS_CACHE_WAYS; i++) {
+        apfs_cache_slot *s = &c->slots[base + i];
+        if (!s->sealed) {
+            continue;
+        }
+        if (s->overflow == 0) {
+            if (!c->overflow_pages) {
+                c->overflow_pages = malloc((size_t)c->slot_count * sizeof(*c->overflow_pages));
+                if (!c->overflow_pages) {
+                    return -ENOMEM;
+                }
+            }
+            c->overflow_pages[c->overflow_count] = malloc(APFS_BLOCK_SIZE);
+            if (!c->overflow_pages[c->overflow_count]) {
+                return -ENOMEM;
+            }
+            s->overflow = c->slot_count + c->overflow_count++;
+        }
+        const apfs_cache_slot *extra = &c->slots[s->overflow];
+        if (extra->pin_count == 0) {
+            victim = s->overflow;
+            if (!extra->dirty) {
+                break;
+            }
+        }
+    }
+    if (victim == 0) {
+        return -ENOMEM;
+    }
+    *out_slot = victim;
+    return c->slots[victim].dirty ? flush_single_slot(c, victim) : 0;
 }
 
 static bool find_in_bucket(apfs_cache *c, uint64_t paddr, uint64_t bucket, uint32_t *out_slot) {
     uint32_t base = (uint32_t)(bucket * APFS_CACHE_WAYS);
     for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
         uint32_t idx = base + w;
-        if (c->priv[idx].valid && atomic_load_explicit(&c->pub[idx].paddr, memory_order_relaxed) == paddr) {
-            c->priv[idx].ref = c->priv[idx].is_meta ? 3u : 2u;
+        if (c->slots[idx].overflow && c->slots[idx].paddr != paddr) {
+            idx = c->slots[idx].overflow;
+        }
+        if (c->slots[idx].valid && c->slots[idx].paddr == paddr) {
+            c->slots[idx].ref = 3u;
             *out_slot = idx;
             return true;
         }
@@ -409,68 +327,43 @@ static bool find_in_bucket(apfs_cache *c, uint64_t paddr, uint64_t bucket, uint3
     return false;
 }
 
-static bool has_in_bucket(const apfs_cache *c, uint64_t paddr, uint64_t bucket) {
-    uint32_t base = (uint32_t)(bucket * APFS_CACHE_WAYS);
-    for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
-        uint32_t idx = base + w;
-        if (c->priv[idx].valid && atomic_load_explicit(&c->pub[idx].paddr, memory_order_relaxed) == paddr) {
-            return true;
+static int verify_hit(apfs_cache *c, uint32_t slot, bool verify_cksum) {
+    if (verify_cksum && !c->slots[slot].dirty && !c->slots[slot].has_cksum) {
+        if (!apfs_fletcher64_verify(slot_page(c, slot), APFS_BLOCK_SIZE)) {
+            return -EIO;
         }
-    }
-    return false;
-}
-
-static int promote_hit(apfs_cache *c, uint32_t slot, bool verify_cksum) {
-    if (verify_cksum) {
-        uint8_t *page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
-        if (!c->priv[slot].dirty && !c->priv[slot].has_cksum) {
-            if (!apfs_fletcher64_verify(page, APFS_BLOCK_SIZE)) {
-                return -EIO;
-            }
-            c->priv[slot].has_cksum = 1u;
-        }
-        if (!c->priv[slot].is_meta) {
-            if (c->priv[slot].dirty && c->dirty_data_count > 0) {
-                c->dirty_data_count--;
-            }
-            c->priv[slot].is_meta = 1u;
-        }
-        c->priv[slot].ref = 3u;
+        c->slots[slot].has_cksum = 1u;
     }
     return 0;
 }
 
-static void populate_clean_slot(apfs_cache *c, uint32_t slot, uint64_t paddr, const uint8_t *src, bool is_meta) {
-    uint8_t *page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
-    begin_seq(c, slot);
-    atomic_store_explicit(&c->pub[slot].paddr, paddr, memory_order_relaxed);
-    memcpy(page, src, APFS_BLOCK_SIZE);
-    c->priv[slot].valid = 1u;
-    c->priv[slot].dirty = 0u;
-    c->priv[slot].is_meta = is_meta ? 1u : 0u;
-    c->priv[slot].ref = is_meta ? 3u : 1u;
-    c->priv[slot].has_cksum = is_meta ? 1u : 0u;
-    c->priv[slot].xid = 0;
-    c->priv[slot].undo_seq = c->undo.seq - 1u;
-    apfs_cache_end_write(c, slot, false, is_meta, 0);
+static void fill_slot(apfs_cache *c, uint32_t slot, uint64_t paddr, const uint8_t *src, bool has_cksum) {
+    memcpy(slot_page(c, slot), src, APFS_BLOCK_SIZE);
+    c->slots[slot] = (apfs_cache_slot){
+        .paddr = paddr,
+        .valid = 1u,
+        .ref = 3u,
+        .has_cksum = has_cksum ? 1u : 0u,
+        .undo_seq = c->undo.seq - 1u,
+    };
 }
 
 int apfs_cache_get(apfs_volume *vol, uint64_t paddr, bool verify_cksum, uint8_t **out_page, uint32_t *out_slot) {
     apfs_cache *c = &vol->cache;
-    uint64_t bucket = apfs_cache_bucket_index(paddr, c->bucket_count);
+    uint64_t bucket = bucket_of(c, paddr);
     uint32_t slot = 0;
 
     lock_bucket(c, bucket);
     if (find_in_bucket(c, paddr, bucket, &slot)) {
-        int err = promote_hit(c, slot, verify_cksum);
+        int err = verify_hit(c, slot, verify_cksum);
         if (err == 0 && c->read_only && out_slot) {
-            c->priv[slot].pin_count++;
+            c->slots[slot].pin_count++;
         }
         unlock_bucket(c, bucket);
         if (err != 0) {
             return err;
         }
-        *out_page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
+        *out_page = slot_page(c, slot);
         if (out_slot) {
             *out_slot = slot;
         }
@@ -479,7 +372,7 @@ int apfs_cache_get(apfs_volume *vol, uint64_t paddr, bool verify_cksum, uint8_t 
     unlock_bucket(c, bucket);
 
     uint8_t tmp[APFS_BLOCK_SIZE];
-    int err = pread_full(c->fd, tmp, APFS_BLOCK_SIZE, (off_t)(paddr * APFS_BLOCK_SIZE));
+    int err = apfs_image_read(c->fd, tmp, APFS_BLOCK_SIZE, paddr * APFS_BLOCK_SIZE);
     if (err != 0) {
         return err;
     }
@@ -490,15 +383,15 @@ int apfs_cache_get(apfs_volume *vol, uint64_t paddr, bool verify_cksum, uint8_t 
     for (;;) {
         lock_bucket(c, bucket);
         if (find_in_bucket(c, paddr, bucket, &slot)) {
-            err = promote_hit(c, slot, verify_cksum);
+            err = verify_hit(c, slot, verify_cksum);
             if (err == 0 && c->read_only && out_slot) {
-                c->priv[slot].pin_count++;
+                c->slots[slot].pin_count++;
             }
             unlock_bucket(c, bucket);
             if (err != 0) {
                 return err;
             }
-            *out_page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
+            *out_page = slot_page(c, slot);
             if (out_slot) {
                 *out_slot = slot;
             }
@@ -512,14 +405,14 @@ int apfs_cache_get(apfs_volume *vol, uint64_t paddr, bool verify_cksum, uint8_t 
         }
         if (err != 0) {
             unlock_bucket(c, bucket);
-            return err;
+            return err == -ENOSPC && vol->op.active ? apfs_op_host_full(vol, 1u) : err;
         }
-        populate_clean_slot(c, slot, paddr, tmp, verify_cksum);
+        fill_slot(c, slot, paddr, tmp, verify_cksum);
         if (c->read_only && out_slot) {
-            c->priv[slot].pin_count++;
+            c->slots[slot].pin_count++;
         }
         unlock_bucket(c, bucket);
-        *out_page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
+        *out_page = slot_page(c, slot);
         if (out_slot) {
             *out_slot = slot;
         }
@@ -527,177 +420,44 @@ int apfs_cache_get(apfs_volume *vol, uint64_t paddr, bool verify_cksum, uint8_t 
     }
 }
 
-int apfs_cache_get_data(apfs_volume *vol, uint64_t paddr, uint64_t max_contig_blocks, uint8_t **out_page,
-                        uint32_t *out_slot) {
+int apfs_cache_alloc_begin(apfs_volume *vol, uint64_t paddr, bool zero_fill, uint8_t **out_page, uint32_t *out_slot) {
     apfs_cache *c = &vol->cache;
-    uint64_t bucket0 = apfs_cache_bucket_index(paddr, c->bucket_count);
-    uint32_t slot0 = 0;
-
-    lock_bucket(c, bucket0);
-    if (find_in_bucket(c, paddr, bucket0, &slot0)) {
-        if (c->read_only && out_slot) {
-            c->priv[slot0].pin_count++;
-        }
-        unlock_bucket(c, bucket0);
-        *out_page = c->pages + (size_t)slot0 * APFS_BLOCK_SIZE;
-        if (out_slot) {
-            *out_slot = slot0;
-        }
-        return 0;
-    }
-    unlock_bucket(c, bucket0);
-
-    if (max_contig_blocks <= 1u) {
-        return apfs_cache_get(vol, paddr, false, out_page, out_slot);
-    }
-
-    if (c->read_only) {
-        uint32_t n =
-            max_contig_blocks > APFS_CACHE_RO_RA_BLOCKS ? APFS_CACHE_RO_RA_BLOCKS : (uint32_t)max_contig_blocks;
-        uint8_t local_ra[APFS_CACHE_RO_RA_BLOCKS * APFS_BLOCK_SIZE];
-        int err = pread_full(c->fd, local_ra, (size_t)n * APFS_BLOCK_SIZE, (off_t)(paddr * APFS_BLOCK_SIZE));
-        if (err != 0) {
-            return err;
-        }
-
-        for (;;) {
-            lock_bucket(c, bucket0);
-            if (!find_in_bucket(c, paddr, bucket0, &slot0)) {
-                err = select_victim(c, bucket0, &slot0);
-                if (err == -ENOMEM) {
-                    unlock_bucket(c, bucket0);
-                    sched_yield();
-                    continue;
-                }
-                if (err != 0) {
-                    unlock_bucket(c, bucket0);
-                    return err;
-                }
-                populate_clean_slot(c, slot0, paddr, local_ra, false);
-            }
-            if (out_slot) {
-                c->priv[slot0].pin_count++;
-            }
-            unlock_bucket(c, bucket0);
-            break;
-        }
-
-        for (uint32_t k = 1u; k < n; k++) {
-            uint64_t pk = paddr + k;
-            uint64_t bk = apfs_cache_bucket_index(pk, c->bucket_count);
-            uint32_t sk = 0;
-            lock_bucket(c, bk);
-            if (!has_in_bucket(c, pk, bk) && select_victim(c, bk, &sk) == 0) {
-                populate_clean_slot(c, sk, pk, local_ra + (size_t)k * APFS_BLOCK_SIZE, false);
-            }
-            unlock_bucket(c, bk);
-        }
-
-        *out_page = c->pages + (size_t)slot0 * APFS_BLOCK_SIZE;
-        if (out_slot) {
-            *out_slot = slot0;
-        }
-        return 0;
-    }
-
-    uint32_t n = max_contig_blocks > APFS_CACHE_RA_BLOCKS ? APFS_CACHE_RA_BLOCKS : (uint32_t)max_contig_blocks;
-    for (uint32_t k = 1u; k < n; k++) {
-        uint64_t bk = apfs_cache_bucket_index(paddr + k, c->bucket_count);
-        if (has_in_bucket(c, paddr + k, bk)) {
-            n = k;
-            break;
-        }
-    }
-    if (n <= 1u) {
-        return apfs_cache_get(vol, paddr, false, out_page, out_slot);
-    }
-
-    if (!c->ra_buf) {
-        c->ra_buf = malloc((size_t)APFS_CACHE_RA_BLOCKS * APFS_BLOCK_SIZE);
-        if (!c->ra_buf) {
-            return apfs_cache_get(vol, paddr, false, out_page, out_slot);
-        }
-    }
-    int err = pread_full(c->fd, c->ra_buf, (size_t)n * APFS_BLOCK_SIZE, (off_t)(paddr * APFS_BLOCK_SIZE));
-    if (err != 0) {
-        return err;
-    }
-
-    err = select_victim(c, bucket0, &slot0);
-    if (err != 0) {
-        return err;
-    }
-    populate_clean_slot(c, slot0, paddr, c->ra_buf, false);
-
-    apfs_cache_pin(c, slot0);
-    for (uint32_t k = 1u; k < n; k++) {
-        uint64_t pk = paddr + k;
-        uint64_t bk = apfs_cache_bucket_index(pk, c->bucket_count);
-        if (has_in_bucket(c, pk, bk)) {
-            continue;
-        }
-        uint32_t sk = 0;
-        if (select_victim(c, bk, &sk) != 0) {
-            break;
-        }
-        populate_clean_slot(c, sk, pk, c->ra_buf + (size_t)k * APFS_BLOCK_SIZE, false);
-    }
-    apfs_cache_unpin(c, slot0);
-
-    *out_page = c->pages + (size_t)slot0 * APFS_BLOCK_SIZE;
-    if (out_slot) {
-        *out_slot = slot0;
-    }
-    return 0;
-}
-
-int apfs_cache_alloc_begin(apfs_volume *vol, uint64_t paddr, bool zero_fill, bool is_meta, uint8_t **out_page,
-                           uint32_t *out_slot) {
-    apfs_cache *c = &vol->cache;
-    uint64_t bucket = apfs_cache_bucket_index(paddr, c->bucket_count);
+    uint64_t bucket = bucket_of(c, paddr);
     uint32_t slot = 0;
-    if (find_in_bucket(c, paddr, bucket, &slot)) {
-        if (c->priv[slot].dirty && c->priv[slot].is_meta != (is_meta ? 1u : 0u)) {
-            clear_slot_dirty(c, slot);
-        }
-    } else {
+    if (!find_in_bucket(c, paddr, bucket, &slot)) {
         int err = select_victim(c, bucket, &slot);
         if (err != 0) {
-            return err;
+            return err == -ENOSPC && vol->op.active ? apfs_op_host_full(vol, 1u) : err;
         }
     }
 
-    uint8_t *page = c->pages + (size_t)slot * APFS_BLOCK_SIZE;
-    begin_seq(c, slot);
-    atomic_store_explicit(&c->pub[slot].paddr, paddr, memory_order_relaxed);
+    uint8_t *page = slot_page(c, slot);
     if (zero_fill) {
         memset(page, 0, APFS_BLOCK_SIZE);
     }
-    c->priv[slot].valid = 1u;
-    c->priv[slot].is_meta = is_meta ? 1u : 0u;
-    c->priv[slot].ref = is_meta ? 3u : 1u;
-    c->priv[slot].has_cksum = 0u;
-    c->priv[slot].undo_seq = c->undo.seq;
+    c->slots[slot].paddr = paddr;
+    c->slots[slot].valid = 1u;
+    c->slots[slot].ref = 3u;
+    c->slots[slot].has_cksum = 0u;
+    c->slots[slot].undo_seq = c->undo.seq;
 
     *out_page = page;
     *out_slot = slot;
     return 0;
 }
 
+static void clear_slot(apfs_cache *c, uint32_t slot) {
+    c->slots[slot].valid = 0u;
+    c->slots[slot].ref = 0u;
+    c->slots[slot].has_cksum = 0u;
+}
+
 void apfs_cache_invalidate(apfs_cache *c, uint64_t paddr) {
-    uint64_t bucket = apfs_cache_bucket_index(paddr, c->bucket_count);
     uint32_t slot = 0;
-    if (!find_in_bucket(c, paddr, bucket, &slot)) {
-        return;
+    if (find_in_bucket(c, paddr, bucket_of(c, paddr), &slot)) {
+        clear_slot_dirty(c, slot);
+        clear_slot(c, slot);
     }
-    begin_seq(c, slot);
-    atomic_store_explicit(&c->pub[slot].paddr, UINT64_MAX, memory_order_relaxed);
-    clear_slot_dirty(c, slot);
-    c->priv[slot].valid = 0u;
-    c->priv[slot].ref = 0u;
-    c->priv[slot].has_cksum = 0u;
-    c->priv[slot].is_meta = 0u;
-    apfs_cache_end_write(c, slot, false, false, 0);
 }
 
 void apfs_cache_undo_begin(apfs_cache *c) {
@@ -728,7 +488,7 @@ int apfs_cache_undo(apfs_volume *vol) {
         const apfs_undo_page *item = &c->undo.items[i - 1u];
         uint8_t *page = nullptr;
         uint32_t slot = 0;
-        int err = apfs_cache_alloc_begin(vol, item->paddr, false, item->is_meta, &page, &slot);
+        int err = apfs_cache_alloc_begin(vol, item->paddr, false, &page, &slot);
         if (err != 0) {
             return err;
         }
@@ -738,49 +498,60 @@ int apfs_cache_undo(apfs_volume *vol) {
     return 0;
 }
 
-int apfs_cache_flush_dirty_data(apfs_cache *c) {
-    if (c->dirty_data_count == 0) {
-        return 0;
+void apfs_cache_seal(apfs_cache *c) {
+    for (uint32_t i = 0; i < c->dirty_count; i++) {
+        uint32_t slot = c->dirty_slots[i];
+        c->flush_buf[i] = prepare_write(c, slot);
+        c->slots[slot].dirty = 0;
+        c->slots[slot].sealed = 1;
+        apfs_cache_pin(c, slot);
     }
-    size_t count = 0;
-    for (uint32_t d = 0; d < c->dirty_count; d++) {
-        uint32_t slot = c->dirty_slots[d];
-        if (!c->priv[slot].valid || !c->priv[slot].dirty || c->priv[slot].is_meta || c->priv[slot].pin_count != 0) {
-            continue;
-        }
-        c->flush_buf[count++] = (apfs_cache_dirty_entry){
-            .paddr = atomic_load_explicit(&c->pub[slot].paddr, memory_order_relaxed),
-            .slot = slot,
-        };
-    }
-    if (count == 0) {
-        return 0;
-    }
-    if (count > 1u) {
-        qsort(c->flush_buf, count, sizeof(*c->flush_buf), cmp_dirty_entry);
-    }
-    return write_sorted_blocks(c, c->flush_buf, count);
+    c->sealed_count = c->dirty_count;
+    c->dirty_count = 0;
 }
 
-int apfs_cache_flush_dirty(apfs_cache *c) {
-    if (c->dirty_count == 0) {
-        return 0;
-    }
-    size_t count = 0;
-    for (uint32_t d = 0; d < c->dirty_count; d++) {
-        uint32_t slot = c->dirty_slots[d];
-        if (!c->priv[slot].valid || !c->priv[slot].dirty) {
-            continue;
-        }
-        c->flush_buf[count++] = (apfs_cache_dirty_entry){
-            .paddr = atomic_load_explicit(&c->pub[slot].paddr, memory_order_relaxed),
-            .slot = slot,
-        };
-    }
+int apfs_cache_write_sealed(const apfs_cache *c) {
+    apfs_cache_dirty_entry *list = c->flush_buf;
+    uint32_t count = c->sealed_count;
     if (count > 1u) {
-        qsort(c->flush_buf, count, sizeof(*c->flush_buf), cmp_dirty_entry);
+        qsort(list, count, sizeof(*list), cmp_dirty_entry);
     }
-    return write_sorted_blocks(c, c->flush_buf, count);
+    for (uint32_t start = 0; start < count;) {
+        uint32_t end = start + 1u;
+        while (end < count && list[end].paddr == list[end - 1u].paddr + 1u) {
+            end++;
+        }
+        int err = write_run(c, list + start, end - start);
+        if (err != 0) {
+            return err;
+        }
+        start = end;
+    }
+    return 0;
+}
+
+void apfs_cache_release_sealed(apfs_cache *c) {
+    for (uint32_t i = 0; i < c->sealed_count; i++) {
+        uint32_t slot = c->flush_buf[i].slot;
+        apfs_cache_slot *s = &c->slots[slot];
+        apfs_cache_unpin(c, slot);
+        s->sealed = 0;
+        uint32_t extra = s->overflow;
+        if (extra != 0) {
+            s->overflow = 0;
+            if (c->slots[extra].valid) {
+                memcpy(slot_page(c, slot), slot_page(c, extra), APFS_BLOCK_SIZE);
+                *s = c->slots[extra];
+                if (s->dirty) {
+                    c->dirty_slots[s->dirty_pos] = slot;
+                }
+            }
+            free(slot_page(c, extra));
+            c->slots[extra] = (apfs_cache_slot){};
+        }
+    }
+    c->sealed_count = 0;
+    c->overflow_count = 0;
 }
 
 size_t apfs_cache_shrink(apfs_volume *vol, uint32_t target_clean_slots) {
@@ -790,7 +561,7 @@ size_t apfs_cache_shrink(apfs_volume *vol, uint32_t target_clean_slots) {
         lock_bucket(c, b);
         uint32_t base = b * APFS_CACHE_WAYS;
         for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
-            if (c->priv[base + w].valid && !c->priv[base + w].dirty) {
+            if (c->slots[base + w].valid && !c->slots[base + w].dirty) {
                 live++;
             }
         }
@@ -805,11 +576,11 @@ size_t apfs_cache_shrink(apfs_volume *vol, uint32_t target_clean_slots) {
         bool any_blocked = false;
         uint32_t clean_in_group = 0;
         for (uint32_t j = 0; j < 4u; j++) {
-            if (c->priv[base + j].pin_count != 0 || c->priv[base + j].dirty) {
+            if (c->slots[base + j].pin_count != 0 || c->slots[base + j].dirty) {
                 any_blocked = true;
                 break;
             }
-            if (c->priv[base + j].valid) {
+            if (c->slots[base + j].valid) {
                 clean_in_group++;
             }
         }
@@ -819,16 +590,10 @@ size_t apfs_cache_shrink(apfs_volume *vol, uint32_t target_clean_slots) {
         }
         for (uint32_t j = 0; j < 4u; j++) {
             uint32_t s = base + j;
-            if (!c->priv[s].valid) {
+            if (!c->slots[s].valid) {
                 continue;
             }
-            begin_seq(c, s);
-            atomic_store_explicit(&c->pub[s].paddr, UINT64_MAX, memory_order_relaxed);
-            c->priv[s].valid = 0u;
-            c->priv[s].ref = 0u;
-            c->priv[s].has_cksum = 0u;
-            c->priv[s].is_meta = 0u;
-            apfs_cache_end_write(c, s, false, false, 0);
+            clear_slot(c, s);
             if (live > 0) {
                 live--;
             }

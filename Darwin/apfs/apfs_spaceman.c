@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -173,6 +174,16 @@ static int ensure_chunk_bitmap(apfs_volume *vol, uint32_t chunk_idx) {
     return 0;
 }
 
+static int load_free_range(apfs_volume *vol, uint64_t paddr, uint64_t count) {
+    for (uint64_t c = paddr / APFS_BLOCKS_PER_CHUNK; c * APFS_BLOCKS_PER_CHUNK < paddr + count; c++) {
+        int err = ensure_chunk_bitmap(vol, (uint32_t)c);
+        if (err != 0) {
+            return err;
+        }
+    }
+    return 0;
+}
+
 static inline bool bit_get(const uint8_t *bm, uint32_t bit) {
     return ((bm[bit >> 3] >> (bit & 7u)) & 1u) != 0;
 }
@@ -191,6 +202,7 @@ enum {
     RESERVE_MAX_BLOCKS = 8192u,
     HOST_RESERVE_BLOCKS = 16384u,
     HOST_CREDIT_BLOCKS = 32768u,
+    PUNCH_MAX_BLOCKS = (256u << 10) / APFS_BLOCK_SIZE,
 };
 
 static void set_limits(apfs_volume *vol) {
@@ -202,7 +214,6 @@ static void set_limits(apfs_volume *vol) {
         reserve = RESERVE_MAX_BLOCKS;
     }
     sm->reserve = reserve;
-    // The last three checkpoints have to fit in the checkpoint area, each with what two transactions freed.
     sm->sfq_tx_limit = (size_t)(vol->nx.nx_xp_data_blocks / 8u) * SFQ_NODE_ENTRIES;
 }
 
@@ -278,18 +289,16 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
     sm->chunk_bitmaps = calloc(sm->chunk_count, sizeof(*sm->chunk_bitmaps));
     sm->chunk_bm_dirty = calloc(sm->chunk_count, sizeof(*sm->chunk_bm_dirty));
     sm->chunk_bm_xids = calloc(sm->chunk_count, sizeof(*sm->chunk_bm_xids));
-    sm->chunk_punch_lo = malloc(sm->chunk_count * sizeof(*sm->chunk_punch_lo));
-    sm->chunk_punch_hi = calloc(sm->chunk_count, sizeof(*sm->chunk_punch_hi));
+    sm->chunk_needs_trim = calloc(sm->chunk_count, sizeof(*sm->chunk_needs_trim));
     sm->chunk_tx_data = calloc(sm->chunk_count, sizeof(*sm->chunk_tx_data));
+    sm->kept.blocks = calloc(sm->chunk_count, sizeof(*sm->kept.blocks));
+    sm->kept_before.blocks = calloc(sm->chunk_count, sizeof(*sm->kept_before.blocks));
     if (!sm->ip_bitmap || !sm->cib_paddrs || !sm->cib_dirty || !sm->cib_xids || !sm->chunks || !sm->chunk_bitmaps ||
-        !sm->chunk_bm_dirty || !sm->chunk_bm_xids || !sm->chunk_punch_lo || !sm->chunk_punch_hi || !sm->chunk_tx_data) {
+        !sm->chunk_bm_dirty || !sm->chunk_bm_xids || !sm->chunk_needs_trim || !sm->chunk_tx_data || !sm->kept.blocks ||
+        !sm->kept_before.blocks) {
         apfs_sm_destroy(vol);
         return -ENOMEM;
     }
-    for (uint32_t i = 0; i < sm->chunk_count; i++) {
-        sm->chunk_punch_lo[i] = UINT32_MAX;
-    }
-
     uint8_t *ipbm_page = nullptr;
     err = apfs_cache_get(vol, sm->ip_bm_base + sm->ip_bm_index, false, &ipbm_page, nullptr);
     if (err != 0) {
@@ -333,6 +342,7 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
         for (uint32_t j = 0; j < cib->cib_chunk_info_count && chunk_out < sm->chunk_count; j++) {
             sm->chunks[chunk_out] = cib->cib_chunk_info[j];
             sm->chunk_bm_xids[chunk_out] = cib->cib_chunk_info[j].ci_xid;
+            sm->chunk_needs_trim[chunk_out] = sm->chunks[chunk_out].ci_free_count != 0;
             chunk_out++;
         }
     }
@@ -356,6 +366,11 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
             apfs_sm_destroy(vol);
             return -EIO;
         }
+        err = load_free_range(vol, e->paddr, e->count);
+        if (err != 0) {
+            apfs_sm_destroy(vol);
+            return err;
+        }
         sm->sfq_main_blocks += e->count;
     }
     sm->sfq_main_committed = sm->sfq_main.len;
@@ -369,18 +384,22 @@ int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *m
     return 0;
 }
 
+static void clear_bitmaps(uint8_t **bitmaps, uint32_t count) {
+    for (uint32_t i = 0; bitmaps && i < count; i++) {
+        free(bitmaps[i]);
+        bitmaps[i] = nullptr;
+    }
+}
+
 void apfs_sm_destroy(apfs_volume *vol) {
     apfs_spaceman_state *sm = &vol->sm;
-    if (sm->chunk_bitmaps) {
-        for (uint32_t i = 0; i < sm->chunk_count; i++) {
-            free(sm->chunk_bitmaps[i]);
-        }
-    }
-    if (sm->chunk_tx_data) {
-        for (uint32_t i = 0; i < sm->chunk_count; i++) {
-            free(sm->chunk_tx_data[i]);
-        }
-    }
+    clear_bitmaps(sm->chunk_bitmaps, sm->chunk_count);
+    clear_bitmaps(vol->reclaim.blocks, vol->reclaim.chunk_count);
+    free(vol->reclaim.blocks);
+    vol->reclaim = (apfs_reclaim){};
+    clear_bitmaps(sm->chunk_tx_data, sm->chunk_count);
+    clear_bitmaps(sm->kept.blocks, sm->chunk_count);
+    clear_bitmaps(sm->kept_before.blocks, sm->chunk_count);
     free(sm->ip_bitmap);
     free(sm->cib_paddrs);
     free(sm->cib_dirty);
@@ -389,9 +408,10 @@ void apfs_sm_destroy(apfs_volume *vol) {
     free(sm->chunk_bitmaps);
     free(sm->chunk_bm_dirty);
     free(sm->chunk_bm_xids);
-    free(sm->chunk_punch_lo);
-    free(sm->chunk_punch_hi);
+    free(sm->chunk_needs_trim);
     free(sm->chunk_tx_data);
+    free(sm->kept.blocks);
+    free(sm->kept_before.blocks);
     sfq_free_list(&sm->sfq_ip);
     sfq_free_list(&sm->sfq_main);
     free(sm->pins);
@@ -453,15 +473,6 @@ static bool find_run_in_chunk(const uint8_t *bm, uint32_t blk_count, uint32_t st
     return false;
 }
 
-static void punch_later(apfs_spaceman_state *sm, uint32_t c, uint32_t bit, uint32_t count) {
-    if (bit < sm->chunk_punch_lo[c]) {
-        sm->chunk_punch_lo[c] = bit;
-    }
-    if (bit + count > sm->chunk_punch_hi[c]) {
-        sm->chunk_punch_hi[c] = bit + count;
-    }
-}
-
 static int take_run(apfs_volume *vol, uint32_t c, uint32_t bit, uint64_t len, bool is_data) {
     apfs_spaceman_state *sm = &vol->sm;
     if (is_data && !sm->chunk_tx_data[c]) {
@@ -484,10 +495,16 @@ static int take_run(apfs_volume *vol, uint32_t c, uint32_t bit, uint64_t len, bo
     sm->chunk_bm_dirty[c] = true;
     sm->cib_dirty[c / APFS_CHUNKS_PER_CIB] = true;
     sm->free_blocks -= len;
+    uint32_t next_bit = bit + (uint32_t)len;
+    if (next_bit == sm->chunks[c].ci_block_count) {
+        next_bit = 0;
+    }
     if (is_data) {
-        const uint32_t next_bit = bit + (uint32_t)len;
         sm->data_cursor_chunk = c;
-        sm->data_cursor_bit = next_bit < sm->chunks[c].ci_block_count ? next_bit : 0u;
+        sm->data_cursor_bit = next_bit;
+    } else {
+        sm->meta_cursor_chunk = c;
+        sm->meta_cursor_bit = next_bit;
     }
     return 0;
 }
@@ -519,20 +536,18 @@ static int alloc_from_chunk(apfs_volume *vol, uint32_t c, uint32_t start_bit, ui
     return 0;
 }
 
-int apfs_sm_alloc_meta(apfs_volume *vol, uint64_t *out_paddr) {
+static int alloc_blocks(apfs_volume *vol, uint64_t wanted, apfs_block_place place, bool is_data, uint64_t *out_paddr,
+                        uint64_t *out_count) {
     apfs_spaceman_state *sm = &vol->sm;
-    if (sm->free_blocks > (vol->op.uses_reserve ? 0u : sm->reserve / 2u)) {
-        for (uint32_t pass = 0; pass < sm->chunk_count; pass++) {
-            uint32_t c = (sm->meta_cursor_chunk + pass) % sm->chunk_count;
-            uint32_t start_bit = (pass == 0) ? sm->meta_cursor_bit : 0u;
-            uint64_t count = 0;
-            int err = alloc_from_chunk(vol, c, start_bit, 1u, APFS_ANYWHERE, false, out_paddr, &count);
-            if (err == 0) {
-                sm->meta_cursor_chunk = c;
-                uint32_t next_bit = (uint32_t)(*out_paddr - sm->chunks[c].ci_addr + 1u);
-                sm->meta_cursor_bit = next_bit < sm->chunks[c].ci_block_count ? next_bit : 0u;
-                return 0;
+    uint32_t cursor = is_data ? sm->data_cursor_chunk : sm->meta_cursor_chunk;
+    uint32_t bit = is_data ? sm->data_cursor_bit : sm->meta_cursor_bit;
+    for (unsigned pass = apfs_needs_trim(vol) ? 0u : 1u; pass < 2u; pass++) {
+        for (uint32_t i = 0; i < sm->chunk_count; i++) {
+            uint32_t c = (cursor + i) % sm->chunk_count;
+            if (sm->chunk_needs_trim[c] != (pass == 0)) {
+                continue;
             }
+            int err = alloc_from_chunk(vol, c, i == 0 ? bit : 0u, wanted, place, is_data, out_paddr, out_count);
             if (err != -ENOSPC) {
                 return err;
             }
@@ -542,22 +557,31 @@ int apfs_sm_alloc_meta(apfs_volume *vol, uint64_t *out_paddr) {
     return -ENOSPC;
 }
 
-// The image is sparse, so the host can run out of space too. Finding out here is what keeps commits from failing.
-static bool host_has_space(apfs_volume *vol, uint64_t blocks) {
-    if (vol->host_credit < blocks) {
-        struct statfs host;
-        if (fstatfs(vol->fd, &host) != 0) {
-            return true;
-        }
-        uint64_t available = host.f_bavail * host.f_bsize / APFS_BLOCK_SIZE;
-        uint64_t claimed = (uint64_t)HOST_RESERVE_BLOCKS + vol->cache.dirty_count + blocks;
-        if (available < claimed) {
-            return false;
-        }
-        uint64_t spare = (available - claimed) / 2u;
-        vol->host_credit = blocks + (spare < HOST_CREDIT_BLOCKS ? spare : HOST_CREDIT_BLOCKS);
+int apfs_sm_alloc_meta(apfs_volume *vol, uint64_t *out_paddr) {
+    apfs_spaceman_state *sm = &vol->sm;
+    if (sm->free_blocks <= (vol->op.uses_reserve ? 0u : sm->reserve / 2u)) {
+        vol->op.shortage = APFS_SHORTAGE_IMAGE;
+        return -ENOSPC;
     }
-    vol->host_credit -= blocks;
+    uint64_t count;
+    return alloc_blocks(vol, 1u, APFS_ANYWHERE, false, out_paddr, &count);
+}
+
+// The image is sparse, so the host can run out of space too. Finding out here is what keeps commits from failing.
+static bool refresh_host_credit(apfs_volume *vol, uint64_t blocks) {
+    struct statfs host;
+    if (fstatfs(vol->fd, &host) != 0) {
+        vol->host_credit = blocks;
+        return true;
+    }
+    uint64_t available = host.f_bavail * host.f_bsize / APFS_BLOCK_SIZE;
+    uint64_t claimed = (uint64_t)HOST_RESERVE_BLOCKS + vol->cache.dirty_count + vol->cache.sealed_count + blocks;
+    if (available < claimed) {
+        vol->host_credit = 0;
+        return false;
+    }
+    uint64_t spare = (available - claimed) / 2u;
+    vol->host_credit = blocks + MIN(spare, HOST_CREDIT_BLOCKS);
     return true;
 }
 
@@ -572,31 +596,18 @@ static int limit_data(apfs_volume *vol, uint64_t *io_wanted) {
         }
         *io_wanted = available;
     }
-    if (!vol->op.uses_reserve && !host_has_space(vol, *io_wanted)) {
-        vol->op.shortage = APFS_SHORTAGE_HOST;
-        return -ENOSPC;
+    if (!vol->op.uses_reserve) {
+        if (vol->host_credit < *io_wanted && !refresh_host_credit(vol, *io_wanted)) {
+            return apfs_op_host_full(vol, *io_wanted);
+        }
+        vol->host_credit -= *io_wanted;
     }
     return 0;
 }
 
 int apfs_sm_alloc_data(apfs_volume *vol, uint64_t wanted_blocks, apfs_block_place place, uint64_t *out_paddr,
                        uint64_t *out_count) {
-    apfs_spaceman_state *sm = &vol->sm;
-    int err = limit_data(vol, &wanted_blocks);
-    if (err != 0) {
-        return err;
-    }
-    uint32_t first_data = sm->chunk_count > 1u ? 1u : 0u;
-    for (uint32_t i = 0; i <= sm->chunk_count; i++) {
-        uint32_t c = i == 0 ? sm->data_cursor_chunk : (first_data + i - 1u) % sm->chunk_count;
-        uint32_t start_bit = i == 0 ? sm->data_cursor_bit : 0u;
-        err = alloc_from_chunk(vol, c, start_bit, wanted_blocks, place, true, out_paddr, out_count);
-        if (err != -ENOSPC) {
-            return err;
-        }
-    }
-    vol->op.shortage = APFS_SHORTAGE_IMAGE;
-    return -ENOSPC;
+    return limit_data(vol, &wanted_blocks) ?: alloc_blocks(vol, wanted_blocks, place, true, out_paddr, out_count);
 }
 
 int apfs_sm_extend_data(apfs_volume *vol, uint64_t paddr, uint64_t wanted_blocks, uint64_t *out_count) {
@@ -627,6 +638,15 @@ int apfs_sm_extend_data(apfs_volume *vol, uint64_t paddr, uint64_t wanted_blocks
     return err;
 }
 
+static void return_blocks(apfs_spaceman_state *sm, uint32_t c, uint32_t count) {
+    sm->chunks[c].ci_free_count += count;
+    sm->free_blocks += count;
+    sm->chunk_needs_trim[c] = true;
+    if (c <= sm->trim.chunk) {
+        sm->trim = (apfs_trim_cursor){.chunk = c};
+    }
+}
+
 void apfs_sm_undo_alloc(apfs_volume *vol, uint64_t paddr, uint64_t count) {
     apfs_spaceman_state *sm = &vol->sm;
     uint32_t c = (uint32_t)(paddr / APFS_BLOCKS_PER_CHUNK);
@@ -638,31 +658,124 @@ void apfs_sm_undo_alloc(apfs_volume *vol, uint64_t paddr, uint64_t count) {
             bit_clear(sm->chunk_tx_data[c], bit + i);
         }
     }
-    sm->chunks[c].ci_free_count += (uint32_t)count;
-    sm->free_blocks += count;
-    punch_later(sm, c, bit, (uint32_t)count);
+    return_blocks(sm, c, (uint32_t)count);
 }
 
-uint64_t apfs_sm_tx_data_run(const apfs_volume *vol, uint64_t paddr, uint64_t count, bool *out_is_new) {
-    const apfs_spaceman_state *sm = &vol->sm;
-    if (!sm->chunk_tx_data) {
-        *out_is_new = false;
-        return count;
+static int seek_data(int fd, apfs_trim_cursor *cursor, uint32_t limit) {
+    const off_t base = (off_t)cursor->chunk * APFS_BLOCKS_PER_CHUNK * APFS_BLOCK_SIZE;
+    const off_t end = base + (off_t)limit * APFS_BLOCK_SIZE;
+    off_t data = lseek(fd, base + (off_t)cursor->bit * APFS_BLOCK_SIZE, SEEK_DATA);
+    if (data < 0 && errno != ENXIO) {
+        return -errno;
     }
-    const uint8_t *bm = sm->chunk_tx_data[paddr / APFS_BLOCKS_PER_CHUNK];
-    const bool is_new = bm && bit_get(bm, (uint32_t)(paddr % APFS_BLOCKS_PER_CHUNK));
-    const uint64_t same = is_new ? UINT64_MAX : 0;
-    *out_is_new = is_new;
+    if (data < 0 || data >= end) {
+        cursor->bit = limit;
+        return 0;
+    }
+    off_t hole = lseek(fd, data, SEEK_HOLE);
+    if (hole <= data) {
+        return hole < 0 ? -errno : -EIO;
+    }
+    cursor->bit = (uint32_t)((data - base) / APFS_PAGE_SIZE) * APFS_PAGE_BLOCKS;
+    cursor->data_end = (uint32_t)(roundup(MIN(hole, end) - base, APFS_PAGE_SIZE) / APFS_BLOCK_SIZE);
+    return 0;
+}
+
+bool apfs_needs_trim(const apfs_volume *vol) {
+    return vol->sm.trim.chunk < vol->sm.chunk_count;
+}
+
+int apfs_trim_step(apfs_volume *vol, pthread_mutex_t *lock) {
+    apfs_spaceman_state *sm = &vol->sm;
+    apfs_trim_cursor *cursor = &sm->trim;
+    while (cursor->chunk < sm->chunk_count && !sm->chunk_needs_trim[cursor->chunk]) {
+        cursor->chunk++;
+    }
+    if (cursor->chunk == sm->chunk_count) {
+        return 0;
+    }
+    const uint32_t c = cursor->chunk;
+    const apfs_chunk_info_t *chunk = &sm->chunks[c];
+    // iOS APFS requires 16 KiB (4-block) aligned ranges for F_PUNCHHOLE.
+    const uint32_t limit = chunk->ci_block_count & ~(APFS_PAGE_BLOCKS - 1u);
+    int err = chunk->ci_bitmap_addr ? ensure_chunk_bitmap(vol, c) : 0;
+    if (err != 0) {
+        return err;
+    }
+    uint32_t bit = cursor->bit;
+    uint64_t count = PUNCH_MAX_BLOCKS;
+    if (bit >= limit || chunk->ci_free_count < APFS_PAGE_BLOCKS ||
+        (sm->chunk_bitmaps[c] &&
+         !find_run_in_chunk(sm->chunk_bitmaps[c], limit, bit, PUNCH_MAX_BLOCKS, 0, &bit, &count))) {
+        sm->chunk_needs_trim[c] = false;
+        *cursor = (apfs_trim_cursor){.chunk = c + 1u};
+        return 0;
+    }
+
+    const bool seek = bit >= cursor->data_end;
+    apfs_trim_cursor next = {.chunk = c, .bit = bit, .data_end = cursor->data_end};
+    struct fpunchhole hole = {};
+    if (!seek) {
+        err = ensure_chunk_bitmap(vol, c);
+        if (err != 0) {
+            return err;
+        }
+        next.bit += (uint32_t)MIN(count, cursor->data_end - bit);
+        for (uint32_t i = bit; i < next.bit; i++) {
+            bit_set(sm->chunk_bitmaps[c], i);
+        }
+        hole.fp_offset = (off_t)(chunk->ci_addr + bit) * APFS_BLOCK_SIZE;
+        hole.fp_length = (off_t)(next.bit - bit) * APFS_BLOCK_SIZE;
+    }
+    cursor->bit = limit;
+    if (lock) {
+        pthread_mutex_unlock(lock);
+    }
+    if (seek) {
+        err = seek_data(vol->fd, &next, limit);
+    } else if (fcntl(vol->fd, F_PUNCHHOLE, &hole) != 0) {
+        err = -errno;
+    }
+    if (lock) {
+        pthread_mutex_lock(lock);
+    }
+    if (!seek) {
+        for (uint32_t i = bit; i < next.bit; i++) {
+            bit_clear(sm->chunk_bitmaps[c], i);
+        }
+    }
+    if (cursor->chunk == c && cursor->bit == limit) {
+        *cursor = err == 0 ? next : (apfs_trim_cursor){.chunk = c};
+    }
+    return err != 0 ? err : (int)(hole.fp_length / APFS_BLOCK_SIZE);
+}
+
+void apfs_trim_for_space(apfs_volume *vol, pthread_mutex_t *lock, uint64_t blocks) {
+    vol->host_credit = 0;
+    while (apfs_needs_trim(vol)) {
+        int trimmed = apfs_trim_step(vol, lock);
+        if (trimmed < 0 || (trimmed > 0 && refresh_host_credit(vol, blocks))) {
+            break;
+        }
+    }
+}
+
+// Whether the first of these blocks is in the bitmaps, and how many of them are the same in that.
+static uint64_t bitmap_run(uint8_t *const *bitmaps, uint64_t paddr, uint64_t count, bool *out_is_set) {
+    const uint8_t *bm = bitmaps[paddr / APFS_BLOCKS_PER_CHUNK];
+    const bool is_set = bm && bit_get(bm, (uint32_t)(paddr % APFS_BLOCKS_PER_CHUNK));
+    const uint64_t same = is_set ? UINT64_MAX : 0;
+    *out_is_set = is_set;
     uint64_t run = 0;
     while (run < count) {
-        bm = sm->chunk_tx_data[(paddr + run) / APFS_BLOCKS_PER_CHUNK];
+        bm = bitmaps[(paddr + run) / APFS_BLOCKS_PER_CHUNK];
         uint32_t bit = (uint32_t)((paddr + run) % APFS_BLOCKS_PER_CHUNK);
         uint32_t end = APFS_BLOCKS_PER_CHUNK;
         if (count - run < end - bit) {
             end = bit + (uint32_t)(count - run);
         }
         if (!bm) {
-            if (is_new) {
+            if (is_set) {
                 break;
             }
             run += end - bit;
@@ -678,7 +791,7 @@ uint64_t apfs_sm_tx_data_run(const apfs_volume *vol, uint64_t paddr, uint64_t co
                     continue;
                 }
             }
-            if (bit_get(bm, bit) != is_new) {
+            if (bit_get(bm, bit) != is_set) {
                 return run;
             }
             bit++;
@@ -688,8 +801,71 @@ uint64_t apfs_sm_tx_data_run(const apfs_volume *vol, uint64_t paddr, uint64_t co
     return run;
 }
 
+void apfs_sm_keep_stream(apfs_volume *vol, uint64_t id) {
+    apfs_kept_blocks *kept = &vol->sm.kept;
+    if (kept->stream_count < APFS_MAX_KEPT_STREAMS) {
+        kept->streams[kept->stream_count] = id;
+    }
+    kept->stream_count++;
+}
+
+static bool is_stream_kept(const apfs_kept_blocks *kept, uint64_t id) {
+    bool found = kept->stream_count > APFS_MAX_KEPT_STREAMS;
+    for (size_t i = 0; i < kept->stream_count && !found; i++) {
+        found = kept->streams[i] == id;
+    }
+    return found;
+}
+
+int apfs_sm_keep_blocks(apfs_volume *vol, uint64_t paddr, uint64_t count) {
+    apfs_spaceman_state *sm = &vol->sm;
+    for (uint64_t done = 0; done < count;) {
+        bool is_new = false;
+        const uint64_t run = bitmap_run(sm->chunk_tx_data, paddr + done, count - done, &is_new);
+        for (uint64_t i = done; !is_new && i < done + run; i++) {
+            uint8_t **bm = &sm->kept.blocks[(paddr + i) / APFS_BLOCKS_PER_CHUNK];
+            if (!*bm && !(*bm = calloc(1u, APFS_BLOCK_SIZE))) {
+                return -ENOMEM;
+            }
+            bit_set(*bm, (uint32_t)((paddr + i) % APFS_BLOCKS_PER_CHUNK));
+        }
+        done += run;
+    }
+    return 0;
+}
+
+static void clear_kept(const apfs_spaceman_state *sm, apfs_kept_blocks *kept) {
+    clear_bitmaps(kept->blocks, sm->chunk_count);
+    kept->stream_count = 0;
+}
+
+void apfs_sm_set_durable(apfs_volume *vol) {
+    vol->durable_xid = vol->committed_xid;
+    clear_kept(&vol->sm, &vol->sm.kept_before);
+}
+
+uint64_t apfs_sm_writable_run(const apfs_volume *vol, uint64_t id, uint64_t paddr, uint64_t count,
+                              bool *out_is_writable) {
+    const apfs_spaceman_state *sm = &vol->sm;
+    // Whoever has a shared mapping sees what is written. Nobody else has had the blocks since that exists.
+    count = apfs_sm_mapped_run(vol, paddr, count, out_is_writable);
+    if (*out_is_writable) {
+        return count;
+    }
+    count = bitmap_run(sm->chunk_tx_data, paddr, count, out_is_writable);
+    if (*out_is_writable || is_stream_kept(&sm->kept, id) || is_stream_kept(&sm->kept_before, id)) {
+        return count;
+    }
+    bool is_kept = false;
+    bool was_kept = false;
+    count = bitmap_run(sm->kept.blocks, paddr, count, &is_kept);
+    count = bitmap_run(sm->kept_before.blocks, paddr, count, &was_kept);
+    *out_is_writable = !is_kept && !was_kept;
+    return count;
+}
+
 int apfs_sm_free_main(apfs_volume *vol, uint64_t paddr, uint64_t count) {
-    int err = sfq_push(&vol->sm.sfq_main, vol->tx_xid, paddr, count);
+    int err = load_free_range(vol, paddr, count) ?: sfq_push(&vol->sm.sfq_main, vol->tx_xid, paddr, count);
     if (err == 0) {
         vol->sm.sfq_main_blocks += count;
     }
@@ -745,7 +921,7 @@ int apfs_sm_grow(apfs_volume *vol, uint64_t new_total) {
     struct stat st;
     if (fstat(vol->fd, &st) != 0 || ((uint64_t)st.st_size < new_total * APFS_BLOCK_SIZE &&
                                      ftruncate(vol->fd, (off_t)(new_total * APFS_BLOCK_SIZE)) != 0)) {
-        return -errno;
+        return errno == ENOSPC ? apfs_op_host_full(vol, 1u) : -errno;
     }
     if (chunks > old_chunks) {
         // All bitmaps move.
@@ -759,9 +935,10 @@ int apfs_sm_grow(apfs_volume *vol, uint64_t new_total) {
             !grow_array(&sm->chunk_bitmaps, old_chunks, chunks, sizeof(*sm->chunk_bitmaps)) ||
             !grow_array(&sm->chunk_bm_dirty, old_chunks, chunks, sizeof(*sm->chunk_bm_dirty)) ||
             !grow_array(&sm->chunk_bm_xids, old_chunks, chunks, sizeof(*sm->chunk_bm_xids)) ||
-            !grow_array(&sm->chunk_punch_lo, old_chunks, chunks, sizeof(*sm->chunk_punch_lo)) ||
-            !grow_array(&sm->chunk_punch_hi, old_chunks, chunks, sizeof(*sm->chunk_punch_hi)) ||
+            !grow_array(&sm->chunk_needs_trim, old_chunks, chunks, sizeof(*sm->chunk_needs_trim)) ||
             !grow_array(&sm->chunk_tx_data, old_chunks, chunks, sizeof(*sm->chunk_tx_data)) ||
+            !grow_array(&sm->kept.blocks, old_chunks, chunks, sizeof(*sm->kept.blocks)) ||
+            !grow_array(&sm->kept_before.blocks, old_chunks, chunks, sizeof(*sm->kept_before.blocks)) ||
             !grow_array(&sm->cib_paddrs, old_cibs, cibs, sizeof(*sm->cib_paddrs)) ||
             !grow_array(&sm->cib_dirty, old_cibs, cibs, sizeof(*sm->cib_dirty)) ||
             !grow_array(&sm->cib_xids, old_cibs, cibs, sizeof(*sm->cib_xids))) {
@@ -779,7 +956,6 @@ int apfs_sm_grow(apfs_volume *vol, uint64_t new_total) {
             new_total - start < APFS_BLOCKS_PER_CHUNK ? (uint32_t)(new_total - start) : APFS_BLOCKS_PER_CHUNK;
         if (c >= old_chunks) {
             *chunk = (apfs_chunk_info_t){.ci_xid = vol->tx_xid, .ci_addr = start};
-            sm->chunk_punch_lo[c] = UINT32_MAX;
         }
         chunk->ci_free_count += blocks - chunk->ci_block_count;
         chunk->ci_block_count = blocks;
@@ -817,6 +993,7 @@ int apfs_sm_grow(apfs_volume *vol, uint64_t new_total) {
         sm->free_blocks -= ip_blocks;
         sm->ip_base = sm->chunks[c].ci_addr + bit;
         sm->ip_block_count = ip_blocks;
+        sm->ip_free_blocks = ip_blocks;
         sm->ip_cursor_bit = 0;
         sm->sfq_ip.len = 0;
         memset(sm->ip_bitmap, 0, APFS_BLOCK_SIZE);
@@ -879,27 +1056,16 @@ static bool ip_find_free_bit(const uint8_t *bm, uint32_t limit, uint32_t start, 
 
 static int ip_alloc_block(apfs_volume *vol, uint64_t *out_paddr) {
     apfs_spaceman_state *sm = &vol->sm;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        uint32_t bit = 0;
-        if (ip_find_free_bit(sm->ip_bitmap, sm->ip_block_count, sm->ip_cursor_bit, &bit) ||
-            (sm->ip_cursor_bit > 0 && ip_find_free_bit(sm->ip_bitmap, sm->ip_cursor_bit, 0, &bit))) {
-            bit_set(sm->ip_bitmap, bit);
-            sm->ip_bitmap_dirty = true;
-            sm->ip_cursor_bit = (bit + 1u < sm->ip_block_count) ? (bit + 1u) : 0u;
-            *out_paddr = sm->ip_base + bit;
-            return 0;
-        }
-        if (attempt == 0 && vol->durable_xid < vol->committed_xid) {
-            int err = apfs_sync_barrier(vol);
-            if (err != 0) {
-                return err;
-            }
-            drain_sfq_ip(vol);
-            continue;
-        }
-        break;
+    uint32_t bit = 0;
+    if (!ip_find_free_bit(sm->ip_bitmap, sm->ip_block_count, sm->ip_cursor_bit, &bit) &&
+        !ip_find_free_bit(sm->ip_bitmap, sm->ip_cursor_bit, 0, &bit)) {
+        return -EIO;
     }
-    return -EIO;
+    bit_set(sm->ip_bitmap, bit);
+    sm->ip_bitmap_dirty = true;
+    sm->ip_cursor_bit = (bit + 1u < sm->ip_block_count) ? (bit + 1u) : 0u;
+    *out_paddr = sm->ip_base + bit;
+    return 0;
 }
 
 typedef struct {
@@ -920,7 +1086,7 @@ static int begin_ephemeral(apfs_volume *vol, uint32_t *io_data_idx, uint64_t oid
                                              .cpm_paddr = paddr,
                                          });
     if (err == 0) {
-        err = apfs_cache_alloc_begin(vol, paddr, true, true, out_page, out_slot);
+        err = apfs_cache_alloc_begin(vol, paddr, true, out_page, out_slot);
     }
     if (err != 0) {
         return err;
@@ -986,6 +1152,35 @@ static uint32_t sfq_node_count(size_t entries) {
         nodes += (uint32_t)entries;
     }
     return nodes;
+}
+
+bool apfs_sm_checkpoint_fits(const apfs_volume *vol) {
+    const apfs_spaceman_state *sm = &vol->sm;
+    const uint32_t store_blocks = APFS_BTREE_MAX_DEPTH + 3u;
+    size_t main = sm->sfq_main.len - vol->reclaim.entries + store_blocks;
+    uint32_t pages = vol->nx.nx_xp_data_len + sfq_node_count(main) + 2u;
+    uint32_t max_ip = sm->chunk_count + sm->cib_count;
+    bool pending = vol->durable_xid < vol->committed_xid;
+    if ((!pending || max_ip <= sm->ip_free_blocks) && pages + sfq_node_count(max_ip) <= vol->nx.nx_xp_data_blocks) {
+        return true;
+    }
+    uint32_t dirty = 0;
+    for (uint32_t i = 0; i < sm->cib_count; i++) {
+        bool cib_dirty = sm->cib_dirty[i];
+        uint32_t last = (i + 1u) * APFS_CHUNKS_PER_CIB;
+        for (uint32_t c = i * APFS_CHUNKS_PER_CIB; c < last && c < sm->chunk_count; c++) {
+            if (sm->chunk_bm_dirty[c] || (c < vol->reclaim.chunk_count && vol->reclaim.blocks[c])) {
+                dirty++;
+                cib_dirty = true;
+            }
+        }
+        dirty += cib_dirty;
+    }
+    if (pending && dirty > sm->ip_free_blocks) {
+        return false;
+    }
+    uint32_t ip = dirty + 2u * store_blocks;
+    return pages + sfq_node_count(ip < max_ip ? ip : max_ip) <= vol->nx.nx_xp_data_blocks;
 }
 
 static int write_sfq_tree(apfs_volume *vol, uint64_t root_oid, const apfs_sfq_list *q, uint32_t *io_data_idx,
@@ -1075,7 +1270,7 @@ int apfs_sm_prepare_commit(apfs_volume *vol) {
         }
         uint8_t *page = nullptr;
         uint32_t slot = 0;
-        err = apfs_cache_alloc_begin(vol, new_bm, false, true, &page, &slot);
+        err = apfs_cache_alloc_begin(vol, new_bm, false, &page, &slot);
         if (err != 0) {
             return err;
         }
@@ -1115,7 +1310,7 @@ int apfs_sm_prepare_commit(apfs_volume *vol) {
         }
         uint8_t *page = nullptr;
         uint32_t slot = 0;
-        err = apfs_cache_alloc_begin(vol, new_cib, true, true, &page, &slot);
+        err = apfs_cache_alloc_begin(vol, new_cib, true, &page, &slot);
         if (err != 0) {
             return err;
         }
@@ -1153,7 +1348,7 @@ int apfs_sm_prepare_commit(apfs_volume *vol) {
 
         uint8_t *page = nullptr;
         uint32_t slot = 0;
-        err = apfs_cache_alloc_begin(vol, sm->ip_bm_base + sm->ip_bm_index, false, true, &page, &slot);
+        err = apfs_cache_alloc_begin(vol, sm->ip_bm_base + sm->ip_bm_index, false, &page, &slot);
         if (err != 0) {
             return err;
         }
@@ -1176,16 +1371,9 @@ int apfs_sm_emit_ephemeral(apfs_volume *vol, uint32_t *io_data_idx, apfs_mapping
     sfq_sort_and_coalesce(&sm->sfq_ip);
     sfq_sort_and_coalesce(&sm->sfq_main);
 
-    // The checkpoint before the last one can be the last that is on disk until a barrier says otherwise.
     uint32_t area = vol->nx.nx_xp_data_blocks;
     uint32_t len = sfq_node_count(sm->sfq_ip.len) + sfq_node_count(sm->sfq_main.len) + 2u;
     uint32_t kept = vol->nx.nx_xp_data_len;
-    if (len + kept + vol->prev_data_len > area && vol->durable_xid < vol->committed_xid) {
-        int err = apfs_sync_barrier(vol);
-        if (err != 0) {
-            return err;
-        }
-    }
     if (len + kept > area) {
         return -EOVERFLOW;
     }
@@ -1270,11 +1458,18 @@ int apfs_sm_emit_ephemeral(apfs_volume *vol, uint32_t *io_data_idx, apfs_mapping
 
 void apfs_sm_finish_commit(apfs_volume *vol) {
     apfs_spaceman_state *sm = &vol->sm;
-    for (uint32_t c = 0; c < sm->chunk_count; c++) {
-        free(sm->chunk_tx_data[c]);
-        sm->chunk_tx_data[c] = nullptr;
+    sm->ip_free_blocks = sm->ip_block_count;
+    for (uint32_t i = 0; i < sm->ip_block_count / 8u; i++) {
+        sm->ip_free_blocks -= (uint32_t)__builtin_popcount(sm->ip_bitmap[i]);
     }
-    apfs_sm_post_commit(vol);
+    for (uint32_t b = sm->ip_block_count & ~7u; b < sm->ip_block_count; b++) {
+        sm->ip_free_blocks -= bit_get(sm->ip_bitmap, b);
+    }
+    clear_bitmaps(sm->chunk_tx_data, sm->chunk_count);
+    clear_kept(sm, &sm->kept_before);
+    const apfs_kept_blocks kept = sm->kept;
+    sm->kept = sm->kept_before;
+    sm->kept_before = kept;
     sm->sfq_main_committed = sm->sfq_main.len;
 }
 
@@ -1299,186 +1494,198 @@ bool apfs_sm_has_dirty(const apfs_volume *vol) {
     return false;
 }
 
+static bool overlaps(const apfs_pin *pin, uint64_t paddr, uint64_t count) {
+    return paddr < pin->phys_block + pin->block_count && pin->phys_block < paddr + count;
+}
+
 bool apfs_sm_is_pinned(const apfs_volume *vol, uint64_t paddr, uint64_t count) {
-    uint64_t end = paddr + count;
     for (size_t i = 0; i < vol->sm.pin_count; i++) {
-        const apfs_extent_pin_entry *e = &vol->sm.pins[i];
-        if (e->refcount > 0 && paddr < e->phys_block + e->block_count && e->phys_block < end) {
+        if (overlaps(&vol->sm.pins[i], paddr, count)) {
             return true;
         }
     }
     return false;
 }
 
-int apfs_extent_pin(apfs_volume *vol, uint64_t phys_block, uint64_t block_count) {
-    if (!vol || block_count == 0) {
-        return -EINVAL;
+uint64_t apfs_sm_mapped_run(const apfs_volume *vol, uint64_t paddr, uint64_t count, bool *out_is_mapped) {
+    uint64_t end = paddr + count;
+    uint64_t mapped_end = paddr;
+    for (size_t i = 0; i < vol->sm.pin_count; i++) {
+        const apfs_pin *pin = &vol->sm.pins[i];
+        if (!pin->shared || !overlaps(pin, paddr, count)) {
+            continue;
+        }
+        if (pin->phys_block > paddr) {
+            end = pin->phys_block < end ? pin->phys_block : end;
+        } else if (pin->phys_block + pin->block_count > mapped_end) {
+            mapped_end = pin->phys_block + pin->block_count;
+        }
     }
+    *out_is_mapped = mapped_end > paddr;
+    if (*out_is_mapped) {
+        return mapped_end < paddr + count ? mapped_end - paddr : count;
+    }
+    return end - paddr;
+}
+
+static apfs_pin *find_pin(const apfs_spaceman_state *sm, const apfs_extent *extent, bool shared) {
+    for (size_t i = 0; i < sm->pin_count; i++) {
+        apfs_pin *pin = &sm->pins[i];
+        if (pin->phys_block == extent->phys_block && pin->block_count == extent->length / APFS_BLOCK_SIZE &&
+            pin->shared == shared) {
+            return pin;
+        }
+    }
+    return nullptr;
+}
+
+int apfs_pin_extent(apfs_volume *vol, const apfs_extent *extent, bool shared) {
     if (vol->read_only) {
         return 0;
     }
     apfs_spaceman_state *sm = &vol->sm;
-    for (size_t i = 0; i < sm->pin_count; i++) {
-        if (sm->pins[i].phys_block == phys_block && sm->pins[i].block_count == block_count) {
-            sm->pins[i].refcount++;
-            return 0;
-        }
+    apfs_pin *pin = find_pin(sm, extent, shared);
+    if (pin) {
+        pin->refcount++;
+        return 0;
     }
     if (sm->pin_count == sm->pin_cap) {
-        size_t ncap = sm->pin_cap ? sm->pin_cap * 2u : 16u;
-        apfs_extent_pin_entry *np = realloc(sm->pins, ncap * sizeof(*np));
-        if (!np) {
+        size_t cap = sm->pin_cap ? sm->pin_cap * 2u : 16u;
+        apfs_pin *pins = realloc(sm->pins, cap * sizeof(*pins));
+        if (!pins) {
             return -ENOMEM;
         }
-        sm->pins = np;
-        sm->pin_cap = ncap;
+        sm->pins = pins;
+        sm->pin_cap = cap;
     }
-    sm->pins[sm->pin_count++] = (apfs_extent_pin_entry){
-        .phys_block = phys_block,
-        .block_count = block_count,
+    sm->pins[sm->pin_count++] = (apfs_pin){
+        .phys_block = extent->phys_block,
+        .block_count = extent->length / APFS_BLOCK_SIZE,
+        .shared = shared,
         .refcount = 1u,
     };
     return 0;
 }
 
-int apfs_extent_unpin(apfs_volume *vol, uint64_t phys_block, uint64_t block_count) {
-    if (!vol || block_count == 0) {
-        return -EINVAL;
-    }
+int apfs_unpin_extent(apfs_volume *vol, const apfs_extent *extent, bool shared) {
     if (vol->read_only) {
         return 0;
     }
     apfs_spaceman_state *sm = &vol->sm;
-    for (size_t i = 0; i < sm->pin_count; i++) {
-        if (sm->pins[i].phys_block == phys_block && sm->pins[i].block_count == block_count) {
-            if (sm->pins[i].refcount > 1u) {
-                sm->pins[i].refcount--;
-            } else {
-                sm->pins[i] = sm->pins[--sm->pin_count];
-            }
-            return 0;
-        }
+    apfs_pin *pin = find_pin(sm, extent, shared);
+    if (!pin) {
+        return -ENOENT;
     }
-    return -ENOENT;
+    if (--pin->refcount == 0) {
+        *pin = sm->pins[--sm->pin_count];
+    }
+    return 0;
 }
 
-static void punchhole_aligned(int fd, uint64_t start_blk, uint64_t blk_count) {
-    if (blk_count == 0) {
+static bool mark_released(apfs_reclaim *reclaim, apfs_sfq_entry entry) {
+    uint32_t first = (uint32_t)(entry.paddr / APFS_BLOCKS_PER_CHUNK);
+    uint32_t last = (uint32_t)((entry.paddr + entry.count - 1u) / APFS_BLOCKS_PER_CHUNK);
+    for (uint32_t c = first; c <= last; c++) {
+        if (!reclaim->blocks[c] && !(reclaim->blocks[c] = calloc(1u, APFS_BLOCK_SIZE))) {
+            return false;
+        }
+    }
+    while (entry.count > 0) {
+        uint32_t c = (uint32_t)(entry.paddr / APFS_BLOCKS_PER_CHUNK);
+        uint32_t bit = (uint32_t)(entry.paddr % APFS_BLOCKS_PER_CHUNK);
+        uint32_t take = APFS_BLOCKS_PER_CHUNK - bit;
+        if (entry.count < take) {
+            take = (uint32_t)entry.count;
+        }
+        uint8_t *blocks = reclaim->blocks[c];
+        uint32_t end = bit + take;
+        while (bit < end && (bit & 7u)) {
+            bit_set(blocks, bit++);
+        }
+        if (end - bit >= 8u) {
+            memset(blocks + bit / 8u, 0xff, (end - bit) / 8u);
+            bit = end & ~7u;
+        }
+        while (bit < end) {
+            bit_set(blocks, bit++);
+        }
+        entry.paddr += take;
+        entry.count -= take;
+    }
+    return true;
+}
+
+void apfs_sm_prepare_reclaim(apfs_volume *vol) {
+    apfs_spaceman_state *sm = &vol->sm;
+    apfs_reclaim *reclaim = &vol->reclaim;
+    if (!sm->sfq_main_committed) {
         return;
     }
-    struct fpunchhole ph = {
-        .fp_flags = 0,
-        .reserved = 0,
-        .fp_offset = (off_t)(start_blk * APFS_BLOCK_SIZE),
-        .fp_length = (off_t)(blk_count * APFS_BLOCK_SIZE),
-    };
-    (void)fcntl(fd, F_PUNCHHOLE, &ph);
-}
-
-static void punch_chunk_free_16k(apfs_volume *vol, uint32_t c, uint32_t lo, uint32_t hi) {
-    apfs_spaceman_state *sm = &vol->sm;
-    const uint8_t *bm = sm->chunk_bitmaps[c];
-    if (!bm) {
+    reclaim->blocks = calloc(sm->chunk_count, sizeof(*reclaim->blocks));
+    if (!reclaim->blocks) {
         return;
     }
-    // iOS APFS requires 16 KiB (4-block) aligned ranges for F_PUNCHHOLE.
-    uint32_t limit = sm->chunks[c].ci_block_count & ~3u;
-    uint32_t b = lo & ~3u;
-    uint32_t end = (hi + 3u) & ~3u;
-    if (end > limit) {
-        end = limit;
-    }
-    uint64_t base_paddr = sm->chunks[c].ci_addr;
-    uint32_t run_start = UINT32_MAX;
-    while (b < end) {
-        if ((b & 63u) == 0 && b + 64u <= end) {
-            uint64_t word = 0;
-            memcpy(&word, bm + (b >> 3), sizeof(word));
-            if (word == 0) {
-                if (run_start == UINT32_MAX) {
-                    run_start = b;
-                }
-                b += 64u;
-                continue;
-            }
-            if (word == UINT64_MAX) {
-                if (run_start != UINT32_MAX) {
-                    punchhole_aligned(vol->fd, base_paddr + run_start, b - run_start);
-                    run_start = UINT32_MAX;
-                }
-                b += 64u;
-                continue;
-            }
-        }
-        uint8_t nibble = (bm[b >> 3] >> (b & 4u)) & 0xFu;
-        if (nibble == 0) {
-            if (run_start == UINT32_MAX) {
-                run_start = b;
-            }
-        } else if (run_start != UINT32_MAX) {
-            punchhole_aligned(vol->fd, base_paddr + run_start, b - run_start);
-            run_start = UINT32_MAX;
-        }
-        b += 4u;
-    }
-    if (run_start != UINT32_MAX) {
-        punchhole_aligned(vol->fd, base_paddr + run_start, end - run_start);
-    }
-}
-
-void apfs_sm_post_commit(apfs_volume *vol) {
-    apfs_spaceman_state *sm = &vol->sm;
-    uint32_t first_data = sm->chunk_count > 1u ? 1u : 0u;
-    size_t committed = sm->sfq_main_committed;
-    size_t keep = 0;
-    for (size_t i = 0; i < sm->sfq_main.len; i++) {
+    reclaim->chunk_count = sm->chunk_count;
+    for (size_t i = 0; i < sm->sfq_main_committed; i++) {
         apfs_sfq_entry e = sm->sfq_main.items[i];
-        if (e.xid <= vol->durable_xid && !apfs_sm_is_pinned(vol, e.paddr, e.count)) {
-            while (e.count > 0) {
-                uint32_t c = (uint32_t)(e.paddr / APFS_BLOCKS_PER_CHUNK);
-                uint32_t bit = (uint32_t)(e.paddr % APFS_BLOCKS_PER_CHUNK);
-                uint32_t take = APFS_BLOCKS_PER_CHUNK - bit;
-                if (take > e.count) {
-                    take = (uint32_t)e.count;
-                }
-                // Stays in the queue for later.
-                if (ensure_chunk_bitmap(vol, c) != 0) {
-                    break;
-                }
-                for (uint32_t k = 0; k < take; k++) {
-                    bit_clear(sm->chunk_bitmaps[c], bit + k);
-                    apfs_cache_invalidate(&vol->cache, e.paddr + k);
-                }
-                sm->chunks[c].ci_free_count += take;
-                sm->free_blocks += take;
-                sm->sfq_main_blocks -= take;
-                sm->chunk_bm_dirty[c] = true;
-                sm->cib_dirty[c / APFS_CHUNKS_PER_CIB] = true;
-                punch_later(sm, c, bit, take);
-                e.paddr += take;
-                e.count -= take;
-            }
-        }
-        if (e.count > 0) {
-            sm->sfq_main.items[keep++] = e;
-        } else if (i < committed) {
-            sm->sfq_main_committed--;
+        if (e.xid <= vol->committed_xid && !apfs_sm_is_pinned(vol, e.paddr, e.count) && mark_released(reclaim, e)) {
+            sm->sfq_main.items[i] = sm->sfq_main.items[reclaim->entries];
+            sm->sfq_main.items[reclaim->entries++] = e;
         }
     }
-    sm->sfq_main.len = keep;
+}
 
-    for (uint32_t c = 0; c < sm->chunk_count; c++) {
-        uint32_t lo = sm->chunk_punch_lo[c];
-        uint32_t hi = sm->chunk_punch_hi[c];
-        if (lo >= hi) {
+void apfs_sm_finish_reclaim(apfs_volume *vol) {
+    apfs_spaceman_state *sm = &vol->sm;
+    apfs_reclaim *reclaim = &vol->reclaim;
+    uint64_t freed = 0;
+    for (size_t i = 0; i < reclaim->entries; i++) {
+        freed += sm->sfq_main.items[i].count;
+    }
+    if (freed > vol->cache.bucket_count) {
+        for (uint32_t i = 0; i < vol->cache.slot_count; i++) {
+            const apfs_cache_slot *slot = &vol->cache.slots[i];
+            uint64_t c = slot->paddr / APFS_BLOCKS_PER_CHUNK;
+            uint32_t bit = (uint32_t)(slot->paddr % APFS_BLOCKS_PER_CHUNK);
+            if (slot->valid && c < reclaim->chunk_count && reclaim->blocks[c] && bit_get(reclaim->blocks[c], bit)) {
+                apfs_cache_invalidate(&vol->cache, slot->paddr);
+            }
+        }
+    } else {
+        for (size_t i = 0; i < reclaim->entries; i++) {
+            const apfs_sfq_entry *e = &sm->sfq_main.items[i];
+            for (uint64_t k = 0; k < e->count; k++) {
+                apfs_cache_invalidate(&vol->cache, e->paddr + k);
+            }
+        }
+    }
+    if (reclaim->entries > 0) {
+        sm->sfq_main_blocks -= freed;
+        sm->sfq_main.len -= reclaim->entries;
+        sm->sfq_main_committed -= reclaim->entries;
+        memmove(sm->sfq_main.items, sm->sfq_main.items + reclaim->entries,
+                sm->sfq_main.len * sizeof(*sm->sfq_main.items));
+    }
+    uint32_t first_data = sm->chunk_count > 1u ? 1u : 0u;
+    for (uint32_t c = 0; c < reclaim->chunk_count; c++) {
+        const uint8_t *blocks = reclaim->blocks[c];
+        if (!blocks) {
             continue;
         }
-        sm->chunk_punch_lo[c] = UINT32_MAX;
-        sm->chunk_punch_hi[c] = 0;
-        punch_chunk_free_16k(vol, c, lo, hi);
+        uint32_t released = 0;
+        for (uint32_t i = 0; i < APFS_BLOCK_SIZE; i++) {
+            sm->chunk_bitmaps[c][i] &= ~blocks[i];
+            released += (uint32_t)__builtin_popcount(blocks[i]);
+        }
+        return_blocks(sm, c, released);
+        sm->chunk_bm_dirty[c] = true;
+        sm->cib_dirty[c / APFS_CHUNKS_PER_CIB] = true;
         if (c >= first_data && c < sm->data_cursor_chunk && sm->chunks[c].ci_free_count >= APFS_BLOCKS_PER_CHUNK / 4u) {
             sm->data_cursor_chunk = c;
             sm->data_cursor_bit = 0;
         }
     }
+    clear_bitmaps(reclaim->blocks, reclaim->chunk_count);
+    free(reclaim->blocks);
+    *reclaim = (apfs_reclaim){};
 }

@@ -13,6 +13,7 @@ typedef enum : int32_t {
     BROKER_WORKER_IDLE,
     BROKER_WORKER_FAIL,
 
+    BROKER_BEGIN,
     BROKER_READY,
     BROKER_FAIL,
     BROKER_FORK,

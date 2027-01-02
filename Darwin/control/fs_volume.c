@@ -4,9 +4,7 @@
 #include "control/fs_locks.h"
 #include "shared/descriptors.h"
 #include "shared/files.h"
-#include "shared/log.h"
 
-#include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,8 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/attr.h>
-#include <sys/clonefile.h>
 #include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/param.h>
@@ -28,13 +24,14 @@
 #include <unistd.h>
 
 enum : uint32_t {
+    SERVER_CACHE_SLOTS = 16384u,
     OFFLINE_CACHE_SLOTS = 2048u,
     READ_ONLY_CACHE_SLOTS = 256u,
 };
 
 enum : uint64_t {
     COMMIT_INTERVAL_NS = 2 * NSEC_PER_SEC,
-    STORE_INTERVAL_NS = 2 * NSEC_PER_SEC,
+    TRIM_IDLE_NS = 300 * NSEC_PER_MSEC,
 };
 
 // The limits for copies that nobody uses.
@@ -52,7 +49,10 @@ typedef struct {
 typedef struct {
     apfs_ino_t ino;
     uint32_t open_count;
+    uint32_t shared_mappings;
     uint8_t state;
+    // Whether the last shared mapping went while the volume was suspended.
+    bool trim;
     removed_directory *removed;
 } fs_open_inode;
 
@@ -60,15 +60,10 @@ typedef struct materialized {
     struct materialized *next;
     apfs_ino_t ino;
     int fd;
-    // The content when it was last stored, while host code can write to the file. It shares the blocks that are the
-    // same with the file, which is how changes are found. Otherwise -1, and the image has what the file has.
-    int stored;
     uint32_t readers;
-    uint32_t writers;
-    off_t stored_size;
-    struct timespec stored_mtime;
     bool filling;
-    bool storing;
+    // Whether programs can have written to the file through a shared mapping since the copy got the content.
+    bool mapped;
     int error;
     // Since when nobody uses the copy, which stays for the next one until the file changes, and what it takes up.
     uint64_t unused_since;
@@ -106,6 +101,31 @@ struct darwin_fs_watch {
     void *context;
 };
 
+typedef struct fs_commit_waiter {
+    struct fs_commit_waiter *next;
+    bool done;
+    int error;
+} fs_commit_waiter;
+
+typedef struct {
+    bool requested;
+    bool full_sync;
+    apfs_xid_t xid;
+    fs_commit_waiter *waiters;
+} fs_commit_batch;
+
+typedef struct {
+    pthread_t thread;
+    pthread_cond_t requested;
+    pthread_cond_t finished;
+    fs_commit_batch pending;
+    fs_commit_batch *running;
+    uint64_t trim_at;
+    bool trimming;
+    bool reclaiming;
+    bool closing;
+} fs_commits;
+
 struct darwin_fs_volume {
     char run_path[PATH_MAX];
     dev_t device;
@@ -114,7 +134,7 @@ struct darwin_fs_volume {
     bool stopping;
     bool suspended;
     bool draining;
-    bool idle;
+    bool wake_on_work;
     bool failure_reported;
     darwin_fs_volume_events events;
     fs_shm_header *shm;
@@ -132,6 +152,7 @@ struct darwin_fs_volume {
     uint32_t dentry_evict_clock;
     uint64_t next_watch_id;
     uint64_t last_commit_ns;
+    fs_commits commits;
 
     fs_open_inode *open_inodes;
     size_t open_inode_live;
@@ -141,11 +162,6 @@ struct darwin_fs_volume {
     materialized *copies;
     LIST_HEAD(, stand_in) stand_ins;
     LIST_HEAD(, darwin_fs_writer) writers;
-    // Tells when host code writes to a copy, or -1.
-    int host_events;
-    // Whether the last writer of a copy is gone.
-    bool copies_released;
-    uint64_t last_store_ns;
     LIST_HEAD(, darwin_fs_watch) watches[WATCH_BUCKETS];
     // The app itself.
     darwin_fs_watcher host;
@@ -156,8 +172,10 @@ static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
-static bool copy_leads(const materialized *copy) {
-    return copy != nullptr && copy->stored >= 0;
+static void wait_for_space(darwin_fs_volume *v) {
+    while (v->commits.reclaiming) {
+        pthread_cond_wait(&v->commits.finished, &v->lock);
+    }
 }
 
 static materialized *find_copy(const darwin_fs_volume *v, apfs_ino_t ino) {
@@ -296,43 +314,6 @@ static bool noticed(const darwin_fs_volume *v, apfs_ino_t ino) {
     return watched(v, ino) || find_stand_in(v, ino) != nullptr;
 }
 
-// Watches what host code writes to the copy as long as someone wants to know.
-static void copy_watch(darwin_fs_volume *v, const materialized *copy) {
-    if (v->host_events < 0 || !copy_leads(copy)) {
-        return;
-    }
-    struct kevent change;
-    EV_SET(&change, copy->fd, EVFILT_VNODE, noticed(v, copy->ino) ? EV_ADD | EV_CLEAR : EV_DELETE,
-           NOTE_WRITE | NOTE_EXTEND, 0, (void *)(uintptr_t)copy->ino);
-    kevent(v->host_events, &change, 1, nullptr, 0, nullptr);
-}
-
-// Posts what host code did, except to `known`, whose watchers know.
-static void take_host_events(darwin_fs_volume *v, apfs_ino_t known) {
-    struct kevent events[16];
-    int count;
-    while (v->host_events >= 0 &&
-           (count = kevent(v->host_events, nullptr, 0, events, howmany(sizeof(events), sizeof(*events)),
-                           &(struct timespec){})) > 0) {
-        for (int i = 0; i < count; ++i) {
-            apfs_ino_t ino = (apfs_ino_t)(uintptr_t)events[i].udata;
-            if (noticed(v, ino) && ino != known) {
-                post(v, ino, events[i].fflags);
-            } else if (ino != known) {
-                copy_watch(v, find_copy(v, ino));
-            }
-        }
-    }
-}
-
-int darwin_fs_volume_host_events(const darwin_fs_volume *v) {
-    return v->host_events;
-}
-
-void darwin_fs_volume_take_host_events(darwin_fs_volume *v) {
-    take_host_events(v, 0);
-}
-
 static uint32_t take_events(darwin_fs_watch *watch) {
     uint32_t events = watch->events;
     watch->events = 0;
@@ -352,7 +333,7 @@ static void notify_host(darwin_fs_volume *v) {
         take_events(watch);
         pthread_mutex_unlock(&v->lock);
         copy.callback(copy.context, copy.ino, copy.events);
-        pthread_mutex_lock(&v->lock);
+        darwin_fs_volume_lock_suspended(v);
     }
     v->notifying = false;
     pthread_cond_broadcast(&v->notified_cond);
@@ -374,7 +355,6 @@ static darwin_fs_watch *watch_add(darwin_fs_volume *v, darwin_fs_watcher *watche
         watch->watcher = watcher;
         LIST_INSERT_HEAD(&v->watches[fs_hash_u64(ino) % WATCH_BUCKETS], watch, same_bucket);
         LIST_INSERT_HEAD(&watcher->watches, watch, same_watcher);
-        copy_watch(v, find_copy(v, ino));
     }
     return watch;
 }
@@ -386,22 +366,6 @@ static void watch_remove(darwin_fs_watch *watch) {
     LIST_REMOVE(watch, same_bucket);
     LIST_REMOVE(watch, same_watcher);
     free(watch);
-}
-
-static uint64_t timespec_ns(const struct timespec *time) {
-    return (uint64_t)time->tv_sec * NSEC_PER_SEC + (uint64_t)time->tv_nsec;
-}
-
-// Host code can change the copy at any time, so what it says about itself is what holds.
-static void copy_overlay(const materialized *copy, apfs_stat *stat) {
-    struct stat host;
-    if (fstat(copy->fd, &host) != 0) {
-        return;
-    }
-    stat->size = (uint64_t)host.st_size;
-    if (!darwin_same_time(host.st_mtimespec, copy->stored_mtime)) {
-        stat->mod_ns = timespec_ns(&host.st_mtimespec);
-    }
 }
 
 // MARK: - Caches of the clients
@@ -422,12 +386,7 @@ static void shm_publish_inode(darwin_fs_volume *v, apfs_ino_t ino, const apfs_st
     } else if (apfs_getattr(v->image, ino, &st) != 0) {
         return;
     }
-    const materialized *copy = find_copy(v, ino);
     uint32_t flags = (st.flags & APFS_STAT_NO_XATTR) != 0 ? FS_INO_NO_XATTR : 0;
-    if (copy_leads(copy)) {
-        flags |= FS_INO_MATERIALIZED;
-        copy_overlay(copy, &st);
-    }
     fs_shm_inode *table = shm_inodes(v);
     uint32_t base = fs_inode_bucket(v->shm, ino) * FS_INODE_WAYS;
     fs_shm_inode *slot = nullptr;
@@ -447,7 +406,7 @@ static void shm_publish_inode(darwin_fs_volume *v, apfs_ino_t ino, const apfs_st
     apfs_extent exts[FS_INODE_EXTENTS_MAX + 1];
     size_t ext_count = 0;
     bool keep_extents = false;
-    if (S_ISREG(st.mode) && !copy_leads(copy)) {
+    if (S_ISREG(st.mode)) {
         if (st.size == 0 && st.alloced_size == 0) {
             flags |= FS_INO_EXTENTS_COMPLETE;
         } else if (ext_mode == SHM_EXT_PRESERVE) {
@@ -721,58 +680,41 @@ static bool hook_is_inode_open(void *ctx, apfs_ino_t ino) {
     return entry != nullptr && entry->open_count > 0;
 }
 
-static void hook_on_extents_changed(void *ctx, apfs_ino_t ino) {
-    shm_clear_inode_extents(ctx, ino);
+static bool mapped_shared(const darwin_fs_volume *v, apfs_ino_t ino) {
+    const fs_open_inode *entry = open_inode_find(v, ino);
+    return entry != nullptr && entry->shared_mappings > 0;
 }
 
-static void hook_on_commit(void *ctx, apfs_xid_t committed_xid) {
-    darwin_fs_volume *v = ctx;
-    (void)committed_xid;
-    v->last_commit_ns = now_ns();
-    if (v->shm != nullptr) {
-        atomic_fetch_add_explicit(&v->shm->global_gen, 1, memory_order_release);
+static bool hook_is_mapped_shared(void *ctx, apfs_ino_t ino) {
+    return mapped_shared(ctx, ino);
+}
+
+static void hook_on_failed(void *ctx) {
+    const darwin_fs_volume *v = ctx;
+    if (v->events.wake != nullptr) {
+        v->events.wake(v->events.context);
     }
+}
+
+static void hook_on_extents_changed(void *ctx, apfs_ino_t ino) {
+    shm_clear_inode_extents(ctx, ino);
 }
 
 // MARK: - Materialized files
 
 static void copy_free(materialized *copy) {
     close(copy->fd);
-    if (copy->stored >= 0) {
-        close(copy->stored);
-    }
     unlink(copy->path);
     free(copy);
 }
 
-// Returns a file without a name that shares the blocks of `fd`.
-static int snapshot(const darwin_fs_volume *v, apfs_ino_t ino, int fd) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/mmap/%llu.snapshot", v->run_path, (unsigned long long)ino);
-    if (fclonefileat(fd, AT_FDCWD, path, 0) != 0) {
-        return -errno;
-    }
-    int result = open(path, O_RDONLY | O_CLOEXEC);
-    if (result < 0) {
-        result = -errno;
-    }
-    unlink(path);
-    return result;
-}
-
-// Whether an operation in the middle of `storing` a file, or of another one, can go on. The volume is only suspended
-// once everything is stored.
-static int wait_available(darwin_fs_volume *v, bool storing) {
-    while ((v->suspended || (v->draining && !storing)) && !v->stopping) {
+static int wait_available(darwin_fs_volume *v) {
+    wait_for_space(v);
+    while ((v->suspended || v->draining) && !v->stopping) {
         pthread_cond_wait(&v->resume_cond, &v->lock);
+        wait_for_space(v);
     }
     return v->stopping && !v->draining ? -EIO : 0;
-}
-
-// Takes the lock back after darwin_fs_volume_unlock in the middle of an operation.
-static int relock(darwin_fs_volume *v, bool storing) {
-    darwin_fs_volume_lock_suspended(v);
-    return wait_available(v, storing);
 }
 
 static bool has_failed(const darwin_fs_volume *v) {
@@ -780,219 +722,8 @@ static bool has_failed(const darwin_fs_volume *v) {
     return err != 0 && err != -ENOSPC;
 }
 
-static int copy_range(darwin_fs_volume *v, apfs_ino_t ino, int fd, uint8_t *buffer, off_t start, off_t end) {
-    int err = 0;
-    while (err == 0 && start < end) {
-        size_t length = (size_t)MIN(end - start, (off_t)FS_RING_SLOT_DATA);
-        if (fd < 0) {
-            memset(buffer, 0, length);
-        } else {
-            ssize_t n = pread(fd, buffer, length, start);
-            if (n <= 0) {
-                return n < 0 ? -errno : -EIO;
-            }
-            length = (size_t)n;
-        }
-        err = relock(v, true);
-        ssize_t written = err < 0 ? err : apfs_pwrite(v->image, ino, buffer, length, (uint64_t)start, nullptr);
-        darwin_fs_volume_unlock(v);
-        if (written <= 0) {
-            return written < 0 ? (int)written : -EIO;
-        }
-        start += written;
-    }
-    return err;
-}
-
-// Finds the part of the file from `offset` on that has data, both of which are `size` at the end. lseek takes long for
-// a fragmented file, which is why it only runs when `end` of the last part is behind.
-static void next_data(int fd, off_t offset, off_t size, off_t *start, off_t *end) {
-    if (offset >= *end) {
-        *start = lseek(fd, offset, SEEK_DATA);
-        *end = *start < 0 ? -1 : lseek(fd, *start, SEEK_HOLE);
-        *start = *start < 0 ? size : MIN(*start, size);
-        *end = *end < 0 ? size : MIN(*end, size);
-    }
-    *start = MAX(*start, offset);
-}
-
-// Returns how far `left` and `right` have the same blocks from `offset` on, or else how far they have different ones.
-static off_t compare_blocks(int left, int right, off_t offset, off_t length, bool *same) {
-    struct log2phys blocks[2] = {
-        {.l2p_contigbytes = length, .l2p_devoffset = offset},
-        {.l2p_contigbytes = length, .l2p_devoffset = offset},
-    };
-    if (fcntl(left, F_LOG2PHYS_EXT, &blocks[0]) != 0 || fcntl(right, F_LOG2PHYS_EXT, &blocks[1]) != 0 ||
-        blocks[0].l2p_contigbytes <= 0 || blocks[1].l2p_contigbytes <= 0) {
-        *same = false;
-        return length;
-    }
-    *same = blocks[0].l2p_devoffset == blocks[1].l2p_devoffset;
-    return MIN(length, MIN(blocks[0].l2p_contigbytes, blocks[1].l2p_contigbytes));
-}
-
-// Stores what changed in the file from `stored` to `current`. The caller does not have the lock.
-static int store_changes(darwin_fs_volume *v, apfs_ino_t ino, int stored, int current, off_t size, bool *changed) {
-    uint8_t *buffer = malloc(FS_RING_SLOT_DATA);
-    if (buffer == nullptr) {
-        return -ENOMEM;
-    }
-    int err = 0;
-    off_t start = 0, end = 0, old_start = 0, old_end = 0;
-    for (off_t offset = 0; err == 0 && offset < size;) {
-        next_data(current, offset, size, &start, &end);
-        next_data(stored, offset, size, &old_start, &old_end);
-        if (offset < start) {
-            // A hole.
-            off_t stop = MIN(start, old_end);
-            if (old_start < stop) {
-                err = copy_range(v, ino, -1, buffer, old_start, stop);
-                *changed = true;
-            }
-            offset = old_start < start ? stop : start;
-            continue;
-        }
-        bool same = false;
-        off_t length = offset < old_start ? MIN(end, old_start) - offset
-                                          : compare_blocks(stored, current, offset, MIN(end, old_end) - offset, &same);
-        if (!same) {
-            err = copy_range(v, ino, current, buffer, offset, offset + length);
-            *changed = true;
-        }
-        offset += length;
-    }
-    free(buffer);
-    return err;
-}
-
-// Whether the file changed since it was stored. Writes through a mapping do not change the modification time, but once
-// the kernel stores their pages, the file no longer shares all of its blocks with `stored`.
-static int copy_changed(const materialized *copy, bool *changed) {
-    struct {
-        uint32_t length;
-        off_t private_size;
-    } __attribute__((aligned(4), packed)) attributes;
-    struct attrlist request = {.bitmapcount = ATTR_BIT_MAP_COUNT, .forkattr = ATTR_CMNEXT_PRIVATESIZE};
-    struct stat host;
-    if (fsync(copy->fd) != 0 || fstat(copy->fd, &host) != 0 ||
-        fgetattrlist(copy->fd, &request, &attributes, sizeof(attributes), FSOPT_ATTR_CMN_EXTENDED) != 0) {
-        return -errno;
-    }
-    *changed = host.st_size != copy->stored_size || !darwin_same_time(host.st_mtimespec, copy->stored_mtime) ||
-               attributes.private_size != 0;
-    return 0;
-}
-
-// Whether nobody can read the file any more.
-static bool copy_dead(darwin_fs_volume *v, const materialized *copy) {
-    apfs_stat stat;
-    return copy->readers + copy->writers == 0 && open_inode_find(v, copy->ino)->open_count == 1 &&
-           apfs_getattr(v->image, copy->ino, &stat) == 0 && (stat.flags & APFS_STAT_ORPHAN) != 0;
-}
-
-// Stores what host code wrote. Lets go of the lock meanwhile.
-static int copy_store(darwin_fs_volume *v, materialized *copy) {
-    if (copy_dead(v, copy)) {
-        return 0;
-    }
-    darwin_fs_volume_unlock(v);
-    bool changed = false;
-    struct stat host;
-    int current = -1;
-    int err = copy_changed(copy, &changed);
-    if (changed) {
-        current = snapshot(v, copy->ino, copy->fd);
-        err = current < 0 ? current : fstat(current, &host) != 0 ? -errno : 0;
-    }
-    err = relock(v, true) ?: err;
-    if (current < 0) {
-        return err;
-    }
-    changed = false;
-    apfs_stat stat;
-    err = err ?: apfs_getattr(v->image, copy->ino, &stat);
-    if (err == 0 && stat.size != (uint64_t)host.st_size) {
-        err = apfs_setattr(v->image, copy->ino, APFS_SETATTR_SIZE, &(apfs_stat){.size = (uint64_t)host.st_size});
-        changed = true;
-    }
-    if (err == 0) {
-        darwin_fs_volume_unlock(v);
-        err = store_changes(v, copy->ino, copy->stored, current, host.st_size, &changed);
-        err = relock(v, true) ?: err;
-    }
-    changed = changed || !darwin_same_time(host.st_mtimespec, copy->stored_mtime);
-    if (err == 0 && changed) {
-        err = apfs_setattr(v->image, copy->ino, APFS_SETATTR_MTIME,
-                           &(apfs_stat){.mod_ns = timespec_ns(&host.st_mtimespec)});
-    }
-    if (err < 0) {
-        close(current);
-        return err;
-    }
-    close(copy->stored);
-    copy->stored = current;
-    copy->stored_size = host.st_size;
-    copy->stored_mtime = host.st_mtimespec;
-    if (changed) {
-        shm_publish_inode(v, copy->ino, nullptr, SHM_EXT_CLEAR);
-    }
-    return 0;
-}
-
-static void copy_stored(darwin_fs_volume *v, materialized *copy) {
-    copy->storing = false;
-    pthread_cond_broadcast(&v->copy_cond);
-}
-
-// Finds the copy of `ino` once no operation is in the middle of it.
-static int copy_settled(darwin_fs_volume *v, apfs_ino_t ino, bool storing, materialized **out) {
-    int err;
-    while ((err = wait_available(v, storing)) == 0 && (*out = find_copy(v, ino)) != nullptr &&
-           ((*out)->filling || (*out)->storing)) {
-        pthread_cond_wait(&v->copy_cond, &v->lock);
-    }
-    return err;
-}
-
-static int copy_sync(darwin_fs_volume *v, apfs_ino_t ino, bool storing) {
-    materialized *copy;
-    int err = copy_settled(v, ino, storing, &copy);
-    if (err < 0 || !copy_leads(copy)) {
-        return err;
-    }
-    copy->storing = true;
-    err = copy_store(v, copy);
-    copy_stored(v, copy);
-    return err;
-}
-
-// Lets host code write to the copy. Lets go of the lock meanwhile, when changes
-// of others reach both the image and the copy.
-static int copy_lead(darwin_fs_volume *v, materialized *copy) {
-    copy->filling = true;
-    darwin_fs_volume_unlock(v);
-    struct stat host;
-    int stored = snapshot(v, copy->ino, copy->fd);
-    int err = stored < 0 ? stored : fstat(stored, &host) != 0 ? -errno : 0;
-    err = relock(v, false) ?: err;
-    copy->filling = false;
-    pthread_cond_broadcast(&v->copy_cond);
-    if (err < 0) {
-        if (stored >= 0) {
-            close(stored);
-        }
-        return err;
-    }
-    copy->stored = stored;
-    copy->stored_size = host.st_size;
-    copy->stored_mtime = host.st_mtimespec;
-    copy_watch(v, copy);
-    shm_publish_inode(v, copy->ino, nullptr, SHM_EXT_CLEAR);
-    return 0;
-}
-
 static bool copy_idle(const materialized *copy) {
-    return copy != nullptr && copy->readers + copy->writers == 0 && !copy->filling && !copy->storing;
+    return copy != nullptr && copy->readers == 0 && !copy->filling;
 }
 
 static void copy_drop(darwin_fs_volume *v, materialized *copy) {
@@ -1003,7 +734,6 @@ static void copy_drop(darwin_fs_volume *v, materialized *copy) {
     *link = copy->next;
     apfs_ino_t ino = copy->ino;
     copy_free(copy);
-    shm_publish_inode(v, ino, nullptr, SHM_EXT_CLEAR);
     darwin_fs_unhold(v, ino);
 }
 
@@ -1039,20 +769,15 @@ static materialized *copy_to_change(darwin_fs_volume *v, apfs_ino_t ino) {
     return copy;
 }
 
-// Lets go of the copy if nobody holds it, except for one with changes that the image may not have.
+// Lets go of the copy if nobody holds it.
 static void copy_reclaim(darwin_fs_volume *v, materialized *copy) {
-    // The image may belong to another process now. darwin_fs_volume_resume makes up for it.
-    if (v->suspended || copy_leads(copy)) {
-        v->copies_released = true;
-        return;
-    }
     if (!copy_idle(copy)) {
         return;
     }
     apfs_stat stat;
     struct stat host;
-    if (copy->error != 0 || apfs_getattr(v->image, copy->ino, &stat) != 0 || (stat.flags & APFS_STAT_ORPHAN) != 0 ||
-        fstat(copy->fd, &host) != 0) {
+    if (v->suspended || copy->error != 0 || copy->mapped || apfs_getattr(v->image, copy->ino, &stat) != 0 ||
+        (stat.flags & APFS_STAT_ORPHAN) != 0 || fstat(copy->fd, &host) != 0) {
         copy_drop(v, copy);
         return;
     }
@@ -1071,12 +796,12 @@ static int copy_make(darwin_fs_volume *v, apfs_ino_t ino, const char *path, mate
     if (err < 0) {
         if (copy->fd >= 0) {
             close(copy->fd);
+            unlink(path);
         }
         free(copy);
         return err;
     }
     copy->ino = ino;
-    copy->stored = -1;
     strlcpy(copy->path, path, sizeof(copy->path));
     copy->next = v->copies;
     v->copies = copy;
@@ -1092,8 +817,9 @@ static int copy_set_times(const materialized *copy, const apfs_stat *stat) {
     return futimens(copy->fd, times) == 0 ? 0 : -errno;
 }
 
-// Others can change the file meanwhile, which reaches both the image and the copy.
-static int copy_fill(darwin_fs_volume *v, const materialized *copy) {
+// Others can change the file meanwhile, which reaches both the volume and the copy.
+static int copy_fill(darwin_fs_volume *v, materialized *copy) {
+    copy->mapped = mapped_shared(v, copy->ino);
     uint8_t *buffer = malloc(FS_RING_SLOT_DATA);
     if (buffer == nullptr) {
         return -ENOMEM;
@@ -1117,7 +843,7 @@ static int copy_fill(darwin_fs_volume *v, const materialized *copy) {
         }
         offset += (uint64_t)n;
         darwin_fs_volume_yield(v);
-        if ((err = wait_available(v, false)) < 0) {
+        if ((err = wait_available(v)) < 0) {
             break;
         }
     }
@@ -1128,78 +854,30 @@ static int copy_fill(darwin_fs_volume *v, const materialized *copy) {
     return err < 0 ? err : copy_set_times(copy, &stat);
 }
 
-static int copies_list(const darwin_fs_volume *v, apfs_ino_t **inos, size_t *count) {
-    *count = 0;
-    for (const materialized *copy = v->copies; copy != nullptr; copy = copy->next) {
-        ++*count;
-    }
-    *inos = *count > 0 ? malloc(*count * sizeof(**inos)) : nullptr;
-    if (*count > 0 && *inos == nullptr) {
-        return -ENOMEM;
-    }
-    apfs_ino_t *next = *inos;
-    for (const materialized *copy = v->copies; copy != nullptr; copy = copy->next) {
-        *next++ = copy->ino;
-    }
-    return 0;
+static int copy_refill(darwin_fs_volume *v, materialized *copy) {
+    copy->filling = true;
+    int err = copy_fill(v, copy);
+    copy->filling = false;
+    copy->error = err;
+    pthread_cond_broadcast(&v->copy_cond);
+    return err;
 }
 
-bool darwin_fs_volume_copies_due(const darwin_fs_volume *v) {
-    if (v->suspended) {
-        return false;
-    }
-    bool due = v->copies_released;
-    if (now_ns() - v->last_store_ns >= STORE_INTERVAL_NS) {
-        for (const materialized *copy = v->copies; !due && copy != nullptr; copy = copy->next) {
-            due = copy_leads(copy);
-        }
-    }
-    return due;
-}
-
-void darwin_fs_volume_store_copies(darwin_fs_volume *v) {
-    apfs_ino_t *inos;
-    size_t count;
-    v->copies_released = false;
-    v->last_store_ns = now_ns();
-    if (v->suspended || v->draining || copies_list(v, &inos, &count) < 0) {
-        return;
-    }
-    for (size_t i = 0; i < count && !v->suspended && !v->draining; ++i) {
-        bool idle = copy_idle(find_copy(v, inos[i]));
-        int err = copy_sync(v, inos[i], false);
-        materialized *copy = find_copy(v, inos[i]);
-        if (err < 0 || !idle || !copy_idle(copy)) {
-            continue;
-        }
-        if (copy_leads(copy)) {
-            bool changed = true;
-            if (!copy_dead(v, copy) && (copy_changed(copy, &changed) < 0 || changed)) {
-                continue;
-            }
-            close(copy->stored);
-            copy->stored = -1;
-            shm_publish_inode(v, copy->ino, nullptr, SHM_EXT_CLEAR);
-        }
-        copy_reclaim(v, copy);
-    }
-    free(inos);
-}
-
-int darwin_fs_materialize(darwin_fs_volume *v, apfs_ino_t ino, bool writable, char path[PATH_MAX], uint64_t *size) {
+int darwin_fs_materialize(darwin_fs_volume *v, apfs_ino_t ino, char path[PATH_MAX], uint64_t *size) {
     materialized *copy = find_copy(v, ino);
-    uint32_t *holders;
     int err;
     if (copy != nullptr) {
-        ++*(holders = writable ? &copy->writers : &copy->readers);
+        ++copy->readers;
         bool unused = copy->unused_since != 0;
         copy->unused_since = 0;
-        while ((err = wait_available(v, false)) == 0 && copy->filling) {
+        while ((err = wait_available(v)) == 0 && copy->filling) {
             pthread_cond_wait(&v->copy_cond, &v->lock);
         }
         err = err ?: copy->error;
         apfs_stat stat;
-        if (err == 0 && unused) {
+        if (err == 0 && copy->mapped) {
+            err = copy_refill(v, copy);
+        } else if (err == 0 && unused) {
             err = apfs_getattr(v->image, ino, &stat) ?: copy_set_times(copy, &stat);
         }
     } else {
@@ -1213,26 +891,21 @@ int darwin_fs_materialize(darwin_fs_volume *v, apfs_ino_t ino, bool writable, ch
         if (err < 0) {
             return err;
         }
-        ++*(holders = writable ? &copy->writers : &copy->readers);
-        copy->filling = true;
-        err = copy_fill(v, copy);
-        copy->filling = false;
-        copy->error = err;
-        pthread_cond_broadcast(&v->copy_cond);
-    }
-    if (err == 0 && writable && !copy_leads(copy)) {
-        err = copy_lead(v, copy);
+        ++copy->readers;
+        err = copy_refill(v, copy);
     }
     struct stat host;
     if (err == 0 && fstat(copy->fd, &host) != 0) {
         err = -errno;
     }
     if (err < 0) {
-        --*holders;
+        --copy->readers;
         copy_reclaim(v, copy);
         return err;
     }
-    *size = (uint64_t)host.st_size;
+    if (size != nullptr) {
+        *size = (uint64_t)host.st_size;
+    }
     strlcpy(path, copy->path, PATH_MAX);
     return 0;
 }
@@ -1249,8 +922,16 @@ static int stand_in_make(darwin_fs_volume *v, apfs_ino_t ino, bool directory, st
         item->fd =
             open(item->path, directory ? O_EVTONLY | O_CLOEXEC : O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
     }
-    if (item->fd < 0) {
-        int err = -errno;
+    int err = item->fd < 0 ? -errno : darwin_fs_hold(v, ino);
+    if (err < 0) {
+        if (item->fd >= 0) {
+            close(item->fd);
+            if (directory) {
+                rmdir(item->path);
+            } else {
+                unlink(item->path);
+            }
+        }
         free(item);
         return err;
     }
@@ -1260,12 +941,11 @@ static int stand_in_make(darwin_fs_volume *v, apfs_ino_t ino, bool directory, st
     item->ino = ino;
     item->directory = directory;
     LIST_INSERT_HEAD(&v->stand_ins, item, entries);
-    copy_watch(v, find_copy(v, ino));
     *out = item;
     return 0;
 }
 
-static void stand_in_free(stand_in *item) {
+static void stand_in_destroy(stand_in *item) {
     LIST_REMOVE(item, entries);
     close(item->fd);
     if (item->path[0] != '\0') {
@@ -1282,70 +962,59 @@ static void stand_in_free(stand_in *item) {
     free(item);
 }
 
-int darwin_fs_open_host(darwin_fs_volume *v, apfs_ino_t ino, uint32_t flags, darwin_fs_lease *lease) {
+static void stand_in_drop(darwin_fs_volume *v, stand_in *item) {
+    apfs_ino_t ino = item->ino;
+    stand_in_destroy(item);
+    darwin_fs_unhold(v, ino);
+}
+
+int darwin_fs_stand_in(darwin_fs_volume *v, apfs_ino_t ino, char path[PATH_MAX]) {
     apfs_stat stat;
     int err = apfs_getattr(v->image, ino, &stat);
     if (err < 0) {
         return err;
     }
-    *lease = (darwin_fs_lease){.ino = ino};
-    char path[PATH_MAX];
-    if (S_ISREG(stat.mode) && (flags & O_EVTONLY) == 0) {
-        bool writable = (flags & O_ACCMODE) != O_RDONLY;
-        uint64_t size;
-        err = darwin_fs_materialize(v, ino, writable, path, &size);
-        *(writable ? &lease->writers : &lease->readers) = 1;
-    } else {
-        stand_in *item = find_stand_in(v, ino);
-        err = item != nullptr ? 0 : stand_in_make(v, ino, S_ISDIR(stat.mode), &item);
-        if (err == 0) {
-            ++item->holders;
-            lease->stand_ins = 1;
-            strlcpy(path, item->path, sizeof(path));
+    stand_in *item = find_stand_in(v, ino);
+    if (item == nullptr) {
+        err = stand_in_make(v, ino, S_ISDIR(stat.mode), &item);
+        if (err < 0) {
+            return err;
         }
-        flags = O_EVTONLY;
+    } else if (item->path[0] == '\0') {
+        return -ENOENT;
     }
-    if (err < 0) {
-        return err;
-    }
-    int fd = open(path, (int)flags | O_CLOEXEC);
-    if (fd < 0) {
-        err = -errno;
-        darwin_fs_lease_release(v, lease);
-        return err;
-    }
-    return fd;
+    ++item->holders;
+    strlcpy(path, item->path, PATH_MAX);
+    return 0;
 }
 
 void darwin_fs_lease_retain(darwin_fs_volume *v, const darwin_fs_lease *lease) {
-    materialized *copy = find_copy(v, lease->ino);
-    copy->readers += lease->readers;
-    copy->writers += lease->writers;
+    if (lease->readers != 0) {
+        find_copy(v, lease->ino)->readers += lease->readers;
+    }
+    if (lease->stand_ins != 0) {
+        find_stand_in(v, lease->ino)->holders += lease->stand_ins;
+    }
 }
 
 void darwin_fs_lease_release(darwin_fs_volume *v, const darwin_fs_lease *lease) {
     if (lease->stand_ins != 0) {
         stand_in *item = find_stand_in(v, lease->ino);
         if ((item->holders -= lease->stand_ins) == 0) {
-            stand_in_free(item);
+            stand_in_drop(v, item);
         }
-        return;
     }
-    materialized *copy = find_copy(v, lease->ino);
-    copy->readers -= lease->readers;
-    copy->writers -= lease->writers;
-    if (copy->readers + copy->writers == 0) {
-        copy_reclaim(v, copy);
+    if (lease->readers != 0) {
+        materialized *copy = find_copy(v, lease->ino);
+        if ((copy->readers -= lease->readers) == 0) {
+            copy_reclaim(v, copy);
+        }
     }
 }
 
-int darwin_fs_materialized_sync(darwin_fs_volume *v, apfs_ino_t ino) {
-    return copy_sync(v, ino, false);
-}
-
-bool darwin_fs_materialized(const darwin_fs_volume *v, apfs_ino_t ino, bool writable) {
+bool darwin_fs_materialized(const darwin_fs_volume *v, apfs_ino_t ino) {
     const materialized *copy = find_copy(v, ino);
-    return writable ? copy_leads(copy) : copy != nullptr && !copy->filling;
+    return copy != nullptr && !copy->filling && !copy->mapped;
 }
 
 // MARK: - Operations
@@ -1365,19 +1034,10 @@ static void published_new(darwin_fs_volume *v, apfs_ino_t dir, const char *name,
     }
 }
 
-static int stat_effective(darwin_fs_volume *v, apfs_ino_t ino, apfs_stat *stat) {
-    int err = apfs_getattr(v->image, ino, stat);
-    const materialized *copy = find_copy(v, ino);
-    if (err == 0 && copy_leads(copy)) {
-        copy_overlay(copy, stat);
-    }
-    return err;
-}
-
 // The size to compare with after a change, or else UINT64_MAX when nobody would know the difference.
 static uint64_t watched_size(darwin_fs_volume *v, apfs_ino_t ino) {
     apfs_stat stat;
-    return noticed(v, ino) && stat_effective(v, ino, &stat) == 0 ? stat.size : UINT64_MAX;
+    return noticed(v, ino) && apfs_getattr(v->image, ino, &stat) == 0 ? stat.size : UINT64_MAX;
 }
 
 // Keeps to the flags of a file as XNU does, for root as well. A file that can only grow lets itself be extended with
@@ -1423,7 +1083,7 @@ int darwin_fs_lookup(darwin_fs_volume *v, apfs_ino_t dir, const char *name, size
 }
 
 int darwin_fs_getattr(darwin_fs_volume *v, apfs_ino_t ino, apfs_stat *stat) {
-    int err = stat_effective(v, ino, stat);
+    int err = apfs_getattr(v->image, ino, stat);
     if (err == 0) {
         shm_publish_inode(v, ino, stat, SHM_EXT_PRESERVE);
     }
@@ -1434,10 +1094,6 @@ int darwin_fs_setattr(darwin_fs_volume *v, apfs_ino_t ino, uint32_t mask, apfs_s
     uint64_t old_size = watched_size(v, ino);
     // The flags can change along with the rest.
     int err = (mask & APFS_SETATTR_BSD_FLAGS) != 0 ? 0 : check_flags(v, ino, false);
-    // What the copy has to store must not change the time again afterwards.
-    if (err == 0 && (mask & APFS_SETATTR_MTIME) != 0) {
-        err = copy_sync(v, ino, false);
-    }
     if (err == 0 && find_copy(v, ino) != nullptr && (mask & APFS_SETATTR_SIZE) != 0) {
         err = darwin_fs_truncate(v, ino, stat->size);
         mask &= ~(uint32_t)APFS_SETATTR_SIZE;
@@ -1446,7 +1102,7 @@ int darwin_fs_setattr(darwin_fs_volume *v, apfs_ino_t ino, uint32_t mask, apfs_s
         err = apfs_setattr(v->image, ino, mask, stat);
     }
     if (err == 0) {
-        err = stat_effective(v, ino, stat);
+        err = apfs_getattr(v->image, ino, stat);
     }
     if (err == 0) {
         shm_publish_inode(v, ino, stat, (mask & APFS_SETATTR_SIZE) != 0 ? SHM_EXT_CLEAR : SHM_EXT_PRESERVE);
@@ -1572,7 +1228,7 @@ int darwin_fs_link(darwin_fs_volume *v, apfs_ino_t ino, apfs_ino_t dir, const ch
     }
     int err = check_flags(v, ino, false) ?: check_flags(v, dir, true) ?: apfs_link(v->image, ino, dir, name, length);
     apfs_stat linked;
-    if (err == 0 && stat_effective(v, ino, &linked) == 0) {
+    if (err == 0 && apfs_getattr(v->image, ino, &linked) == 0) {
         published_new(v, dir, name, length, &linked, nullptr);
         post(v, ino, NOTE_LINK);
     }
@@ -1599,7 +1255,6 @@ static int remove_tree(darwin_fs_volume *v, apfs_ino_t dir, const char *name, si
                             : apfs_unlink(v->image, dir, name, length, nullptr);
 }
 
-// The caller stored the copies already, so that nobody sees a part of the clone.
 static int clone_tree(darwin_fs_volume *v, apfs_ino_t ino, apfs_ino_t dir, const char *name, size_t length,
                       const apfs_clone_options *options, apfs_stat *made) {
     enum : size_t { BATCH = 16 };
@@ -1657,23 +1312,8 @@ int darwin_fs_clone(darwin_fs_volume *v, apfs_ino_t ino, apfs_ino_t dir, const c
         err = -EINVAL;
     }
     if (err == 0 && S_ISDIR(made.mode)) {
-        apfs_ino_t *inos;
-        size_t count = 0;
-        err = copies_list(v, &inos, &count);
-        for (size_t i = 0; err == 0 && i < count; ++i) {
-            // The other names of a file can be below the directory too.
-            apfs_stat copied;
-            bool below;
-            if (apfs_getattr(v->image, inos[i], &copied) == 0 &&
-                (copied.nlink > 1 || (is_below(v, inos[i], ino, &below) == 0 && below))) {
-                err = darwin_fs_materialized_sync(v, inos[i]);
-            }
-        }
-        free(inos);
         bool below = false;
-        err = err ?: is_below(v, dir, ino, &below) ?: below ? -EINVAL : 0;
-    } else if (err == 0) {
-        err = darwin_fs_materialized_sync(v, ino);
+        err = is_below(v, dir, ino, &below) ?: below ? -EINVAL : 0;
     }
     err = err ?: check_flags(v, dir, true) ?: clone_tree(v, ino, dir, name, length, options, &made);
     if (err == 0) {
@@ -1685,7 +1325,7 @@ int darwin_fs_clone(darwin_fs_volume *v, apfs_ino_t ino, apfs_ino_t dir, const c
 // What is left of a file that lost a name. `before` is from when it had it.
 static void entry_removed(darwin_fs_volume *v, const apfs_stat *before) {
     apfs_stat stat;
-    if (stat_effective(v, before->ino, &stat) == 0 && (stat.flags & APFS_STAT_ORPHAN) == 0) {
+    if (apfs_getattr(v->image, before->ino, &stat) == 0 && (stat.flags & APFS_STAT_ORPHAN) == 0) {
         shm_publish_inode(v, before->ino, &stat, SHM_EXT_PRESERVE);
     } else {
         copy_to_change(v, before->ino);
@@ -1809,40 +1449,22 @@ int darwin_fs_rename(darwin_fs_volume *v, apfs_ino_t from_dir, const char *from,
 }
 
 ssize_t darwin_fs_read(darwin_fs_volume *v, apfs_ino_t ino, void *buffer, size_t size, uint64_t offset) {
-    const materialized *copy = find_copy(v, ino);
-    if (copy_leads(copy)) {
-        ssize_t n = pread(copy->fd, buffer, size, (off_t)offset);
-        return n < 0 ? -errno : n;
-    }
     return apfs_pread(v->image, ino, buffer, size, offset);
 }
 
-// Without a descriptor the content goes to `offset`.
-static ssize_t write_content(darwin_fs_volume *v, apfs_ino_t ino, int descriptor, const void *buffer, size_t size,
-                             uint64_t offset, uint64_t *file_size) {
+ssize_t darwin_fs_write(darwin_fs_volume *v, apfs_ino_t ino, const void *buffer, size_t size, uint64_t offset,
+                        uint64_t *file_size) {
     const materialized *copy = copy_to_change(v, ino);
     uint64_t old_size = watched_size(v, ino);
     apfs_stat stat = {};
-    ssize_t n;
-    if (copy_leads(copy)) {
-        n = descriptor >= 0 ? write(descriptor, buffer, size) : pwrite(copy->fd, buffer, size, (off_t)offset);
-        int err = n < 0 ? -errno : stat_effective(v, ino, &stat);
-        if (err < 0) {
-            return err;
-        }
-        if (noticed(v, ino)) {
-            take_host_events(v, ino);
-        }
-    } else {
-        n = apfs_pwrite(v->image, ino, buffer, size, offset, &stat);
-        if (n < 0) {
-            return n;
-        }
-        if (copy != nullptr && pwrite(copy->fd, buffer, (size_t)n, (off_t)offset) != n) {
-            return -errno;
-        }
+    ssize_t n = apfs_pwrite(v->image, ino, buffer, size, offset, &stat);
+    if (n < 0) {
+        return n;
     }
-    shm_publish_inode(v, ino, &stat, copy_leads(copy) ? SHM_EXT_CLEAR : SHM_EXT_PRESERVE);
+    if (copy != nullptr && pwrite(copy->fd, buffer, (size_t)n, (off_t)offset) != n) {
+        return -errno;
+    }
+    shm_publish_inode(v, ino, &stat, SHM_EXT_PRESERVE);
     if (n > 0) {
         post(v, ino, stat.size > old_size ? NOTE_WRITE | NOTE_EXTEND : NOTE_WRITE);
     }
@@ -1852,27 +1474,14 @@ static ssize_t write_content(darwin_fs_volume *v, apfs_ino_t ino, int descriptor
     return n;
 }
 
-ssize_t darwin_fs_write(darwin_fs_volume *v, apfs_ino_t ino, const void *buffer, size_t size, uint64_t offset,
-                        uint64_t *file_size) {
-    return write_content(v, ino, -1, buffer, size, offset, file_size);
-}
-
-ssize_t darwin_fs_write_host(darwin_fs_volume *v, apfs_ino_t ino, int descriptor, const void *buffer, size_t size,
-                             uint64_t *file_size) {
-    return write_content(v, ino, descriptor, buffer, size, 0, file_size);
-}
-
 int darwin_fs_truncate(darwin_fs_volume *v, apfs_ino_t ino, uint64_t size) {
     const materialized *copy = copy_to_change(v, ino);
     uint64_t old_size = watched_size(v, ino);
-    int err = copy_leads(copy) ? 0 : apfs_setattr(v->image, ino, APFS_SETATTR_SIZE, &(apfs_stat){.size = size});
+    int err = apfs_setattr(v->image, ino, APFS_SETATTR_SIZE, &(apfs_stat){.size = size});
     if (err == 0 && copy != nullptr && ftruncate(copy->fd, (off_t)size) != 0) {
         err = -errno;
     }
     if (err == 0) {
-        if (copy_leads(copy) && noticed(v, ino)) {
-            take_host_events(v, ino);
-        }
         shm_publish_inode(v, ino, nullptr, SHM_EXT_CLEAR);
         post(v, ino, size > old_size ? NOTE_ATTRIB | NOTE_EXTEND : NOTE_ATTRIB);
     }
@@ -1914,16 +1523,13 @@ int darwin_fs_wait_writable(darwin_fs_volume *v, apfs_ino_t ino) {
 
 int darwin_fs_punch_hole(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end) {
     const materialized *copy = copy_to_change(v, ino);
-    int err = copy_leads(copy) ? 0 : apfs_punch_hole(v->image, ino, start, end);
+    int err = apfs_punch_hole(v->image, ino, start, end);
     if (err == 0 && copy != nullptr &&
         fcntl(copy->fd, F_PUNCHHOLE, &(fpunchhole_t){.fp_offset = (off_t)start, .fp_length = (off_t)(end - start)}) !=
             0) {
         err = -errno;
     }
     if (err == 0) {
-        if (copy_leads(copy) && noticed(v, ino)) {
-            take_host_events(v, ino);
-        }
         shm_publish_inode(v, ino, nullptr, SHM_EXT_CLEAR);
         post(v, ino, NOTE_WRITE);
     }
@@ -1931,7 +1537,7 @@ int darwin_fs_punch_hole(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, ui
 }
 
 int darwin_fs_seek(darwin_fs_volume *v, apfs_ino_t ino, uint64_t offset, bool hole, uint64_t *found) {
-    return darwin_fs_materialized_sync(v, ino) ?: apfs_seek_data_hole(v->image, ino, offset, hole, found);
+    return apfs_seek_data_hole(v->image, ino, offset, hole, found);
 }
 
 ssize_t darwin_fs_getxattr(darwin_fs_volume *v, apfs_ino_t ino, const char *name, void *value, size_t size,
@@ -2043,15 +1649,141 @@ int darwin_fs_statfs(darwin_fs_volume *v, apfs_statfs_info *info) {
 }
 
 static bool needs_commit(const darwin_fs_volume *v) {
-    return !has_failed(v) && (apfs_has_changes(v->image) || apfs_error(v->image) != 0);
+    return !v->read_only && !has_failed(v) && (apfs_has_changes(v->image) || apfs_error(v->image) != 0);
 }
 
-static int commit(darwin_fs_volume *v, bool full_sync) {
-    return apfs_commit(v->image, full_sync);
+static void wait_for_commits(darwin_fs_volume *v) {
+    fs_commits *commits = &v->commits;
+    while (commits->running || commits->pending.requested || commits->trimming) {
+        pthread_cond_wait(&commits->finished, &v->lock);
+    }
+}
+
+static int request_commit(darwin_fs_volume *v, bool full_sync, bool wait) {
+    fs_commits *commits = &v->commits;
+    if (!commits->thread || v->draining || v->stopping) {
+        wait_for_commits(v);
+        return apfs_commit(v->image, full_sync);
+    }
+    fs_commit_batch *batch = &commits->pending;
+    if (commits->reclaiming && commits->running) {
+        batch = commits->running;
+    } else {
+        batch->xid = apfs_last_change(v->image);
+        batch->full_sync |= full_sync;
+        if (!batch->requested) {
+            batch->requested = true;
+            pthread_cond_signal(&commits->requested);
+        }
+    }
+    if (!wait) {
+        return 0;
+    }
+    fs_commit_waiter waiter = {.next = batch->waiters};
+    batch->waiters = &waiter;
+    while (!waiter.done) {
+        pthread_cond_wait(&commits->finished, &v->lock);
+    }
+    return waiter.error;
+}
+
+static void end_reclaiming(fs_commits *commits) {
+    commits->reclaiming = false;
+    pthread_cond_broadcast(&commits->finished);
+    pthread_cond_signal(&commits->requested);
+}
+
+static int hook_request_commit(void *ctx, bool wait) {
+    darwin_fs_volume *v = ctx;
+    if (!wait) {
+        return request_commit(v, false, false);
+    }
+    v->commits.reclaiming = true;
+    int err = request_commit(v, false, true);
+    end_reclaiming(&v->commits);
+    return err;
+}
+
+static void hook_request_trim(void *ctx, uint64_t blocks) {
+    darwin_fs_volume *v = ctx;
+    if (v->stopping || v->draining) {
+        return;
+    }
+    v->commits.reclaiming = true;
+    wait_for_commits(v);
+    apfs_trim_for_space(v->image, &v->lock, blocks);
+    end_reclaiming(&v->commits);
+}
+
+static void trim_when_idle(darwin_fs_volume *v) {
+    fs_commits *commits = &v->commits;
+    if (!commits->trim_at || v->draining || v->suspended || v->stopping || commits->reclaiming || has_failed(v) ||
+        !atomic_load_explicit(&v->shm->server_sleeping, memory_order_relaxed) || !apfs_needs_trim(v->image)) {
+        pthread_cond_wait(&commits->requested, &v->lock);
+        return;
+    }
+    uint64_t now = now_ns();
+    if (now < commits->trim_at) {
+        struct timespec wait = {.tv_nsec = (long)(commits->trim_at - now)};
+        pthread_cond_timedwait_relative_np(&commits->requested, &v->lock, &wait);
+        return;
+    }
+    uint64_t trim_at = commits->trim_at;
+    commits->trimming = true;
+    int result = apfs_trim_step(v->image, &v->lock);
+    commits->trimming = false;
+    pthread_cond_broadcast(&commits->finished);
+    if (result < 0 && commits->trim_at == trim_at) {
+        commits->trim_at = 0;
+    }
+}
+
+static void *commit_loop(void *context) {
+    darwin_fs_volume *v = context;
+    fs_commits *commits = &v->commits;
+    pthread_setname_np("darwin-volume-commit");
+    pthread_mutex_lock(&v->lock);
+    while (!commits->closing) {
+        if (!commits->pending.requested) {
+            trim_when_idle(v);
+            continue;
+        }
+        fs_commit_batch batch = commits->pending;
+        commits->pending = (fs_commit_batch){};
+        commits->running = &batch;
+        int err;
+        do {
+            err = apfs_commit_begin(v->image, false);
+            if (err != 0) {
+                break;
+            }
+            pthread_mutex_unlock(&v->lock);
+            apfs_commit_result result = apfs_commit_write(v->image, batch.full_sync);
+            pthread_mutex_lock(&v->lock);
+            err = apfs_commit_end(v->image, result);
+        } while (err == 0 && !apfs_is_committed(v->image, batch.xid));
+        v->last_commit_ns = now_ns();
+        for (fs_commit_waiter *w = batch.waiters; w; w = w->next) {
+            w->error = err;
+            w->done = true;
+        }
+        commits->running = nullptr;
+        pthread_cond_broadcast(&commits->finished);
+        if (err != 0 && !v->stopping) {
+            v->events.wake(v->events.context);
+        }
+    }
+    pthread_mutex_unlock(&v->lock);
+    return nullptr;
 }
 
 int darwin_fs_sync(darwin_fs_volume *v, apfs_ino_t ino, bool full_sync) {
-    return v->read_only ? 0 : darwin_fs_materialized_sync(v, ino) ?: commit(v, full_sync);
+    (void)ino;
+    if (v->read_only) {
+        return 0;
+    }
+    int err = request_commit(v, full_sync, true);
+    return wait_available(v) ?: err;
 }
 
 // MARK: - For the server
@@ -2060,75 +1792,89 @@ void darwin_fs_publish_extents(darwin_fs_volume *v, apfs_ino_t ino) {
     shm_publish_inode(v, ino, nullptr, SHM_EXT_REFRESH);
 }
 
-int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end, apfs_extent *extents,
-                          size_t capacity, size_t *count, uint64_t *unmapped) {
-    apfs_cache_shm_header *cache = (apfs_cache_shm_header *)((uint8_t *)v->shm + v->shm->block_cache_offset);
-    const uint64_t committed = atomic_load_explicit(&cache->committed_xid, memory_order_relaxed);
-    *count = 0;
-    *unmapped = 0;
-    uint64_t offset = start;
-    while (offset < end && *count < capacity) {
-        apfs_extent found[32];
-        size_t length = 0;
-        int err = apfs_get_extents(v->image, ino, offset, found, 32, &length);
-        for (size_t i = 0; i < length && err == 0 && *count < capacity; ++i) {
-            const apfs_extent *extent = &found[i];
-            const uint64_t physical = extent->phys_block * APFS_BLOCK_SIZE;
-            offset = extent->logical_offset + extent->length;
-            const uint64_t first = DARWIN_PAGE_ROUND(MAX(extent->logical_offset, start));
-            const uint64_t last = MIN(offset, end) / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE;
-            if (extent->phys_block == 0) {
-                continue;
-            }
-            *unmapped += MIN(offset, end) - MAX(extent->logical_offset, start);
-            if (extent->xid > committed || first >= last ||
-                (physical - extent->logical_offset) % DARWIN_PAGE_SIZE != 0) {
-                continue;
-            }
-            const apfs_extent mapped = {
-                .logical_offset = first,
-                .phys_block = (physical + first - extent->logical_offset) / APFS_BLOCK_SIZE,
-                .length = last - first,
-                .xid = extent->xid,
-            };
-            err = darwin_fs_pin_extent(v, mapped.phys_block, mapped.length / APFS_BLOCK_SIZE);
-            if (err == 0) {
-                extents[(*count)++] = mapped;
-                *unmapped -= mapped.length;
-            }
-        }
-        if (err != 0) {
-            while (*count > 0) {
-                const apfs_extent *mapped = &extents[--*count];
-                darwin_fs_unpin_extent(v, mapped->phys_block, mapped->length / APFS_BLOCK_SIZE);
-            }
-            return err;
-        }
-        if (length == 0) {
-            break;
-        }
+static void expect_mapped_writes(darwin_fs_volume *v, apfs_ino_t ino) {
+    materialized *copy = find_copy(v, ino);
+    if (copy_idle(copy)) {
+        copy_drop(v, copy);
+    } else if (copy != nullptr) {
+        copy->mapped = true;
+    }
+}
+
+int darwin_fs_add_mapping(darwin_fs_volume *v, const darwin_fs_mapping *mapping) {
+    const apfs_ino_t ino = mapping->ino;
+    if (mapping->writable && v->read_only) {
+        return -EROFS;
+    }
+    apfs_stat stat;
+    int err = apfs_getattr(v->image, ino, &stat) ?: darwin_fs_hold(v, ino);
+    if (err != 0 || !mapping->shared) {
+        return err;
+    }
+    ++open_inode_find(v, ino)->shared_mappings;
+    if (mapping->writable) {
+        expect_mapped_writes(v, ino);
     }
     return 0;
 }
 
-int darwin_fs_align(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end) {
-    int err = 0;
-    while (err == 0 && start < end && !v->read_only) {
-        err = apfs_align(v->image, ino, &start, end);
-        if (err == 0) {
-            darwin_fs_volume_yield(v);
-            err = wait_available(v, false);
+void darwin_fs_remove_mapping(darwin_fs_volume *v, const darwin_fs_mapping *mapping) {
+    const apfs_ino_t ino = mapping->ino;
+    fs_open_inode *entry = open_inode_find(v, ino);
+    if (mapping->shared && --entry->shared_mappings == 0) {
+        if (v->suspended) {
+            entry->trim = true;
+        } else {
+            apfs_trim(v->image, ino);
         }
     }
-    return err != 0 || !needs_commit(v) ? err : commit(v, false);
+    darwin_fs_unhold(v, ino);
 }
 
-int darwin_fs_pin_extent(darwin_fs_volume *v, uint64_t block, uint64_t count) {
-    return apfs_extent_pin(v->image, block, count);
+int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, apfs_map_request request, apfs_extent *extents,
+                          size_t capacity, apfs_map_batch *batch) {
+    const bool shared = request.kind != APFS_MAP_PRIVATE;
+    int err = apfs_align(v->image, ino, request, extents, capacity, batch);
+    for (size_t i = 0; err == 0 && i < batch->count; ++i) {
+        err = darwin_fs_pin_extent(v, &extents[i], shared);
+        while (err != 0 && i > 0) {
+            darwin_fs_unpin_extent(v, &extents[--i], shared);
+        }
+    }
+    return err;
 }
 
-int darwin_fs_unpin_extent(darwin_fs_volume *v, uint64_t block, uint64_t count) {
-    return apfs_extent_unpin(v->image, block, count);
+int darwin_fs_pin_extent(darwin_fs_volume *v, const apfs_extent *extent, bool shared) {
+    return apfs_pin_extent(v->image, extent, shared);
+}
+
+void darwin_fs_unpin_extent(darwin_fs_volume *v, const apfs_extent *extent, bool shared) {
+    apfs_unpin_extent(v->image, extent, shared);
+}
+
+int darwin_fs_mapping_set_writable(darwin_fs_volume *v, darwin_fs_mapping *mapping) {
+    if (v->read_only) {
+        return -EROFS;
+    }
+    if (!mapping->writable) {
+        mapping->writable = true;
+        expect_mapped_writes(v, mapping->ino);
+    }
+    return 0;
+}
+
+int darwin_fs_mapping_record(darwin_fs_volume *v, const darwin_fs_mapping *mapping) {
+    if (!mapping->writable) {
+        return 0;
+    }
+    uint64_t now = clock_gettime_nsec_np(CLOCK_REALTIME);
+    int err = apfs_setattr(v->image, mapping->ino, APFS_SETATTR_MTIME | APFS_SETATTR_CTIME,
+                           &(apfs_stat){.mod_ns = now, .change_ns = now});
+    if (err == 0) {
+        shm_publish_inode(v, mapping->ino, nullptr, SHM_EXT_PRESERVE);
+        post(v, mapping->ino, NOTE_WRITE);
+    }
+    return err == -ENOENT ? 0 : err;
 }
 
 static darwin_fs_watch *watch_find(const darwin_fs_volume *v, const darwin_fs_watcher *watcher, apfs_ino_t ino,
@@ -2224,7 +1970,7 @@ bool darwin_fs_volume_yield(darwin_fs_volume *v) {
 }
 
 void darwin_fs_volume_wait_resumed(darwin_fs_volume *v) {
-    wait_available(v, false);
+    wait_available(v);
 }
 
 void darwin_fs_volume_stop(darwin_fs_volume *v) {
@@ -2234,6 +1980,7 @@ void darwin_fs_volume_stop(darwin_fs_volume *v) {
     if (v->events.wake != nullptr) {
         v->events.wake(v->events.context);
     }
+    wait_for_commits(v);
 }
 
 bool darwin_fs_volume_stopped(const darwin_fs_volume *v) {
@@ -2244,38 +1991,30 @@ static bool commit_interval_over(const darwin_fs_volume *v) {
     return now_ns() - v->last_commit_ns >= COMMIT_INTERVAL_NS;
 }
 
-bool darwin_fs_volume_commit_due(darwin_fs_volume *v) {
-    if (v->suspended || v->read_only) {
-        return false;
+void darwin_fs_volume_commit_when_due(darwin_fs_volume *v) {
+    if (v->read_only || v->suspended || v->draining || v->stopping || v->commits.running ||
+        v->commits.pending.requested || !commit_interval_over(v)) {
+        return;
     }
-    if (needs_commit(v)) {
-        return commit_interval_over(v);
-    }
-    if (commit_interval_over(v)) {
-        v->last_commit_ns = now_ns();
-    }
-    return false;
-}
-
-void darwin_fs_volume_commit(darwin_fs_volume *v) {
     v->last_commit_ns = now_ns();
-    commit(v, false);
+    if (needs_commit(v)) {
+        (void)request_commit(v, false, false);
+    }
 }
 
 static bool has_work(const darwin_fs_volume *v) {
-    if (v->suspended || has_failed(v)) {
-        return false;
-    }
-    bool work = needs_commit(v) || apfs_reap_pending(v->image);
-    for (const materialized *copy = v->copies; !work && copy != nullptr; copy = copy->next) {
-        work = copy_leads(copy);
-    }
-    return work;
+    return !v->suspended && !has_failed(v) && (needs_commit(v) || apfs_reap_pending(v->image));
 }
 
-bool darwin_fs_volume_idle(darwin_fs_volume *v) {
-    v->idle = !has_work(v);
-    return v->idle;
+bool darwin_fs_volume_prepare_wait(darwin_fs_volume *v) {
+    v->wake_on_work = !has_work(v);
+    if (v->commits.thread) {
+        v->commits.trim_at = now_ns() + TRIM_IDLE_NS;
+        if (apfs_needs_trim(v->image)) {
+            pthread_cond_signal(&v->commits.requested);
+        }
+    }
+    return v->wake_on_work;
 }
 
 bool darwin_fs_volume_reap(darwin_fs_volume *v) {
@@ -2290,10 +2029,10 @@ static uint64_t maximum_size(int fd) {
     return fstatfs(fd, &host) == 0 ? host.f_blocks * host.f_bsize : 0;
 }
 
-// Programs remember files by their device, which therefore stays the same for the image.
-static dev_t device_of(const apfs_volume *image) {
+// Programs remember files by their device, which therefore stays the same for the volume.
+static dev_t device_of(const darwin_fs_volume *v) {
     uint8_t uuid[16];
-    apfs_get_volume_uuid(image, uuid);
+    apfs_get_volume_uuid(v->image, uuid);
     uint64_t hash = 14695981039346656037ULL;
     for (size_t i = 0; i < sizeof(uuid); ++i) {
         hash = (hash ^ uuid[i]) * 1099511628211ULL;
@@ -2301,7 +2040,7 @@ static dev_t device_of(const apfs_volume *image) {
     return (dev_t)(0x40000000u | (uint32_t)((hash ^ (hash >> 30)) & 0x3FFFFFFFu));
 }
 
-// Another image of the container can be a copy of this one. The directory of a volume belongs to its device.
+// Another volume of the container can be a copy of this one. The directory of a volume belongs to its device.
 static int claim_directory(darwin_fs_volume *v, const char *run_path) {
     snprintf(v->run_path, sizeof(v->run_path), "%s/volumes", run_path);
     if (mkdir(v->run_path, 0700) != 0 && errno != EEXIST) {
@@ -2316,7 +2055,7 @@ static int claim_directory(darwin_fs_volume *v, const char *run_path) {
             return -errno;
         }
     }
-    static const char *const directories[] = {"mmap", "endpoints", "scm", "waits"};
+    static const char *const directories[] = {"mmap", "endpoints", "waits"};
     for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
         char path[PATH_MAX];
         snprintf(path, sizeof(path), "%s/%s", v->run_path, directories[i]);
@@ -2333,9 +2072,9 @@ int darwin_fs_volume_count_files(int fd, uint64_t *count) {
     if (err < 0) {
         return err;
     }
-    apfs_statfs_info info;
-    err = apfs_statfs(image, &info);
-    *count = err < 0 ? 0 : info.num_files + info.num_dirs + info.num_symlinks + info.num_other;
+    apfs_statfs_info usage;
+    err = apfs_statfs(image, &usage);
+    *count = err < 0 ? 0 : usage.num_files + usage.num_dirs + usage.num_symlinks + usage.num_other;
     apfs_close(image);
     return err;
 }
@@ -2348,24 +2087,6 @@ int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwi
     v->read_only = options->read_only;
     v->events = options->events;
     v->shm = options->shm;
-    apfs_open_options engine = {
-        .read_only = options->read_only,
-        .cache_slots = options->shm != nullptr ? FS_CACHE_DEFAULT_SLOTS
-                       : options->read_only    ? READ_ONLY_CACHE_SLOTS
-                                               : OFFLINE_CACHE_SLOTS,
-        .max_size_bytes = options->read_only ? 0 : maximum_size(fd),
-        .hooks =
-            {
-                .is_inode_open = hook_is_inode_open,
-                .on_extents_changed = hook_on_extents_changed,
-                .on_commit = hook_on_commit,
-            },
-        .hooks_ctx = v,
-    };
-    if (options->shm != nullptr) {
-        engine.cache_shm = (uint8_t *)options->shm + options->shm->block_cache_offset;
-        engine.cache_shm_size = options->shm->block_cache_size;
-    }
     // Whoever waits for the lock gets it before the owner can have it again.
     pthread_mutexattr_t attributes;
     pthread_mutexattr_init(&attributes);
@@ -2375,17 +2096,38 @@ int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwi
     pthread_cond_init(&v->resume_cond, nullptr);
     pthread_cond_init(&v->copy_cond, nullptr);
     pthread_cond_init(&v->notified_cond, nullptr);
+    pthread_cond_init(&v->commits.requested, nullptr);
+    pthread_cond_init(&v->commits.finished, nullptr);
     darwin_fs_watcher_init(&v->host, -1);
     LIST_INIT(&v->stand_ins);
     LIST_INIT(&v->writers);
-    v->host_events = !options->read_only && options->run_path != nullptr ? kqueue() : -1;
+    const apfs_open_options engine = {
+        .read_only = options->read_only,
+        .cache_slots = options->shm != nullptr ? SERVER_CACHE_SLOTS
+                       : options->read_only    ? READ_ONLY_CACHE_SLOTS
+                                               : OFFLINE_CACHE_SLOTS,
+        .max_size_bytes = options->read_only ? 0 : maximum_size(fd),
+        .hooks =
+            {
+                .is_inode_open = hook_is_inode_open,
+                .is_mapped_shared = hook_is_mapped_shared,
+                .on_extents_changed = hook_on_extents_changed,
+                .request_commit = v->shm ? hook_request_commit : nullptr,
+                .request_trim = hook_request_trim,
+                .on_failed = hook_on_failed,
+            },
+        .hooks_ctx = v,
+    };
     int err = apfs_open(fd, &engine, &v->image);
     if (err == 0) {
-        v->device = device_of(v->image);
+        v->device = device_of(v);
         v->locks = fs_locks_create(v->run_path);
         err = v->locks == nullptr ? -ENOMEM : 0;
         if (err == 0 && options->run_path != nullptr) {
             err = claim_directory(v, options->run_path);
+        }
+        if (err == 0 && v->shm && !v->read_only) {
+            err = -pthread_create(&v->commits.thread, nullptr, commit_loop, v);
         }
         if (err < 0) {
             apfs_close(v->image);
@@ -2395,9 +2137,8 @@ int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwi
         if (v->locks != nullptr) {
             fs_locks_destroy(v->locks);
         }
-        if (v->host_events >= 0) {
-            close(v->host_events);
-        }
+        pthread_cond_destroy(&v->commits.finished);
+        pthread_cond_destroy(&v->commits.requested);
         pthread_cond_destroy(&v->notified_cond);
         pthread_cond_destroy(&v->copy_cond);
         pthread_cond_destroy(&v->resume_cond);
@@ -2410,68 +2151,42 @@ int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwi
         v->shm->case_insensitive = !apfs_is_case_sensitive(v->image);
         v->shm->read_only = v->read_only ? 1u : 0u;
     }
-    v->last_commit_ns = v->last_store_ns = now_ns();
+    v->last_commit_ns = now_ns();
     *out = v;
     return 0;
 }
 
-static bool any_copy_storing(const darwin_fs_volume *v) {
-    for (const materialized *copy = v->copies; copy != nullptr; copy = copy->next) {
-        if (copy->storing) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int drain(darwin_fs_volume *v, uint64_t deadline) {
+// Lets others finish what is in progress, after which they wait, and does the last sync.
+static int drain(darwin_fs_volume *v, bool full_sync) {
     v->draining = true;
-    while (any_copy_storing(v)) {
-        pthread_cond_wait(&v->copy_cond, &v->lock);
-    }
-    apfs_ino_t *inos;
-    size_t count;
-    int err = copies_list(v, &inos, &count);
-    for (size_t i = 0; i < count && err == 0; ++i) {
-        if (!copy_leads(find_copy(v, inos[i]))) {
-            continue;
-        }
-        if (now_ns() >= deadline) {
-            break;
-        }
-        int sync_err = copy_sync(v, inos[i], true);
-        if (sync_err != 0) {
-            err = sync_err;
-        }
-    }
-    free(inos);
-    while (any_copy_storing(v)) {
-        pthread_cond_wait(&v->copy_cond, &v->lock);
-    }
-    return err;
+    wait_for_commits(v);
+    return request_commit(v, full_sync, true);
 }
 
 int darwin_fs_volume_close(darwin_fs_volume *v) {
-    pthread_mutex_lock(&v->lock);
-    int err = v->suspended || v->read_only ? 0 : drain(v, UINT64_MAX);
+    darwin_fs_volume_lock_suspended(v);
+    int err = v->suspended || v->read_only ? 0 : drain(v, true);
+    v->commits.closing = true;
+    pthread_cond_signal(&v->commits.requested);
     pthread_mutex_unlock(&v->lock);
+    if (v->commits.thread) {
+        pthread_join(v->commits.thread, nullptr);
+    }
     while (v->copies != nullptr) {
         materialized *copy = v->copies;
         v->copies = copy->next;
         copy_free(copy);
     }
     while (!LIST_EMPTY(&v->stand_ins)) {
-        stand_in_free(LIST_FIRST(&v->stand_ins));
-    }
-    if (v->host_events >= 0) {
-        close(v->host_events);
+        stand_in_destroy(LIST_FIRST(&v->stand_ins));
     }
     darwin_fs_watcher_clear(&v->host);
     fs_locks_destroy(v->locks);
     if (v->suspended) {
         apfs_abandon(v->image);
     } else {
-        err = apfs_close(v->image) ?: err;
+        int failed = apfs_close(v->image);
+        err = err ?: failed;
     }
     for (size_t i = 0; i < v->open_inode_cap; ++i) {
         free(v->open_inodes[i].removed);
@@ -2483,6 +2198,8 @@ int darwin_fs_volume_close(darwin_fs_volume *v) {
     if (close(v->fd) != 0 && err == 0) {
         err = -errno;
     }
+    pthread_cond_destroy(&v->commits.finished);
+    pthread_cond_destroy(&v->commits.requested);
     pthread_cond_destroy(&v->notified_cond);
     pthread_cond_destroy(&v->copy_cond);
     pthread_cond_destroy(&v->resume_cond);
@@ -2507,6 +2224,7 @@ void darwin_fs_volume_lock_suspended(darwin_fs_volume *v) {
     atomic_fetch_add_explicit(&v->waiters, 1, memory_order_release);
     pthread_mutex_lock(&v->lock);
     atomic_fetch_sub_explicit(&v->waiters, 1, memory_order_relaxed);
+    wait_for_space(v);
 }
 
 bool darwin_fs_volume_lock(darwin_fs_volume *v) {
@@ -2523,9 +2241,9 @@ void darwin_fs_volume_unlock(darwin_fs_volume *v) {
     notify_host(v);
     bool failed = failure_unreported(v);
     v->failure_reported |= failed;
-    int error = -apfs_error(v->image);
-    if (v->idle && has_work(v)) {
-        v->idle = false;
+    int error = -darwin_fs_volume_error(v);
+    if (v->wake_on_work && has_work(v)) {
+        v->wake_on_work = false;
         v->events.wake(v->events.context);
     }
     pthread_mutex_unlock(&v->lock);
@@ -2542,14 +2260,14 @@ int darwin_fs_volume_suspend(darwin_fs_volume *v, uint64_t deadline) {
     }
     int err = 0;
     if (!v->read_only) {
-        err = drain(v, deadline);
-        err = apfs_commit(v->image, deadline != UINT64_MAX) ?: err;
+        err = drain(v, deadline != UINT64_MAX);
+        apfs_set_writeback_paused(v->image, true);
     }
-    v->suspended = true;
-    v->draining = false;
     if (deadline != UINT64_MAX) {
         apfs_shrink_cache(v->image, 512);
     }
+    v->suspended = true;
+    v->draining = false;
     darwin_fs_volume_unlock(v);
     return err;
 }
@@ -2558,14 +2276,26 @@ int darwin_fs_volume_resume(darwin_fs_volume *v) {
     darwin_fs_volume_lock_suspended(v);
     int err = apfs_check_unchanged(v->image);
     if (err == 0) {
+        if (!v->read_only) {
+            apfs_set_writeback_paused(v->image, false);
+        }
         v->suspended = false;
         v->stopping = false;
         for (size_t i = 0; i < v->open_inode_cap; ++i) {
-            if (v->open_inodes[i].state == 1 && v->open_inodes[i].open_count == 0) {
-                open_inode_end(v, &v->open_inodes[i]);
+            fs_open_inode *entry = &v->open_inodes[i];
+            if (entry->state != 1) {
+                continue;
+            }
+            if (entry->trim) {
+                entry->trim = false;
+                apfs_trim(v->image, entry->ino);
+            }
+            if (entry->open_count == 0) {
+                open_inode_end(v, entry);
             }
         }
         pthread_cond_broadcast(&v->resume_cond);
+        pthread_cond_signal(&v->commits.requested);
     }
     darwin_fs_volume_unlock(v);
     return err;
@@ -2573,9 +2303,10 @@ int darwin_fs_volume_resume(darwin_fs_volume *v) {
 
 void darwin_fs_volume_memory_pressure(darwin_fs_volume *v, bool critical) {
     darwin_fs_volume_lock_suspended(v);
-    if (!v->suspended) {
+    if (!v->suspended && !v->draining) {
         if (!v->read_only) {
-            apfs_commit(v->image, false);
+            (void)request_commit(v, false, true);
+            wait_for_space(v);
         }
         apfs_shrink_cache(v->image, critical ? 512 : 2048);
     }

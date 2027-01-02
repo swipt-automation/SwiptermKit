@@ -1,6 +1,6 @@
 #pragma once
 
-#include <stdatomic.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -9,46 +9,15 @@
 
 enum {
     APFS_BLOCK_SIZE = 4096,
-    APFS_CACHE_WAYS = 8,
     APFS_ROOT_INO = 2,
     APFS_PRIV_DIR_INO = 3,
     APFS_NAME_MAX = 255,
     APFS_XATTR_NAME_MAX = 127,
-    APFS_CACHE_SHM_MAGIC = 0x41504643u,
-    APFS_CACHE_SHM_VER = 1u,
 };
 
 typedef struct apfs_volume apfs_volume;
 typedef uint64_t apfs_ino_t;
 typedef uint64_t apfs_xid_t;
-
-typedef struct {
-    _Atomic uint64_t seq;
-    _Atomic uint64_t paddr;
-} apfs_cache_slot_pub;
-
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t bucket_count;
-    uint32_t ways;
-    _Atomic uint64_t committed_xid;
-    _Atomic uint64_t tx_xid;
-    uint64_t meta_offset;
-    uint64_t pages_offset;
-    uint64_t total_size;
-} apfs_cache_shm_header;
-
-static inline size_t apfs_cache_shm_size(uint32_t slot_count) {
-    size_t pages_off = (128u + (size_t)slot_count * sizeof(apfs_cache_slot_pub) + 16383u) & ~(size_t)16383u;
-    return pages_off + (size_t)slot_count * APFS_BLOCK_SIZE;
-}
-
-static inline uint64_t apfs_cache_bucket_index(uint64_t paddr, uint32_t bucket_count) {
-    uint64_t h = (paddr ^ (paddr >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-    return (h ^ (h >> 31)) & (uint64_t)(bucket_count - 1u);
-}
 
 enum {
     APFS_SETATTR_MODE = 1u << 0,
@@ -103,8 +72,27 @@ typedef struct {
     uint64_t logical_offset;
     uint64_t phys_block;
     uint64_t length;
-    apfs_xid_t xid;
 } apfs_extent;
+
+typedef enum {
+    APFS_MAP_PRIVATE,
+    APFS_MAP_SHARED,
+    APFS_MAP_FAULT,
+} apfs_map_kind;
+
+// In pages of the host, like `next` of the batch. A fault fails with EFAULT unless the request and the file have it.
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    uint64_t fault;
+    apfs_map_kind kind;
+} apfs_map_request;
+
+typedef struct {
+    uint64_t next;
+    size_t count;
+    bool done;
+} apfs_map_batch;
 
 typedef struct {
     apfs_ino_t ino;
@@ -128,8 +116,13 @@ typedef struct {
 
 typedef struct {
     bool (*is_inode_open)(void *ctx, apfs_ino_t ino);
+    // Until the last shared mapping of a file is gone, which apfs_trim has to follow, the file keeps its blocks.
+    bool (*is_mapped_shared)(void *ctx, apfs_ino_t ino);
     void (*on_extents_changed)(void *ctx, apfs_ino_t ino);
-    void (*on_commit)(void *ctx, apfs_xid_t committed_xid);
+    int (*request_commit)(void *ctx, bool wait);
+    void (*request_trim)(void *ctx, uint64_t blocks);
+    // When apfs_error changes outside of any call, on a thread of the engine.
+    void (*on_failed)(void *ctx);
 } apfs_hooks;
 
 typedef struct {
@@ -144,8 +137,6 @@ typedef struct {
 typedef struct {
     bool read_only;
     uint64_t max_size_bytes;
-    void *cache_shm;
-    size_t cache_shm_size;
     uint32_t cache_slots;
     apfs_hooks hooks;
     void *hooks_ctx;
@@ -161,11 +152,25 @@ typedef struct {
     bool security;
 } apfs_clone_options;
 
+typedef struct {
+    int error;
+    bool superblock_written;
+} apfs_commit_result;
+
 int apfs_format(int fd, const apfs_format_options *opts);
 int apfs_open(int fd, const apfs_open_options *opts, apfs_volume **out);
 int apfs_close(apfs_volume *vol);
 void apfs_abandon(apfs_volume *vol);
+void apfs_set_writeback_paused(apfs_volume *vol, bool paused);
 int apfs_commit(apfs_volume *vol, bool full_sync);
+apfs_xid_t apfs_last_change(const apfs_volume *vol);
+bool apfs_is_committed(const apfs_volume *vol, apfs_xid_t xid);
+int apfs_commit_begin(apfs_volume *vol, bool exclusive);
+apfs_commit_result apfs_commit_write(apfs_volume *vol, bool full_sync);
+int apfs_commit_end(apfs_volume *vol, apfs_commit_result result);
+bool apfs_needs_trim(const apfs_volume *vol);
+int apfs_trim_step(apfs_volume *vol, pthread_mutex_t *lock);
+void apfs_trim_for_space(apfs_volume *vol, pthread_mutex_t *lock, uint64_t blocks);
 int apfs_error(const apfs_volume *vol);
 int apfs_check_unchanged(const apfs_volume *vol);
 size_t apfs_shrink_cache(apfs_volume *vol, uint32_t target_clean_slots);
@@ -174,8 +179,10 @@ bool apfs_is_case_sensitive(const apfs_volume *vol);
 void apfs_get_volume_uuid(const apfs_volume *vol, uint8_t uuid_out[16]);
 int apfs_statfs(apfs_volume *vol, apfs_statfs_info *out);
 
-int apfs_extent_pin(apfs_volume *vol, uint64_t phys_block, uint64_t block_count);
-int apfs_extent_unpin(apfs_volume *vol, uint64_t phys_block, uint64_t block_count);
+// While an extent is pinned, its blocks get no other use. Those that are `shared`, for which apfs_align has to come
+// first, do not move either.
+int apfs_pin_extent(apfs_volume *vol, const apfs_extent *extent, bool shared);
+int apfs_unpin_extent(apfs_volume *vol, const apfs_extent *extent, bool shared);
 
 int apfs_lookup(apfs_volume *vol, apfs_ino_t dir_ino, const char *name, size_t len, apfs_ino_t *out_ino,
                 uint8_t *out_dtype);
@@ -206,8 +213,10 @@ ssize_t apfs_pread(apfs_volume *vol, apfs_ino_t ino, void *buf, size_t count, ui
 ssize_t apfs_pwrite(apfs_volume *vol, apfs_ino_t ino, const void *buf, size_t count, uint64_t offset, apfs_stat *out);
 // Both ends have to be multiples of the block size. The size of the file stays.
 int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t end);
-// Moves the pages of the file that the kernel cannot map from the image to where it can once they are committed.
-int apfs_align(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end);
+int apfs_align(apfs_volume *vol, apfs_ino_t ino, apfs_map_request request, apfs_extent *out, size_t capacity,
+               apfs_map_batch *batch);
+// Frees the blocks behind the last page of the file.
+int apfs_trim(apfs_volume *vol, apfs_ino_t ino);
 // Clones a directory without what it contains.
 int apfs_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
                const apfs_clone_options *opts, apfs_stat *out);

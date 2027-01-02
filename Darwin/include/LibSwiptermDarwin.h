@@ -105,8 +105,9 @@ int swipterm_darwin_create(const swipterm_darwin_options *options, swipterm_darw
 void swipterm_darwin_destroy(swipterm_darwin_container *container);
 // Stores the changes and releases the locks of the container, which iOS terminates suspended apps for. Uses of the data
 // volume wait until swipterm_darwin_resume. The container is suspended even if this fails.
-// Changes to files that programs map shared, unless msync(2) or fsync(2) stored them already, are only stored for about
-// a second. The rest follows after swipterm_darwin_resume, and is lost when that fails or the app ends before.
+// Changes that functions of the host made to files for programs, unless fsync(2) stored them already, are only stored
+// for about a second. The rest follows after swipterm_darwin_resume, and is lost when that fails or the app ends
+// before.
 int swipterm_darwin_suspend(swipterm_darwin_container *container, char **error_message);
 // Fails with EWOULDBLOCK while another process uses the data volume and with ESTALE once one has changed it. The
 // container stays suspended then, and all uses of the data volume fail, including those that wait.

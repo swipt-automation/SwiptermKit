@@ -85,10 +85,9 @@ struct darwin_volume_ops {
 
     // Fails with ENOTSUP when the host has no such file.
     int (*host_path)(const darwin_node *node, char host[PATH_MAX]);
-    // Gives host code a host file with the content of the file, until `release`. What it writes there reaches the
-    // file, for which it has to ask with `writable`.
-    int (*materialize)(const darwin_node *node, bool writable, char host[PATH_MAX]);
-    void (*release)(const darwin_node *node, bool writable);
+    // Gives host code a read-only host file with the content of the file, until `release`.
+    int (*materialize)(const darwin_node *node, char host[PATH_MAX]);
+    void (*release)(const darwin_node *node);
     // The host path of a socket.
     int (*endpoint)(const darwin_node *node, char host[PATH_MAX]);
     int (*path_of_inode)(const darwin_mounts *mounts, const darwin_mount *mount, uint64_t inode,
@@ -136,8 +135,6 @@ ssize_t darwin_node_readlink(const darwin_node *node, char *target, size_t size)
 int darwin_node_make(darwin_node *node, const darwin_attr *attr);
 int darwin_node_open(const darwin_node *node, int flags);
 int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]);
-int darwin_node_materialize(const darwin_node *node, bool writable, char host[PATH_MAX]);
-void darwin_node_dematerialize(const darwin_node *node, bool writable);
 // Lists what a directory contains in the order of the names, until darwin_names_free. Returns an error code.
 int darwin_node_names(const darwin_node *directory, char ***names, size_t *count);
 void darwin_names_free(char **names, size_t count);

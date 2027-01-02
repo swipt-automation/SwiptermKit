@@ -601,7 +601,7 @@ signal_verdict signals_filter(int *arrived, siginfo_t *info, ucontext_t *context
     int number = *arrived;
     const guest_thread *thread = thread_self();
     const darwin_gate *gate = darwin_gate_current();
-    darwin_gate_recall(number, info, context);
+    darwin_gate_recall(number, info);
     bool raised = (synchronous & sigmask(number)) != 0;
     bool sent = raised ? !may_be_fault(number, info, context) : was_sent(number, info);
     // A debugger that detached sent it.
@@ -665,6 +665,7 @@ DARWIN_UNGATED(signals_filter)
 signal_verdict signals_deliver(int number, const siginfo_t *info, ucontext_t *interrupted, signal_frame *frame) {
     int saved = errno;
     struct sigaction action = state()->actions[number];
+    sigset_t blocked = darwin_gate_catch(interrupted) | action.sa_mask;
     if (action.sa_handler == SIG_IGN) {
         return SIGNAL_DONE;
     }
@@ -691,7 +692,6 @@ signal_verdict signals_deliver(int number, const siginfo_t *info, ucontext_t *in
     frame->arguments[0] = (uintptr_t)number;
     frame->arguments[1] = (uintptr_t)&frame->info;
     frame->arguments[2] = (uintptr_t)interrupted;
-    sigset_t blocked = interrupted->uc_sigmask | action.sa_mask;
     if (!(action.sa_flags & SA_NODEFER)) {
         blocked |= sigmask(number);
     }
@@ -795,7 +795,10 @@ static int shim___sigsuspend(sigset_t mask) {
     guest_thread *thread = thread_current();
     sigset_t previous = thread->mask;
     thread->mask = darwin_blockable(mask);
-    int result = wait_sigsuspend(thread->mask);
+    int result;
+    do {
+        result = wait_sigsuspend(thread->mask);
+    } while (wait_masked_disturbed(result, previous));
     thread->mask = previous;
     return result;
 }
@@ -816,7 +819,10 @@ int signals_wait(const sigset_t *set, int *number) {
     if (!copyin(set, &thread->waiting, sizeof(thread->waiting))) {
         return -1;
     }
-    int result = (int)DARWIN_WAIT_RESTARTING(SYS___sigwait_nocancel, set, number);
+    int result;
+    do {
+        result = (int)DARWIN_WAIT_RESTARTING(SYS___sigwait_nocancel, set, number);
+    } while (wait_disturbed(result));
     thread->waiting = 0;
     return result;
 }

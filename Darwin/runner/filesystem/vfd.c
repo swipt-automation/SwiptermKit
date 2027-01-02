@@ -5,6 +5,7 @@
 #include "runner/filesystem/kqueue.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/root.h"
+#include "runner/process/process.h"
 #include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/state.h"
@@ -62,11 +63,6 @@ typedef struct {
     uint8_t flags;
 } vfd_slot;
 
-enum : uint8_t {
-    // Host code can use the descriptor as well, as the kernel has the open file.
-    VFD_FLAG_HOST = 0x80,
-};
-
 typedef struct {
     fs_client *client;
     apfs_ino_t ino;
@@ -75,9 +71,6 @@ typedef struct {
     // Those of the descriptors, and of the operations that are using it.
     uint32_t refs;
     bool in_use;
-    // The host file for host code.
-    dev_t host_device;
-    ino_t host_inode;
 } vfd_local_ofd;
 
 typedef struct {
@@ -119,8 +112,6 @@ static _Atomic bool process_locks;
 // The kernel has a duplicate of this descriptor of /dev/null for every virtual one, so that nobody else gets its
 // number.
 static int null_fd = -1;
-// The standard descriptors that host code uses, whatever becomes of them.
-static uint8_t host_standard;
 
 static vfd_local_ofd ofd_inline[VFD_OFD_CHUNK_SIZE];
 static vfd_local_ofd *ofd_chunks[VFD_OFD_MAX_CHUNKS];
@@ -264,16 +255,9 @@ static int null_descriptor(void) {
     return fd;
 }
 
-// Host code can close a descriptor that it uses, after which the number can be that of something else.
 static vfd_slot *slot_virtual_locked(int fd) {
     vfd_slot *slot = slot_get(fd);
-    if (slot == nullptr || slot->kind != VFD_KIND_VIRTUAL || (slot->flags & VFD_FLAG_HOST) == 0) {
-        return slot != nullptr && slot->kind == VFD_KIND_VIRTUAL ? slot : nullptr;
-    }
-    struct stat info;
-    const vfd_local_ofd *ofd = ofd_get(slot->local_idx);
-    bool same = HOST_CALL((fstat)(fd, &info)) == 0 && info.st_dev == ofd->host_device && info.st_ino == ofd->host_inode;
-    return same ? slot : nullptr;
+    return slot != nullptr && slot->kind == VFD_KIND_VIRTUAL ? slot : nullptr;
 }
 
 static void slot_fill_locked(int fd, uint16_t local_idx, uint8_t flags) {
@@ -534,7 +518,6 @@ void darwin_vfd_reset(void) {
 
     cwd_file = (darwin_vfd_file){};
     cwd_resource[0] = '\0';
-    host_standard = 0;
     vfd_high = -1;
     process_locks = false;
     vfd_ext = nullptr;
@@ -599,7 +582,7 @@ int darwin_vfd_set_fd_flags(int fd, int flags) {
         return -EBADF;
     }
     flags &= FD_CLOEXEC | FD_CLOFORK;
-    s->flags = (uint8_t)((s->flags & VFD_FLAG_HOST) | flags);
+    s->flags = (uint8_t)flags;
     HOST_CALL(fcntl(fd, F_SETFD, flags));
     os_unfair_lock_unlock(&vfd_lock);
     return 0;
@@ -676,56 +659,55 @@ void darwin_vfd_replaced(int fd) {
     darwin_vfd_release(fd, &error);
 }
 
-void darwin_vfd_use_host(int fd) {
-    if (fd >= 0 && fd <= STDERR_FILENO) {
-        host_standard |= (uint8_t)(1 << fd);
-    }
-    uint16_t local_idx = 0;
-    vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
+int darwin_vfd_open_copy(int fd) {
+    uint16_t local_idx;
+    const vfd_local_ofd *ofd = acquire_ofd(fd, true, false, &local_idx);
     if (ofd == nullptr) {
-        return;
+        return -EBADF;
     }
-    os_unfair_lock_lock(&vfd_lock);
-    const vfd_slot *slot = slot_virtual_locked(fd);
-    bool needed = slot != nullptr && (slot->flags & VFD_FLAG_HOST) == 0;
-    os_unfair_lock_unlock(&vfd_lock);
-    int host = -1;
-    struct stat info;
-    if (needed && fs_client_open_host(ofd->client, ofd->ofd_id, &host) == 0 && HOST_CALL((fstat)(host, &info)) == 0) {
-        os_unfair_lock_lock(&vfd_lock);
-        ofd->host_device = info.st_dev;
-        ofd->host_inode = info.st_ino;
-        vfd_slot *used = slot_virtual_locked(fd);
-        if (used != nullptr && used->local_idx == local_idx && (used->flags & VFD_FLAG_HOST) == 0 &&
-            HOST_CALL((dup2)(host, fd)) == fd) {
-            HOST_CALL(fcntl(fd, F_SETFD, used->flags & (FD_CLOEXEC | FD_CLOFORK)));
-            used->flags |= VFD_FLAG_HOST;
-        }
-        os_unfair_lock_unlock(&vfd_lock);
-    }
-    if (host >= 0) {
-        HOST_CALL((close)(host));
+    char path[PATH_MAX];
+    int result = fs_client_materialize(ofd->client, ofd->ino, path, nullptr);
+    if (result == 0) {
+        result = darwin_fd_private(HOST_CALL((open)(path, O_RDONLY | O_CLOEXEC)));
+        fs_client_lease_release(ofd->client, ofd->ino);
     }
     release_ofd(local_idx);
+    return result;
 }
-DARWIN_ENTRY(darwin_vfd_use_host)
+DARWIN_ENTRY(darwin_vfd_open_copy)
 
-void darwin_vfd_use_standard(int fd) {
-    if (fd <= STDERR_FILENO && (host_standard & (1 << fd)) != 0) {
-        darwin_vfd_use_host(fd);
+int darwin_vfd_open_stand_in(int fd, dev_t *device_out, apfs_ino_t *ino_out) {
+    uint16_t local_idx;
+    const vfd_local_ofd *ofd = acquire_ofd(fd, false, false, &local_idx);
+    if (ofd == nullptr) {
+        return -EBADF;
+    }
+    char path[PATH_MAX];
+    int result = fs_client_stand_in(ofd->client, ofd->ino, path);
+    if (result == 0) {
+        result = darwin_fd_private(HOST_CALL((open)(path, O_EVTONLY | O_CLOEXEC)));
+        if (result < 0) {
+            fs_client_stand_in_release(ofd->client, ofd->ino);
+        } else {
+            *device_out = fs_client_device(ofd->client);
+            *ino_out = ofd->ino;
+        }
+    }
+    release_ofd(local_idx);
+    return result;
+}
+DARWIN_ENTRY(darwin_vfd_open_stand_in)
+
+void darwin_vfd_close_stand_in(int stand_in_fd, dev_t device, apfs_ino_t ino) {
+    if (stand_in_fd >= 0) {
+        HOST_CALL((close)(stand_in_fd));
+    }
+    fs_client *client = fs_client_of(device);
+    if (client != nullptr) {
+        fs_client_stand_in_release(client, ino);
     }
 }
-DARWIN_ENTRY(darwin_vfd_use_standard)
-
-void darwin_vfd_host_closed(int fd) {
-    os_unfair_lock_lock(&vfd_lock);
-    const vfd_slot *slot = slot_get(fd);
-    bool closed = slot != nullptr && slot->kind == VFD_KIND_VIRTUAL && slot_virtual_locked(fd) == nullptr;
-    os_unfair_lock_unlock(&vfd_lock);
-    if (closed) {
-        darwin_vfd_replaced(fd);
-    }
-}
+DARWIN_ENTRY(darwin_vfd_close_stand_in)
 
 int darwin_vfd_send(int fd) {
     uint16_t local_idx = 0;
@@ -741,13 +723,13 @@ int darwin_vfd_send(int fd) {
     }
     return token;
 }
+DARWIN_ENTRY(darwin_vfd_send)
 
 void darwin_vfd_sent(int token, bool delivered) {
-    if (!delivered) {
-        fs_scm_abort(token);
-    }
+    (void)delivered;
     HOST_CALL((close)(token));
 }
+DARWIN_ENTRY(darwin_vfd_sent)
 
 int darwin_vfd_receive(int token) {
     darwin_vfd_file file = {};
@@ -765,6 +747,7 @@ int darwin_vfd_receive(int token) {
     }
     return fd;
 }
+DARWIN_ENTRY(darwin_vfd_receive)
 
 int darwin_vfd_share(int fd, int target, uint8_t flags) {
     os_unfair_lock_lock(&vfd_lock);
@@ -774,7 +757,7 @@ int darwin_vfd_share(int fd, int target, uint8_t flags) {
         // The slots can have moved.
         source = slot_get(fd);
         ofd_get(source->local_idx)->refs++;
-        slot_fill_locked(target, source->local_idx, flags | (source->flags & VFD_FLAG_HOST));
+        slot_fill_locked(target, source->local_idx, flags);
     }
     os_unfair_lock_unlock(&vfd_lock);
     return -error;
@@ -786,9 +769,7 @@ void darwin_vfd_close_all(bool only_close_on_exec) {
     os_unfair_lock_unlock(&vfd_lock);
     for (int fd = 0; fd <= high; ++fd) {
         int flags = darwin_vfd_get_fd_flags(fd);
-        if (flags < 0) {
-            darwin_vfd_host_closed(fd);
-        } else if (!only_close_on_exec || (flags & FD_CLOEXEC) != 0) {
+        if (flags >= 0 && (!only_close_on_exec || (flags & FD_CLOEXEC) != 0)) {
             darwin_fd_discard(fd);
         }
     }
@@ -880,11 +861,6 @@ static fs_io read_next(const vfd_local_ofd *ofd, const struct iovec *vectors, in
     int64_t offset = atomic_load_explicit(place, memory_order_acquire);
     fs_io io;
     do {
-        if (offset == FS_OFFSET_HOST) {
-            return read_vectors(vectors, count, ^fs_io(void *buffer, size_t size, size_t) {
-                return fs_client_read_host(ofd->client, ofd->ofd_id, buffer, size);
-            });
-        }
         io = read_at(ofd, vectors, count, offset);
     } while (io.done > 0 && !atomic_compare_exchange_strong_explicit(place, &offset, offset + (int64_t)io.done,
                                                                      memory_order_acq_rel, memory_order_acquire));
@@ -899,9 +875,6 @@ static fs_io write_next(const vfd_local_ofd *ofd, const struct iovec *vectors, i
     int64_t offset = atomic_load_explicit(place, memory_order_acquire);
     int64_t end;
     do {
-        if (offset == FS_OFFSET_HOST) {
-            return fs_client_write(ofd->client, ofd->ofd_id, vectors, count);
-        }
         if (__builtin_add_overflow(offset, size, &end)) {
             return (fs_io){.error = -EFBIG};
         }
@@ -918,9 +891,6 @@ static int seek(const vfd_local_ofd *ofd, int64_t distance, int whence, int64_t 
     _Atomic int64_t *place = fs_client_offset(ofd->client, ofd->ofd_id);
     int64_t offset = atomic_load_explicit(place, memory_order_acquire);
     do {
-        if (offset == FS_OFFSET_HOST) {
-            return fs_client_seek_host(ofd->client, ofd->ofd_id, distance, whence, result);
-        }
         int64_t base = 0;
         int err = 0;
         switch (whence) {

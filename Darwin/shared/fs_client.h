@@ -52,7 +52,8 @@ bool fs_client_case_insensitive(fs_client *client);
 bool fs_client_read_only(fs_client *client);
 uint64_t fs_client_path_gen(fs_client *client);
 uint64_t fs_client_dir_path_gen(fs_client *client);
-int fs_client_image_ro_fd(fs_client *client);
+// The descriptor of the image, which stays open.
+int fs_client_image_fd(fs_client *client, bool writable, int *fd_out);
 bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, int *image_fd_out, off_t *offset_out);
 // Becomes readable when there are events for what the program watches, or is -1 before the first watch.
 int fs_client_vnode_fd(const fs_client *client);
@@ -66,7 +67,6 @@ apfs_ino_t fs_client_ofd_ino(const fs_client *client, uint32_t ofd_id);
 uint32_t fs_client_status_flags(const fs_client *client, uint32_t ofd_id);
 bool fs_client_ofd_locked(const fs_client *client, uint32_t ofd_id);
 _Atomic int64_t *fs_client_offset(const fs_client *client, uint32_t ofd_id);
-bool fs_client_materialized(fs_client *client, apfs_ino_t ino);
 
 int fs_client_lookup(fs_client *client, apfs_ino_t dir_ino, const char *name, size_t len, apfs_ino_t *out_ino,
                      uint8_t *out_dtype, apfs_stat *out_stat);
@@ -93,10 +93,7 @@ typedef struct {
 fs_io fs_client_pread(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, void *buf, size_t count, uint64_t offset);
 fs_io fs_client_pwrite(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, const struct iovec *vectors, int count,
                        uint64_t offset);
-// For an open file with FS_OFFSET_HOST.
-fs_io fs_client_read_host(fs_client *client, uint32_t ofd_id, void *buf, size_t count);
-int fs_client_seek_host(fs_client *client, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos);
-// The same, or at the end of the file.
+// Writes at the end of the file.
 fs_io fs_client_write(fs_client *client, uint32_t ofd_id, const struct iovec *vectors, int count);
 int fs_client_truncate(fs_client *client, apfs_ino_t ino, uint64_t new_size);
 // Both ends have to be multiples of the block size.
@@ -145,28 +142,33 @@ int fs_client_unlock(fs_client *client, uint32_t ofd_id, fs_lock_kind kind, int6
 int fs_client_lock_query(fs_client *client, uint32_t ofd_id, fs_lock_kind kind, bool exclusive, int64_t start,
                          int64_t end, fs_lock *conflict);
 
-// Returns the parts of a file that can be mapped from the image, which stay as they are until they are unmapped, and
-// how much other data there is up to the last one, or up to `end` if fewer than `capacity` are left. With `align`, the
-// server first moves what cannot be mapped.
-int fs_client_map_extents(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end, bool align, apfs_extent *out,
-                          size_t capacity, size_t *count, uint64_t *unmapped);
-int fs_client_unmap_extent(fs_client *client, const apfs_extent *extent);
+typedef struct {
+    fs_client *client;
+    uint32_t index;
+} fs_map_slot;
 
-// Leases the host copy of the file.
-int fs_client_materialize(fs_client *client, apfs_ino_t ino, bool writable, char host_path_out[PATH_MAX],
-                          uint64_t *size_out);
-int fs_client_materialized_sync(fs_client *client, apfs_ino_t ino);
-int fs_client_lease_release(fs_client *client, apfs_ino_t ino, bool writable);
+int fs_client_map_begin(fs_client *client, bool fault, fs_map_slot *slot);
+void fs_client_map_end(fs_map_slot slot);
+int fs_client_map(fs_map_slot slot, apfs_ino_t ino, bool shared, bool writable, uint64_t *mapping);
+// `extents` is good until the next operation of the slot. The mapping keeps them from then on.
+int fs_client_map_extents(fs_map_slot slot, uint64_t mapping, apfs_map_request request, size_t capacity,
+                          const apfs_extent **extents, apfs_map_batch *batch);
+int fs_client_map_writable(fs_map_slot slot, uint64_t mapping);
+int fs_client_map_record(fs_map_slot slot, uint64_t mapping);
+int fs_client_unmap(fs_map_slot slot, uint64_t mapping);
 
-// Returns a descriptor for host code that has the same offset as the open file. That of a directory, or of a file that
-// is opened with O_EVTONLY, only has its events.
-int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out);
+// Leases a read-only host copy of the file.
+int fs_client_materialize(fs_client *client, apfs_ino_t ino, char host_path_out[PATH_MAX], uint64_t *size_out);
+int fs_client_lease_release(fs_client *client, apfs_ino_t ino);
+
+// Leases an empty host stand-in for vnode events on the file or directory.
+int fs_client_stand_in(fs_client *client, apfs_ino_t ino, char host_path_out[PATH_MAX]);
+int fs_client_stand_in_release(fs_client *client, apfs_ino_t ino);
 
 // `token_fd` stands for the open file in a message to another process.
 int fs_client_scm_export(fs_client *client, uint32_t ofd_id, int *token_fd_out);
 // Returns -EFTYPE for another descriptor.
 int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, apfs_ino_t *ino_out);
-void fs_scm_abort(int token_fd);
 
 int fs_client_vnode_watch(fs_client *client, apfs_ino_t ino, uint32_t fflags, uint64_t watch_id);
 int fs_client_vnode_unwatch(fs_client *client, apfs_ino_t ino, uint64_t watch_id);

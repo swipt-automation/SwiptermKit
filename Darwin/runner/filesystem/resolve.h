@@ -47,8 +47,9 @@ const char *darwin_host_path_alias(const char *host);
 // The path that host code can use for `guest`, whatever volume has it.
 bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]);
 // Puts the file of such a path, or of one in the container, where another process finds it as well, until the program
-// ends. Returns false for a path that the host has already.
-bool darwin_host_path_publish(const char *host, char published[PATH_MAX]);
+// ends. Returns 1 when `published` is filled, 0 for a path that the host has already, and -1 with errno when rejected
+// or failed.
+int darwin_host_path_publish(const char *extension, const char *host, char published[PATH_MAX]);
 void darwin_host_paths_reset(void);
 // A path in the run directory for a file that no one has made yet.
 bool darwin_temporary_path(const char *name, char host[PATH_MAX]);
