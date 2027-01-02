@@ -4,7 +4,9 @@
 #include "shared/descriptors.h"
 #include "shared/fs_protocol.h"
 #include "shared/jit_traits.h"
+#include "worker/process.h"
 
+#include <mach/vm_prot.h>
 #include <signal.h>
 #include <sys/qos.h>
 #include <sys/resource.h>
@@ -36,10 +38,7 @@ typedef struct {
     sigset_t ignored;
     // Blocked signals that execve(2) keeps for the program.
     sigset_t pending;
-    bool set_group;
-    bool set_session;
-    bool suspended;
-    pid_t group;
+    process_attributes attributes;
     // What the process used in the worker that it leaves.
     struct rusage used;
     alignas(launch_state) launch_fd fds[];
@@ -55,6 +54,8 @@ typedef enum : uint32_t {
     FORK_REGION_COPY,
     FORK_REGION_SHARED,
     FORK_REGION_CODE,
+    // What the program may execute without a file. FORK_REGION_COPY brings what it contains.
+    FORK_REGION_JIT,
     // Changes the protection of memory that another region brought.
     FORK_REGION_PROTECT,
     // Memory that minherit(2) keeps from the child.
@@ -66,8 +67,14 @@ typedef struct {
     int32_t protection;
     // Whether memory that FORK_REGION_COPY brings without write access may gain it.
     bool upgradable;
-    // Whether FORK_REGION_COPY brings what the parent could execute, which jit_inherit makes executable again.
-    bool executable;
+    // The same of a code_range with FORK_REGION_JIT.
+    bool start;
+    bool prepared;
+    bool map_jit;
+    // The same with FORK_REGION_CODE as well.
+    uint8_t max_protection;
+    // Whether the regions with this image_id have all of its code.
+    bool complete;
     uint64_t address;
     uint64_t size;
     uint64_t offset;
@@ -76,10 +83,18 @@ typedef struct {
     uint64_t slot_size;
 } fork_region;
 
+static inline vm_prot_t fork_region_max_protection(const fork_region *region) {
+    return region->protection | (region->kind == FORK_REGION_COPY && region->upgradable ? VM_PROT_WRITE : 0);
+}
+
+static inline bool fork_region_has_port(const fork_region *region) {
+    return region->kind != FORK_REGION_JIT && region->kind != FORK_REGION_PROTECT && region->kind != FORK_REGION_ABSENT;
+}
+
 static_assert(sizeof(launch_fd) % alignof(fork_region) == 0);
 
-// DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region that is neither FORK_REGION_PROTECT
-// nor FORK_REGION_ABSENT has a port.
+// DARWIN_ASSIGNMENT_FORK. The descriptors and then the regions follow. Each region for which
+// fork_region_has_port holds has a port.
 typedef struct {
     uint32_t magic;
     launch_state state;

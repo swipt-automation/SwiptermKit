@@ -1,18 +1,12 @@
 #pragma once
 
+#include "worker/allocation.h"
 #include "worker/arena.h"
 #include "worker/calls.h"
-#include "worker/heap.h"
 #include "worker/libc.h"
 #include "worker/signals.h"
 #include "worker/stdio.h"
 #include "worker/threads.h"
-
-#include <malloc/malloc.h>
-
-enum : size_t {
-    CONTROL_CODE_MAPPINGS = 512,
-};
 
 typedef struct {
     uintptr_t base;
@@ -31,18 +25,12 @@ typedef struct {
     arena_page_map files;
     uint64_t pages[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
 
-    code_mapping code[CONTROL_CODE_MAPPINGS];
-    size_t code_count;
-
-    uintptr_t jit_shared;
-    uint64_t jit_starts[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
-    uint64_t jit_pages[(ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE) / 64];
-
     arena_active_image active_images[ARENA_ACTIVE_IMAGES];
     size_t active_image_count;
+    // Whether anything else was mapped where images go.
+    bool custom_image_mappings;
 
-    heap_state heap;
-    malloc_zone_t zone;
+    allocation_state allocation;
     threads_state threads;
     signals_state signals;
     calls_state calls;

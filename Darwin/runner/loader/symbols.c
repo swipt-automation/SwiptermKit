@@ -5,7 +5,7 @@
 #include "runner/loader/missing.h"
 #include "runner/loader/sections.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
@@ -23,6 +23,7 @@
 #include <mach-o/ldsyms.h>
 #include <mach-o/nlist.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -181,74 +182,22 @@ static bool tree_search(darwin_image *image, const char *name, bool self, darwin
 bool darwin_tree_lookup(darwin_image *image, const char *name, bool self, uintptr_t *address) {
     darwin_image_list searched = {};
     bool found = tree_search(image, name, self, &searched, address);
-    free(searched.items);
+    runtime_free(searched.items);
     return found;
 }
 
 // MARK: - Host libraries
 
-static darwin_shim *shims;
-static size_t shim_count;
-
 static const darwin_override *overrides;
 static size_t override_count;
 
-static int shim_compare(const void *left, const void *right) {
-    return strcmp(((const darwin_shim *)left)->name, ((const darwin_shim *)right)->name);
-}
-
-static void shims_load_once(void) {
-    unsigned long size = 0;
-    const uint8_t *section = getsectiondata(&DARWIN_RUNNER_HEADER, "__DATA_CONST", "__darwin_shims", &size);
-    shim_count = size / sizeof(darwin_shim);
-    shims = malloc(size);
-    memcpy(shims, section, size);
-    qsort(shims, shim_count, sizeof(darwin_shim), shim_compare);
-}
-
-static void shims_load(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, shims_load_once);
-}
-
-static bool shim_find(const char *name, uintptr_t *address) {
-#ifdef DARWIN_WORKER
-    if (worker_symbol(name, address)) {
-        return true;
+static bool shim_address(const char *name, uintptr_t *address) {
+    darwin_shim shim;
+    bool found = darwin_shim_lookup(name, &shim);
+    if (found) {
+        *address = (uintptr_t)shim.address;
     }
-#endif
-    darwin_shim key = {.name = name};
-    const darwin_shim *found = bsearch(&key, shims, shim_count, sizeof(darwin_shim), shim_compare);
-    if (found != nullptr) {
-        *address = (uintptr_t)found->address;
-    }
-    return found != nullptr;
-}
-
-bool darwin_shim_lookup(const char *name, uintptr_t *address) {
-    shims_load();
-    if (shim_find(name, address)) {
-        return true;
-    }
-    static const char prefix[] = "__", suffixes[][10] = {"_nocancel", "$NOCANCEL"};
-    size_t length = strlen(name), affix = sizeof(suffixes[0]) - 1, start = 0;
-    if (length <= affix) {
-        return false;
-    }
-    const char *end = name + length - affix;
-    if (strcmp(end, suffixes[0]) == 0) {
-        start = sizeof(prefix) - 1;
-        // __sigsuspend_nocancel takes the mask itself instead of a pointer to it.
-        if (length <= affix + start || strncmp(name, prefix, start) != 0 ||
-            strcmp(name, "__sigsuspend_nocancel") == 0) {
-            return false;
-        }
-    } else if (strcmp(end, suffixes[1]) != 0) {
-        return false;
-    }
-    char plain[64];
-    return snprintf(plain, sizeof(plain), "%.*s", (int)(length - affix - start), name + start) < (int)sizeof(plain) &&
-           shim_find(plain, address);
+    return found;
 }
 
 typedef enum {
@@ -289,16 +238,16 @@ static uint64_t dlsym_cache_hash(const void *handle, const char *name) {
 static bool dlsym_cache_lookup(const void *handle, const char *name, uintptr_t *address) {
     uint64_t hash = dlsym_cache_hash(handle, name);
     size_t index = (size_t)hash & DLSYM_CACHE_MASK;
-    darwin_unfair_lock(&dlsym_cache_lock);
+    os_unfair_lock_lock(&dlsym_cache_lock);
     for (;;) {
         const dlsym_cache_entry *entry = &dlsym_cache[index];
         if (entry->handle == nullptr) {
-            darwin_unfair_unlock(&dlsym_cache_lock);
+            os_unfair_lock_unlock(&dlsym_cache_lock);
             return false;
         }
         if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
             *address = entry->address;
-            darwin_unfair_unlock(&dlsym_cache_lock);
+            os_unfair_lock_unlock(&dlsym_cache_lock);
             return true;
         }
         index = (index + 1) & DLSYM_CACHE_MASK;
@@ -307,7 +256,7 @@ static bool dlsym_cache_lookup(const void *handle, const char *name, uintptr_t *
 
 static void dlsym_cache_store(const void *handle, const char *name, uintptr_t address) {
     uint64_t hash = dlsym_cache_hash(handle, name);
-    darwin_unfair_lock(&dlsym_cache_lock);
+    os_unfair_lock_lock(&dlsym_cache_lock);
     size_t index = (size_t)hash & DLSYM_CACHE_MASK;
     for (;;) {
         dlsym_cache_entry *entry = &dlsym_cache[index];
@@ -316,20 +265,20 @@ static void dlsym_cache_store(const void *handle, const char *name, uintptr_t ad
         }
         if (entry->hash == hash && entry->handle == handle && strcmp(entry->name, name) == 0) {
             entry->address = address;
-            darwin_unfair_unlock(&dlsym_cache_lock);
+            os_unfair_lock_unlock(&dlsym_cache_lock);
             return;
         }
         index = (index + 1) & DLSYM_CACHE_MASK;
     }
     if (dlsym_cache_count >= DLSYM_CACHE_LIMIT) {
         for (size_t i = 0; i < DLSYM_CACHE_SIZE; ++i) {
-            free(dlsym_cache[i].name);
+            process_free(dlsym_cache[i].name);
         }
         memset(dlsym_cache, 0, sizeof(dlsym_cache));
         dlsym_cache_count = 0;
         index = (size_t)hash & DLSYM_CACHE_MASK;
     }
-    char *copy = strdup(name);
+    char *copy = process_strdup(name);
     if (copy != nullptr) {
         dlsym_cache[index] = (dlsym_cache_entry){
             .handle = handle,
@@ -339,7 +288,7 @@ static void dlsym_cache_store(const void *handle, const char *name, uintptr_t ad
         };
         ++dlsym_cache_count;
     }
-    darwin_unfair_unlock(&dlsym_cache_lock);
+    os_unfair_lock_unlock(&dlsym_cache_lock);
 }
 
 static bool shim_has_host_state(const char *base) {
@@ -401,7 +350,7 @@ static lookup_result runtime_symbol_resolve(const char *base, uintptr_t *address
         *address = (uintptr_t)_NSGetArgv();
         return LOOKUP_SHIM;
     }
-    if (!darwin_shim_lookup(base, address)) {
+    if (!shim_address(base, address)) {
         return LOOKUP_MISS;
     }
     return shim_has_host_state(base) ? LOOKUP_STATEFUL_SHIM : LOOKUP_SHIM;
@@ -409,9 +358,12 @@ static lookup_result runtime_symbol_resolve(const char *base, uintptr_t *address
 
 static lookup_result library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address) {
     void *handle = darwin_host_library_handle(library);
+    if (handle == nullptr) {
+        return LOOKUP_MISS;
+    }
     bool runtime = !flat || handle == darwin_libsystem_handle;
     if (strcmp(name, "dyld_stub_binder") == 0) {
-        return runtime && darwin_shim_lookup(name, address) ? LOOKUP_SHIM : LOOKUP_MISS;
+        return runtime && shim_address(name, address) ? LOOKUP_SHIM : LOOKUP_MISS;
     }
     if (name[0] != '_') {
         return LOOKUP_MISS;
@@ -578,13 +530,13 @@ bool darwin_weak_lookup(darwin_image *caller, const char *name, uintptr_t *addre
 void *darwin_libsystem_handle;
 
 int darwin_symbols_init(void) {
-    darwin_host_library *libsystem = darwin_host_library_open("/usr/lib/libSystem.B.dylib");
+    darwin_host_library *libsystem;
+    darwin_host_library_open("/usr/lib/libSystem.B.dylib", &libsystem, nullptr);
     if (libsystem == nullptr) {
         darwin_log("dyld: %s\n", dlerror());
         return ENOENT;
     }
     darwin_libsystem_handle = libsystem->handle;
-    shims_load();
     unsigned long size = 0;
     overrides = (const void *)getsectiondata(&DARWIN_RUNNER_HEADER, "__DATA_CONST", "__darwin_ovrd", &size);
     override_count = size / sizeof(*overrides);

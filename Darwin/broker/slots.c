@@ -8,30 +8,11 @@
 #include <string.h>
 #include <unistd.h>
 
-static bool key_equal(const image_key *left, const image_key *right) {
-    if (left->kind != right->kind) {
-        return false;
-    }
-    if (left->kind == IMAGE_KEY_SHA256) {
-        return memcmp(left->sha256, right->sha256, sizeof(left->sha256)) == 0;
-    }
-    return left->stat.dev == right->stat.dev && left->stat.ino == right->stat.ino &&
-           left->stat.file_size == right->stat.file_size && left->stat.mtime_sec == right->stat.mtime_sec &&
-           left->stat.mtime_nsec == right->stat.mtime_nsec && left->stat.ctime_sec == right->stat.ctime_sec &&
-           left->stat.ctime_nsec == right->stat.ctime_nsec && left->stat.slice_offset == right->stat.slice_offset &&
-           left->stat.slice_size == right->stat.slice_size;
-}
-
 static size_t hash_image_key(const image_key *key) {
-    if (key->kind == IMAGE_KEY_SHA256) {
-        uint64_t h0, h1;
-        memcpy(&h0, key->sha256, sizeof(h0));
-        memcpy(&h1, key->sha256 + 8, sizeof(h1));
-        return broker_hash_u64(h0 ^ h1 ^ 1ULL);
-    }
-    uint64_t value = key->stat.dev ^ (key->stat.ino * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)key->stat.slice_offset << 1) ^
-                     key->stat.slice_size ^ (uint64_t)key->stat.mtime_sec ^ (uint64_t)key->stat.mtime_nsec;
-    return broker_hash_u64(value ^ 2ULL);
+    uint64_t h0, h1;
+    memcpy(&h0, key->sha256, sizeof(h0));
+    memcpy(&h1, key->sha256 + 8, sizeof(h1));
+    return broker_hash_u64(h0 ^ h1 ^ 1ULL);
 }
 
 static void slot_key_grow(darwin_broker *broker) {
@@ -102,7 +83,7 @@ static image_slot *find_by_key(darwin_broker *broker, const image_key *key) {
     size_t index = hash_image_key(key) & mask;
     while (broker->slots_by_key[index]) {
         image_slot *item = broker->slots_by_key[index];
-        if (key_equal(&item->key, key)) {
+        if (memcmp(&item->key, key, sizeof(*key)) == 0) {
             return item;
         }
         index = (index + 1) & mask;

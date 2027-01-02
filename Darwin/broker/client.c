@@ -1,43 +1,14 @@
 #include "broker/protocol.h"
 
+#include "shared/copy.h"
+#include "shared/gate.h"
+
 #include <errno.h>
-#include <pthread.h>
 #include <string.h>
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-static pthread_key_t reply_key;
-
-static void destroy_reply_port(void *value) {
-    mach_port_mod_refs(mach_task_self(), (mach_port_t)(uintptr_t)value, MACH_PORT_RIGHT_RECEIVE, -1);
-}
-
-static void create_reply_key(void) {
-    pthread_key_create(&reply_key, destroy_reply_port);
-}
-
-// A signal handler that makes a call in the middle of another one gets a port of its own.
-static mach_port_t take_reply_port(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, create_reply_key);
-    mach_port_t port = (mach_port_t)(uintptr_t)pthread_getspecific(reply_key);
-    if (port) {
-        pthread_setspecific(reply_key, nullptr);
-    } else {
-        mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
-    }
-    return port;
-}
-
-static void return_reply_port(mach_port_t port) {
-    void *other = pthread_getspecific(reply_key);
-    pthread_setspecific(reply_key, (void *)(uintptr_t)port);
-    if (other) {
-        destroy_reply_port(other);
-    }
-}
 
 static int notify(mach_port_t broker, const broker_message *message) {
     broker_destination destination = {
@@ -77,12 +48,17 @@ static int call_on_port(mach_port_t broker, broker_message *message, bool interr
 static int call_message(mach_port_t broker, broker_message *message, bool interruptible, broker_packet *packet) {
     packet->message = (broker_message){};
     packet->mapping = 0;
-    mach_port_t port = take_reply_port();
-    if (!port) {
+    darwin_gate *gate = darwin_gate_current();
+    mach_port_t port = gate ? gate->reply : MACH_PORT_NULL;
+    if (!port && mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS) {
         return ENOMEM;
     }
     int error = call_on_port(broker, message, interruptible, packet, port);
-    return_reply_port(port);
+    if (gate) {
+        gate->reply = port;
+    } else {
+        mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
     return error;
 }
 
@@ -113,6 +89,7 @@ static int call(mach_port_t broker, broker_kind kind, const void *data, size_t s
 }
 
 mach_port_t worker_xpc_broker_port;
+DARWIN_UNGATED(worker_xpc_broker_port)
 
 int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *identity, mach_port_t *control_out,
                         void *data, size_t capacity) {
@@ -147,6 +124,7 @@ int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *ide
     *control_out = control;
     return 0;
 }
+DARWIN_ENTRY(darwin_client_hello)
 
 int darwin_client_idle(mach_port_t bootstrap) {
     broker_message message = {.kind = BROKER_WORKER_IDLE};
@@ -157,11 +135,13 @@ int darwin_client_idle_fds(mach_port_t bootstrap, uint64_t host_fd_mask) {
     broker_message message = {.kind = BROKER_WORKER_IDLE, .data = &host_fd_mask, .size = sizeof(host_fd_mask)};
     return notify(bootstrap, &message);
 }
+DARWIN_ENTRY(darwin_client_idle_fds)
 
 int darwin_client_start_failed(mach_port_t bootstrap, int error, const char *message) {
     int32_t status = error;
     return call_text(bootstrap, BROKER_WORKER_FAIL, &status, sizeof(status), message, nullptr, 0);
 }
+DARWIN_ENTRY(darwin_client_start_failed)
 
 int darwin_client_receive_assignment(mach_port_t control, darwin_assignment *assignment) {
     vm_address_t storage;
@@ -193,6 +173,7 @@ int darwin_client_receive_assignment(mach_port_t control, darwin_assignment *ass
     };
     return 0;
 }
+DARWIN_ENTRY(darwin_client_receive_assignment)
 
 void darwin_client_assignment_dispose(darwin_assignment *assignment) {
     for (size_t index = 0; index < assignment->port_count; ++index) {
@@ -205,6 +186,7 @@ void darwin_client_assignment_dispose(darwin_assignment *assignment) {
     assignment->storage = nullptr;
     assignment->port_count = 0;
 }
+DARWIN_ENTRY(darwin_client_assignment_dispose)
 
 int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_port_t *events_out) {
     mach_port_t events;
@@ -229,11 +211,13 @@ int darwin_client_ready(mach_port_t broker, const darwin_jit_traits *jit, mach_p
     }
     return error;
 }
+DARWIN_ENTRY(darwin_client_ready)
 
 int darwin_client_fail(mach_port_t broker, int error, const char *message, bool clean, bool *recycle_out) {
     broker_exit failure = {.status = error, .clean = clean};
     return call_text(broker, BROKER_FAIL, &failure, sizeof(failure), message, recycle_out, sizeof(*recycle_out));
 }
+DARWIN_ENTRY(darwin_client_fail)
 
 int darwin_client_receive_event(mach_port_t events, darwin_event *event) {
     broker_packet packet;
@@ -262,18 +246,22 @@ static int call_payload(mach_port_t broker, broker_kind kind, const darwin_paylo
 int darwin_client_fork(mach_port_t broker, const darwin_payload *payload, pid_t *process_out) {
     return call_payload(broker, BROKER_FORK, payload, process_out);
 }
+DARWIN_ENTRY(darwin_client_fork)
 
 int darwin_client_spawn(mach_port_t broker, const darwin_payload *payload, pid_t *process_out) {
     return call_payload(broker, BROKER_SPAWN, payload, process_out);
 }
+DARWIN_ENTRY(darwin_client_spawn)
 
 int darwin_client_exec_prepare(mach_port_t broker, const darwin_payload *payload) {
     return call_payload(broker, BROKER_EXEC_PREPARE, payload, nullptr);
 }
+DARWIN_ENTRY(darwin_client_exec_prepare)
 
 int darwin_client_exec_commit(mach_port_t broker) {
     return call(broker, BROKER_EXEC_COMMIT, nullptr, 0, nullptr, 0);
 }
+DARWIN_ENTRY(darwin_client_exec_commit)
 
 int darwin_client_executed(mach_port_t broker, const darwin_signal_state *state, const darwin_jit_traits *jit,
                            const char *name) {
@@ -285,6 +273,7 @@ int darwin_client_exit(mach_port_t broker, int status, bool clean, bool *recycle
     broker_exit options = {.status = status, .clean = clean};
     return call(broker, BROKER_EXIT, &options, sizeof(options), recycle_out, sizeof(*recycle_out));
 }
+DARWIN_ENTRY(darwin_client_exit)
 
 int darwin_client_wait(mach_port_t broker, pid_t process, int options, pid_t *process_out, int *status_out,
                        struct rusage *usage_out) {
@@ -382,9 +371,10 @@ int darwin_client_fs_attach(mach_port_t broker, dev_t device, darwin_fs_attachme
             .shm_size = reply.shm_size,
             .ring_rw_entry = ports[1],
             .ring_size = reply.ring_size,
-            .doorbell_fd = fileport_makefd(ports[2]),
-            .vnode_fd = fileport_makefd(ports[3]),
-            .image_ro_fd = fileport_makefd(ports[4]),
+            .offsets_entry = ports[2],
+            .doorbell_fd = fileport_makefd(ports[3]),
+            .vnode_fd = fileport_makefd(ports[4]),
+            .image_ro_fd = fileport_makefd(ports[5]),
         };
         if (out->doorbell_fd < 0 || out->vnode_fd < 0 || out->image_ro_fd < 0) {
             error = errno;
@@ -392,14 +382,14 @@ int darwin_client_fs_attach(mach_port_t broker, dev_t device, darwin_fs_attachme
             close(out->vnode_fd);
             close(out->image_ro_fd);
         } else {
-            ports[0] = ports[1] = MACH_PORT_NULL;
+            ports[0] = ports[1] = ports[2] = MACH_PORT_NULL;
         }
     }
     packet_free(&packet);
     return error;
 }
 
-int darwin_client_sign_prepare(mach_port_t broker, int source_fd, const struct stat *source, off_t slice_offset,
+int darwin_client_sign_prepare(mach_port_t broker, int source_fd, dev_t device, ino_t inode, off_t slice_offset,
                                size_t slice_size, size_t vmsize, darwin_prepared_image *out, char **error_message) {
     *out = (darwin_prepared_image){.fd = -1};
     mach_port_t port = MACH_PORT_NULL;
@@ -410,13 +400,8 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, const struct s
         .offset = slice_offset,
         .size = slice_size,
         .vmsize = vmsize,
-        .dev = (uint64_t)source->st_dev,
-        .ino = source->st_ino,
-        .file_size = source->st_size,
-        .mtime_sec = source->st_mtimespec.tv_sec,
-        .mtime_nsec = source->st_mtimespec.tv_nsec,
-        .ctime_sec = source->st_ctimespec.tv_sec,
-        .ctime_nsec = source->st_ctimespec.tv_nsec,
+        .dev = (uint64_t)device,
+        .ino = inode,
     };
     broker_message message = {
         .kind = BROKER_SIGN_PREPARE,
@@ -437,10 +422,8 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, const struct s
         out->image_id = reply.image_id;
         out->slot_base = reply.slot_base;
         out->slot_size = reply.slot_size;
-        if (packet.message.port_count > 0) {
-            out->fd = fileport_makefd(packet.message.ports[0]);
-            error = out->fd < 0 ? errno : 0;
-        }
+        out->fd = fileport_makefd(packet.message.ports[0]);
+        error = out->fd < 0 ? errno : 0;
     }
     packet_free(&packet);
     if (source_fd >= 0) {
@@ -448,6 +431,7 @@ int darwin_client_sign_prepare(mach_port_t broker, int source_fd, const struct s
     }
     return error;
 }
+DARWIN_ENTRY(darwin_client_sign_prepare)
 
 bool darwin_client_jit_available(mach_port_t broker) {
     bool available = false;
@@ -458,6 +442,7 @@ bool darwin_client_prefers_jit(mach_port_t broker, const darwin_jit_traits *jit)
     bool preferred = false;
     return call(broker, BROKER_PREFERS_JIT, jit, sizeof(*jit), &preferred, sizeof(preferred)) == 0 && preferred;
 }
+DARWIN_ENTRY(darwin_client_prefers_jit)
 
 int darwin_client_use_jit(mach_port_t broker, bool traced, char *message, size_t capacity) {
     broker_message request = {.kind = BROKER_USE_JIT, .data = &traced, .size = sizeof(traced)};
@@ -567,24 +552,38 @@ void darwin_client_pty_release(darwin_pty_handle *handle) {
     handle->page = nullptr;
 }
 
-static bool readable(const darwin_pty_handle *handle) {
+uint32_t darwin_client_pty_available(mach_port_t broker, const darwin_pty_handle *handle) {
     const darwin_pty_page *page = handle->page;
     if (handle->endpoint.master) {
-        return atomic_load_explicit(&page->master_out_avail, memory_order_acquire) > 0 ||
-               atomic_load_explicit(&page->master_eof, memory_order_acquire);
+        return atomic_load_explicit(&page->master_out_avail, memory_order_acquire);
     }
-    return atomic_load_explicit(&page->slave_in_avail, memory_order_acquire) > 0 ||
-           atomic_load_explicit(&page->master_closed, memory_order_acquire) ||
+    uint32_t size = atomic_load_explicit(&page->slave_in_avail, memory_order_acquire);
+    if (size == DARWIN_PTY_PENDING) {
+        size = 0;
+        call(broker, BROKER_PTY_AVAILABLE, &handle->endpoint, sizeof(handle->endpoint), &size, sizeof(size));
+    }
+    return size;
+}
+
+static bool readable(mach_port_t broker, const darwin_pty_handle *handle) {
+    const darwin_pty_page *page = handle->page;
+    if (darwin_client_pty_available(broker, handle) > 0) {
+        return true;
+    }
+    if (handle->endpoint.master) {
+        return atomic_load_explicit(&page->master_eof, memory_order_acquire);
+    }
+    return atomic_load_explicit(&page->master_closed, memory_order_acquire) ||
            atomic_load_explicit(&page->revoked_gen, memory_order_acquire) > handle->endpoint.revoked_gen;
 }
 
 bool darwin_client_pty_readable(mach_port_t broker, const darwin_pty_handle *handle, int fd) {
-    if (readable(handle)) {
+    if (readable(broker, handle)) {
         return true;
     }
     uint8_t markers[64];
     ssize_t size = recv(fd, markers, sizeof(markers), MSG_DONTWAIT);
-    if (!readable(handle)) {
+    if (!readable(broker, handle)) {
         return false;
     }
     if (size > 0) {
@@ -615,7 +614,9 @@ int darwin_client_pty_read(mach_port_t broker, const darwin_pty_handle *handle, 
     if (packet.message.size >= sizeof(*head)) {
         clear = head->clear_marker;
         *size_out = packet.message.size - sizeof(*head);
-        memcpy(buffer, head + 1, *size_out);
+        if (!copyout(head + 1, buffer, *size_out)) {
+            error = EFAULT;
+        }
     }
     broker_packet_dispose(&packet);
     if (clear) {

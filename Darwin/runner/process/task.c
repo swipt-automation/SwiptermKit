@@ -3,17 +3,16 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
-#include "runner/loader/image.h"
 #include "runner/process/credentials.h"
-#include "runner/process/entitlements.h"
 #include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/copy.h"
 
 #include <limits.h>
-#include <string.h>
 #include <mach/mach.h>
 #include <signal.h>
+#include <string.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -22,8 +21,6 @@
 #include "worker/control.h"
 #endif
 
-extern int csops(pid_t pid, unsigned int operation, void *buffer, size_t size);
-extern int csops_audittoken(pid_t, unsigned int, void *, size_t, audit_token_t *);
 extern int proc_get_cpumon_params(pid_t, int *, int *);
 extern int proc_set_wakemon_params(pid_t, int, int);
 extern int proc_get_dirty(pid_t, uint32_t *);
@@ -39,8 +36,6 @@ static pid_t host_pid(pid_t pid) {
 }
 
 #define kpersona_pidinfo(pid, ...) kpersona_pidinfo(host_pid(pid), __VA_ARGS__)
-#define csops(pid, ...) csops(host_pid(pid), __VA_ARGS__)
-#define csops_audittoken(pid, ...) csops_audittoken(host_pid(pid), __VA_ARGS__)
 #define ptrace(request, pid, ...) ptrace(request, host_pid(pid), __VA_ARGS__)
 #define task_read_for_pid(task, pid, target) task_read_for_pid(task, host_pid(pid), target)
 #define task_inspect_for_pid(task, pid, target) task_inspect_for_pid(task, host_pid(pid), target)
@@ -66,22 +61,22 @@ static bool self_or_member(pid_t pid) {
 pid_t shim_getppid(void) {
     return darwin_visible_parent(getppid());
 }
-DARWIN_SHIM(getppid)
+DARWIN_CALL(getppid)
 
 pid_t shim_getpgid(pid_t pid) {
     return self_or_member(pid) ? getpgid(pid) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(getpgid)
+DARWIN_CALL(getpgid)
 
 pid_t shim_getsid(pid_t pid) {
     return self_or_member(pid) ? getsid(pid) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(getsid)
+DARWIN_CALL(getsid)
 
 int shim_setpgid(pid_t pid, pid_t group) {
     return self_or_member(pid) ? setpgid(pid, group) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(setpgid)
+DARWIN_CALL(setpgid)
 
 static int send_signal(pid_t pid, int signal, const darwin_cred *sender, const darwin_cred *target) {
     if (!darwin_cred_can_signal(sender, target) && !(signal == SIGCONT && getsid(pid) == getsid(0))) {
@@ -123,7 +118,7 @@ int shim_kill(pid_t pid, int signal) {
     }
     return error ? shim_fail(error) : 0;
 }
-DARWIN_SHIM(kill)
+DARWIN_CALL(kill)
 
 int shim_killpg(pid_t group, int signal) {
     if (group < 0 || group == 1) {
@@ -131,7 +126,7 @@ int shim_killpg(pid_t group, int signal) {
     }
     return shim_kill(-group, signal);
 }
-DARWIN_SHIM(killpg)
+DARWIN_CALL(killpg)
 
 #ifdef DARWIN_WORKER
 static int process_priority(pid_t pid, const int *value) {
@@ -202,12 +197,12 @@ static int priority(int which, id_t who, const int *value) {
 int shim_getpriority(int which, id_t who) {
     return priority(which, who, nullptr);
 }
-DARWIN_SHIM(getpriority)
+DARWIN_CALL(getpriority)
 
 int shim_setpriority(int which, id_t who, int value) {
     return priority(which, who, &value);
 }
-DARWIN_SHIM(setpriority)
+DARWIN_CALL(setpriority)
 
 #ifdef DARWIN_WORKER
 int shim_nice(int increment) {
@@ -217,12 +212,12 @@ int shim_nice(int increment) {
     }
     return shim_getpriority(PRIO_PROCESS, 0);
 }
-DARWIN_SHIM(nice)
+DARWIN_CALL(nice)
 
 int shim_setiopolicy_np(int type, int scope, int policy) {
     return setiopolicy_np(type, scope, policy);
 }
-DARWIN_SHIM(setiopolicy_np)
+DARWIN_CALL(setiopolicy_np)
 #endif
 
 int darwin_process_apply(const darwin_program_attributes *attributes) {
@@ -268,84 +263,12 @@ int darwin_process_apply(const darwin_program_attributes *attributes) {
     }
     return 0;
 }
+DARWIN_ENTRY(darwin_process_apply)
 
 int shim_kpersona_pidinfo(pid_t pid, void *info) {
     return self_or_member(pid) ? kpersona_pidinfo(pid, info) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(kpersona_pidinfo)
-
-enum {
-    CS_OPS_STATUS = 0,
-    CS_OPS_CDHASH = 5,
-    CS_OPS_ENTITLEMENTS_BLOB = 7,
-    CS_OPS_IDENTITY = 11,
-    CS_OPS_TEAMID = 14,
-    CS_OPS_DER_ENTITLEMENTS_BLOB = 16,
-};
-
-enum : uint32_t {
-    CS_INSTALLER = 0x00000008,
-    CS_PLATFORM_BINARY = 0x04000000,
-};
-
-static int guest_csops_result(pid_t pid, unsigned int operation, void *buffer, int result) {
-    if (result != 0 || operation != CS_OPS_STATUS || !buffer) {
-        return result;
-    }
-    int saved = errno;
-    uint32_t status;
-    memcpy(&status, buffer, sizeof(status));
-    if (darwin_platform_program(pid)) {
-        status |= CS_PLATFORM_BINARY;
-    } else {
-        status &= ~CS_PLATFORM_BINARY;
-    }
-    if ((status & CS_INSTALLER) != 0) {
-        xpc_object_t values = darwin_entitlements(pid);
-        if (!values || (!xpc_dictionary_get_bool(values, "com.apple.rootless.install") &&
-                        !xpc_dictionary_get_bool(values, "com.apple.rootless.install.heritable"))) {
-            status &= ~CS_INSTALLER;
-        }
-        if (values) {
-            xpc_release(values);
-        }
-    }
-    memcpy(buffer, &status, sizeof(status));
-    errno = saved;
-    return result;
-}
-
-// Answers what the kernel would tell of the runner instead of the program.
-static bool program_query(pid_t pid, unsigned int operation, void *buffer, size_t size, int *result) {
-    switch (operation) {
-    case CS_OPS_CDHASH:
-        *result = darwin_cdhash(pid, buffer, size);
-        return true;
-    case CS_OPS_ENTITLEMENTS_BLOB:
-    case CS_OPS_DER_ENTITLEMENTS_BLOB:
-        *result = darwin_entitlements_blob(pid, operation == CS_OPS_DER_ENTITLEMENTS_BLOB, buffer, size);
-        return true;
-    case CS_OPS_IDENTITY:
-    case CS_OPS_TEAMID:
-        *result = darwin_identifier_blob(pid, operation == CS_OPS_TEAMID, buffer, size);
-        return true;
-    default:
-        return false;
-    }
-}
-
-int shim_csops(pid_t pid, unsigned int operation, void *buffer, size_t size) {
-    if (!self_or_member(pid)) {
-        return shim_fail(ESRCH);
-    }
-    int result;
-    if (program_query(pid, operation, buffer, size, &result)) {
-        return result;
-    }
-    result = csops(pid, operation, buffer, size);
-    return guest_csops_result(pid, operation, buffer, result);
-}
-DARWIN_SHIM(csops)
+DARWIN_CALL(kpersona_pidinfo)
 
 enum {
     XNU_PT_TRACE_ME = 0,
@@ -357,78 +280,62 @@ int shim_ptrace(int request, pid_t pid, caddr_t address, int data) {
     bool self_only = request == XNU_PT_TRACE_ME || request == XNU_PT_SIGEXC || request == XNU_PT_DENY_ATTACH;
     return self_only || self_or_member(pid) ? ptrace(request, pid, address, data) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(ptrace)
+DARWIN_CALL(ptrace)
 
 int shim_task_read_for_pid(mach_port_t task, int pid, mach_port_t *target) {
     return member(pid) ? task_read_for_pid(task, pid, target) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(task_read_for_pid)
+DARWIN_CALL(task_read_for_pid)
 
 int shim_task_inspect_for_pid(mach_port_t task, int pid, mach_port_t *target) {
     return member(pid) ? task_inspect_for_pid(task, pid, target) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(task_inspect_for_pid)
+DARWIN_CALL(task_inspect_for_pid)
 
 kern_return_t shim_task_name_for_pid(mach_port_t task, int pid, mach_port_t *target) {
     return member(pid) ? task_name_for_pid(task, pid, target) : KERN_FAILURE;
 }
-DARWIN_SHIM(task_name_for_pid)
+DARWIN_CALL(task_name_for_pid)
 
 kern_return_t shim_task_for_pid(mach_port_t task, int pid, mach_port_t *target) {
     return member(pid) ? task_for_pid(task, pid, target) : KERN_FAILURE;
 }
-DARWIN_SHIM(task_for_pid)
+DARWIN_CALL(task_for_pid)
 
 kern_return_t shim_pid_for_task(mach_port_name_t task, pid_t *pid) {
-    int target;
+    int target = -1;
     kern_return_t result = pid_for_task(task, &target);
-    if (result != KERN_SUCCESS) {
-        return result;
-    }
 #ifdef DARWIN_WORKER
     if (target == (getpid)()) {
         target = getpid();
     }
 #endif
     if (!member(target)) {
-        return KERN_FAILURE;
+        target = -1;
+        result = KERN_FAILURE;
     }
-    *pid = target;
-    return KERN_SUCCESS;
+    // XNU ignores a fault here (xnu-12377.1.9, bsd/kern/kern_proc.c, pid_for_task).
+    (void)copyout(&target, pid, sizeof(target));
+    return result;
 }
-DARWIN_SHIM(pid_for_task)
+DARWIN_CALL(pid_for_task)
 
-static int shim_csops_audittoken(pid_t pid, unsigned int operation, void *buffer, size_t size, audit_token_t *token) {
-    pid_t guest = token ? darwin_token_member(token) : 0;
-    if (!token || (pid != 0 && (token->val[5] != (unsigned)pid || !guest))) {
-        return shim_fail(ESRCH);
-    }
-    pid = pid == 0 ? 0 : guest;
-    int result;
-    if (program_query(pid, operation, buffer, size, &result)) {
-        return result;
-    }
-    result = csops(pid, operation, buffer, size);
-    return guest_csops_result(pid, operation, buffer, result);
-}
-DARWIN_SHIM(csops_audittoken)
-
-static int shim_proc_get_cpumon_params(pid_t pid, int *percentage, int *interval) {
+int darwin_process_cpu_monitor(pid_t pid, int *percentage, int *interval) {
     return self_or_member(pid) ? proc_get_cpumon_params(pid, percentage, interval) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(proc_get_cpumon_params)
+DARWIN_ENTRY(darwin_process_cpu_monitor)
 
 static int shim_proc_set_wakemon_params(pid_t pid, int rate, int flags) {
     return self_or_member(pid) ? proc_set_wakemon_params(pid, rate, flags) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(proc_set_wakemon_params)
+DARWIN_CALL(proc_set_wakemon_params)
 
-static int shim_proc_get_dirty(pid_t pid, uint32_t *flags) {
-    return self_or_member(pid) ? proc_get_dirty(pid, flags) : shim_fail(ESRCH);
+int darwin_process_dirty(pid_t pid, uint32_t *flags) {
+    return self_or_member(pid) ? proc_get_dirty(pid, flags) : ESRCH;
 }
-DARWIN_SHIM(proc_get_dirty)
+DARWIN_ENTRY(darwin_process_dirty)
 
 static int shim_proc_list_uptrs(pid_t pid, uint64_t *buffer, uint32_t size) {
     return self_or_member(pid) ? proc_list_uptrs(pid, buffer, size) : shim_fail(ESRCH);
 }
-DARWIN_SHIM(proc_list_uptrs)
+DARWIN_CALL(proc_list_uptrs)

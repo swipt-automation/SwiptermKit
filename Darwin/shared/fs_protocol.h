@@ -62,16 +62,20 @@ typedef struct {
     char name[FS_DENTRY_NAME_MAX + 1];
 } fs_shm_dentry;
 
+// Only for programs that have the open file.
 typedef struct {
-    _Atomic uint64_t seq;
     apfs_ino_t ino;
-    _Atomic int64_t offset;
-    uint32_t status_flags;
-    uint32_t shared;
-    uint64_t dir_cookie;
-    uint32_t in_use;
-    uint32_t reserved;
+    _Atomic uint32_t status_flags;
+    // Whether it had locks of its own.
+    _Atomic uint32_t locked;
 } fs_shm_ofd;
+
+// The offsets of all open files, in memory that programs can write to. That of a directory is the d_seekoff of the
+// entry before it.
+enum : size_t { FS_OFFSETS_SIZE = DARWIN_PAGE_ROUND(FS_OFD_SLOTS * sizeof(_Atomic int64_t)) };
+
+// In place of an offset, after host code got a descriptor for the open file, which has the offset from then on.
+enum : int64_t { FS_OFFSET_HOST = -1 };
 
 typedef struct {
     uint32_t magic;
@@ -114,13 +118,14 @@ typedef enum : uint32_t {
     FS_OP_CREATE,
     FS_OP_CLOSE,
     FS_OP_DUP_OFD,
-    FS_OP_PROMOTE_OFD,
     FS_OP_SETFL,
     FS_OP_PREAD,
     FS_OP_PWRITE,
-    FS_OP_READ_SHARED,
-    FS_OP_WRITE_SHARED,
-    FS_OP_LSEEK_SHARED,
+    // For an open file with FS_OFFSET_HOST.
+    FS_OP_READ_HOST,
+    FS_OP_SEEK_HOST,
+    // The same, or at the end of the file.
+    FS_OP_WRITE,
     FS_OP_TRUNCATE,
     FS_OP_FSYNC,
     FS_OP_READDIR,
@@ -158,12 +163,15 @@ typedef enum : uint32_t {
     FS_OP_VNODE_WATCH,
     FS_OP_VNODE_UNWATCH,
     FS_OP_VNODE_EVENTS,
-    FS_OP_SET_DIR_COOKIE,
     FS_OP_SCM_ABORT,
     FS_OP_PUNCH_HOLE,
     // Stores everything on the volume.
     FS_OP_SYNC,
 } fs_op;
+
+// A flag of FS_OP_PWRITE and FS_OP_WRITE. The next operation of the slot has more of what one call writes, and until
+// then nobody else can change the file.
+enum : uint32_t { FS_WRITE_MORE = 1u << 0 };
 
 // The flags of FS_OP_CLONEFILE.
 enum : uint32_t {
@@ -209,11 +217,6 @@ typedef struct {
     uint8_t fd_flags;
     uint8_t reserved[3];
 } fs_inherited_fd;
-
-typedef struct {
-    fs_inherited_fd entry;
-    int64_t local_offset;
-} fs_transfer_item;
 
 typedef enum : uint32_t {
     FS_HELLO_NEW = 1,
@@ -298,6 +301,9 @@ typedef enum : uint32_t {
     // Belongs to the app.
     FS_LOCK_APP,
 } fs_lock_kind;
+
+// The flag of FS_OP_MAP_EXTENTS that makes all of the range mappable before.
+enum : uint32_t { FS_MAP_ALIGN = 1u };
 
 // The flags of the operations on locks, besides the kind.
 enum : uint32_t {

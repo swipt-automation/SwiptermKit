@@ -4,6 +4,8 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
 #include "shared/descriptors.h"
 #include "shared/volume.h"
 
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/ipc.h>
 #include <sys/param.h>
 #include <sys/stat.h>
@@ -28,21 +31,22 @@ int shim_fstatat(int dirfd, const char *path, struct stat *info, int flags) {
     if (!darwin_node_resolve_at_flags(dirfd, path, flags, &node)) {
         return -1;
     }
-    return darwin_node_stat(&node, info);
+    struct stat found;
+    return darwin_node_stat(&node, &found) == 0 && copyout(&found, info, sizeof(found)) ? 0 : -1;
 }
-DARWIN_SHIM(fstatat)
+DARWIN_CALL(fstatat)
 
 int shim_stat(const char *path, struct stat *info) {
     return shim_fstatat(AT_FDCWD, path, info, 0);
 }
-DARWIN_SHIM(stat)
+DARWIN_CALL(stat)
 
 int shim_lstat(const char *path, struct stat *info) {
     return shim_fstatat(AT_FDCWD, path, info, AT_SYMLINK_NOFOLLOW);
 }
-DARWIN_SHIM(lstat)
+DARWIN_CALL(lstat)
 
-DARWIN_SHIM_AS(stat64, shim_stat)
+DARWIN_CALL_AS(stat64, shim_stat)
 
 static key_t shim_ftok(const char *path, int id) {
     struct stat info;
@@ -51,9 +55,9 @@ static key_t shim_ftok(const char *path, int id) {
     }
     return (key_t)((uint32_t)id << 24 | ((uint32_t)info.st_dev & 0xff) << 16 | ((uint32_t)info.st_ino & 0xffff));
 }
-DARWIN_SHIM(ftok)
-DARWIN_SHIM_AS(lstat64, shim_lstat)
-DARWIN_SHIM_AS(fstatat64, shim_fstatat)
+DARWIN_CALL(ftok)
+DARWIN_CALL_AS(lstat64, shim_lstat)
+DARWIN_CALL_AS(fstatat64, shim_fstatat)
 
 int shim_fsctlat(int dirfd, const char *path, unsigned long command, void *data, unsigned int options) {
     DARWIN_NODE(node);
@@ -67,12 +71,12 @@ int shim_fsctlat(int dirfd, const char *path, unsigned long command, void *data,
     }
     return fsctl(host, command, data, options | FSOPT_NOFOLLOW);
 }
-DARWIN_SHIM(fsctlat)
+DARWIN_CALL(fsctlat)
 
 int shim_fsctl(const char *path, unsigned long command, void *data, unsigned int options) {
     return shim_fsctlat(AT_FDCWD, path, command, data, options);
 }
-DARWIN_SHIM(fsctl)
+DARWIN_CALL(fsctl)
 
 int shim_ffsctl(int fd, unsigned long command, void *data, unsigned int options) {
     if (darwin_fd_public(fd) && darwin_vfd_is_virtual(fd)) {
@@ -81,7 +85,7 @@ int shim_ffsctl(int fd, unsigned long command, void *data, unsigned int options)
     }
     return darwin_fd_visible(fd) ? ffsctl(fd, command, data, options) : -1;
 }
-DARWIN_SHIM(ffsctl)
+DARWIN_CALL(ffsctl)
 
 long shim_pathconf(const char *path, int name) {
     DARWIN_NODE(node);
@@ -94,7 +98,7 @@ long shim_pathconf(const char *path, int name) {
     }
     return darwin_node_ops(&node)->pathconf(&node, -1, name);
 }
-DARWIN_SHIM(pathconf)
+DARWIN_CALL(pathconf)
 
 static int access_node(const darwin_node *node, int mode, bool effective) {
     enum : int {
@@ -122,16 +126,17 @@ int shim_faccessat(int dirfd, const char *path, int mode, int flags) {
     }
     return access_node(&node, mode, (flags & AT_EACCESS) != 0);
 }
-DARWIN_SHIM(faccessat)
+DARWIN_CALL(faccessat)
 
 int shim_access(const char *path, int mode) {
     return shim_faccessat(AT_FDCWD, path, mode, 0);
 }
-DARWIN_SHIM(access)
+DARWIN_CALL(access)
 
-int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *results, bool aliases) {
+static int access_all(const struct accessx_descriptor *list, size_t size, int *out, bool aliases) {
+    int results[ACCESSX_MAX_DESCRIPTORS];
     size_t count = size < sizeof(*list) ? 0 : MIN(size, list[0].ad_name_offset) / sizeof(*list);
-    if (size > ACCESSX_MAX_TABLESIZE || count > ACCESSX_MAX_DESCRIPTORS) {
+    if (count > ACCESSX_MAX_DESCRIPTORS) {
         errno = ENOMEM;
         return -1;
     }
@@ -150,13 +155,30 @@ int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *resu
         }
         results[i] = shim_faccessat(AT_FDCWD, path, list[i].ad_flags, AT_EACCESS) == 0 ? 0 : errno;
     }
-    return 0;
+    return copyout(results, out, count * sizeof(*results)) ? 0 : -1;
 }
+
+int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *results, bool aliases) {
+    if (size > ACCESSX_MAX_TABLESIZE) {
+        errno = ENOMEM;
+        return -1;
+    }
+    struct accessx_descriptor *copy = copyin_memory(list, size);
+    if (copy == nullptr) {
+        return -1;
+    }
+    int result = access_all(copy, size, results, aliases);
+    int saved = errno;
+    runtime_free(copy);
+    errno = saved;
+    return result;
+}
+DARWIN_ENTRY(darwin_accessx)
 
 static int shim_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t) {
     return darwin_accessx(list, size, results, false);
 }
-DARWIN_SHIM(accessx_np)
+DARWIN_CALL(accessx_np)
 
 int shim_unlinkat(int dirfd, const char *path, int flags) {
     DARWIN_NODE(node);
@@ -164,17 +186,17 @@ int shim_unlinkat(int dirfd, const char *path, int flags) {
                ? darwin_node_ops(&node)->remove(&node, (flags & (AT_REMOVEDIR | AT_REMOVEDIR_DATALESS)) != 0)
                : -1;
 }
-DARWIN_SHIM(unlinkat)
+DARWIN_CALL(unlinkat)
 
 int shim_unlink(const char *path) {
     return shim_unlinkat(AT_FDCWD, path, 0);
 }
-DARWIN_SHIM(unlink)
+DARWIN_CALL(unlink)
 
 int shim_rmdir(const char *path) {
     return shim_unlinkat(AT_FDCWD, path, AT_REMOVEDIR);
 }
-DARWIN_SHIM(rmdir)
+DARWIN_CALL(rmdir)
 
 int shim_remove(const char *path) {
     DARWIN_NODE(node);
@@ -182,7 +204,7 @@ int shim_remove(const char *path) {
                ? darwin_node_ops(&node)->remove(&node, S_ISDIR(node.host.st_mode))
                : -1;
 }
-DARWIN_SHIM(remove)
+DARWIN_CALL(remove)
 
 static int make_at(int dirfd, const char *path, mode_t mode) {
     DARWIN_NODE(node);
@@ -196,22 +218,22 @@ static int make_at(int dirfd, const char *path, mode_t mode) {
 int shim_mkdirat(int dirfd, const char *path, mode_t mode) {
     return make_at(dirfd, path, S_IFDIR | (mode & ALLPERMS));
 }
-DARWIN_SHIM(mkdirat)
+DARWIN_CALL(mkdirat)
 
 int shim_mkdir(const char *path, mode_t mode) {
     return shim_mkdirat(AT_FDCWD, path, mode);
 }
-DARWIN_SHIM(mkdir)
+DARWIN_CALL(mkdir)
 
 int shim_mkfifoat(int dirfd, const char *path, mode_t mode) {
     return make_at(dirfd, path, S_IFIFO | (mode & ALLPERMS));
 }
-DARWIN_SHIM(mkfifoat)
+DARWIN_CALL(mkfifoat)
 
 int shim_mkfifo(const char *path, mode_t mode) {
     return shim_mkfifoat(AT_FDCWD, path, mode);
 }
-DARWIN_SHIM(mkfifo)
+DARWIN_CALL(mkfifo)
 
 int shim_mknodat(int dirfd, const char *path, mode_t mode, dev_t device) {
     (void)device;
@@ -221,12 +243,12 @@ int shim_mknodat(int dirfd, const char *path, mode_t mode, dev_t device) {
     }
     return shim_mkfifoat(dirfd, path, mode & ~S_IFMT);
 }
-DARWIN_SHIM(mknodat)
+DARWIN_CALL(mknodat)
 
 int shim_mknod(const char *path, mode_t mode, dev_t device) {
     return shim_mknodat(AT_FDCWD, path, mode, device);
 }
-DARWIN_SHIM(mknod)
+DARWIN_CALL(mknod)
 
 static bool same_volume(const darwin_node *left, const darwin_node *right) {
     return left->mount->device == right->mount->device && darwin_node_ops(left) == darwin_node_ops(right);
@@ -250,22 +272,22 @@ int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, un
     }
     return darwin_node_ops(&source)->rename(&source, &target, flags);
 }
-DARWIN_SHIM(renameatx_np)
+DARWIN_CALL(renameatx_np)
 
 int shim_renamex_np(const char *from, const char *to, unsigned int flags) {
     return shim_renameatx_np(AT_FDCWD, from, AT_FDCWD, to, flags);
 }
-DARWIN_SHIM(renamex_np)
+DARWIN_CALL(renamex_np)
 
 int shim_renameat(int fromfd, const char *from, int tofd, const char *to) {
     return shim_renameatx_np(fromfd, from, tofd, to, 0);
 }
-DARWIN_SHIM(renameat)
+DARWIN_CALL(renameat)
 
 int shim_rename(const char *from, const char *to) {
     return shim_renameatx_np(AT_FDCWD, from, AT_FDCWD, to, 0);
 }
-DARWIN_SHIM(rename)
+DARWIN_CALL(rename)
 
 int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flags) {
     DARWIN_NODE(source);
@@ -286,27 +308,34 @@ int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flag
     }
     return darwin_node_ops(&source)->link(&source, &target);
 }
-DARWIN_SHIM(linkat)
+DARWIN_CALL(linkat)
 
 int shim_link(const char *from, const char *to) {
     return shim_linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
 }
-DARWIN_SHIM(link)
+DARWIN_CALL(link)
 
 int shim_symlinkat(const char *target, int dirfd, const char *path) {
     DARWIN_NODE(node);
-    if (!darwin_node_lookup_create(dirfd, path, S_IFLNK, &node)) {
+    char text[DARWIN_PATH_MAX];
+    if (!copyin_string(target, text, sizeof(text)) || !darwin_node_lookup_create(dirfd, path, S_IFLNK, &node)) {
         return -1;
     }
     darwin_attr attr = darwin_node_new_attr(&node, S_IFLNK | ACCESSPERMS);
-    return darwin_node_ops(&node)->symlink(&node, target, &attr);
+    return darwin_node_ops(&node)->symlink(&node, text, &attr);
 }
-DARWIN_SHIM(symlinkat)
+DARWIN_CALL(symlinkat)
 
 int shim_symlink(const char *target, const char *path) {
     return shim_symlinkat(target, AT_FDCWD, path);
 }
-DARWIN_SHIM(symlink)
+DARWIN_CALL(symlink)
+
+static ssize_t read_link(const darwin_node *node, int fd, char *buffer, size_t size) {
+    char text[DARWIN_PATH_MAX];
+    ssize_t length = darwin_node_ops(node)->readlink(node, fd, text, MIN(size, sizeof(text)));
+    return length < 0 || copyout(text, buffer, (size_t)length) ? length : -1;
+}
 
 ssize_t shim_readlinkat(int dirfd, const char *path, char *buffer, size_t size) {
     DARWIN_NODE(node);
@@ -318,14 +347,14 @@ ssize_t shim_readlinkat(int dirfd, const char *path, char *buffer, size_t size) 
         errno = ENOENT;
         return -1;
     }
-    return darwin_node_ops(&node)->readlink(&node, -1, buffer, size);
+    return read_link(&node, -1, buffer, size);
 }
-DARWIN_SHIM(readlinkat)
+DARWIN_CALL(readlinkat)
 
 ssize_t shim_readlink(const char *path, char *buffer, size_t size) {
     return shim_readlinkat(AT_FDCWD, path, buffer, size);
 }
-DARWIN_SHIM(readlink)
+DARWIN_CALL(readlink)
 
 ssize_t shim_freadlink(int fd, char *buffer, size_t size) {
     struct stat info;
@@ -338,9 +367,9 @@ ssize_t shim_freadlink(int fd, char *buffer, size_t size) {
         return -1;
     }
     DARWIN_NODE(node);
-    return darwin_fd_find(fd, &node, true) ? darwin_node_ops(&node)->readlink(&node, fd, buffer, size) : -1;
+    return darwin_fd_find(fd, &node, true) ? read_link(&node, fd, buffer, size) : -1;
 }
-DARWIN_SHIM(freadlink)
+DARWIN_CALL(freadlink)
 
 int shim_truncate(const char *path, off_t length) {
     if (length < 0) {
@@ -352,96 +381,7 @@ int shim_truncate(const char *path, off_t length) {
                ? darwin_node_ops(&node)->truncate(&node, length)
                : -1;
 }
-DARWIN_SHIM(truncate)
-
-static void realpath_result(darwin_node *node, char resolved[PATH_MAX]) {
-    darwin_root_strip(node->guest);
-    strlcpy(resolved, guest_display(node->guest), PATH_MAX);
-}
-
-// macOS leaves the resolved path of the component that failed in the buffer, and programs use it for files that they
-// are about to create.
-static void realpath_failure(const char *path, char resolved[PATH_MAX]) {
-    char rest[PATH_MAX], target[PATH_MAX];
-    if (strlcpy(rest, path, sizeof(rest)) >= sizeof(rest)) {
-        return;
-    }
-    int links = 0;
-    for (char *end = rest; *end != '\0';) {
-        end += strspn(end, "/");
-        end += strcspn(end, "/");
-        char next = *end;
-        *end = '\0';
-        DARWIN_NODE(node);
-        bool found = darwin_node_resolve_at(AT_FDCWD, rest, true, &node);
-        if (!found && errno == ENOTDIR) {
-            return;
-        }
-        if (found) {
-            realpath_result(&node, resolved);
-            if (!node.exists) {
-                return;
-            }
-            *end = next;
-            continue;
-        }
-        bool looped = errno == ELOOP;
-        if (!darwin_node_resolve_at(AT_FDCWD, rest, false, &node)) {
-            return;
-        }
-        ssize_t length = -1;
-        if (node.exists) {
-            length = darwin_node_ops(&node)->readlink(&node, -1, target, sizeof(target) - 1);
-        }
-        realpath_result(&node, resolved);
-        if (looped || length < 0 || ++links > MAXSYMLINKS) {
-            return;
-        }
-        // The target of this link has the component that failed.
-        target[length] = '\0';
-        *rest = '\0';
-        if (*target != '/') {
-            strlcpy(rest, resolved, sizeof(rest));
-            *(strrchr(rest, '/') + 1) = '\0';
-        }
-        if (strlcat(rest, target, sizeof(rest)) >= sizeof(rest)) {
-            return;
-        }
-        end = rest;
-    }
-}
-
-char *shim_realpath(const char *path, char *resolved) {
-    DARWIN_NODE(node);
-    // Unlike other functions, it takes files with slashes at the end.
-    char trimmed[PATH_MAX];
-    size_t length = path == nullptr ? 0 : strnlen(path, PATH_MAX);
-    if (length > 1 && length < PATH_MAX && path[length - 1] == '/') {
-        while (length > 1 && path[length - 1] == '/') {
-            --length;
-        }
-        memcpy(trimmed, path, length);
-        trimmed[length] = '\0';
-        path = trimmed;
-    }
-    struct stat info;
-    if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_stat(&node, &info) != 0) {
-        if (path != nullptr && resolved != nullptr) {
-            int saved = errno;
-            realpath_failure(path, resolved);
-            errno = saved;
-        }
-        return nullptr;
-    }
-    darwin_root_strip(node.guest);
-    const char *display = guest_display(node.guest);
-    if (resolved == nullptr) {
-        return strdup(display);
-    }
-    strlcpy(resolved, display, PATH_MAX);
-    return resolved;
-}
-DARWIN_SHIM(realpath)
+DARWIN_CALL(truncate)
 
 int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
     int saved = errno;
@@ -462,9 +402,9 @@ int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
         result = errno;
         goto done;
     }
-    parent = strdup(path);
+    parent = copyin_text(path);
     if (parent == nullptr) {
-        result = ENOMEM;
+        result = errno;
         goto done;
     }
     size_t length = strlen(parent);
@@ -478,13 +418,13 @@ int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
         }
     }
     parent[length] = '\0';
-    char *target = strdup(parent);
+    char *target = runtime_strdup(parent);
     if (target == nullptr) {
         result = ENOMEM;
         goto done;
     }
     if (shim_mkdirat(dirfd, target, mode) == 0) {
-        free(target);
+        runtime_free(target);
         goto done;
     }
     unsigned depth = 0;
@@ -540,15 +480,84 @@ int shim_mkpathat_np(int dirfd, const char *path, mode_t mode) {
             result = ENOTDIR;
         }
     }
-    free(target);
+    runtime_free(target);
 done:
-    free(parent);
+    runtime_free(parent);
     errno = saved;
     return result;
 }
-DARWIN_SHIM(mkpathat_np)
+DARWIN_CALL(mkpathat_np)
 
 int shim_mkpath_np(const char *path, mode_t mode) {
     return shim_mkpathat_np(AT_FDCWD, path, mode);
 }
-DARWIN_SHIM(mkpath_np)
+DARWIN_CALL(mkpath_np)
+
+// MARK: - Clones
+
+static int clone_file(const darwin_node *source, int fd, darwin_node *target, uint32_t flags) {
+    const darwin_volume_ops *ops = darwin_node_ops(source);
+    if (ops != darwin_node_ops(target) ||
+        (!ops->host_files && source->mount->options.image != target->mount->options.image)) {
+        errno = EXDEV;
+        return -1;
+    }
+    struct stat info;
+    if (ops->stat(source, fd, &info) != 0) {
+        return -1;
+    }
+    darwin_attr attr = darwin_attr_from(&info);
+    const darwin_cred *cred = darwin_cred_current();
+    if (cred->uid != 0 || (flags & CLONE_NOOWNERCOPY) != 0) {
+        attr = (darwin_attr){
+            .uid = cred->uid,
+            .gid = target->parent.gid,
+            .mode = attr.mode & ~(S_ISUID | S_ISGID),
+        };
+    }
+    return ops->clone(source, fd, target, &attr, flags);
+}
+
+int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
+    DARWIN_NODE(source);
+    DARWIN_NODE(target);
+    if (!darwin_fd_find(fd, &source, true) || !darwin_node_lookup_create(dirfd, path, source.host.st_mode, &target)) {
+        return -1;
+    }
+    return clone_file(&source, fd, &target, flags);
+}
+DARWIN_CALL(fclonefileat)
+
+int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
+    DARWIN_NODE(source);
+    DARWIN_NODE(target);
+    if (!darwin_node_resolve_at(fromfd, from, (flags & CLONE_NOFOLLOW) == 0, &source) ||
+        !darwin_node_resolve_at(tofd, to, false, &target)) {
+        return -1;
+    }
+    if (!source.exists) {
+        errno = ENOENT;
+        return -1;
+    }
+    // XNU compares the volumes before it looks at what they allow.
+    if (!target.exists && target.mount != source.mount && (target.mount->options.flags & MNT_RDONLY) != 0) {
+        errno = EXDEV;
+        return -1;
+    }
+    if (!darwin_node_permits_create(&target, source.host.st_mode)) {
+        return -1;
+    }
+    darwin_attr attr;
+    darwin_node_attr(&source, &attr);
+    if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
+        errno = EACCES;
+        return -1;
+    }
+    return clone_file(&source, -1, &target, flags);
+}
+DARWIN_CALL(clonefileat)
+
+int shim_clonefile(const char *from, const char *to, uint32_t flags) {
+    return shim_clonefileat(AT_FDCWD, from, AT_FDCWD, to, flags);
+}
+DARWIN_CALL(clonefile)

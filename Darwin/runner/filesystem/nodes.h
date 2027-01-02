@@ -14,6 +14,10 @@ bool darwin_node_permits_create(const darwin_node *node, mode_t type);
 bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node);
 bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node);
 
+// Finds a file that has to exist, and whether `operation` may change it.
+bool darwin_node_lookup_writable(int dirfd, const char *path, int flags, const char *operation, darwin_node *node);
+// Changes the owner, unless `uid` and `gid` are -1, and with `set_mode` the mode, as far as the current user may.
+int darwin_node_change_owner(const darwin_node *node, int fd, bool set_mode, mode_t mode, uid_t uid, gid_t gid);
 bool darwin_node_writable(const darwin_node *node, const char *operation);
 bool darwin_fd_writable(int fd, const char *operation, darwin_node *node);
 

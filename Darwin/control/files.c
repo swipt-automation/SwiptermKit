@@ -183,50 +183,6 @@ int darwin_directories_make(darwin_mounts *mounts, const char *path, mode_t mode
     }
 }
 
-static int name_order(const void *left, const void *right) {
-    return strcmp(*(char *const *)left, *(char *const *)right);
-}
-
-int darwin_node_names(const darwin_node *directory, char ***names_out, size_t *count_out) {
-    __block char **names = nullptr;
-    __block size_t count = 0;
-    __block size_t capacity = 0;
-    __block bool complete = true;
-    int result = darwin_node_ops(directory)->list(directory, ^bool(const char *name, uint8_t) {
-        if (count == capacity) {
-            size_t next = capacity == 0 ? 64 : capacity * 2;
-            char **grown = realloc(names, next * sizeof(*names));
-            if (grown == nullptr) {
-                complete = false;
-                return false;
-            }
-            names = grown;
-            capacity = next;
-        }
-        names[count] = strdup(name);
-        complete = names[count++] != nullptr;
-        return complete;
-    });
-    int error = result != 0 ? errno : complete ? 0 : ENOMEM;
-    if (error != 0) {
-        darwin_names_free(names, count);
-        return error;
-    }
-    if (count > 1) {
-        qsort(names, count, sizeof(*names), name_order);
-    }
-    *names_out = names;
-    *count_out = count;
-    return 0;
-}
-
-void darwin_names_free(char **names, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-        free(names[i]);
-    }
-    free(names);
-}
-
 int darwin_node_remove_tree(const darwin_node *node) {
     if (darwin_node_is_mount_point(node)) {
         return EBUSY;

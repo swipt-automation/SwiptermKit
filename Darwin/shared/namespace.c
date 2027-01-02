@@ -1,14 +1,16 @@
 #include "shared/namespace.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
+#include "shared/files.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -243,7 +245,7 @@ void darwin_cwd_invalidate(darwin_mounts *mounts) {
         return;
     }
     while (!darwin_flag_trylock(&mounts->cwd.busy)) {
-        sched_yield();
+        darwin_yield();
     }
     mounts->cwd.valid = false;
     darwin_flag_unlock(&mounts->cwd.busy);
@@ -286,7 +288,7 @@ static bool resolve_cwd(darwin_mounts *mounts, darwin_node *node) {
         darwin_flag_unlock(&mounts->cwd.busy);
     }
     char host[PATH_MAX];
-    if (getcwd(host, sizeof(host)) == nullptr) {
+    if (darwin_host_directory(host) != 0) {
         return errno == ENOENT && place_removed(AT_FDCWD, node);
     }
     node->mount = darwin_mount_of_host(mounts, host, node->guest);
@@ -502,6 +504,7 @@ void darwin_node_release(darwin_node *node) {
     darwin_mounts_release(node->mounts);
     node->mounts = nullptr;
 }
+DARWIN_ENTRY(darwin_node_release)
 
 // Takes over `mounts`.
 static bool resolve(darwin_mounts *mounts, const darwin_cred *cred, const char *root, int dirfd, const char *path,
@@ -529,6 +532,7 @@ bool darwin_node_resolve(darwin_container *container, const darwin_cred *cred, c
                          const char *path, darwin_lookup mode, darwin_node *node) {
     return resolve(darwin_mounts_acquire(container), cred, root, dirfd, path, mode, node);
 }
+DARWIN_ENTRY(darwin_node_resolve)
 
 bool darwin_mounts_resolve(darwin_mounts *mounts, const char *path, bool follow, darwin_node *node) {
     atomic_fetch_add_explicit(&mounts->refs, 1, memory_order_relaxed);
@@ -538,6 +542,7 @@ bool darwin_mounts_resolve(darwin_mounts *mounts, const char *path, bool follow,
 bool darwin_namespace_resolve(darwin_container *container, const char *path, bool follow, darwin_node *node) {
     return darwin_node_resolve(container, nullptr, "", AT_FDCWD, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
+DARWIN_ENTRY(darwin_namespace_resolve)
 
 static bool neighbor(const darwin_node *source, const char *name, darwin_node *target, size_t guest_length,
                      darwin_walk *walk) {
@@ -592,6 +597,7 @@ bool darwin_node_child(const darwin_node *directory, const char *name, darwin_no
     walk.creating = false;
     return neighbor(directory, name, target, guest_length, &walk);
 }
+DARWIN_ENTRY(darwin_node_child)
 
 // MARK: - Guest paths
 
@@ -671,6 +677,7 @@ bool darwin_guest_path_from_host(darwin_container *container, const char *host, 
     darwin_mounts_release(mounts);
     return found;
 }
+DARWIN_ENTRY(darwin_guest_path_from_host)
 
 // MARK: - Node operations
 
@@ -685,6 +692,7 @@ int darwin_namespace_open(darwin_container *container, const char *path, int fla
     }
     return darwin_node_ops(&node)->open(&node, flags, nullptr);
 }
+DARWIN_ENTRY(darwin_namespace_open)
 
 int darwin_node_load(const darwin_node *node, void **content, size_t *size) {
     if (!node->exists) {
@@ -694,16 +702,16 @@ int darwin_node_load(const darwin_node *node, void **content, size_t *size) {
     size_t capacity = (size_t)node->host.st_size + 1;
     char *buffer = nullptr;
     for (*size = 0;;) {
-        char *grown = realloc(buffer, capacity);
+        char *grown = process_realloc(buffer, capacity);
         if (grown == nullptr) {
-            free(buffer);
+            process_free(buffer);
             return ENOMEM;
         }
         buffer = grown;
         ssize_t length = darwin_node_ops(node)->read_at(node, buffer + *size, capacity - *size, (off_t)*size);
         if (length < 0) {
             int error = errno;
-            free(buffer);
+            process_free(buffer);
             return error;
         }
         *size += (size_t)length;
@@ -716,3 +724,4 @@ int darwin_node_load(const darwin_node *node, void **content, size_t *size) {
     *content = buffer;
     return 0;
 }
+DARWIN_ENTRY(darwin_node_load)

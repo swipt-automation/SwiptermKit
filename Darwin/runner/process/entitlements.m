@@ -2,6 +2,7 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/signature.h"
 #include "runner/process/procinfo.h"
@@ -40,7 +41,7 @@ static bool with_program(pid_t pid, void (^use)(const darwin_image *image)) {
     DARWIN_NODE(node);
     bool found = darwin_namespace_resolve(&darwin_runtime, program.path, true, &node) && node.exists;
     darwin_program_free(&program);
-    int fd = found ? darwin_node_ops(&node)->open(&node, O_RDONLY | O_CLOEXEC, nullptr) : -1;
+    int fd = found ? darwin_node_open(&node, O_RDONLY | O_CLOEXEC) : -1;
     if (fd < 0) {
         return false;
     }
@@ -80,7 +81,7 @@ static NSData *xml_blob(const darwin_image *image) {
     }
     @autoreleasepool {
         if (!objc_lookUpClass("NSPropertyListSerialization")) {
-            dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
+            darwin_host_dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", RTLD_LAZY);
         }
         Class plist = objc_lookUpClass("NSPropertyListSerialization");
         NSData *data = [objc_lookUpClass("NSData") dataWithBytes:bytes + 8 length:size - 8];

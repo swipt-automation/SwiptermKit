@@ -3,6 +3,7 @@
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "runner/system/environment.h"
+#include "shared/allocation.h"
 #include "shared/files.h"
 
 #include <errno.h>
@@ -124,7 +125,7 @@ DARWIN_SHIM(tmpnam)
 
 // Tries the directory argument, P_tmpdir, TMPDIR and /tmp in the order of the UNIX03 tempnam.
 static char *shim_tempnam(const char *directory, const char *prefix) {
-    char *name = malloc(MAXPATHLEN);
+    char *name = guest_malloc(MAXPATHLEN);
     if (name == nullptr) {
         return nullptr;
     }
@@ -144,7 +145,7 @@ static char *shim_tempnam(const char *directory, const char *prefix) {
         }
     }
     int saved = errno;
-    free(name);
+    guest_free(name);
     errno = saved;
     return nullptr;
 }

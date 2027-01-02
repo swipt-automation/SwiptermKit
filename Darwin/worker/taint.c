@@ -2,8 +2,6 @@
 
 #include <string.h>
 
-_Atomic bool worker_tainted;
-
 // Libraries whose state either stays with their callers or is one of those that the worker replaces.
 static bool stateless(const char *path) {
     static const char *const libraries[] = {

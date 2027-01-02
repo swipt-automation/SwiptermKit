@@ -264,7 +264,7 @@ static xpc_object_t shim_xpc_file_transfer_create_with_path(const char *path, vo
         const char *guest = darwin_host_path_alias(path) ?: path;
         DARWIN_NODE(node);
         if (darwin_node_resolve_at(AT_FDCWD, guest, true, &node) && node.exists) {
-            if (darwin_node_ops(&node)->host_path(&node, host) == 0) {
+            if (darwin_node_host_path(&node, host) == 0) {
                 target = host;
             } else {
                 char alias[PATH_MAX], published[PATH_MAX];

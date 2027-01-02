@@ -1,5 +1,7 @@
 #include "runner/process/process.h"
+
 #include "runner/runtime.h"
+#include "shared/gate.h"
 
 #include <TargetConditionals.h>
 #include <errno.h>
@@ -27,3 +29,4 @@ int darwin_memory_init(void) {
 #endif
     return 0;
 }
+DARWIN_ENTRY(darwin_memory_init)

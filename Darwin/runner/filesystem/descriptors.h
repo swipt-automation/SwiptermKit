@@ -3,6 +3,7 @@
 #include "shared/descriptors.h"
 #include "shared/proc_info.h"
 
+#include <poll.h>
 #include <sys/resource.h>
 
 enum : uint8_t {
@@ -20,11 +21,11 @@ darwin_fd_state darwin_fd_state_export(int fd);
 uint32_t darwin_fd_states_collect(launch_fd fds[]);
 void darwin_fd_states_import(const launch_fd *fds, size_t count);
 void darwin_fd_state_reset(void);
-void darwin_fd_fork_prepare(void);
-void darwin_fd_fork_done(bool child);
 
 int darwin_fd_init(void);
 int darwin_fd_enter(void);
+// Whether poll(2) takes this many files, or else fails with EINVAL.
+bool darwin_fd_poll_permitted(nfds_t count);
 void darwin_fd_limit_updated(const struct rlimit *limit);
 bool darwin_fd_public(int fd);
 
@@ -49,8 +50,6 @@ int darwin_fd_placed_with(int source, int target, int fd_flags, darwin_fd_setup 
 // shim_close for a descriptor that is known to be visible, without telling the host about listeners.
 void darwin_fd_discard(int fd);
 
-// Copies the descriptor to a number that the program does not see.
-int darwin_fd_reserve(int fd);
 int darwin_fd_replace(int source_fd, int target_fd);
 void darwin_fd_unlimited_enter(void);
 void darwin_fd_unlimited_leave(void);

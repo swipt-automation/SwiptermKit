@@ -43,7 +43,7 @@ static int shim_sandbox_query_approval_policy_for_path(const char *operation, co
         errno = saved;
         return allowed ? 0 : 1;
     }
-    bool has_host = resolved && darwin_node_ops(&node)->host_path(&node, host) == 0;
+    bool has_host = resolved && darwin_node_host_path(&node, host) == 0;
     errno = saved;
     if (!has_host) {
         // An unresolved path has no approval category. This query leaves errno alone.

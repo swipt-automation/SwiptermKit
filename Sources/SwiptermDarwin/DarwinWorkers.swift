@@ -6,23 +6,19 @@ import SwiptermSupport
 /// The app extensions that run the processes of a container.
 public struct DarwinWorkers: Sendable {
     let launcher: any DarwinWorkerLauncher
-    let signer: DarwinSigner?
     let jit: (any DarwinJITDebugger)?
     let jitHistory: URL?
     let idle: Int
 
-    /// Keeps `idle` extensions ready for new processes. Without a `signer`, the kernel must accept the files of the
-    /// container as they are. Without `jit`, programs cannot run code that they generate. Containers may share
-    /// `jitHistory`, a file that remembers which programs do.
+    /// Keeps `idle` extensions ready for new processes. Without `jit`, programs cannot run code that they generate.
+    /// Containers may share `jitHistory`, a file that remembers which programs do.
     public init(
         launcher: any DarwinWorkerLauncher,
-        signer: DarwinSigner?,
         jit: (any DarwinJITDebugger)?,
         jitHistory: URL? = nil,
         idle: Int = min(max(ProcessInfo.processInfo.activeProcessorCount, 6), 8)
     ) {
         self.launcher = launcher
-        self.signer = signer
         self.jit = jit
         self.jitHistory = jitHistory
         self.idle = idle
@@ -194,10 +190,6 @@ final class WorkerPool: @unchecked Sendable {
             terminal_changed: { context, id, _ in
                 let pool = WorkerPool.from(context)
                 pool.lock.withLock { pool.terminals[id]?.value }?.changed()
-            },
-            sign: self.options.signer == nil ? nil : { context, source, offset, size, signed, digest, message in
-                WorkerPool.from(context).options.signer!
-                    .sign(source, offset: offset, size: size, signed: signed, digest: digest, message: message)
             },
             jit_available: self.options.jit == nil ? nil : { context in
                 WorkerPool.from(context).options.jit!.isAvailable

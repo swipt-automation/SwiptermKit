@@ -67,8 +67,8 @@ typedef struct {
     // before. The container has to be destroyed, though not from within the callback.
     void (*data_failed)(void *context, int error, const char *message);
     // Returns a descriptor for a copy of the Mach-O slice at offset 0 whose signature the kernel accepts and 32 bytes
-    // that identify the content of the slice, or an errno value and a description that the caller frees. Called on any
-    // thread. NULL when the kernel accepts the files of containers as they are.
+    // that identify the content of the slice, or an errno value and a description that the caller frees. The copy of an
+    // executable is a bundle. Called on any thread. Programs run nothing but such copies.
     int (*sign)(void *context, const darwin_code_source *source, off_t slice_offset, size_t slice_size, int *fd_out,
                 uint8_t digest_out[32], char **error_message);
     void *context;
@@ -79,6 +79,8 @@ typedef struct {
     const char *system_path;
     const char *data_path;
     const char *run_path;
+    // Keeps what is the same for all containers. The system may remove it while none runs.
+    const char *cache_path;
     const char *hostname;
     swipterm_darwin_callbacks callbacks;
 } swipterm_darwin_options;

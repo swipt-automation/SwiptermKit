@@ -5,6 +5,7 @@
 #include "runner/loader/host.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 #include "shared/namespace.h"
 
@@ -160,9 +161,9 @@ static Class placeholder_for(const char *library, const char *name, const class_
             return entry->cls;
         }
     }
-    placeholder *entry = calloc(1, sizeof(*entry));
-    entry->name = strdup(name);
-    entry->library = strdup(library);
+    placeholder *entry = runtime_calloc(1, sizeof(*entry));
+    entry->name = runtime_strdup(name);
+    entry->library = runtime_strdup(library);
     Class superclass;
     if (definition != nullptr && definition->parent != 0) {
         const class_record *parent = &hierarchy->records[definition->parent - 1];

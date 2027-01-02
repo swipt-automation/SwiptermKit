@@ -8,6 +8,7 @@
 #include "runner/loader/symbols.h"
 #include "runner/process/process.h"
 #include "runner/services/control.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 
 #include <stdlib.h>
@@ -33,7 +34,7 @@ int darwin_loader_run(int argc, char **argv, char **envp) {
     char *message = nullptr;
     if (darwin_link_images(0, &message) != 0) {
         darwin_log("dyld: %s\n", message);
-        free(message);
+        process_free(message);
         return 126;
     }
     darwin_initialize_program();

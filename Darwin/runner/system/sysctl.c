@@ -3,20 +3,23 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/system/sysctl.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
 #include "shared/credentials.h"
-#include "shared/hold.h"
 #include "shared/identity.h"
+#include "shared/lock.h"
 
 #include <errno.h>
 #include <limits.h>
 #include <mach/machine.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/param.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+extern int __sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size);
 
 enum : uint32_t {
     // XNU allocates OID_AUTO numbers from 100 up; CTL_UNSPEC defines fixed nodes 0..5.
@@ -151,7 +154,7 @@ static fallback_entry fallbacks[] = {
 };
 
 static bool synthesize_proc_translated;
-static pthread_once_t init_once = PTHREAD_ONCE_INIT;
+static darwin_once init_once;
 
 static void lookup_auto_mibs(void) {
     int next_oid = SYNTHETIC_OID_BASE;
@@ -494,11 +497,9 @@ static int set_hostname(const char *name, size_t size) {
     return 0;
 }
 
-int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size) {
-    if (length < 2 || length > CTL_MAXNAME) {
-        return shim_fail(EINVAL);
-    }
-    darwin_once(&init_once, lookup_auto_mibs);
+// Only `old` belongs to the program.
+static int query(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size) {
+    darwin_run_once(&init_once, lookup_auto_mibs);
     darwin_sysctl_request request = {.old = old_size == nullptr ? nullptr : old,
                                      .capacity = old_size == nullptr ? 0 : *old_size};
     int error = 0;
@@ -529,7 +530,7 @@ int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_
         return finish_override(&request, old_size, error);
     }
     int saved = errno;
-    if (sysctl(name, length, old, old_size, new_value, new_size) == 0) {
+    if (__sysctl(name, length, old, old_size, new_value, new_size) == 0) {
         return 0;
     }
     int host_error = errno;
@@ -544,22 +545,55 @@ int shim_sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_
     }
     return shim_fail(host_error);
 }
-DARWIN_SHIM(sysctl)
 
-static int shim_sysctlnametomib(const char *name, int *mib, size_t *size) {
-    int query[2] = {CTL_UNSPEC, 3};
-    size_t bytes = *size * sizeof(int);
-    int result = shim_sysctl(query, 2, mib, &bytes, (void *)name, strlen(name));
-    *size = bytes / sizeof(int);
+static int with_arguments(size_t *old_size, const void *new_value, size_t new_size,
+                          int (^perform)(size_t *old_size, void *new_value)) {
+    size_t size;
+    if (old_size && !copyin(old_size, &size, sizeof(size))) {
+        return -1;
+    }
+    void *value = new_value ? copyin_memory(new_value, new_size) : nullptr;
+    if (new_value && !value) {
+        return -1;
+    }
+    int result = perform(old_size ? &size : nullptr, value);
+    int saved = errno;
+    runtime_free(value);
+    errno = saved;
+    if (old_size && (result == 0 || errno == ENOMEM) && !copyout(&size, old_size, sizeof(size))) {
+        return -1;
+    }
     return result;
 }
-DARWIN_SHIM(sysctlnametomib)
 
-static int shim_sysctlbyname(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size) {
+int shim___sysctl(int *name, u_int length, void *old, size_t *old_size, void *new_value, size_t new_size) {
+    if (length < 2 || length > CTL_MAXNAME) {
+        return shim_fail(EINVAL);
+    }
+    int mib[CTL_MAXNAME];
+    if (!copyin(name, mib, length * sizeof(*mib))) {
+        return -1;
+    }
+    int *copy = mib;
+    return with_arguments(old_size, new_value, new_size,
+                          ^int(size_t *size, void *value) { return query(copy, length, old, size, value, new_size); });
+}
+DARWIN_CALL(__sysctl)
+
+static int find_mib(const char *name, int mib[CTL_MAXNAME], size_t *length) {
+    size_t size = *length * sizeof(*mib);
+    if (query((int[]){CTL_UNSPEC, 3}, 2, mib, &size, (void *)name, strlen(name)) != 0) {
+        return -1;
+    }
+    *length = size / sizeof(*mib);
+    return 0;
+}
+
+static int query_name(const char *name, void *old, size_t *old_size, void *new_value, size_t new_size) {
     int mib[CTL_MAXNAME];
     size_t length = CTL_MAXNAME;
     int saved = errno;
-    if (shim_sysctlnametomib(name, mib, &length) != 0) {
+    if (find_mib(name, mib, &length) != 0) {
         int host_error = errno;
         if (new_value == nullptr && (host_error == EPERM || host_error == EACCES)) {
             const fallback_entry *entry = find_fallback_name(name, strlen(name));
@@ -577,86 +611,21 @@ static int shim_sysctlbyname(const char *name, void *old, size_t *old_size, void
         }
         return shim_fail(host_error);
     }
-    return shim_sysctl(mib, (u_int)length, old, old_size, new_value, new_size);
+    return query(mib, (u_int)length, old, old_size, new_value, new_size);
 }
-DARWIN_SHIM(sysctlbyname)
 
-static long shim_sysconf(int name) {
-    int mib[2] = {};
-    bool yesno = false;
-    switch (name) {
-    case _SC_ARG_MAX:
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_ARGMAX;
-        break;
-    case _SC_NGROUPS_MAX:
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_NGROUPS;
-        break;
-    case _SC_VERSION:
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_POSIX1;
-        break;
-    case _SC_SAVED_IDS:
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_SAVED_IDS;
-        yesno = true;
-        break;
-    case _SC_AIO_LISTIO_MAX:
-    case _SC_AIO_MAX:
-        mib[0] = CTL_KERN;
-        mib[1] = KERN_AIOMAX;
-        break;
-    case _SC_NPROCESSORS_CONF:
-        mib[0] = CTL_HW;
-        mib[1] = HW_NCPU;
-        break;
-    case _SC_NPROCESSORS_ONLN:
-        mib[0] = CTL_HW;
-        mib[1] = HW_AVAILCPU;
-        break;
-    case _SC_SEM_NSEMS_MAX: {
-        int value = 0;
-        size_t size = sizeof(value);
-        return shim_sysctlbyname("kern.sysv.semmns", &value, &size, nullptr, 0) == 0 ? value : -1;
+int shim___sysctlbyname(const char *name, size_t length, void *old, size_t *old_size, void *new_value,
+                        size_t new_size) {
+    char text[MAXPATHLEN];
+    if (length >= sizeof(text)) {
+        return shim_fail(ENAMETOOLONG);
     }
-    case _SC_XOPEN_SHM: {
-        int saved = errno;
-        int64_t value = 0;
-        size_t size = sizeof(value);
-        int result = shim_sysctlbyname("kern.sysv.shmmin", &value, &size, nullptr, 0);
-        errno = saved;
-        return result == 0 ? 1 : -1;
-    }
-    case _SC_OPEN_MAX:
-    case _SC_STREAM_MAX:
-        return shim_getdtablesize();
-    case _SC_PAGESIZE:
-        return DARWIN_PAGE_SIZE;
-    case _SC_PHYS_PAGES: {
-        uint64_t memory = 0;
-        size_t size = sizeof(memory);
-        return shim_sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 ? (long)(memory / DARWIN_PAGE_SIZE)
-                                                                                : -1;
-    }
-    case _SC_TZNAME_MAX:
-    case _SC_TTY_NAME_MAX: {
-        int saved = errno;
-        long value = sysconf(name);
-        if (value == -1 && (errno == EPERM || errno == EACCES)) {
-            errno = saved;
-            return NAME_MAX;
-        }
-        return value;
-    }
-    default:
-        return sysconf(name);
-    }
-    int value = 0;
-    size_t size = sizeof(value);
-    if (shim_sysctl(mib, 2, &value, &size, nullptr, 0) != 0) {
+    if (!copyin(name, text, length)) {
         return -1;
     }
-    return yesno && value == 0 ? -1 : value;
+    text[length] = '\0';
+    const char *copy = text;
+    return with_arguments(old_size, new_value, new_size,
+                          ^int(size_t *size, void *value) { return query_name(copy, old, size, value, new_size); });
 }
-DARWIN_SHIM(sysconf)
+DARWIN_CALL(__sysctlbyname)

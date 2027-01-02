@@ -7,6 +7,7 @@
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
 #include "runner/services/command.h"
+#include "shared/allocation.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -23,7 +24,7 @@ static int interpret(darwin_launch *request, const char *path, char *const words
     while (argv && argv[count]) {
         count++;
     }
-    char **args = calloc(word_count + count + 2, sizeof(char *));
+    char **args = runtime_calloc(word_count + count + 2, sizeof(char *));
     if (!args) {
         return ENOMEM;
     }
@@ -84,7 +85,7 @@ static int executable_at(darwin_launch *request, int dirfd, const char *path, bo
             return error;
         }
         if (!proxy) {
-            int fd = darwin_node_ops(&node)->open(&node, O_RDONLY | O_CLOEXEC, nullptr);
+            int fd = darwin_node_open(&node, O_RDONLY | O_CLOEXEC);
             if (fd < 0) {
                 return errno;
             }
@@ -157,6 +158,6 @@ int darwin_process_prepare(darwin_program *program) {
         darwin_program_free(program);
         error = darwin_program_read(&darwin_runtime, darwin_self, program);
     }
-    free(request.arguments);
+    runtime_free(request.arguments);
     return error;
 }

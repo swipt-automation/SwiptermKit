@@ -22,9 +22,6 @@ extern void *darwin_libsystem_handle;
 
 int darwin_symbols_init(void);
 
-// Finds what a program calls instead of the function of libSystem.
-bool darwin_shim_lookup(const char *name, uintptr_t *address);
-
 bool darwin_host_library_lookup(darwin_host_library *library, const char *name, bool flat, uintptr_t *address,
                                 bool *weak);
 // Finds the symbol of `image` that `address` belongs to.

@@ -1,9 +1,11 @@
 #include "runner/system/users.h"
 
 #include "runner/filesystem/filesystem.h"
+#include "runner/process/credentials.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/allocation.h"
 #include "shared/directory.h"
 
 #include <errno.h>
@@ -196,7 +198,7 @@ static int group_keep(const group_entry *group) {
         return group_fill(group, &records.group, records.group_buffer, sizeof(records.group_buffer));
     }
     if (size > records.large_group_size) {
-        char *buffer = realloc(records.large_group, size);
+        char *buffer = process_realloc(records.large_group, size);
         if (!buffer) {
             return ENOMEM;
         }
@@ -298,17 +300,30 @@ int shim_getgrouplist(const char *name, int base, int *groups, int *count) {
 }
 DARWIN_SHIM(getgrouplist)
 
+int shim_initgroups(const char *name, int base) {
+    gid_t groups[DARWIN_NGROUPS];
+    int count = (int)DARWIN_NGROUPS;
+    shim_getgrouplist(name, base, (int *)groups, &count);
+    return shim_setgroups(count, groups);
+}
+DARWIN_SHIM(initgroups)
+
 int32_t shim_getgrouplist_2(const char *name, gid_t base, gid_t **groups) {
     if (name == nullptr || groups == nullptr) {
         return 0;
     }
     const struct darwin_directory *directory = darwin_directory_lock(&darwin_runtime);
     int count = darwin_memberships_locked(directory, name, base, nullptr, 0);
-    gid_t *list = malloc((size_t)count * sizeof(gid_t));
-    if (list != nullptr) {
-        darwin_memberships_locked(directory, name, base, list, count);
+    gid_t *found = runtime_malloc((size_t)count * sizeof(gid_t));
+    if (found != nullptr) {
+        darwin_memberships_locked(directory, name, base, found, count);
     }
     darwin_directory_unlock(&darwin_runtime);
+    gid_t *list = found != nullptr ? guest_malloc((size_t)count * sizeof(gid_t)) : nullptr;
+    if (list != nullptr) {
+        memcpy(list, found, (size_t)count * sizeof(gid_t));
+    }
+    runtime_free(found);
     *groups = list;
     return list == nullptr ? -1 : count;
 }
@@ -351,7 +366,7 @@ static char *name_from_id(uint32_t id, bool group, bool required) {
     }
     if (entry == nullptr) {
         size_t length = strlen(name) + 1;
-        entry = malloc(sizeof(*entry) + length);
+        entry = process_malloc(sizeof(*entry) + length);
         if (entry) {
             entry->id = id;
             memcpy(entry->name, name, length);

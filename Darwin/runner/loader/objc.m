@@ -1,12 +1,12 @@
-#include "runner/loader/objc.h"
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/foundation.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/loader/classes.h"
 #include "runner/loader/image.h"
+#include "runner/loader/objc.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "shared/namespace.h"
 
 #import <Foundation/Foundation.h>
@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <libgen.h>
+#include <pthread.h>
 #include <removefile.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -58,18 +59,18 @@ static bool replacement_exists(const replacement *item) {
 }
 
 void darwin_objc_discard_replacements(void) {
-    if (!darwin_mutex_trylock(&replacement_lock)) {
+    if (pthread_mutex_trylock(&replacement_lock) != 0) {
         return;
     }
     replacement *item = replacements;
     replacements = nullptr;
-    darwin_mutex_unlock(&replacement_lock);
+    pthread_mutex_unlock(&replacement_lock);
     while (item) {
         replacement *next = item->next;
         if (item->owner == getpid() && replacement_exists(item)) {
             shim_removefile(item->path, nullptr, REMOVEFILE_RECURSIVE);
         }
-        free(item);
+        process_free(item);
         item = next;
     }
 }
@@ -79,7 +80,7 @@ static void track_replacement(const char *path) {
     if (shim_lstat(path, &info) != 0) {
         return;
     }
-    replacement *item = malloc(sizeof(*item) + strlen(path) + 1);
+    replacement *item = process_malloc(sizeof(*item) + strlen(path) + 1);
     if (!item) {
         return;
     }
@@ -88,19 +89,19 @@ static void track_replacement(const char *path) {
     item->inode = info.st_ino;
     strcpy(item->path, path);
 
-    darwin_mutex_lock(&replacement_lock);
+    pthread_mutex_lock(&replacement_lock);
     for (replacement **link = &replacements; *link;) {
         replacement *previous = *link;
         if (replacement_exists(previous)) {
             link = &previous->next;
         } else {
             *link = previous->next;
-            free(previous);
+            process_free(previous);
         }
     }
     item->next = replacements;
     replacements = item;
-    darwin_mutex_unlock(&replacement_lock);
+    pthread_mutex_unlock(&replacement_lock);
 }
 
 // Foundation normally stages replacements in the host volume's .TemporaryItems or the host user's temporary directory.

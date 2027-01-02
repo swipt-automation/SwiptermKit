@@ -3,8 +3,8 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <copyfile.h>
@@ -49,7 +49,7 @@ static int copy_end_stat(const copy_end *end, struct stat *info) {
         errno = ENOENT;
         return -1;
     }
-    return darwin_node_ops(&end->node)->stat(&end->node, end->fd, info);
+    return darwin_node_fstat(&end->node, end->fd, info);
 }
 
 // MARK: - Progress
@@ -66,18 +66,18 @@ typedef struct copy_record {
 static copy_record *records;
 
 static copy_record *record_find(copyfile_state_t state) {
-    darwin_mutex_lock(&darwin_locks.copies);
+    pthread_mutex_lock(&darwin_locks.copies);
     copy_record *record = records;
     while (record != nullptr && record->state != state) {
         record = record->next;
     }
-    darwin_mutex_unlock(&darwin_locks.copies);
+    pthread_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 
 static void record_remove(copyfile_state_t state) {
     copy_record *removed = nullptr;
-    darwin_mutex_lock(&darwin_locks.copies);
+    pthread_mutex_lock(&darwin_locks.copies);
     for (copy_record **link = &records; *link != nullptr; link = &(*link)->next) {
         if ((*link)->state == state) {
             removed = *link;
@@ -85,21 +85,21 @@ static void record_remove(copyfile_state_t state) {
             break;
         }
     }
-    darwin_mutex_unlock(&darwin_locks.copies);
+    pthread_mutex_unlock(&darwin_locks.copies);
     if (removed != nullptr) {
-        free(removed->attribute);
-        free(removed);
+        runtime_free(removed->attribute);
+        runtime_free(removed);
     }
 }
 
 static copy_record *record_add(copyfile_state_t state) {
     record_remove(state);
-    copy_record *record = calloc(1, sizeof(*record));
+    copy_record *record = runtime_calloc(1, sizeof(*record));
     record->state = state;
-    darwin_mutex_lock(&darwin_locks.copies);
+    pthread_mutex_lock(&darwin_locks.copies);
     record->next = records;
     records = record;
-    darwin_mutex_unlock(&darwin_locks.copies);
+    pthread_mutex_unlock(&darwin_locks.copies);
     return record;
 }
 
@@ -158,75 +158,6 @@ static int copy_report(const copy_job *job, int what, int stage, const copy_end 
     return answer;
 }
 
-// MARK: - Clones
-
-static int clone_file(const darwin_node *source, int fd, darwin_node *target, uint32_t flags) {
-    const darwin_volume_ops *ops = darwin_node_ops(source);
-    if (ops != darwin_node_ops(target) ||
-        (!ops->host_files && source->mount->options.image != target->mount->options.image)) {
-        errno = EXDEV;
-        return -1;
-    }
-    struct stat info;
-    if (ops->stat(source, fd, &info) != 0) {
-        return -1;
-    }
-    darwin_attr attr = darwin_attr_from(&info);
-    const darwin_cred *cred = darwin_cred_current();
-    if (cred->uid != 0 || (flags & CLONE_NOOWNERCOPY) != 0) {
-        attr = (darwin_attr){
-            .uid = cred->uid,
-            .gid = target->parent.gid,
-            .mode = attr.mode & ~(S_ISUID | S_ISGID),
-        };
-    }
-    return ops->clone(source, fd, target, &attr, flags);
-}
-
-int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
-    DARWIN_NODE(source);
-    DARWIN_NODE(target);
-    if (!darwin_fd_find(fd, &source, true) || !darwin_node_lookup_create(dirfd, path, source.host.st_mode, &target)) {
-        return -1;
-    }
-    return clone_file(&source, fd, &target, flags);
-}
-DARWIN_SHIM(fclonefileat)
-
-int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags) {
-    DARWIN_NODE(source);
-    DARWIN_NODE(target);
-    if (!darwin_node_resolve_at(fromfd, from, (flags & CLONE_NOFOLLOW) == 0, &source) ||
-        !darwin_node_resolve_at(tofd, to, false, &target)) {
-        return -1;
-    }
-    if (!source.exists) {
-        errno = ENOENT;
-        return -1;
-    }
-    // XNU compares the volumes before it looks at what they allow.
-    if (!target.exists && target.mount != source.mount && (target.mount->options.flags & MNT_RDONLY) != 0) {
-        errno = EXDEV;
-        return -1;
-    }
-    if (!darwin_node_permits_create(&target, source.host.st_mode)) {
-        return -1;
-    }
-    darwin_attr attr;
-    darwin_node_attr(&source, &attr);
-    if (!darwin_cred_permits(darwin_cred_current(), &attr, R_OK, true)) {
-        errno = EACCES;
-        return -1;
-    }
-    return clone_file(&source, -1, &target, flags);
-}
-DARWIN_SHIM(clonefileat)
-
-int shim_clonefile(const char *from, const char *to, uint32_t flags) {
-    return shim_clonefileat(AT_FDCWD, from, AT_FDCWD, to, flags);
-}
-DARWIN_SHIM(clonefile)
-
 // MARK: - Copies
 
 static bool uses_host_files(const copy_end *end) {
@@ -259,60 +190,58 @@ static int copy_claim(const copy_end *to, const darwin_attr *source, copyfile_fl
         }
         attr.mode &= ~(S_ISUID | S_ISGID);
     }
-    int result = darwin_node_ops(&to->node)->set_attr(&to->node, to->fd, &attr);
+    int result = darwin_node_set_attr(&to->node, to->fd, &attr);
     return copy_mode ? result : 0;
 }
 
 static int copy_xattrs(const copy_end *from, const copy_end *to, const copy_job *job) {
-    const darwin_volume_ops *source = darwin_node_ops(&from->node);
-    const darwin_volume_ops *target = darwin_node_ops(&to->node);
-    ssize_t length = source->listxattr(&from->node, from->fd, nullptr, 0, 0);
+    ssize_t length = darwin_node_listxattr(&from->node, from->fd, nullptr, 0);
     if (length <= 0) {
         return (int)length;
     }
-    char *names = malloc((size_t)length);
-    length = source->listxattr(&from->node, from->fd, names, (size_t)length, 0);
+    char *names = runtime_malloc((size_t)length);
+    length = darwin_node_listxattr(&from->node, from->fd, names, (size_t)length);
     int result = length < 0 ? -1 : 0;
     for (const char *name = names; result == 0 && name < names + length; name += strlen(name) + 1) {
         if (job->record != nullptr) {
-            free(job->record->attribute);
-            job->record->attribute = strdup(name);
+            runtime_free(job->record->attribute);
+            job->record->attribute = runtime_strdup(name);
         }
         int answer = copy_report(job, COPYFILE_COPY_XATTR, COPYFILE_START, from, to);
         if (answer != COPYFILE_CONTINUE) {
             result = answer == COPYFILE_QUIT ? -1 : 0;
             continue;
         }
-        ssize_t size = source->getxattr(&from->node, from->fd, name, nullptr, 0, 0, 0);
-        void *value = malloc((size_t)MAX(size, 1));
-        size = size < 0 ? size : source->getxattr(&from->node, from->fd, name, value, (size_t)size, 0, 0);
+        ssize_t size = darwin_node_getxattr(&from->node, from->fd, name, nullptr, 0);
+        void *value = runtime_malloc((size_t)MAX(size, 1));
+        size = size < 0 ? size : darwin_node_getxattr(&from->node, from->fd, name, value, (size_t)size);
         // Somebody can have removed it since, and the system keeps some for itself.
         if (size < 0 ? errno != ENOATTR && errno != EPERM
-                     : target->setxattr(&to->node, to->fd, name, value, (size_t)size, 0, 0) != 0 && errno != EPERM) {
+                     : darwin_node_setxattr(&to->node, to->fd, name, value, (size_t)size) != 0 && errno != EPERM) {
             result = -1;
         }
-        free(value);
+        runtime_free(value);
         if (job->callback != nullptr) {
             answer = copy_report(job, COPYFILE_COPY_XATTR, result == 0 ? COPYFILE_FINISH : COPYFILE_ERR, from, to);
             result = answer == COPYFILE_QUIT ? -1 : 0;
         }
     }
-    free(names);
+    runtime_free(names);
     return result;
 }
 
 static int copy_stat(const struct stat *source, const copy_end *to, copyfile_flags_t flags) {
-    const darwin_volume_ops *ops = darwin_node_ops(&to->node);
     darwin_attr attr = darwin_attr_from(source);
     if (copy_claim(to, &attr, flags) != 0 ||
-        ops->set_times(&to->node, to->fd, (struct timespec[]){source->st_atimespec, source->st_mtimespec}) != 0) {
+        darwin_node_set_times(&to->node, to->fd, (struct timespec[]){source->st_atimespec, source->st_mtimespec}) !=
+            0) {
         return -1;
     }
     uint32_t kept = UF_COMPRESSED | UF_TRACKED | SF_RESTRICTED;
-    if (ops->host_files || darwin_cred_current()->uid != 0) {
+    if (darwin_node_ops(&to->node)->host_files || darwin_cred_current()->uid != 0) {
         kept |= SF_SETTABLE;
     }
-    return ops->set_flags(&to->node, to->fd, source->st_flags & ~kept);
+    return darwin_node_set_flags(&to->node, to->fd, source->st_flags & ~kept);
 }
 
 // Moves both files on to the next data, and returns where that ends, or 0 when only a hole is left.
@@ -337,7 +266,7 @@ static bool copy_can_skip(int input, int output, const copy_job *job) {
 static int copy_bytes(int input, int output, const copy_end *from, const copy_end *to, const copy_job *job) {
     enum { SIZE = 1 << 20 };
 
-    uint8_t *buffer = malloc(SIZE);
+    uint8_t *buffer = runtime_malloc(SIZE);
     int result = 0;
     bool sparse = copy_can_skip(input, output, job);
     for (off_t position = 0, end = 0;;) {
@@ -374,7 +303,7 @@ static int copy_bytes(int input, int output, const copy_end *from, const copy_en
             break;
         }
     }
-    free(buffer);
+    runtime_free(buffer);
     if (result == 0) {
         off_t end = darwin_fd_seek(output, 0, SEEK_CUR);
         result = end < 0 ? 0 : darwin_fd_truncate(output, end);
@@ -407,7 +336,7 @@ static int copy_regular(const copy_end *from, const copy_end *to, mode_t mode, c
 
 static int copy_link(const copy_end *from, copy_end *to) {
     char target[DARWIN_PATH_MAX];
-    ssize_t length = darwin_node_ops(&from->node)->readlink(&from->node, -1, target, sizeof(target) - 1);
+    ssize_t length = darwin_node_readlink(&from->node, target, sizeof(target) - 1);
     if (length < 0) {
         return -1;
     }
@@ -475,24 +404,32 @@ static int copy_file(copy_end *from, copy_end *to, const struct stat *info, cons
 static int copy_tree(copy_end *from, copy_end *to, const copy_job *job);
 
 static int copy_children(const copy_end *from, const copy_end *to, const copy_job *job) {
-    __block int result = 0;
-    int listed = darwin_node_ops(&from->node)->list(&from->node, ^bool(const char *name, uint8_t) {
+    char **names;
+    size_t count;
+    int error = darwin_node_names(&from->node, &names, &count);
+    if (error) {
+        errno = error;
+        return -1;
+    }
+    int result = 0;
+    for (size_t index = 0; index < count && result == 0; ++index) {
+        const char *name = names[index];
         char source_path[DARWIN_PATH_MAX];
         char target_path[DARWIN_PATH_MAX];
         if (snprintf(source_path, sizeof(source_path), "%s/%s", from->path, name) >= (int)sizeof(source_path) ||
             snprintf(target_path, sizeof(target_path), "%s/%s", to->path, name) >= (int)sizeof(target_path)) {
             errno = ENAMETOOLONG;
             result = -1;
-            return false;
+            break;
         }
         COPY_END(source, source_path, false);
         COPY_END(target, target_path, to->follow);
         if (!copy_end_refresh(&source) || !copy_end_refresh(&target) || copy_tree(&source, &target, job) != 0) {
             result = -1;
         }
-        return result == 0;
-    });
-    return listed != 0 ? listed : result;
+    }
+    darwin_names_free(names, count);
+    return result;
 }
 
 // Runs one step of the copy of a tree between the calls of the program. Returns whether the copy goes on, and sets
@@ -660,9 +597,8 @@ static int copy_on_host(const char *from, const char *host_from, const char *to,
 // MARK: - copyfile
 
 static int copy_check(const copy_end *from, copyfile_state_t state, copyfile_flags_t flags) {
-    const darwin_volume_ops *ops = darwin_node_ops(&from->node);
-    bool attributed = (flags & COPYFILE_XATTR) != 0 && ops->listxattr(&from->node, from->fd, nullptr, 0, 0) > 0;
-    if (!ops->host_files) {
+    bool attributed = (flags & COPYFILE_XATTR) != 0 && darwin_node_listxattr(&from->node, from->fd, nullptr, 0) > 0;
+    if (!darwin_node_ops(&from->node)->host_files) {
         int result = attributed ? COPYFILE_XATTR : 0;
         if ((flags & COPYFILE_ACL) != 0) {
             uint8_t raw[KAUTH_FILESEC_SIZE(KAUTH_ACL_MAX_ENTRIES)];
@@ -678,7 +614,7 @@ static int copy_check(const copy_end *from, copyfile_state_t state, copyfile_fla
         return result;
     }
     char host[PATH_MAX];
-    if (from->fd >= 0 ? fcntl(from->fd, F_GETPATH, host) != 0 : ops->host_path(&from->node, host) != 0) {
+    if (from->fd >= 0 ? fcntl(from->fd, F_GETPATH, host) != 0 : darwin_node_host_path(&from->node, host) != 0) {
         return -1;
     }
     int found = copyfile(host, nullptr, state, flags);
@@ -753,8 +689,8 @@ int shim_copyfile(const char *from, const char *to, copyfile_state_t state, copy
     }
     char host_from[PATH_MAX];
     char host_to[PATH_MAX];
-    if ((from != nullptr && darwin_node_ops(&source.node)->host_path(&source.node, host_from) != 0) ||
-        (to != nullptr && !check && darwin_node_ops(&target.node)->host_path(&target.node, host_to) != 0)) {
+    if ((from != nullptr && darwin_node_host_path(&source.node, host_from) != 0) ||
+        (to != nullptr && !check && darwin_node_host_path(&target.node, host_to) != 0)) {
         return -1;
     }
     int result = copy_on_host(from, host_from, to, host_to, state, flags);
@@ -816,7 +752,7 @@ static remove_record *removal_find_locked(removefile_state_t state) {
 }
 
 static int shim_removefile_state_get(removefile_state_t state, uint32_t key, void *value) {
-    darwin_mutex_lock(&darwin_locks.removals);
+    pthread_mutex_lock(&darwin_locks.removals);
     const remove_record *record = removal_find_locked(state);
     bool known = record != nullptr && value != nullptr;
     if (known && key == REMOVEFILE_STATE_ERRNO) {
@@ -826,34 +762,34 @@ static int shim_removefile_state_get(removefile_state_t state, uint32_t key, voi
     } else {
         known = false;
     }
-    darwin_mutex_unlock(&darwin_locks.removals);
+    pthread_mutex_unlock(&darwin_locks.removals);
     return known ? 0 : removefile_state_get(state, key, value);
 }
 DARWIN_SHIM(removefile_state_get)
 
 static int shim_removefile_state_free(removefile_state_t state) {
-    darwin_mutex_lock(&darwin_locks.removals);
+    pthread_mutex_lock(&darwin_locks.removals);
     for (remove_record **link = &removals; *link != nullptr; link = &(*link)->next) {
         if ((*link)->state == state) {
             remove_record *removed = *link;
             *link = removed->next;
-            free(removed);
+            runtime_free(removed);
             break;
         }
     }
-    darwin_mutex_unlock(&darwin_locks.removals);
+    pthread_mutex_unlock(&darwin_locks.removals);
     return removefile_state_free(state);
 }
 DARWIN_SHIM(removefile_state_free)
 
 static int shim_removefile_cancel(removefile_state_t state) {
-    darwin_mutex_lock(&darwin_locks.removals);
+    pthread_mutex_lock(&darwin_locks.removals);
     remove_record *record = removal_find_locked(state);
     bool active = record != nullptr && record->active;
     if (active) {
         record->cancelled = true;
     }
-    darwin_mutex_unlock(&darwin_locks.removals);
+    pthread_mutex_unlock(&darwin_locks.removals);
     return active ? 0 : removefile_cancel(state);
 }
 DARWIN_SHIM(removefile_cancel)
@@ -871,9 +807,9 @@ typedef struct {
 
 static bool removal_stopped(remove_job *job) {
     if (job->record != nullptr && !job->stopped) {
-        darwin_mutex_lock(&darwin_locks.removals);
+        pthread_mutex_lock(&darwin_locks.removals);
         job->stopped = job->record->cancelled;
-        darwin_mutex_unlock(&darwin_locks.removals);
+        pthread_mutex_unlock(&darwin_locks.removals);
         job->error = job->stopped ? ECANCELED : job->error;
     }
     return job->stopped;
@@ -881,9 +817,9 @@ static bool removal_stopped(remove_job *job) {
 
 static void removal_failed(remove_job *job, const char *path, int error) {
     if (job->record != nullptr) {
-        darwin_mutex_lock(&darwin_locks.removals);
+        pthread_mutex_lock(&darwin_locks.removals);
         job->record->error = error;
-        darwin_mutex_unlock(&darwin_locks.removals);
+        pthread_mutex_unlock(&darwin_locks.removals);
     }
     if (job->failed == nullptr) {
         job->error = job->error ?: error;
@@ -928,12 +864,13 @@ static void remove_entry(remove_job *job, const char *path, bool top) {
             }
             char *child;
             size_t length = strlen(path);
-            if (asprintf(&child, "%s%s%s", path, length > 0 && path[length - 1] == '/' ? "" : "/", entry->d_name) < 0) {
+            if (runtime_asprintf(&child, "%s%s%s", path, length > 0 && path[length - 1] == '/' ? "" : "/",
+                                 entry->d_name) < 0) {
                 removal_failed(job, path, ENOMEM);
                 break;
             }
             remove_entry(job, child, false);
-            free(child);
+            runtime_free(child);
         }
         darwin_closedir(listing);
         if (removal_stopped(job)) {
@@ -956,10 +893,9 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
     if (!darwin_node_resolve_at(AT_FDCWD, path, false, &node) || !darwin_node_permits(&node, DARWIN_ACCESS_REMOVE)) {
         return -1;
     }
-    const darwin_volume_ops *ops = darwin_node_ops(&node);
-    if (ops->host_files && state == nullptr) {
+    if (darwin_node_ops(&node)->host_files && state == nullptr) {
         char host[PATH_MAX];
-        return ops->host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
+        return darwin_node_host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
     }
     remove_job job = {.flags = flags};
     if (state != nullptr) {
@@ -969,9 +905,9 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
         removefile_state_get(state, REMOVEFILE_STATE_ERROR_CONTEXT, &job.failed_context);
         removefile_state_get(state, REMOVEFILE_STATE_STATUS_CALLBACK, &job.removed);
         removefile_state_get(state, REMOVEFILE_STATE_STATUS_CONTEXT, &job.removed_context);
-        darwin_mutex_lock(&darwin_locks.removals);
+        pthread_mutex_lock(&darwin_locks.removals);
         job.record = removal_find_locked(state);
-        if (job.record == nullptr && (job.record = calloc(1, sizeof(*job.record))) != nullptr) {
+        if (job.record == nullptr && (job.record = runtime_calloc(1, sizeof(*job.record))) != nullptr) {
             job.record->state = state;
             job.record->next = removals;
             removals = job.record;
@@ -981,7 +917,7 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
             job.record->cancelled = false;
             job.record->active = true;
         }
-        darwin_mutex_unlock(&darwin_locks.removals);
+        pthread_mutex_unlock(&darwin_locks.removals);
         if (job.record == nullptr) {
             return -1;
         }
@@ -989,9 +925,9 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
     int saved = errno;
     remove_entry(&job, path, true);
     if (job.record != nullptr) {
-        darwin_mutex_lock(&darwin_locks.removals);
+        pthread_mutex_lock(&darwin_locks.removals);
         job.record->active = false;
-        darwin_mutex_unlock(&darwin_locks.removals);
+        pthread_mutex_unlock(&darwin_locks.removals);
     }
     errno = job.error == 0 ? saved : job.error;
     return job.error == 0 ? 0 : -1;
@@ -1007,12 +943,12 @@ static int shim_removefileat(int dirfd, const char *path, removefile_state_t sta
         return -1;
     }
     char *full;
-    if (asprintf(&full, "%s/%s", directory.guest, path) < 0) {
+    if (runtime_asprintf(&full, "%s/%s", directory.guest, path) < 0) {
         return -1;
     }
     int result = shim_removefile(full, state, flags);
     int saved = errno;
-    free(full);
+    runtime_free(full);
     errno = saved;
     return result;
 }

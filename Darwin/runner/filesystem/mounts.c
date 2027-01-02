@@ -2,28 +2,29 @@
 
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
+#include "shared/allocation.h"
 #include "shared/files.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
 #include <errno.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
 static int mount_load(darwin_mounts *mounts, const darwin_mount_record *record, char **error_message) {
-    darwin_mount *mount = calloc(1, sizeof(*mount));
+    darwin_mount *mount = process_calloc(1, sizeof(*mount));
     if (mount == nullptr) {
         return ENOMEM;
     }
     atomic_init(&mount->refs, 1);
-    mount->guest = strdup(record->guest);
+    mount->guest = process_strdup(record->guest);
     mount->guest_length = strlen(record->guest);
-    mount->host = strdup(record->host);
+    mount->host = process_strdup(record->host);
     mount->host_length = strlen(record->host);
     mount->directory = record->directory;
     mount->device = record->device;
@@ -83,7 +84,7 @@ static void refresh(darwin_container *container) {
         atomic_load_explicit(&vfs->generation, memory_order_acquire)) {
         return;
     }
-    darwin_mutex_lock(&vfs->lock);
+    os_unfair_lock_lock(&vfs->lock);
     uint64_t generation = atomic_load(current);
     if (generation != atomic_load(&vfs->generation)) {
         int saved = errno;
@@ -92,7 +93,7 @@ static void refresh(darwin_container *container) {
         }
         errno = saved;
     }
-    darwin_mutex_unlock(&vfs->lock);
+    os_unfair_lock_unlock(&vfs->lock);
 }
 
 int darwin_mounts_attach(char **error_message) {
@@ -103,71 +104,23 @@ int darwin_mounts_attach(char **error_message) {
     darwin_runtime.vfs.refresh = refresh;
     return error;
 }
+DARWIN_ENTRY(darwin_mounts_attach)
 
-void darwin_mounts_lock(void) {
-    darwin_mutex_lock(&darwin_runtime.vfs.lock);
-    darwin_mounts *mounts = atomic_load(&darwin_runtime.vfs.mounts);
-    for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
-        while (!darwin_flag_trylock(&mounts->directories[i].busy)) {
-            sched_yield();
-        }
-    }
-    while (!darwin_flag_trylock(&mounts->cwd.busy)) {
-        sched_yield();
-    }
-    for (size_t i = 0; i < mounts->count; ++i) {
-        if (mounts->entries[i]->metadata_cache) {
-            darwin_meta_cache_lock(mounts->entries[i]->metadata_cache);
-        }
-    }
-}
-
-void darwin_mounts_unlock(bool child) {
+#ifndef DARWIN_WORKER
+void darwin_mounts_fork_child(void) {
     darwin_vfs *vfs = &darwin_runtime.vfs;
     darwin_mounts *mounts = atomic_load(&vfs->mounts);
-    for (size_t i = mounts->count; i > 0; --i) {
-        if (mounts->entries[i - 1]->metadata_cache) {
-            darwin_meta_cache_unlock(mounts->entries[i - 1]->metadata_cache);
+    // Those of threads that waited.
+    atomic_store(&vfs->readers, 0);
+    for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
+        for (size_t j = 0; j < DIRECTORY_WAYS; ++j) {
+            atomic_store(&mounts->directories[i].entries[j].readers, 0);
         }
     }
-    if (child) {
-        atomic_store(&vfs->readers, 0);
-        for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
-            for (size_t j = 0; j < DIRECTORY_WAYS; ++j) {
-                atomic_store(&mounts->directories[i].entries[j].readers, 0);
-            }
-        }
-    }
-    darwin_flag_unlock(&mounts->cwd.busy);
-    for (size_t i = DIRECTORY_BUCKETS; i > 0; --i) {
-        darwin_flag_unlock(&mounts->directories[i - 1].busy);
-    }
-    darwin_mutex_unlock(&vfs->lock);
 }
+#endif
 
 void darwin_mounts_reset(void) {
-    darwin_vfs *vfs = &darwin_runtime.vfs;
-    pthread_mutex_init(&vfs->lock, nullptr);
-    atomic_store(&vfs->readers, 0);
-    darwin_mounts *mounts = atomic_load(&vfs->mounts);
-    atomic_store(&mounts->refs, 1);
-    atomic_store(&mounts->cwd.busy, false);
-    mounts->cwd.valid = false;
-    for (size_t i = 0; i < DIRECTORY_BUCKETS; ++i) {
-        bool interrupted = atomic_exchange(&mounts->directories[i].busy, false);
-        for (size_t j = 0; j < DIRECTORY_WAYS; ++j) {
-            directory_entry *entry = &mounts->directories[i].entries[j];
-            atomic_store(&entry->readers, 0);
-            if (interrupted) {
-                // The descriptor may be closed already.
-                entry->mount = nullptr;
-                entry->fd = -1;
-            }
-        }
-    }
-    for (size_t i = 0; i < mounts->count; ++i) {
-        if (mounts->entries[i]->metadata_cache) {
-            darwin_meta_cache_reset(mounts->entries[i]->metadata_cache);
-        }
-    }
+    atomic_load(&darwin_runtime.vfs.mounts)->cwd.valid = false;
 }
+DARWIN_ENTRY(darwin_mounts_reset)

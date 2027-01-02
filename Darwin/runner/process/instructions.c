@@ -1,5 +1,8 @@
 #include "runner/process/process.h"
 
+#include "shared/copy.h"
+#include "shared/gate.h"
+
 // macOS programs are compiled for the M1, so compilers emit instructions that chips before the A13 do not have.
 
 typedef union {
@@ -36,37 +39,8 @@ static void register_set(_STRUCT_ARM_THREAD_STATE64 *state, unsigned index, uint
     }
 }
 
-static uint64_t load_acquire(uintptr_t address, unsigned size) {
-    switch (size) {
-    case 0:
-        return __atomic_load_n((const uint8_t *)address, __ATOMIC_ACQUIRE);
-    case 1:
-        return __atomic_load_n((const uint16_t *)address, __ATOMIC_ACQUIRE);
-    case 2:
-        return __atomic_load_n((const uint32_t *)address, __ATOMIC_ACQUIRE);
-    default:
-        return __atomic_load_n((const uint64_t *)address, __ATOMIC_ACQUIRE);
-    }
-}
-
-static void store_release(uintptr_t address, unsigned size, uint64_t value) {
-    switch (size) {
-    case 0:
-        __atomic_store_n((uint8_t *)address, (uint8_t)value, __ATOMIC_RELEASE);
-        break;
-    case 1:
-        __atomic_store_n((uint16_t *)address, (uint16_t)value, __ATOMIC_RELEASE);
-        break;
-    case 2:
-        __atomic_store_n((uint32_t *)address, (uint32_t)value, __ATOMIC_RELEASE);
-        break;
-    default:
-        __atomic_store_n((uint64_t *)address, value, __ATOMIC_RELEASE);
-    }
-}
-
 // LDAPR, LDAPUR, LDAPURS and STLUR.
-static bool emulate_ordered(_STRUCT_ARM_THREAD_STATE64 *state, uint32_t op) {
+static bool emulate_ordered(_STRUCT_ARM_THREAD_STATE64 *state, uint32_t op, copy_fault *fault) {
     enum { STORE, LOAD, LOAD_SIGNED_64, LOAD_SIGNED_32 };
 
     unsigned size = op >> 30;
@@ -85,10 +59,14 @@ static bool emulate_ordered(_STRUCT_ARM_THREAD_STATE64 *state, uint32_t op) {
     unsigned target = op & 31;
     uintptr_t address = (base == 31 ? state->__sp : register_get(state, base)) + (uintptr_t)offset;
     if (kind == STORE) {
-        store_release(address, size, register_get(state, target));
+        *fault = copy_release(register_get(state, target), (void *)address, size);
         return true;
     }
-    uint64_t value = load_acquire(address, size);
+    uint64_t value;
+    *fault = copy_acquire((const void *)address, &value, size);
+    if (fault->number) {
+        return true;
+    }
     if (kind != LOAD) {
         unsigned shift = 64 - (8u << size);
         value = (uint64_t)((int64_t)(value << shift) >> shift);
@@ -135,14 +113,26 @@ static bool emulate_dot(_STRUCT_ARM_NEON_STATE64 *state, uint32_t op) {
     return true;
 }
 
-bool darwin_instruction_emulate(ucontext_t *context) {
-    if (darwin_system_call_trap(context)) {
-        return true;
-    }
+bool darwin_instruction_emulate(int *signal, siginfo_t *info, ucontext_t *context) {
     _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
     _STRUCT_ARM_NEON_STATE64 *neon = &context->uc_mcontext->__ns;
-    uint32_t op = *(const uint32_t *)state->__pc;
-    if (!emulate_ordered(state, op) && !emulate_logical(neon, op) && !emulate_dot(neon, op)) {
+    uint32_t op;
+    copy_fault fault = copy_bytes((const void *)state->__pc, &op, sizeof(op));
+    if (fault.number) {
+        return false;
+    }
+    if (darwin_system_call_trap(op, context)) {
+        return true;
+    }
+    if (darwin_gate_inside() ||
+        (!emulate_ordered(state, op, &fault) && !emulate_logical(neon, op) && !emulate_dot(neon, op))) {
+        return false;
+    }
+    if (fault.number) {
+        *signal = fault.number;
+        *info = (siginfo_t){.si_signo = fault.number, .si_code = fault.code, .si_addr = (void *)fault.address};
+        context->uc_mcontext->__es.__esr = fault.syndrome;
+        context->uc_mcontext->__es.__far = fault.address;
         return false;
     }
     state->__pc += 4;

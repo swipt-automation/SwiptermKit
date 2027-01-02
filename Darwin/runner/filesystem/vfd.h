@@ -22,11 +22,7 @@ typedef struct darwin_vfd_file {
 void darwin_vfd_attach(darwin_mounts *mounts);
 void darwin_vfd_reset(void);
 void darwin_vfd_post_fork_reset(void);
-void darwin_vfd_post_fork_reset_mmaps(void);
-void darwin_vfd_lock_mmaps(void);
-void darwin_vfd_unlock_mmaps(void);
 #ifndef DARWIN_WORKER
-// From here to darwin_vfd_fork_child, or fs_clients_fork_parent, nobody else can reach the volumes.
 int darwin_vfd_fork_prepare(fs_transfer_ref *transfer);
 void darwin_vfd_fork_child(void);
 #endif
@@ -38,8 +34,8 @@ int darwin_vfd_get_fd_flags(int fd);
 int darwin_vfd_set_fd_flags(int fd, int flags);
 int darwin_vfd_get_status_flags(int fd);
 
-int darwin_vfd_install(const darwin_vfd_file *file, int open_flags, bool cloexec, bool clofork);
-int darwin_vfd_install_at(int target, const darwin_vfd_file *file, int open_flags, bool cloexec, bool clofork);
+int darwin_vfd_install(const darwin_vfd_file *file, bool cloexec, bool clofork);
+int darwin_vfd_install_at(int target, const darwin_vfd_file *file, bool cloexec, bool clofork);
 // For a descriptor that the kernel just gave out.
 void darwin_vfd_replaced(int fd);
 // Lets host code use the descriptor, which reaches the same open file. For a standard one that also applies to what
@@ -57,6 +53,8 @@ int darwin_vfd_receive(int token);
 bool darwin_vfd_release(int fd, int *error_out);
 // Makes `target`, for which the kernel has the same as for `fd` already, the same open file.
 bool darwin_vfd_share(int fd, int target, uint8_t flags);
+// darwin_vfd_use_host for a standard descriptor that host code used before it got another open file.
+void darwin_vfd_use_standard(int fd);
 void darwin_vfd_close_all(bool only_close_on_exec);
 
 ssize_t darwin_vfd_read(int fd, void *buffer, size_t size);
@@ -89,12 +87,13 @@ int darwin_fd_truncate(int fd, off_t size);
 // Maps the content for reading.
 void *darwin_fd_map(int fd, size_t size);
 void darwin_fd_unmap(void *address, size_t size);
-bool darwin_vfd_single_extent(int fd, size_t size, int *image_fd_out, off_t *offset_out);
 
 // Returns false when the kernel knows the working directory.
 bool darwin_vfd_get_cwd(darwin_vfd_file *file);
 int darwin_vfd_set_cwd(const darwin_vfd_file *file, bool thread);
 void darwin_vfd_clear_cwd(bool thread);
+// Makes the directory of the calling thread that of the process. Returns false if the thread has none of its own.
+bool darwin_vfd_hand_over_cwd(void);
 int darwin_vfd_getcwd(char *buffer, size_t size);
 // The path as this process sees it. A directory keeps its name after it is removed.
 int darwin_vfd_get_path(const darwin_vfd_file *file, char guest[DARWIN_PATH_MAX]);

@@ -2,6 +2,8 @@
 
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
+#include "shared/copy.h"
+#include "shared/gate.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -17,6 +19,7 @@
 pid_t darwin_host_pid(const darwin_slot *slot, pid_t pid) {
     return pid == getpid() || slot == nullptr ? (getpid)() : (pid_t)slot->unique_id;
 }
+DARWIN_ENTRY(darwin_host_pid)
 
 bool darwin_describe_process(pid_t pid, darwin_process_info *info) {
     return darwin_client_process_info(worker_process.broker, pid, info) == 0;
@@ -48,8 +51,8 @@ int darwin_sysctl_out(darwin_sysctl_request *request, const void *data, size_t s
         if (copied > available) {
             copied = available;
         }
-        if (copied) {
-            memcpy((char *)request->old + request->index, data, copied);
+        if (!copyout(data, (char *)request->old + request->index, copied)) {
+            return EFAULT;
         }
     }
     request->index += size;
@@ -157,7 +160,10 @@ int darwin_sysctl_procs(int selector, const int *name, u_int length, darwin_sysc
         if (request->old && request->capacity - request->index < sizeof(info)) {
             return ENOMEM;
         }
-        darwin_sysctl_out(request, &info, sizeof(info));
+        int error = darwin_sysctl_out(request, &info, sizeof(info));
+        if (error) {
+            return error;
+        }
         if (selector == KERN_PROC_PID) {
             break;
         }
@@ -212,10 +218,10 @@ int darwin_sysctl_procargs(const int *name, u_int length, bool with_argc, darwin
         size_t aligned = roundup(request->index, sizeof(uint32_t));
         size_t end = aligned + sizeof(marker) + roundup(path_size, sizeof(uint32_t)) + sizeof(uint32_t);
         if (!request->old || end <= request->capacity) {
-            darwin_sysctl_out(request, &(uint32_t){0}, aligned - request->index);
-            darwin_sysctl_out(request, marker, sizeof(marker));
-            darwin_sysctl_out(request, program.exec_path, path_size);
-            darwin_sysctl_out(request, &(uint64_t){0}, end - request->index);
+            error = darwin_sysctl_out(request, &(uint32_t){0}, aligned - request->index)
+                        ?: darwin_sysctl_out(request, marker, sizeof(marker))
+                               ?: darwin_sysctl_out(request, program.exec_path, path_size)
+                                      ?: darwin_sysctl_out(request, &(uint64_t){0}, end - request->index);
         }
     }
     darwin_program_free(&program);

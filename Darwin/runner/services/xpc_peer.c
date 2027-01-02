@@ -4,9 +4,10 @@
 #include "runner/process/credentials.h"
 #include "runner/process/entitlements.h"
 #include "runner/process/process.h"
+#include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/program.h"
@@ -14,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,20 +53,9 @@ darwin_conn_identity darwin_conn_identify(pid_t pid) {
 }
 
 darwin_conn_identity darwin_conn_identify_host(pid_t host_pid) {
-    if (!darwin_registry_virtual) {
-        return darwin_conn_identify(host_pid);
-    }
-    if (host_pid > 0) {
-        for (size_t i = 0; i < DARWIN_SLOT_COUNT; ++i) {
-            const darwin_slot *slot = &darwin_runtime.registry->slots[i];
-            pid_t pid = slot->pid;
-            if (pid > 0 && slot->unique_id == (uint64_t)host_pid) {
-                darwin_cred cred;
-                if (darwin_slot_cred(slot, pid, &cred) && slot->unique_id == (uint64_t)host_pid) {
-                    return identity_from_slot(pid, slot, &cred);
-                }
-            }
-        }
+    pid_t pid = darwin_registry_virtual ? darwin_member_of_host(host_pid) : host_pid;
+    if (pid || !darwin_registry_virtual) {
+        return darwin_conn_identify(pid);
     }
     darwin_conn_identity unknown = DARWIN_CONN_UNKNOWN;
     unknown.pid = host_pid > 0 ? host_pid : 0;
@@ -84,7 +75,7 @@ static darwin_conn_identity conn_remote(xpc_connection_t connection, darwin_conn
     if (!c->send_queue) {
         return darwin_conn_identify_host(native_pid(connection));
     }
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     darwin_conn_identity remote = c->remote;
     if (c->host && c->service && native_pid(c->service) > 0) {
         audit_token_t token = {};
@@ -100,7 +91,7 @@ static darwin_conn_identity conn_remote(xpc_connection_t connection, darwin_conn
             .serial = token.val[7],
         };
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     return remote;
 }
 
@@ -169,11 +160,11 @@ static bool same_team(pid_t pid) {
 }
 
 void darwin_conn_require(darwin_conn *c, xpc_object_t requirement) {
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_object_t previous = c->requirement;
     c->requirement = requirement;
     c->drops = false;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     if (previous) {
         xpc_release(previous);
     }
@@ -187,9 +178,9 @@ bool darwin_conn_accepts(xpc_connection_t connection, darwin_conn *c) {
     const char *entitlement = xpc_dictionary_get_string(c->requirement, "entitlement");
     const char *identifier = xpc_dictionary_get_string(c->requirement, "identifier");
     bool platform = xpc_dictionary_get_bool(c->requirement, "platform");
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t host = c->host && c->service ? xpc_retain(c->service) : nullptr;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     darwin_conn_identity remote = conn_remote(connection, c);
     const darwin_slot *slot = darwin_member(darwin_runtime.registry, remote.pid);
     bool member = slot && slot->unique_id == remote.serial, accepted;
@@ -261,7 +252,7 @@ static char *shim_xpc_connection_copy_bundle_id(xpc_connection_t connection) {
             darwin_namespace_resolve(&darwin_runtime, path, true, &node) ? darwin_plist_load(&node) : nullptr;
         const char *identifier = info != nullptr ? xpc_dictionary_get_string(info, "CFBundleIdentifier") : nullptr;
         if (identifier != nullptr) {
-            bundle_id = strdup(identifier);
+            bundle_id = guest_strdup(identifier);
         }
         if (info != nullptr) {
             xpc_release(info);
@@ -279,9 +270,10 @@ static char *shim_xpc_copy_description(xpc_object_t object) {
     darwin_conn *c = darwin_conn_of(object);
     darwin_conn_identity remote = remote_of(object);
     char *description;
-    asprintf(&description, "<connection: %p> { name = %s, listener = %s, pid = %d, euid = %d, egid = %d, asid = %d }",
-             (void *)object, c->name ?: "(anonymous)", c->role == DARWIN_CONN_LISTENER ? "true" : "false", remote.pid,
-             (int)remote.euid, (int)remote.egid, remote.asid);
+    guest_asprintf(&description,
+                   "<connection: %p> { name = %s, listener = %s, pid = %d, euid = %d, egid = %d, asid = %d }",
+                   (void *)object, c->name ?: "(anonymous)", c->role == DARWIN_CONN_LISTENER ? "true" : "false",
+                   remote.pid, (int)remote.euid, (int)remote.egid, remote.asid);
     return description;
 }
 DARWIN_SHIM(xpc_copy_description)

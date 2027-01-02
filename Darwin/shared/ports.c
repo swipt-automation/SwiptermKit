@@ -1,17 +1,24 @@
 #include "shared/ports.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
+#include "shared/random.h"
+#include "shared/wait.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/param.h>
+#include <sys/sockio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,15 +64,40 @@ static bool same_host(const struct sockaddr *left, const struct sockaddr *right)
 }
 
 static bool interface_address(const struct sockaddr *address) {
-    struct ifaddrs *interfaces;
-    if (getifaddrs(&interfaces) != 0) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
         return false;
     }
-    bool found = false;
-    for (const struct ifaddrs *item = interfaces; item && !found; item = item->ifa_next) {
-        found = item->ifa_addr && same_host(item->ifa_addr, address);
+    struct ifconf list = {};
+    size_t capacity = 4096;
+    // The last entry that fits hides whether there are more.
+    for (;; capacity *= 2) {
+        list = (struct ifconf){.ifc_len = (int)capacity, .ifc_buf = process_reallocf(list.ifc_buf, capacity)};
+        if (!list.ifc_buf || ioctl(fd, SIOCGIFCONF, &list) != 0) {
+            list.ifc_len = 0;
+            break;
+        }
+        if ((size_t)list.ifc_len + IFNAMSIZ + sizeof(struct sockaddr_storage) < capacity) {
+            break;
+        }
     }
-    freeifaddrs(interfaces);
+    (close)(fd);
+    bool found = false;
+    for (size_t offset = 0; offset + sizeof(struct ifreq) <= (size_t)list.ifc_len && !found;) {
+        struct sockaddr_storage item = {};
+        const struct sockaddr *raw = (const void *)(list.ifc_buf + offset + IFNAMSIZ);
+        memcpy(&item, raw, MIN(sizeof(item), raw->sa_len));
+        offset += MAX(sizeof(struct ifreq), IFNAMSIZ + (size_t)raw->sa_len);
+        struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&item;
+        // XNU keeps the scope in the address.
+        if (item.ss_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&in6->sin6_addr)) {
+            uint16_t scope = (uint16_t)(in6->sin6_addr.s6_addr[2] << 8 | in6->sin6_addr.s6_addr[3]);
+            in6->sin6_scope_id = scope ?: in6->sin6_scope_id;
+            in6->sin6_addr.s6_addr[2] = in6->sin6_addr.s6_addr[3] = 0;
+        }
+        found = same_host((const struct sockaddr *)&item, address);
+    }
+    process_free(list.ifc_buf);
     return found;
 }
 
@@ -107,6 +139,7 @@ uint8_t darwin_port_socket_proto(int fd) {
     int type = socket_type(fd);
     return type == SOCK_STREAM ? DARWIN_PORT_TCP : type == SOCK_DGRAM ? DARWIN_PORT_UDP : 0;
 }
+DARWIN_ENTRY(darwin_port_socket_proto)
 
 uint16_t darwin_port_guest(const darwin_container *container, uint16_t port, uint8_t proto) {
     const darwin_ports *ports = &container->registry->ports;
@@ -175,10 +208,9 @@ static uint16_t unused_port(const darwin_ports *ports) {
 // Returns a private port for `guest`, or 0 when none is left. Without `reuse`, ports that others had are passed over.
 static uint16_t claim_port(darwin_ports *ports, uint16_t guest, bool reuse) {
     const uint32_t count = DARWIN_PRIVATE_PORTS_END - DARWIN_PRIVATE_PORTS;
-    // Its lock is one of the whole process.
-    darwin_hold();
-    uint32_t start = arc4random_uniform(count);
-    darwin_unhold();
+    uint32_t start;
+    getentropy(&start, sizeof(start));
+    start %= count;
     for (uint32_t index = 0; index < count; ++index) {
         uint16_t port = (uint16_t)(DARWIN_PRIVATE_PORTS + (start + index) % count);
         if (ports->listening[port] || ports->device[port]) {
@@ -389,7 +421,7 @@ int darwin_port_accept(const darwin_container *container, int fd, struct sockadd
     for (;;) {
         *peer = (struct sockaddr_storage){};
         *length = sizeof(*peer);
-        int connection = accept(fd, (struct sockaddr *)peer, length);
+        int connection = wait_accept(fd, (struct sockaddr *)peer, length);
         if (connection < 0) {
             return -1;
         }

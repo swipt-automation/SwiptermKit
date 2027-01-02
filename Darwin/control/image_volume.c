@@ -2,7 +2,6 @@
 #include "control/fs_volume.h"
 #include "shared/volume.h"
 
-#include <Block.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -110,8 +109,9 @@ static ssize_t image_write(const darwin_node *node, const void *buffer, size_t s
     if (volume == nullptr) {
         return -1;
     }
-    uint64_t file_size;
-    return leave_size(volume, darwin_fs_write(volume, node->ino, buffer, size, (uint64_t)offset, &file_size));
+    int error = darwin_fs_wait_writable(volume, node->ino);
+    return leave_size(volume,
+                      error != 0 ? error : darwin_fs_write(volume, node->ino, buffer, size, (uint64_t)offset, nullptr));
 }
 
 static ssize_t image_append(const darwin_node *node, const void *buffer, size_t size) {
@@ -120,10 +120,9 @@ static ssize_t image_append(const darwin_node *node, const void *buffer, size_t 
         return -1;
     }
     apfs_stat stat;
-    int error = darwin_fs_getattr(volume, node->ino, &stat);
-    uint64_t file_size;
+    int error = darwin_fs_wait_writable(volume, node->ino) ?: darwin_fs_getattr(volume, node->ino, &stat);
     return leave_size(volume,
-                      error != 0 ? error : darwin_fs_write(volume, node->ino, buffer, size, stat.size, &file_size));
+                      error != 0 ? error : darwin_fs_write(volume, node->ino, buffer, size, stat.size, nullptr));
 }
 
 static int image_lock(const darwin_node *node, off_t start, void (^locked)(void)) {
@@ -133,7 +132,9 @@ static int image_lock(const darwin_node *node, off_t start, void (^locked)(void)
 
 static int image_truncate(const darwin_node *node, off_t size) {
     darwin_fs_volume *volume = enter(node);
-    return volume == nullptr ? -1 : leave(volume, darwin_fs_truncate(volume, node->ino, (uint64_t)size));
+    return volume == nullptr ? -1
+                             : leave(volume, darwin_fs_wait_writable(volume, node->ino)
+                                                 ?: darwin_fs_truncate(volume, node->ino, (uint64_t)size));
 }
 
 static ssize_t image_readlink(const darwin_node *node, int, char *target, size_t size) {
@@ -274,58 +275,6 @@ static int image_host_path(const darwin_node *, char[PATH_MAX]) {
     return -1;
 }
 
-// MARK: - Events
-
-struct darwin_watch {
-    darwin_fs_volume *volume;
-    uint64_t id;
-    dispatch_queue_t queue;
-    void (^changed)(uint32_t events);
-    // Belongs to the queue.
-    bool cancelled;
-};
-
-static void watch_changed(void *context, apfs_ino_t, uint32_t events) {
-    darwin_watch *watch = context;
-    dispatch_async(watch->queue, ^{
-        if (!watch->cancelled) {
-            watch->changed(events);
-        }
-    });
-}
-
-static darwin_watch *image_watch(const darwin_node *node, uint32_t events, dispatch_queue_t queue,
-                                 void (^changed)(uint32_t events)) {
-    darwin_watch *watch = calloc(1, sizeof(*watch));
-    if (watch == nullptr) {
-        return nullptr;
-    }
-    watch->volume = node->mount->options.image;
-    watch->queue = queue;
-    watch->changed = Block_copy(changed);
-    dispatch_retain(queue);
-    watch->id = darwin_fs_volume_add_watch(watch->volume, node->ino, events, watch_changed, watch);
-    if (watch->id == 0) {
-        dispatch_release(queue);
-        Block_release(watch->changed);
-        free(watch);
-        errno = ENOMEM;
-        return nullptr;
-    }
-    return watch;
-}
-
-static void image_unwatch(darwin_watch *watch) {
-    watch->cancelled = true;
-    darwin_fs_volume_remove_watch(watch->volume, watch->id);
-    // After the events that are on the queue already.
-    dispatch_async(watch->queue, ^{
-        dispatch_release(watch->queue);
-        Block_release(watch->changed);
-        free(watch);
-    });
-}
-
 const darwin_volume_ops darwin_image_volume = {
     .attach = image_attach,
     .find = image_find,
@@ -348,6 +297,4 @@ const darwin_volume_ops darwin_image_volume = {
     .open = image_open,
     .host_path = image_host_path,
     .endpoint = image_endpoint,
-    .watch = image_watch,
-    .unwatch = image_unwatch,
 };

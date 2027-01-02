@@ -1,6 +1,8 @@
 #include "shared/registry.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
+#include "shared/gate.h"
 #include "shared/log.h"
 #include "shared/proc_info.h"
 
@@ -16,6 +18,7 @@
 #include <unistd.h>
 
 bool darwin_registry_virtual;
+DARWIN_UNGATED(darwin_registry_virtual)
 
 static uint64_t unique_id(pid_t pid, bool zombie) {
     struct {
@@ -92,13 +95,15 @@ int darwin_registry_map(darwin_container *container, bool create, char **error_m
     container->runner_path = registry->runner_path;
     return 0;
 }
+DARWIN_ENTRY(darwin_registry_map)
 
 char *darwin_notify_name(darwin_container *container, const char *name) {
     char *prefixed = nullptr;
     const struct timespec *boot = &container->registry->boot_time;
-    asprintf(&prefixed, "swipterm.%lld.%ld.%s", (long long)boot->tv_sec, boot->tv_nsec, name);
+    runtime_asprintf(&prefixed, "swipterm.%lld.%ld.%s", (long long)boot->tv_sec, boot->tv_nsec, name);
     return prefixed;
 }
+DARWIN_ENTRY(darwin_notify_name)
 
 static bool slot_belongs(const darwin_slot *slot, pid_t pid, bool is_virtual, bool zombie) {
     if (is_virtual) {
@@ -136,6 +141,7 @@ static darwin_slot *find_slot(darwin_registry *registry, pid_t pid, bool zombie)
 darwin_slot *darwin_member(darwin_registry *registry, pid_t pid) {
     return find_slot(registry, pid, false);
 }
+DARWIN_ENTRY(darwin_member)
 
 darwin_slot *darwin_member_or_zombie(darwin_registry *registry, pid_t pid) {
     return find_slot(registry, pid, true);
@@ -175,10 +181,12 @@ void darwin_slot_write(darwin_slot *slot, const darwin_cred *cred) {
     }
     atomic_fetch_add_explicit(&slot->sequence, 1, memory_order_release);
 }
+DARWIN_ENTRY(darwin_slot_write)
 
 int darwin_slot_index(darwin_container *container, const darwin_slot *slot) {
     return (int)(slot - container->registry->slots);
 }
+DARWIN_ENTRY(darwin_slot_index)
 
 darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *cred) {
     pid_t owner = -getpid();
@@ -221,6 +229,7 @@ darwin_slot *darwin_slot_claim(darwin_container *container, const darwin_cred *c
     errno = EAGAIN;
     return nullptr;
 }
+DARWIN_ENTRY(darwin_slot_claim)
 
 int darwin_slot_publish(darwin_slot *slot, pid_t pid) {
     uint64_t id = darwin_registry_virtual ? (uint64_t)(getpid)() : unique_id(pid, false);
@@ -231,7 +240,9 @@ int darwin_slot_publish(darwin_slot *slot, pid_t pid) {
     slot->pid = pid;
     return 0;
 }
+DARWIN_ENTRY(darwin_slot_publish)
 
 void darwin_slot_release(darwin_slot *slot) {
     slot->pid = 0;
 }
+DARWIN_ENTRY(darwin_slot_release)

@@ -184,8 +184,7 @@ static void terminal_changed(void *context, uint32_t terminal, darwin_pty_event 
 static int sign(void *context, int source, dev_t device, ino_t inode, off_t offset, size_t size, int *fd,
                 uint8_t digest[32], char **error_message) {
     workers *workers = context;
-    return darwin_data_sign(workers->container, source, device, inode, offset, size, workers->options.sign,
-                            workers->options.context, fd, digest, error_message);
+    return darwin_data_sign(workers->container, source, device, inode, offset, size, fd, digest, error_message);
 }
 
 static int fs_attach_worker(void *context, uint64_t worker, dev_t device, darwin_fs_attachment *out) {
@@ -457,7 +456,7 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .process_exited = process_exited,
                       .pty_changed = terminal_changed,
                       .worker_debug = callbacks->worker_debug ? worker_debug : nullptr},
-        .sign = callbacks->sign ? sign : nullptr,
+        .sign = sign,
         .fs_attach_worker = fs_attach_worker,
         .fs_worker_ended = fs_worker_ended,
         .jit_available = callbacks->jit_available ? jit_available : nullptr,

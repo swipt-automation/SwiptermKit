@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broker/line.h"
 #include "broker/protocol.h"
 #include "shared/common.h"
 
@@ -61,29 +62,9 @@ typedef struct endpoint endpoint;
 typedef struct pty pty;
 typedef struct image_slot image_slot;
 
-typedef enum : uint8_t {
-    IMAGE_KEY_SHA256 = 1,
-    IMAGE_KEY_STAT = 2,
-} image_key_kind;
-
+// The digest of a signed copy.
 typedef struct {
-    image_key_kind kind;
-
-    union {
-        uint8_t sha256[32];
-
-        struct {
-            uint64_t dev;
-            uint64_t ino;
-            int64_t file_size;
-            int64_t mtime_sec;
-            int64_t mtime_nsec;
-            int64_t ctime_sec;
-            int64_t ctime_nsec;
-            int64_t slice_offset;
-            uint64_t slice_size;
-        } stat;
-    };
+    uint8_t sha256[32];
 } image_key;
 
 struct image_slot {
@@ -120,6 +101,8 @@ struct worker {
     uint64_t id;
     worker_state state;
     bool recycling;
+    // Whether it ran another process already, whose code it keeps.
+    bool recycled;
     bool killed;
     bool fs_attached;
     mach_port_t channel;
@@ -178,6 +161,8 @@ struct claim {
     size_t slot_ref_count;
     uint64_t fd_mask;
     uint8_t emfile_retries;
+    // Whether the code of a recycled worker was in the way.
+    bool needs_new_worker;
     pid_t assigned_parent;
 };
 
@@ -287,35 +272,12 @@ struct endpoint {
     uint64_t inode;
 };
 
-enum {
-    INPUT_CHARACTER = 0xff,
-    INPUT_QUOTED = 1 << 8,
-    INPUT_END = 1 << 9,
-    INPUT_EOF = 1 << 10,
-};
-
-typedef struct {
-    uint16_t *items;
-    size_t head;
-    // End of the complete lines
-    size_t committed;
-    size_t tail;
-    size_t capacity;
-} input_queue;
-
-typedef struct {
-    uint8_t *bytes;
-    size_t head;
-    size_t tail;
-    size_t capacity;
-} output_queue;
-
 struct pty {
     TAILQ_ENTRY(pty) entry;
     uint32_t id;
     darwin_pty_page *page;
     mach_port_t page_entry;
-    struct termios termios;
+    line_discipline line;
     struct winsize window;
     pid_t session;
     pid_t foreground;
@@ -323,20 +285,14 @@ struct pty {
     bool master_closed;
     bool master_eof;
     bool ever_opened;
-    bool stopped;
-    bool literal;
-    bool discarding;
     bool write_blocked;
     bool exclusive;
     // The modes of TIOCPKT and TIOCUCNTL, and what the master reads ahead of the output in them.
     bool packet;
     bool user_control;
-    uint8_t notices;
     uint8_t user_command;
     // Whether ^S and ^Q control the output, according to the notices.
     bool flow_characters;
-    size_t column;
-    size_t line_column;
     uint32_t revoked_gen;
     uint32_t slave_epoch;
     uint32_t master_epoch;
@@ -344,8 +300,6 @@ struct pty {
     uint32_t active;
     endpoint *master;
     TAILQ_HEAD(, endpoint) slaves;
-    input_queue input;
-    output_queue output;
 };
 
 struct darwin_broker {
@@ -479,14 +433,3 @@ void ptys_destroy(darwin_broker *broker);
 pty *pty_find(darwin_broker *broker, uint32_t id);
 void pty_attach(darwin_broker *broker, pty *pty, process *process);
 void pty_revoke(darwin_broker *broker, pty *pty);
-void pty_set_stopped(pty *pty, bool stopped);
-void pty_flush(pty *pty, bool input, bool output);
-
-void line_input(darwin_broker *broker, pty *pty, const uint8_t *bytes, size_t size);
-void line_output(pty *pty, const uint8_t *bytes, size_t size);
-void line_set_canonical(darwin_broker *broker, pty *pty, bool canonical);
-size_t line_available(const pty *pty);
-bool line_has_room(const pty *pty);
-// Returns -1 when the input only suspended the foreground group.
-ssize_t line_read(darwin_broker *broker, pty *pty, uint8_t *bytes, size_t size);
-void output_push(output_queue *queue, const uint8_t *bytes, size_t size);

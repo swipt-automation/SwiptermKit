@@ -1,18 +1,20 @@
 #include "worker/jit.h"
 
 #include "runner/runtime.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
+#include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
+#include "shared/wait.h"
 #include "worker/arena.h"
+#include "worker/code.h"
 #include "worker/control.h"
 #include "worker/process.h"
 #include "worker/shim.h"
 
-#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
@@ -21,16 +23,14 @@
 
 // The TXM of iOS 26 runs code in memory without a signature once a debugger wrote to each of its pages while they were
 // executable. Such a mapping stays as it is for the life of the process, so writes go through a second mapping of its
-// pages, and what a program unmaps is kept for its next request. Signed code that a program maps there stays as well,
-// and its pages cannot be used again.
+// pages, and what a program unmaps is kept for its next request.
 
 enum : size_t {
     SHARED_SIZE = 1 << 20,
     STUBS = 64,
     STUB_WORDS = 8,
-    PAGES = ARENA_SIZE_EXTENDED / DARWIN_PAGE_SIZE,
-    BLOCK_PAGES = (1 << 20) / DARWIN_PAGE_SIZE,
-    BLOCKS = PAGES / BLOCK_PAGES,
+    BLOCK_SIZE = 1 << 20,
+    BLOCKS = ARENA_SIZE_EXTENDED / BLOCK_SIZE,
 };
 
 typedef struct {
@@ -52,100 +52,146 @@ extern uint64_t jit_request(struct mach_vm_range first, struct mach_vm_range sec
 
 static struct {
     os_unfair_lock lock;
-    // The first one serves small requests, and its first page holds the stubs.
+    // Serves small requests, and its first page holds the stubs.
+    _Atomic uintptr_t shared;
     window *windows;
     size_t window_capacity;
     size_t window_count;
-    _Atomic bool pressure;
     // Set once the broker knows that the program needs a debugger.
     bool used;
+    // Set when nothing receives the faults of such pages.
+    bool disabled;
     // Blocks that the program wrote to since it mapped them.
-    uint64_t written[(BLOCKS + 63) / 64];
-    uint64_t prepared[PAGES / 64];
-    uint64_t signed_code[PAGES / 64];
+    uint64_t written[BLOCKS / 64];
     const uint32_t *stubs;
     uint32_t stub_instructions[STUBS];
 } jit = {.lock = OS_UNFAIR_LOCK_INIT};
 
+_Atomic bool jit_pressure;
+DARWIN_UNGATED(jit_pressure)
+
 // MARK: - Pages
 
-static size_t page_of(uintptr_t address) {
-    return (address - arena_data) / DARWIN_PAGE_SIZE;
+static uintptr_t page_of(uintptr_t address) {
+    return address & ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
 }
 
-static uintptr_t address_of(size_t page) {
-    return arena_data + page * DARWIN_PAGE_SIZE;
+static uintptr_t block_of(uintptr_t address) {
+    return address & ~(uintptr_t)(BLOCK_SIZE - 1);
 }
 
-static bool is_set(const uint64_t *pages, size_t page) {
-    return pages[page / 64] >> (page % 64) & 1;
+static bool is_written(uintptr_t address) {
+    size_t block = (address - arena_base) / BLOCK_SIZE;
+    return arena_contains((const void *)address) && (jit.written[block / 64] >> (block % 64) & 1);
 }
 
-static void set(uint64_t *pages, range range, bool value) {
-    for (size_t page = page_of(range.address); page < page_of(range.address + range.size); ++page) {
-        uint64_t bit = 1ull << (page % 64);
-        pages[page / 64] = value ? pages[page / 64] | bit : pages[page / 64] & ~bit;
+static void set_written(uintptr_t first, uintptr_t end, bool value) {
+    for (uintptr_t address = block_of(first); address < end; address += BLOCK_SIZE) {
+        if (arena_contains((const void *)address)) {
+            size_t block = (address - arena_base) / BLOCK_SIZE;
+            uint64_t bit = 1ull << (block % 64);
+            jit.written[block / 64] = value ? jit.written[block / 64] | bit : jit.written[block / 64] & ~bit;
+        }
     }
 }
 
-static void set_written(size_t first, size_t end, bool value) {
-    for (size_t block = first / BLOCK_PAGES; block <= (end - 1) / BLOCK_PAGES; ++block) {
-        uint64_t bit = 1ull << (block % 64);
-        jit.written[block / 64] = value ? jit.written[block / 64] | bit : jit.written[block / 64] & ~bit;
+static bool covers(uintptr_t address, size_t size, bool (^matches)(const code_range *part)) {
+    code_range part;
+    for (uintptr_t cursor = address, end = address + size; code_next(&cursor, end, &part);) {
+        if (part.kind != CODE_JIT || !matches(&part)) {
+            return false;
+        }
     }
-}
-
-// The pages around `page` that one jit_mmap returned.
-static void find_mapping(size_t page, size_t *first, size_t *end) {
-    *first = page;
-    *end = page + 1;
-    while (*first && !is_set(worker_control->jit_starts, *first) && is_set(worker_control->jit_pages, *first - 1)) {
-        --*first;
-    }
-    while (*end < PAGES && is_set(worker_control->jit_pages, *end) && !is_set(worker_control->jit_starts, *end)) {
-        ++*end;
-    }
-}
-
-static bool needs_preparation(size_t page) {
-    return is_set(worker_control->jit_pages, page) && !is_set(jit.prepared, page) && !is_set(jit.signed_code, page);
+    return size != 0;
 }
 
 bool jit_contains(uintptr_t address, size_t size) {
-    if (!worker_control->jit_shared || !size || !arena_data_range(address, size)) {
-        return false;
+    return covers(address, size, ^bool(const code_range *part) { return part->used; });
+}
+DARWIN_ENTRY(jit_contains)
+
+bool jit_owns(uintptr_t address, size_t size) {
+    return address % DARWIN_PAGE_SIZE == 0 && covers(address, size, ^bool(const code_range *) { return true; });
+}
+
+static bool is_prepared(uintptr_t first, uintptr_t end) {
+    return covers(first, end - first, ^bool(const code_range *part) { return part->prepared; });
+}
+
+// The pages around `address` that belong to one mapping of the program.
+static range find_mapping(uintptr_t address) {
+    arena_lock();
+    const code_range *first = code_find(address), *last = first;
+    while (!first->start) {
+        --first;
     }
-    for (size_t page = page_of(address); page <= page_of(address + size - 1); ++page) {
-        if (!is_set(worker_control->jit_pages, page)) {
+    while (last + 1 < code_end() && last[1].address == last->address + last->size && last[1].kind == CODE_JIT &&
+           last[1].used && !last[1].start) {
+        ++last;
+    }
+    range mapping = {first->address, last->address + last->size - first->address};
+    arena_unlock();
+    return mapping;
+}
+
+bool jit_is_used(void) {
+    code_range part;
+    for (uintptr_t cursor = 0; code_next(&cursor, UINTPTR_MAX, &part);) {
+        if (part.kind == CODE_JIT && part.used && part.prepared) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool jit_is_reserved(void) {
+    return jit.shared != 0;
+}
+DARWIN_ENTRY(jit_is_reserved)
+
+// Has the kernel allow what the table says, except for writes, which jit_access makes. It ends a process that executes
+// what is not prepared. Needs arena_lock.
+static bool synchronize(uintptr_t address, size_t size) {
+    code_range part;
+    for (uintptr_t cursor = address; code_part(&cursor, address + size, &part);) {
+        int protection = part.protection & (part.prepared ? PROT_READ | PROT_EXEC : PROT_READ);
+        if (part.kind == CODE_JIT && part.used && mprotect((void *)part.address, part.size, protection) != 0) {
             return false;
         }
     }
     return true;
 }
 
-bool jit_is_prepared(uintptr_t address) {
-    if (!arena_data_range(address, 1)) {
-        return false;
+// Makes the memory one mapping of the program, or as many as it was before.
+static bool take(uintptr_t address, size_t size, vm_prot_t protection, vm_prot_t maximum, bool map_jit, bool whole) {
+    arena_lock();
+    code_range *code = code_split(address, size);
+    for (; code < code_end() && code->address < address + size; ++code) {
+        code->used = true;
+        code->protection = protection & VM_PROT_ALL;
+        code->max_protection = (protection | maximum) & VM_PROT_ALL;
+        code->map_jit = map_jit;
+        code->start = code->address == address || (!whole && code->start);
     }
-    size_t page = page_of(address);
-    return is_set(jit.prepared, page) || is_set(jit.signed_code, page);
+    if (code < code_end() && code->address == address + size && code->kind == CODE_JIT && code->used) {
+        code->start = true;
+    }
+    code_join(address, size);
+    bool taken = synchronize(address, size);
+    arena_unlock();
+    return taken;
 }
 
-bool jit_is_used(void) {
-    if (!worker_control->jit_shared) {
-        return false;
+static bool set_prepared(range range) {
+    arena_lock();
+    code_range *code = code_split(range.address, range.size);
+    for (; code < code_end() && code->address < range.address + range.size; ++code) {
+        code->prepared = true;
     }
-    size_t stubs = page_of(worker_control->jit_shared);
-    for (size_t index = 0; index < PAGES / 64; ++index) {
-        uint64_t used = worker_control->jit_pages[index] & (jit.prepared[index] | jit.signed_code[index]);
-        if (index == stubs / 64) {
-            used &= ~(1ull << (stubs % 64));
-        }
-        if (used) {
-            return true;
-        }
-    }
-    return false;
+    code_join(range.address, range.size);
+    bool synchronized = synchronize(range.address, range.size);
+    arena_unlock();
+    return synchronized;
 }
 
 static window *window_of(uintptr_t address) {
@@ -165,7 +211,7 @@ static uintptr_t alias_of(uintptr_t address) {
 static window *add_window(range range) {
     if (jit.window_count == jit.window_capacity) {
         size_t capacity = jit.window_capacity ? jit.window_capacity * 2 : 1;
-        window *windows = realloc(jit.windows, capacity * sizeof(*windows));
+        window *windows = process_realloc(jit.windows, capacity * sizeof(*windows));
         if (!windows) {
             return nullptr;
         }
@@ -182,52 +228,51 @@ static window *add_window(range range) {
     return window;
 }
 
-static window *reserve_window(size_t size) {
-    void *address = arena_mmap_aligned(size, DARWIN_PAGE_SIZE, PROT_NONE, 0);
+static window *reserve_window(size_t size, size_t alignment) {
+    void *address = arena_mmap_aligned(size, alignment, PROT_NONE, 0);
     if (address == MAP_FAILED) {
         return nullptr;
     }
     window *window = add_window((range){(uintptr_t)address, size});
     if (!window) {
         arena_munmap(address, size);
+        return nullptr;
     }
+    arena_lock();
+    code_add((code_range){.address = (uintptr_t)address, .size = size, .kind = CODE_JIT, .start = true});
+    arena_unlock();
     return window;
 }
 
 static bool reserve_shared(void) {
-    if (jit.window_count) {
-        return true;
-    }
-    if (!jit_listen()) {
+    if (jit.disabled) {
         return false;
     }
-    const window *shared = worker_control->jit_shared ? add_window((range){worker_control->jit_shared, SHARED_SIZE})
-                                                      : reserve_window(SHARED_SIZE);
-    if (shared) {
-        set(worker_control->jit_pages, (range){shared->range.address, DARWIN_PAGE_SIZE}, true);
-        worker_control->jit_shared = shared->range.address;
-        dispatch_source_t pressure = dispatch_source_create(
-            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
-            DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-        dispatch_source_set_event_handler(pressure, ^{
-            jit.pressure = (dispatch_source_get_data(pressure) &
-                            (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) != 0;
-        });
-        dispatch_activate(pressure);
+    if (!jit.shared) {
+        const window *shared = reserve_window(SHARED_SIZE, DARWIN_PAGE_SIZE);
+        if (!shared) {
+            return false;
+        }
+        jit.shared = shared->range.address;
+        // For jit_listen.
+        darwin_gate_follow_up();
     }
-    return shared != nullptr;
+    return true;
 }
 
-static uintptr_t find_unused(size_t size) {
+static uintptr_t find_unused(size_t size, size_t alignment) {
     for (size_t index = 0; index < jit.window_count; ++index) {
         const range *range = &jit.windows[index].range;
-        size_t unused = 0;
-        for (size_t page = page_of(range->address); page < page_of(range->address + range->size); ++page) {
-            bool used = is_set(worker_control->jit_pages, page) || is_set(jit.signed_code, page);
-            unused = used ? 0 : unused + DARWIN_PAGE_SIZE;
-            if (unused == size) {
-                return address_of(page + 1) - size;
+        uintptr_t cursor = range->address + (range->address == jit.shared ? DARWIN_PAGE_SIZE : 0), start = cursor;
+        code_range part;
+        while (code_next(&cursor, range->address + range->size, &part)) {
+            if (part.kind != CODE_JIT || part.used) {
+                start = cursor;
+                continue;
+            }
+            uintptr_t aligned = roundup(start, alignment);
+            if (aligned < cursor && size <= cursor - aligned) {
+                return aligned;
             }
         }
     }
@@ -260,34 +305,45 @@ static bool is_traced(void) {
            (process.kp_proc.p_flag & P_TRACED);
 }
 
-static int need_debugger(char *message, size_t capacity) {
-    if (jit.used) {
-        return 0;
-    }
-    int error = darwin_client_use_jit(worker_process.broker, is_traced(), message, capacity);
+static bool succeeded(int error, const char *message) {
     if (error) {
-        return error;
+        char description[DARWIN_ERROR_MAX];
+        strerror_r(error, description, sizeof(description));
+        darwin_log("JIT: %s\n", *message ? message : description);
     }
-    jit.used = is_traced();
-    return jit.used ? 0 : EPERM;
+    return !error;
 }
 
-// The memory that the child of a fork inherited is copied to `inherited` first, which is as long as `memory`.
-static bool prepare_mappings(struct mach_vm_range *memory, size_t count, mach_vm_address_t *inherited) {
+static bool need_debugger(void) {
+    if (jit.used) {
+        return true;
+    }
     char message[256] = {};
-    int error = need_debugger(message, sizeof(message));
+    int error = darwin_client_use_jit(worker_process.broker, is_traced(), message, sizeof(message));
+    if (!error) {
+        jit.used = is_traced();
+        error = jit.used ? 0 : EPERM;
+    }
+    return succeeded(error, message);
+}
+
+// Has the process execute the memory, in windows. What `contents` lists instead is what the memory contains until then,
+// which moves there first and back when this fails.
+static int prepare_mappings(struct mach_vm_range *memory, size_t count, mach_vm_address_t *contents) {
+    int error = 0;
     size_t mapped = 0;
     for (; !error && mapped < count; ++mapped) {
         void *address = (void *)memory[mapped].min_address;
         size_t size = memory[mapped].max_address - memory[mapped].min_address;
         vm_prot_t protection, maximum;
-        if (inherited &&
-            mach_vm_remap(mach_task_self(), &inherited[mapped], size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+        if (contents &&
+            mach_vm_remap(mach_task_self(), &contents[mapped], size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
                           (mach_vm_address_t)address, true, &protection, &maximum, VM_INHERIT_NONE) != KERN_SUCCESS) {
             error = ENOMEM;
-        } else if (mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) ==
-                       MAP_FAILED ||
-                   mprotect(address, size, PROT_READ | PROT_EXEC) != 0) {
+            break;
+        }
+        if (mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED ||
+            mprotect(address, size, PROT_READ | PROT_EXEC) != 0) {
             error = errno;
         }
     }
@@ -302,62 +358,62 @@ static bool prepare_mappings(struct mach_vm_range *memory, size_t count, mach_vm
         if (!error) {
             error = map_alias(part);
         }
-        if (error) {
-            mmap((void *)part.address, part.size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-        } else {
-            set(jit.prepared, part, true);
-        }
-        if (inherited && inherited[i]) {
-            if (!error) {
-                memcpy((void *)alias_of(part.address), (const void *)inherited[i], part.size);
+        if (!error) {
+            if (contents) {
+                memcpy((void *)alias_of(part.address), (const void *)contents[i], part.size);
                 sys_icache_invalidate((void *)part.address, part.size);
             }
-            mach_vm_deallocate(mach_task_self(), inherited[i], part.size);
+            error = set_prepared(part) ? 0 : EACCES;
+        } else if (contents) {
+            mach_vm_address_t address = part.address;
+            vm_prot_t protection, maximum;
+            mach_vm_remap(mach_task_self(), &address, part.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                          mach_task_self(), contents[i], true, &protection, &maximum, VM_INHERIT_COPY);
+        } else {
+            mmap((void *)part.address, part.size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        }
+        if (contents) {
+            mach_vm_deallocate(mach_task_self(), contents[i], part.size);
         }
     }
-    if (error) {
-        darwin_log("JIT: %s\n", *message ? message : strerror(error));
-    }
-    return !error;
+    return error;
 }
 
-static window *window_for_page(size_t page) {
-    window *window = window_of(address_of(page));
-    if (window) {
-        return window;
-    }
-    // A forked child inherits the guest mappings but has its own aliases.
-    size_t first, end;
-    find_mapping(page, &first, &end);
-    return add_window((range){address_of(first), (end - first) * DARWIN_PAGE_SIZE});
+// The child of a fork gets the mappings of its parent without a window.
+static bool ensure_window(uintptr_t address) {
+    return window_of(address) || add_window(find_mapping(address));
 }
 
-static size_t missing_ranges(size_t first, size_t end, struct mach_vm_range *memory) {
+// Lists what the program has there and cannot execute yet.
+static size_t missing_ranges(uintptr_t first, uintptr_t end, struct mach_vm_range *memory) {
     size_t count = 0;
-    for (size_t page = first; page < end;) {
-        if (!needs_preparation(page)) {
-            ++page;
+    uintptr_t previous = 0;
+    code_range part;
+    for (uintptr_t cursor = first; code_next(&cursor, end, &part);) {
+        if (part.kind != CODE_JIT || !part.used || part.prepared) {
             continue;
         }
-        size_t start = page++;
-        while (page < end && needs_preparation(page) && !is_set(worker_control->jit_starts, page)) {
-            ++page;
+        if (!count || part.address != previous || part.start) {
+            if (memory) {
+                memory[count].min_address = part.address;
+            }
+            ++count;
         }
+        previous = cursor;
         if (memory) {
-            memory[count] = (struct mach_vm_range){address_of(start), address_of(page)};
+            memory[count - 1].max_address = cursor;
         }
-        ++count;
     }
     return count;
 }
 
-static bool prepare_pages(size_t first, size_t end) {
+// Also prepares the stubs, even with nothing else.
+static bool prepare_pages(uintptr_t first, uintptr_t end) {
     if (!reserve_shared()) {
         return false;
     }
-    size_t stubs = page_of(jit.windows[0].range.address);
-    bool apart = !jit.stubs && (stubs < first || stubs >= end);
-    size_t count = apart + missing_ranges(first, end, nullptr);
+    bool stubs = !jit.stubs;
+    size_t count = stubs + missing_ranges(first, end, nullptr);
     if (!count) {
         return true;
     }
@@ -368,17 +424,17 @@ static bool prepare_pages(size_t first, size_t end) {
     if (memory == MAP_FAILED) {
         return false;
     }
-    if (apart) {
-        memory[0] = (struct mach_vm_range){address_of(stubs), address_of(stubs + 1)};
+    if (stubs) {
+        memory[0] = (struct mach_vm_range){jit.shared, jit.shared + DARWIN_PAGE_SIZE};
     }
-    missing_ranges(first, end, memory + apart);
-    bool ready = true;
-    for (size_t i = 0; worker_control->fork_generation && ready && i < count; ++i) {
-        ready = window_for_page(page_of(memory[i].min_address)) != nullptr;
+    missing_ranges(first, end, memory + stubs);
+    bool ready = need_debugger();
+    for (size_t i = stubs; ready && i < count; ++i) {
+        ready = ensure_window(memory[i].min_address);
     }
-    ready = ready && prepare_mappings(memory, count, nullptr);
+    ready = ready && succeeded(prepare_mappings(memory, count, nullptr), "");
     if (ready) {
-        jit.stubs = (const uint32_t *)jit.windows[0].range.address;
+        jit.stubs = (const uint32_t *)jit.shared;
     }
     if (memory != local) {
         munmap(memory, bytes);
@@ -388,23 +444,23 @@ static bool prepare_pages(size_t first, size_t end) {
 
 // Each request stops the whole process, so one for a block next to others that the program filled asks for as many
 // more.
-static bool prepare(size_t first, size_t end) {
-    if (!jit.pressure) {
-        size_t lowest, highest;
-        find_mapping(first, &lowest, &highest);
-        size_t block = first / BLOCK_PAGES, below = 0, above = 0;
-        while (below < block && (block - below) * BLOCK_PAGES > lowest && is_set(jit.written, block - below - 1)) {
-            ++below;
+static bool prepare(uintptr_t first, uintptr_t end) {
+    if (!jit_pressure && arena_contains((const void *)first)) {
+        range mapping = find_mapping(first);
+        uintptr_t lowest = mapping.address, highest = mapping.address + mapping.size;
+        uintptr_t block = block_of(first), below = block, above = block + BLOCK_SIZE;
+        while (below > lowest && is_written(below - 1)) {
+            below -= BLOCK_SIZE;
         }
-        while ((block + above + 1) * BLOCK_PAGES < highest && is_set(jit.written, block + above + 1)) {
-            ++above;
+        while (above < highest && is_written(above)) {
+            above += BLOCK_SIZE;
         }
-        first = block * BLOCK_PAGES;
-        end = MIN(roundup(end, BLOCK_PAGES), PAGES);
-        if (below) {
-            end = MAX(end, MIN(end + below * BLOCK_PAGES, highest));
-        } else if (above && first > lowest) {
-            first -= MIN(above * BLOCK_PAGES, first - lowest);
+        first = block;
+        end = roundup(end, BLOCK_SIZE);
+        if (below < block) {
+            end = MAX(end, MIN(end + (block - below), highest));
+        } else if (above > block + BLOCK_SIZE && first > lowest) {
+            first -= MIN(above - block - BLOCK_SIZE, first - lowest);
         }
     }
     return prepare_pages(first, end);
@@ -413,11 +469,11 @@ static bool prepare(size_t first, size_t end) {
 // MARK: - Mappings
 
 void jit_lock(void) {
-    darwin_unfair_lock(&jit.lock);
+    os_unfair_lock_lock(&jit.lock);
 }
 
 void jit_unlock(void) {
-    darwin_unfair_unlock(&jit.lock);
+    os_unfair_lock_unlock(&jit.lock);
 }
 
 // A handler that a signal starts meanwhile might write to such memory.
@@ -435,25 +491,46 @@ bool jit_available(void) {
     return darwin_client_jit_available(worker_process.broker);
 }
 
-void jit_detach(void) {
-    // A thread that is suspended may hold the lock. The broker asks again.
-    if (!darwin_unfair_trylock(&jit.lock)) {
-        return;
+static void detach(void) {
+    // It fails when another thread has something else for the debugger.
+    while (is_traced() && jit_request((struct mach_vm_range){}, (struct mach_vm_range){})) {
+        darwin_yield();
     }
+    // The process continues shortly before the debugger is gone, and must not take it for one that serves requests.
+    while (is_traced()) {
+        thread_switch(MACH_PORT_NULL, SWITCH_OPTION_WAIT, 1);
+    }
+}
+
+void jit_detach(void) {
+    jit_lock();
     if (!jit.used) {
-        // It fails when another thread has something else for the debugger.
-        while (is_traced() && jit_request((struct mach_vm_range){}, (struct mach_vm_range){})) {
-            sched_yield();
-        }
-        // The process continues shortly before the debugger is gone, and must not take it for one that serves requests.
-        while (is_traced()) {
-            usleep(1000);
-        }
+        detach();
     }
     jit_unlock();
 }
 
-void *jit_mmap(size_t size) {
+void jit_disable(void) {
+    worker_taint();
+    sigset_t mask;
+    enter(&mask);
+    jit.disabled = true;
+    detach();
+    jit.used = false;
+    leave(&mask);
+}
+DARWIN_ENTRY(jit_disable)
+
+static void clear(uintptr_t address, size_t size) {
+    code_range part;
+    for (uintptr_t cursor = address; code_next(&cursor, address + size, &part);) {
+        if (part.prepared) {
+            memset((void *)alias_of(part.address), 0, part.size);
+        }
+    }
+}
+
+void *jit_mmap(size_t size, size_t alignment, vm_prot_t protection, vm_prot_t maximum, bool map_jit) {
     size_t length = DARWIN_PAGE_ROUND(size);
     if (!size || length < size) {
         errno = size ? ENOMEM : EINVAL;
@@ -472,15 +549,19 @@ void *jit_mmap(size_t size) {
     uintptr_t address = 0;
     if (reserve_shared()) {
         worker_taint();
-        address = find_unused(length);
+        address = find_unused(length, alignment);
         if (!address) {
-            const window *window = reserve_window(MAX(length, SHARED_SIZE));
+            const window *window = reserve_window(MAX(length, SHARED_SIZE), alignment);
             address = window ? window->range.address : 0;
         }
     }
+    if (address && !take(address, length, protection, maximum, map_jit, true)) {
+        arena_munmap((void *)address, length);
+        address = 0;
+    }
     if (address) {
-        set(worker_control->jit_pages, (range){address, length}, true);
-        set(worker_control->jit_starts, (range){address, DARWIN_PAGE_SIZE}, true);
+        set_written(address, address + length, false);
+        clear(address, length);
     }
     leave(&mask);
     if (!address) {
@@ -490,14 +571,6 @@ void *jit_mmap(size_t size) {
     return (void *)address;
 }
 
-static void clear(uintptr_t address, size_t size) {
-    for (size_t page = page_of(address); page <= page_of(address + size - 1); ++page) {
-        if (is_set(jit.prepared, page)) {
-            memset((void *)alias_of(address_of(page)), 0, DARWIN_PAGE_SIZE);
-        }
-    }
-}
-
 void jit_clear(uintptr_t address, size_t size) {
     sigset_t mask;
     enter(&mask);
@@ -505,42 +578,136 @@ void jit_clear(uintptr_t address, size_t size) {
     leave(&mask);
 }
 
-void jit_munmap(uintptr_t address, size_t size) {
+bool jit_replace(uintptr_t address, size_t size, vm_prot_t protection, vm_prot_t maximum) {
+    size_t length = DARWIN_PAGE_ROUND(size);
     sigset_t mask;
     enter(&mask);
-    clear(address, size);
-    size_t length = DARWIN_PAGE_ROUND(size);
-    set(worker_control->jit_pages, (range){address, length}, false);
-    set(worker_control->jit_starts, (range){address, length}, false);
-    set_written(page_of(address), page_of(address + length), false);
-    if (is_set(worker_control->jit_pages, page_of(address + length))) {
-        set(worker_control->jit_starts, (range){address + length, DARWIN_PAGE_SIZE}, true);
-    }
+    bool taken = take(address, length, protection, maximum, false, false);
+    clear(address, length);
     leave(&mask);
+    return taken;
+}
+
+kern_return_t jit_protect(uintptr_t address, size_t size, bool set_maximum, vm_prot_t protection) {
+    const vm_prot_t write_execute = VM_PROT_WRITE | VM_PROT_EXECUTE;
+    protection &= VM_PROT_ALL;
+    kern_return_t result = KERN_SUCCESS;
+    sigset_t mask;
+    enter(&mask);
+    arena_lock();
+    code_range part;
+    for (uintptr_t cursor = address; result == KERN_SUCCESS && code_part(&cursor, address + size, &part);) {
+        result = code_check(&part, set_maximum, protection);
+        // XNU keeps such an entry as it is (osfmk/vm/vm_map.c, vm_map_protect).
+        if (result == KERN_SUCCESS && part.map_jit && (part.protection & write_execute) == write_execute) {
+            result = KERN_PROTECTION_FAILURE;
+        }
+    }
+    if (result == KERN_SUCCESS) {
+        code_range *code = code_split(address, size);
+        for (; code < code_end() && code->address < address + size; ++code) {
+            if (set_maximum) {
+                code->max_protection = (uint8_t)protection;
+                code->protection &= code->max_protection;
+            } else {
+                code->protection = (uint8_t)protection;
+            }
+        }
+        code_join(address, size);
+        result = synchronize(address, size) ? KERN_SUCCESS : KERN_PROTECTION_FAILURE;
+    }
+    arena_unlock();
+    leave(&mask);
+    return result;
+}
+
+static bool can_read(uintptr_t address, size_t size) {
+    for (size_t offset = 0; offset < size; offset += DARWIN_PAGE_SIZE) {
+        if (!copyin((const void *)(address + offset), &(uint8_t){}, 1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int jit_adopt(uintptr_t address, size_t size, vm_prot_t protection, vm_prot_t maximum) {
+    if (darwin_guest.jit.denies_jit || !jit_available()) {
+        return EPERM;
+    }
+    worker_taint();
+    sigset_t mask;
+    enter(&mask);
+    bool ready = prepare_pages(0, 0);
+    leave(&mask);
+    if (!ready) {
+        return EPERM;
+    }
+    int error = mprotect((void *)address, size, PROT_READ) != 0 || !can_read(address, size) ? errno : 0;
+    if (!error) {
+        // The memory is without its contents for a while, which no other thread may see. Closed gates also stop the
+        // threads that a debugger needs to attach, that receive faults or that hold a lock of the host's libraries, so
+        // nothing until they open may need one of these.
+        darwin_gates_close(true);
+        enter(&mask);
+        if (add_window((range){address, size})) {
+            struct mach_vm_range memory = {address, address + size};
+            mach_vm_address_t contents = 0;
+            error = prepare_mappings(&memory, 1, &contents);
+            if (error) {
+                munmap((void *)jit.windows[--jit.window_count].alias, size);
+            }
+        } else {
+            error = ENOMEM;
+        }
+        if (!error) {
+            arena_lock();
+            code_add((code_range){.address = address,
+                                  .size = size,
+                                  .kind = CODE_JIT,
+                                  .used = true,
+                                  .protection = protection & VM_PROT_ALL,
+                                  .max_protection = (protection | maximum) & VM_PROT_ALL,
+                                  .start = true,
+                                  .prepared = true});
+            arena_unlock();
+        }
+        leave(&mask);
+        darwin_gates_open();
+    }
+    if (!succeeded(error, "")) {
+        mprotect((void *)address, size, PROT_READ | PROT_WRITE);
+    }
+    return error;
 }
 
 bool jit_map_signed_code(uintptr_t address, uintptr_t source, size_t size) {
-    range range = {address, DARWIN_PAGE_ROUND(size)};
+    size = DARWIN_PAGE_ROUND(size);
     if ((address | source) % DARWIN_PAGE_SIZE) {
         return false;
     }
     sigset_t mask;
     enter(&mask);
-    bool mapped = true;
-    for (size_t page = page_of(address); mapped && page < page_of(address + range.size); ++page) {
-        mapped = !is_set(jit.prepared, page) && !is_set(jit.signed_code, page);
-    }
+    bool mapped = covers(address, size, ^bool(const code_range *part) { return part->used && !part->prepared; });
+    arena_lock();
     if (mapped) {
         mach_vm_address_t target = address;
         vm_prot_t protection, maximum;
-        mapped = mach_vm_remap(mach_task_self(), &target, range.size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+        mapped = mach_vm_remap(mach_task_self(), &target, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
                                mach_task_self(), source, false, &protection, &maximum, VM_INHERIT_NONE) == KERN_SUCCESS;
         if (mapped && !(protection & VM_PROT_EXECUTE)) {
-            mmap((void *)address, range.size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+            mmap((void *)address, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
             mapped = false;
         }
-        set(jit.signed_code, range, mapped);
+        if (mapped) {
+            code_remove(address, size);
+            code_copy(source, size, address);
+            code_range *next = code_find(address + size);
+            if (next < code_end() && next->address == address + size && next->kind == CODE_JIT) {
+                next->start = true;
+            }
+        }
     }
+    arena_unlock();
     leave(&mask);
     return mapped;
 }
@@ -548,66 +715,72 @@ bool jit_map_signed_code(uintptr_t address, uintptr_t source, size_t size) {
 // The kernel ends a process that fails to execute a page without an exception or a signal (iOS 27.2.1 24B156), so no
 // fault can stand in for this.
 bool jit_inherit(const struct mach_vm_range *memory, size_t count) {
+    if (!count) {
+        return true;
+    }
     sigset_t mask;
     enter(&mask);
-    size_t parts = 0, stubs = 0;
-    for (size_t i = 0; i < count; ++i) {
-        stubs += worker_control->jit_shared - memory[i].min_address < memory[i].max_address - memory[i].min_address;
-        parts += missing_ranges(page_of(memory[i].min_address), page_of(memory[i].max_address), nullptr);
-    }
-    if (parts == stubs) {
-        // The program itself has none.
-        parts = 0;
-    }
-    bool ready = !parts || reserve_shared();
-    if (ready && parts) {
-        size_t bytes = parts * (sizeof(struct mach_vm_range) + sizeof(mach_vm_address_t));
-        struct mach_vm_range *missing = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-        ready = missing != MAP_FAILED;
-        if (ready) {
-            size_t found = 0;
-            for (size_t i = 0; i < count; ++i) {
-                found +=
-                    missing_ranges(page_of(memory[i].min_address), page_of(memory[i].max_address), missing + found);
-            }
-            for (size_t i = 0; ready && i < parts; ++i) {
-                ready = window_for_page(page_of(missing[i].min_address)) != nullptr;
-            }
-            ready = ready && prepare_mappings(missing, parts, (mach_vm_address_t *)(missing + parts));
-            munmap(missing, bytes);
+    size_t bytes = count * (sizeof(struct mach_vm_range) + sizeof(mach_vm_address_t));
+    struct mach_vm_range *parts = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    bool ready = parts != MAP_FAILED && prepare_pages(0, 0);
+    if (ready) {
+        memcpy(parts, memory, count * sizeof(*parts));
+        for (size_t i = 0; ready && i < count; ++i) {
+            ready = ensure_window(parts[i].min_address);
         }
-        if (ready && is_set(jit.prepared, page_of(jit.windows[0].range.address))) {
-            jit.stubs = (const uint32_t *)jit.windows[0].range.address;
-        }
+        ready = ready && succeeded(prepare_mappings(parts, count, (mach_vm_address_t *)(parts + count)), "");
+    }
+    if (parts != MAP_FAILED) {
+        munmap(parts, bytes);
     }
     leave(&mask);
     return ready;
 }
+DARWIN_ENTRY(jit_inherit)
 
 bool jit_write(uintptr_t address, const void *source, size_t size) {
     sigset_t mask;
     enter(&mask);
-    bool ready = true;
-    for (size_t page = page_of(address); ready && page <= page_of(address + size - 1); ++page) {
-        ready = !is_set(jit.signed_code, page);
-    }
-    size_t first = page_of(address), end = page_of(address + size - 1) + 1;
+    uintptr_t first = page_of(address), end = DARWIN_PAGE_ROUND(address + size);
+    bool ready = jit_contains(address, size);
     if (ready) {
         set_written(first, end, true);
-        ready = prepare(first, end);
+        ready = is_prepared(first, end) || prepare(first, end);
     }
     if (ready) {
         size_t copied = 0;
-        while (copied < size) {
+        while (ready && copied < size) {
             const window *window = window_of(address + copied);
             size_t length = MIN(size - copied, window->range.address + window->range.size - (address + copied));
-            memcpy((void *)alias_of(address + copied), (const uint8_t *)source + copied, length);
+            ready = copyin((const uint8_t *)source + copied, (void *)alias_of(address + copied), length);
             copied += length;
         }
         sys_icache_invalidate((void *)address, size);
     }
     leave(&mask);
     return ready;
+}
+
+bool jit_copy(uintptr_t address, uintptr_t source, size_t size) {
+    for (size_t offset = 0; offset < size; offset += DARWIN_PAGE_SIZE) {
+        uintptr_t page = source + offset;
+        size_t length = MIN(size - offset, DARWIN_PAGE_SIZE);
+        if (jit_contains(page, length)) {
+            // What is not prepared contains zeros.
+            if (!is_prepared(page_of(page), page_of(page) + DARWIN_PAGE_SIZE)) {
+                continue;
+            }
+            // The program may not be able to read the page itself.
+            sigset_t mask;
+            enter(&mask);
+            page = alias_of(page);
+            leave(&mask);
+        }
+        if (!jit_write(address + offset, (const void *)page, length)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // MARK: - Faults
@@ -655,15 +828,17 @@ static bool store(uintptr_t address, arm_thread_state64_t *state, thread_t threa
     } else if (shift) {
         width = vector && (op & (1 << 23)) ? 16 : 1u << (op >> 30);
     }
-    size_t page = page_of(address), end = page_of(address + width - 1) + 1;
-    if (!width || (end > page + 1 && (!jit_contains(address, width) || is_set(jit.signed_code, end - 1)))) {
+    uintptr_t first = page_of(address), end = DARWIN_PAGE_ROUND(address + width);
+    if (!width || !covers(address, width,
+                          ^bool(const code_range *part) { return part->used && (part->protection & VM_PROT_WRITE); })) {
         return false;
     }
-    set_written(page, end, true);
-    if (!is_set(jit.prepared, page) || !is_set(jit.prepared, end - 1)) {
-        if ((thread && !is_traced()) || !prepare(page, end)) {
-            return false;
-        }
+    set_written(first, end, true);
+    if (!is_prepared(first, end) && ((thread && !is_traced()) || !prepare(first, end))) {
+        return false;
+    }
+    if (alias_of(address + width - 1) - alias_of(address) != width - 1) {
+        return false;
     }
     uint64_t used = 0;
     for (unsigned field = 0; field < 4; ++field) {
@@ -739,22 +914,23 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
     // XNU sends a process-wide SIGSTOP to the first eligible thread (bsd/kern/kern_sig.c, get_signalthread).
     // That thread cannot stop for debugserver until we reply to its Mach exception.
     if (thread) {
-        if (!darwin_unfair_trylock(&jit.lock)) {
+        if (!os_unfair_lock_trylock(&jit.lock)) {
             return false;
         }
     } else {
         enter(&mask);
     }
     bool handled = false;
-    size_t page = page_of(address);
-    if (jit_contains(address, 1) && !is_set(jit.signed_code, page)) {
+    code_range code;
+    if (code_next(&(uintptr_t){address}, address + 1, &code) && code.kind == CODE_JIT && code.used) {
+        vm_prot_t wanted = class == DATA_ABORT ? VM_PROT_READ : VM_PROT_EXECUTE;
         if (class == DATA_ABORT && (syndrome & DATA_ABORT_WRITE)) {
             handled = store(address, state, thread, vectors);
-        } else if (is_set(jit.prepared, page)) {
+        } else if (code.prepared) {
             // Another thread prepared the page after the fault.
-            handled = true;
-        } else if (class == DATA_ABORT) {
-            handled = mprotect((void *)address_of(page), DARWIN_PAGE_SIZE, PROT_READ) == 0;
+            handled = (code.protection & wanted) != 0;
+        } else if (class == DATA_ABORT && (code.protection & VM_PROT_READ)) {
+            handled = mprotect((void *)page_of(address), DARWIN_PAGE_SIZE, PROT_READ) == 0;
         }
     }
     if (thread) {
@@ -764,6 +940,7 @@ bool jit_access(uintptr_t address, uint32_t syndrome, arm_thread_state64_t *stat
     }
     return handled;
 }
+DARWIN_ENTRY(jit_access)
 
 bool jit_handle_fault(uintptr_t address, ucontext_t *context) {
     if (!jit_contains(address, 1)) {

@@ -78,6 +78,8 @@ int ipc_accept(int listener);
 pid_t ipc_peer(int socket);
 bool ipc_send(int fd, const ipc_packet *packet);
 bool ipc_receive(int fd, ipc_packet *packet);
+// Asks the app. Returns the ID of the reply, or errno if none comes.
+uint64_t ipc_request(darwin_container *container, const ipc_packet *request);
 void ipc_dispose(ipc_packet *packet);
 void ipc_append(ipc_packet *packet, const void *data, size_t length);
 void ipc_add_string(ipc_packet *packet, const char *string);

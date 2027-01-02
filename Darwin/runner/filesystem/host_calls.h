@@ -3,6 +3,7 @@
 #ifndef __ASSEMBLER__
 #pragma once
 
-// Lets the host libraries that the program uses reach the files of images, which the kernel does not have.
-void darwin_host_calls_install(void);
+// Lets a host library and all that it loads reach the files of images, which the kernel does not have. Has to precede
+// dlopen, which must not follow an error.
+int darwin_host_calls_prepare(const char *library, char **error_message);
 #endif

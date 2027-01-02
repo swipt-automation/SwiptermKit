@@ -4,12 +4,13 @@
 #include "runner/services/jobs.h"
 #include "runner/services/transactions.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
 #include <Block.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,7 +52,7 @@ static void xpc_global_init(void) {
 }
 
 id darwin_attachment_create(void *data, void (*release)(void *data)) {
-    darwin_once(&xpc_once, xpc_global_init);
+    pthread_once(&xpc_once, xpc_global_init);
     id holder = class_createInstance(attachment_class, sizeof(attachment));
     *(attachment *)object_getIndexedIvars(holder) = (attachment){data, release};
     return holder;
@@ -100,30 +101,30 @@ static void conn_release(void *raw) {
             dispatch_release(c->target);
         }
     }
-    free(c->name);
-    free(c);
+    process_free(c->name);
+    process_free(c);
 }
 
 static void conn_object_gone(void *raw) {
     darwin_conn *c = raw;
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t service = c->service;
     c->service = nullptr;
     if (c->send_queue && !c->activated) {
         dispatch_resume(c->queue);
         dispatch_activate(c->send_queue);
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     darwin_xpc_close(service);
     darwin_xpc_close(c->registration);
     conn_release(c);
 }
 
 static darwin_conn *configure(xpc_connection_t object, darwin_conn_role role, const char *name) {
-    darwin_conn *c = calloc(1, sizeof(*c));
+    darwin_conn *c = process_calloc(1, sizeof(*c));
     c->refs = 1;
     c->role = role;
-    c->name = name ? strdup(name) : nullptr;
+    c->name = name ? process_strdup(name) : nullptr;
     c->uid = darwin_cred_current()->uid;
     c->remote = DARWIN_CONN_UNKNOWN;
     attach(object, &connection_key, c, conn_object_gone);
@@ -133,12 +134,12 @@ static darwin_conn *configure(xpc_connection_t object, darwin_conn_role role, co
 darwin_conn *darwin_conn_of(xpc_connection_t object) {
     darwin_conn *c = attached(object, &connection_key);
     if (!c) {
-        darwin_mutex_lock(&darwin_locks.xpc);
+        pthread_mutex_lock(&darwin_locks.xpc);
         c = attached(object, &connection_key);
         if (!c) {
             c = configure(object, DARWIN_CONN_PEER, nullptr);
         }
-        darwin_mutex_unlock(&darwin_locks.xpc);
+        pthread_mutex_unlock(&darwin_locks.xpc);
     }
     return c;
 }
@@ -197,9 +198,9 @@ static void post_locked(darwin_conn *c, xpc_object_t event) {
 }
 
 static void disconnect_service(darwin_conn *c, xpc_connection_t service, const char *reason) {
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     if (c->invalidation || (service && service != c->service)) {
-        darwin_mutex_unlock(&darwin_locks.xpc);
+        pthread_mutex_unlock(&darwin_locks.xpc);
         return;
     }
     // An anonymous guest endpoint dies on every restart. A named host
@@ -217,7 +218,7 @@ static void disconnect_service(darwin_conn *c, xpc_connection_t service, const c
     } else {
         post_locked(c, ERROR_INTERRUPTED);
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     darwin_xpc_close(service);
     if (handler) {
         Block_release(handler);
@@ -247,10 +248,10 @@ static xpc_connection_t host_service(darwin_conn *c) {
 
 // A connection that only probes does not start the job that declares its name.
 static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker, bool probe) {
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_connection_t service = c->service ? xpc_retain(c->service) : nullptr;
     bool ended = c->invalidation != nullptr;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     if (service || ended) {
         return service;
     }
@@ -293,14 +294,14 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker,
             disconnect_service(c, service, event == ERROR_INVALID ? "Host service unavailable" : nullptr);
         } else {
             xpc_object_t accepted = checked(service, c, event);
-            darwin_mutex_lock(&darwin_locks.xpc);
+            pthread_mutex_lock(&darwin_locks.xpc);
             if (service == c->service && accepted) {
                 post_locked(c, accepted);
             }
-            darwin_mutex_unlock(&darwin_locks.xpc);
+            pthread_mutex_unlock(&darwin_locks.xpc);
         }
     });
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     ended = c->invalidation != nullptr;
     if (!ended) {
         c->host = host;
@@ -308,7 +309,7 @@ static xpc_connection_t connect_service(darwin_conn *c, xpc_connection_t broker,
         c->service = xpc_retain(service);
         c->remote = remote;
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     xpc_connection_activate(service);
     if (ended) {
         darwin_xpc_close(service);
@@ -333,9 +334,9 @@ static xpc_object_t reply_result(darwin_conn *c, xpc_connection_t service, xpc_o
         return checked_reply(service, c, reply);
     }
     disconnect_service(c, service, reply == ERROR_INVALID ? "Host service unavailable" : nullptr);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_object_t result = c->invalidation ? ERROR_INVALID : ERROR_INTERRUPTED;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     return result;
 }
 
@@ -449,14 +450,14 @@ static void shim_xpc_connection_set_event_handler(xpc_connection_t connection, x
         return;
     }
     xpc_handler_t copy = Block_copy(handler);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     xpc_handler_t old = c->handler;
     if (c->invalidation) {
         old = copy;
     } else {
         c->handler = copy;
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     if (old) {
         Block_release(old);
     }
@@ -489,10 +490,10 @@ DARWIN_SHIM_AS(swipterm_xpc_register_listener, register_service)
 
 void shim_xpc_connection_activate(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     bool first = !c->activated;
     c->activated = true;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     if (!first) {
         return;
     }
@@ -523,12 +524,12 @@ void shim_xpc_connection_activate(xpc_connection_t connection) {
             xpc_connection_cancel(connection);
             return;
         }
-        darwin_mutex_lock(&darwin_locks.xpc);
+        pthread_mutex_lock(&darwin_locks.xpc);
         if (!c->invalidation) {
             c->registration = registration;
             registration = nullptr;
         }
-        darwin_mutex_unlock(&darwin_locks.xpc);
+        pthread_mutex_unlock(&darwin_locks.xpc);
         darwin_xpc_close(registration);
     }
 }
@@ -536,7 +537,7 @@ DARWIN_SHIM(xpc_connection_activate)
 
 static void shim_xpc_connection_suspend(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     c->suspends++;
     if (c->send_queue) {
         dispatch_suspend(c->queue);
@@ -544,13 +545,13 @@ static void shim_xpc_connection_suspend(xpc_connection_t connection) {
     } else {
         xpc_connection_suspend(connection);
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
 }
 DARWIN_SHIM(xpc_connection_suspend)
 
 static void shim_xpc_connection_resume(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     bool activating = !c->activated && !c->suspends;
     if (c->suspends) {
         --c->suspends;
@@ -561,10 +562,10 @@ static void shim_xpc_connection_resume(xpc_connection_t connection) {
             xpc_connection_resume(connection);
         }
     } else if (!activating) {
-        darwin_mutex_unlock(&darwin_locks.xpc);
+        pthread_mutex_unlock(&darwin_locks.xpc);
         darwin_conn_bug("Over-resume of a connection.");
     }
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     if (activating) {
         shim_xpc_connection_activate(connection);
     }
@@ -602,9 +603,9 @@ static void shim_xpc_connection_send_barrier(xpc_connection_t connection, dispat
     }
     xpc_retain(connection);
     dispatch_async(c->send_queue, ^{
-        darwin_mutex_lock(&darwin_locks.xpc);
+        pthread_mutex_lock(&darwin_locks.xpc);
         xpc_connection_t service = c->service ? xpc_retain(c->service) : nullptr;
-        darwin_mutex_unlock(&darwin_locks.xpc);
+        pthread_mutex_unlock(&darwin_locks.xpc);
         if (service) {
             xpc_connection_send_barrier(service, barrier);
             xpc_release(service);
@@ -672,7 +673,7 @@ DARWIN_SHIM(xpc_connection_send_message_with_reply_sync)
 
 static void shim_xpc_connection_cancel(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    darwin_mutex_lock(&darwin_locks.xpc);
+    pthread_mutex_lock(&darwin_locks.xpc);
     bool inactive = !c->activated;
     c->activated = true;
     if (c->role == DARWIN_CONN_LISTENER) {
@@ -680,7 +681,7 @@ static void shim_xpc_connection_cancel(xpc_connection_t connection) {
     }
     xpc_connection_t registration = c->registration;
     c->registration = nullptr;
-    darwin_mutex_unlock(&darwin_locks.xpc);
+    pthread_mutex_unlock(&darwin_locks.xpc);
     darwin_xpc_close(registration);
     if (c->send_queue) {
         disconnect_service(c, nullptr, "Connection cancelled");
@@ -740,10 +741,10 @@ DARWIN_SHIM(xpc_connection_set_finalizer_f)
 
 static char *shim_xpc_connection_copy_invalidation_reason(xpc_connection_t connection) {
     darwin_conn *c = darwin_conn_of(connection);
-    darwin_mutex_lock(&darwin_locks.xpc);
-    char *reason = c->invalidation ? strdup(c->invalidation) : nullptr;
-    darwin_mutex_unlock(&darwin_locks.xpc);
-    return (reason || c->send_queue) ? reason : native_invalidation_reason(connection);
+    pthread_mutex_lock(&darwin_locks.xpc);
+    const char *reason = c->invalidation;
+    pthread_mutex_unlock(&darwin_locks.xpc);
+    return reason ? guest_strdup(reason) : c->send_queue ? nullptr : native_invalidation_reason(connection);
 }
 DARWIN_SHIM(xpc_connection_copy_invalidation_reason)
 

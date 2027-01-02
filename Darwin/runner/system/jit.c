@@ -3,9 +3,9 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/region.h"
 
 #include <mach/mach.h>
-#include <pthread.h>
 #include <sys/mman.h>
 
 // iOS rejects MAP_JIT even with dynamic-codesigning and drops PROT_EXEC from mappings that are also writable, but
@@ -20,17 +20,11 @@ enum {
 };
 
 static bool jit_protection(uintptr_t address, int *protection) {
-    vm_address_t start = address;
-    vm_size_t size;
-    natural_t depth = 0;
-    vm_region_submap_short_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-    if (vm_region_recurse_64(mach_task_self(), &start, &size, &depth, (vm_region_recurse_info_t)&info, &count) !=
-            KERN_SUCCESS ||
-        start > address || info.user_tag != JIT_TAG) {
+    darwin_region region;
+    if (darwin_region_at(address, &region) != KERN_SUCCESS || region.info.user_tag != JIT_TAG) {
         return false;
     }
-    *protection = info.protection;
+    *protection = region.info.protection;
     return true;
 }
 
@@ -62,7 +56,7 @@ bool darwin_jit_fault(const ucontext_t *context) {
     return true;
 }
 
-static void *shim_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
+void *darwin_mmap(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
     if ((flags & MAP_ANON) == 0 && fd >= 0 && darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_mmap(address, size, protection, flags, fd, offset);
     }
@@ -75,7 +69,12 @@ static void *shim_mmap(void *address, size_t size, int protection, int flags, in
     }
     return mmap(address, size, protection, flags, fd, offset);
 }
-DARWIN_SHIM(mmap)
+DARWIN_ENTRY(darwin_mmap)
+
+void *darwin_mmap_code(void *address, size_t size, int protection, int flags, int fd, off_t offset) {
+    return mmap(address, size, protection, MAP_PRIVATE | (flags & MAP_FIXED), fd, offset);
+}
+DARWIN_ENTRY(darwin_mmap_code)
 
 static int shim_mprotect(void *address, size_t size, int protection) {
     int current;
@@ -84,14 +83,14 @@ static int shim_mprotect(void *address, size_t size, int protection) {
     }
     return mprotect(address, size, protection);
 }
-DARWIN_SHIM(mprotect)
+DARWIN_CALL(mprotect)
 
 static int shim_pthread_jit_write_protect_supported_np(void) {
     return 1;
 }
-DARWIN_SHIM(pthread_jit_write_protect_supported_np)
+DARWIN_CALL(pthread_jit_write_protect_supported_np)
 
 static void shim_pthread_jit_write_protect_np(int enabled) {
     (void)enabled;
 }
-DARWIN_SHIM(pthread_jit_write_protect_np)
+DARWIN_CALL(pthread_jit_write_protect_np)

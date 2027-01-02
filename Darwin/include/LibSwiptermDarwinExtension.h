@@ -36,11 +36,6 @@ typedef struct {
     void (*process_exited)(void *context, pid_t process, int status);
     void (*terminal_changed)(void *context, uint32_t terminal, swipterm_darwin_terminal_event events);
 
-    // Returns a descriptor for a copy of the Mach-O slice at offset 0 whose signature the kernel accepts and 32 bytes
-    // that identify the content of the slice, or an errno value and a description that the caller frees. Called on any
-    // thread. NULL when the kernel accepts the files of containers as they are.
-    int (*sign)(void *context, const darwin_code_source *source, off_t slice_offset, size_t slice_size, int *fd_out,
-                uint8_t digest_out[32], char **error_message);
     // Whether worker_debug may succeed. Must not block. NULL without support for JIT.
     bool (*jit_available)(void *context);
     // Attaches a debugger that serves the JIT requests of the extension with the process identifier `pid`, and reports

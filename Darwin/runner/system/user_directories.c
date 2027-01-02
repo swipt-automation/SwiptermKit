@@ -4,7 +4,6 @@
 #include "runner/shim.h"
 #include "runner/system/environment.h"
 #include "runner/system/users.h"
-#include "shared/hold.h"
 #include "shared/volume.h"
 
 #include <crt_externs.h>
@@ -47,7 +46,7 @@ static int folder_create(const char *path, const darwin_attr *attr) {
     if ((node.mount->options.flags & MNT_RDONLY) != 0) {
         return EROFS;
     }
-    return darwin_node_ops(&node)->make(&node, attr) == 0 ? 0 : errno;
+    return darwin_node_make(&node, attr) == 0 ? 0 : errno;
 }
 
 static char directory_suffix[NAME_MAX + 1];
@@ -58,9 +57,9 @@ static bool shim__set_user_dir_suffix(const char *suffix) {
         errno = EINVAL;
         return false;
     }
-    darwin_mutex_lock(&darwin_runtime.directory_lock);
+    pthread_mutex_lock(&darwin_runtime.directory_lock);
     strlcpy(directory_suffix, suffix, sizeof(directory_suffix));
-    darwin_mutex_unlock(&darwin_runtime.directory_lock);
+    pthread_mutex_unlock(&darwin_runtime.directory_lock);
     return true;
 }
 DARWIN_SHIM(_set_user_dir_suffix)
@@ -93,13 +92,13 @@ static size_t shim_confstr(int name, char *buffer, size_t size) {
         folder_create(folder, &(darwin_attr){.uid = attr.uid, .gid = attr.gid, .mode = S_IFDIR | 0755});
         folder_create(path, &attr);
     }
-    darwin_mutex_lock(&darwin_runtime.directory_lock);
+    pthread_mutex_lock(&darwin_runtime.directory_lock);
     bool suffixed = directory_suffix[0] != 0;
     if (suffixed) {
         strlcat(path, "/", sizeof(path));
         strlcat(path, directory_suffix, sizeof(path));
     }
-    darwin_mutex_unlock(&darwin_runtime.directory_lock);
+    pthread_mutex_unlock(&darwin_runtime.directory_lock);
     if (suffixed) {
         folder_create(path, &attr);
     }
@@ -117,8 +116,7 @@ void darwin_host_temporary_init(void) {
     char *variables[] = {variable, nullptr};
     DARWIN_NODE(node);
     shim_confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-    if (darwin_node_resolve_at(AT_FDCWD, path, true, &node) && node.exists &&
-        darwin_node_ops(&node)->host_path(&node, host) == 0) {
+    if (darwin_node_resolve_at(AT_FDCWD, path, true, &node) && node.exists && darwin_node_host_path(&node, host) == 0) {
         snprintf(variable, sizeof(variable), "TMPDIR=%s", host);
         *environment = variables;
     } else {

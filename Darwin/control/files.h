@@ -20,9 +20,6 @@ int darwin_node_import(const darwin_node *node, const darwin_attr *attr, const c
 // directory that they are in.
 int darwin_directories_make(darwin_mounts *mounts, const char *path, mode_t mode);
 int darwin_node_remove_tree(const darwin_node *node);
-// Lists what a directory contains in the order of the names, until darwin_names_free.
-int darwin_node_names(const darwin_node *directory, char ***names, size_t *count);
-void darwin_names_free(char **names, size_t count);
 
 // Whether a mount shows the file under its own path, which therefore cannot change.
 static inline bool darwin_node_is_mount_point(const darwin_node *node) {

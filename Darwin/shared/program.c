@@ -1,11 +1,14 @@
 #include "shared/program.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
 #include "shared/files.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
+#include "shared/random.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,7 +92,7 @@ static int read_inline_bytes(darwin_container *container, const darwin_slot *slo
             if (spins > 10000) {
                 return EAGAIN;
             }
-            sched_yield();
+            darwin_yield();
             continue;
         }
         uint32_t size = entry->size;
@@ -117,7 +120,7 @@ static int parse_program(const void *data, size_t size, darwin_program *program)
     const program_header *header = data;
     // Darwin startup code finds envp and apple directly after argv.
     size_t pointers = (size_t)header->argc + header->envc + 4;
-    char **argv = calloc(1, pointers * sizeof(char *) + size - sizeof(*header));
+    char **argv = runtime_calloc(1, pointers * sizeof(char *) + size - sizeof(*header));
     if (!argv) {
         return ENOMEM;
     }
@@ -187,17 +190,19 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
         set_name(slot, program->path);
         return 0;
     }
-    char *buffer = malloc(size);
+    char *buffer = runtime_malloc(size);
     if (!buffer) {
         return ENOMEM;
     }
     size = serialize_program(program, &header, buffer);
     char path[PATH_MAX], temp[PATH_MAX];
     program_path(container, slot, path);
-    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
-    int fd = mkostemp(temp, O_CLOEXEC);
+    uint64_t unique;
+    getentropy(&unique, sizeof(unique));
+    snprintf(temp, sizeof(temp), "%s.%llx", path, unique);
+    int fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     int code = fd < 0 || fchmod(fd, 0600) != 0 ? errno : darwin_write_all(fd, buffer, size);
-    free(buffer);
+    runtime_free(buffer);
     if (fd >= 0) {
         (close)(fd);
         if (code == 0 && rename(temp, path) != 0) {
@@ -213,6 +218,7 @@ int darwin_program_write(darwin_container *container, darwin_slot *slot, const d
     }
     return code;
 }
+DARWIN_ENTRY(darwin_program_write)
 
 int darwin_program_link(darwin_container *container, const darwin_slot *from, darwin_slot *to) {
     if (from == to) {
@@ -236,14 +242,16 @@ int darwin_program_link(darwin_container *container, const darwin_slot *from, da
     unlink(target);
     return link(source, target) == 0 ? 0 : errno;
 }
+DARWIN_ENTRY(darwin_program_link)
 
 void darwin_program_free(darwin_program *program) {
-    free(program->argv);
+    runtime_free(program->argv);
     *program = (darwin_program){};
 }
+DARWIN_ENTRY(darwin_program_free)
 
 int darwin_program_read(darwin_container *container, const darwin_slot *slot, darwin_program *program) {
-    uint8_t *copy = malloc(DARWIN_PROGRAM_INLINE_MAX);
+    uint8_t *copy = runtime_malloc(DARWIN_PROGRAM_INLINE_MAX);
     if (!copy) {
         return ENOMEM;
     }
@@ -251,10 +259,10 @@ int darwin_program_read(darwin_container *container, const darwin_slot *slot, da
     int code = read_inline_bytes(container, slot, copy, &size);
     if (code == 0 && size > 0) {
         code = parse_program(copy, size, program);
-        free(copy);
+        runtime_free(copy);
         return code;
     }
-    free(copy);
+    runtime_free(copy);
     if (code) {
         return code;
     }
@@ -269,3 +277,4 @@ int darwin_program_read(darwin_container *container, const darwin_slot *slot, da
     munmap(data, size);
     return code;
 }
+DARWIN_ENTRY(darwin_program_read)

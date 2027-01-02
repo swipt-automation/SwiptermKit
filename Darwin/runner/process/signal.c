@@ -1,23 +1,19 @@
 #include "runner/process/process.h"
 
-#include "runner/loader/missing.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "runner/system/jit.h"
-#include "shared/hold.h"
+#include "shared/copy.h"
+#include "shared/wait.h"
 
 #include <signal.h>
 #include <sys/ucontext.h>
 
-#ifdef DARWIN_WORKER
 // A worker keeps the actions of all signals itself.
-#define shim_sigaction guest_sigaction
-#define sigprocmask guest_sigmask
+#ifndef DARWIN_WORKER
+extern int __pthread_kill(mach_port_t thread, int signal);
+extern int __pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
 
-// The signals whose handlers from signal(3) interrupt system calls.
-__attribute__((section("__GUEST,__bss"))) static _Atomic sigset_t interrupting;
-#else
-static _Atomic sigset_t interrupting;
 static _Atomic(struct sigaction) handlers[NSIG];
 
 static bool handles(int sig) {
@@ -29,58 +25,76 @@ static bool intercept(int sig) {
     return handles(sig) || sig == SIGTRAP || sig == SIGABRT || sig == SIGFPE || sig == SIGSYS;
 }
 
-// Runs in place of every handler of the program.
-static void signal_handler(int sig, siginfo_t *info, void *context) {
-    ucontext_t *uc = context;
-    darwin_hold_recall(sig, info);
-    _STRUCT_ARM_THREAD_STATE64 *state = &uc->uc_mcontext->__ss;
-    if (sig == SIGILL) {
-        if (darwin_instruction_emulate(uc)) {
-            return;
-        }
-    } else if (handles(sig)) {
-        if (darwin_jit_fault(uc)) {
-            return;
-        }
-        darwin_missing_symbol_check(state->__pc);
-        darwin_missing_symbol_check((uintptr_t)info->si_addr);
-    }
+static bool interrupts(int sig) {
     struct sigaction action = atomic_load(&handlers[sig]);
-    if (action.sa_handler == SIG_IGN) {
-        return;
+    return action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN && !(action.sa_flags & SA_RESTART);
+}
+
+void darwin_signal_default(int sig) {
+    struct sigaction action = {.sa_handler = SIG_DFL};
+    sigaction(sig, &action, nullptr);
+    __pthread_kill((darwin_gate_current() ?: gate_create())->port, sig);
+}
+DARWIN_UNGATED(darwin_signal_default)
+
+darwin_signal_verdict darwin_signal_receive(int *arrived, siginfo_t *info, ucontext_t *context,
+                                            struct sigaction *action) {
+    int sig = *arrived;
+    int saved = errno;
+    const darwin_gate *gate = darwin_gate_current();
+    darwin_gate_recall(sig, info, context);
+    if (gate && gate->reporting) {
+        return DARWIN_SIGNAL_TERMINATES;
     }
-    if (action.sa_handler == SIG_DFL) {
-        if (intercept(sig)) {
-            darwin_crash_report(sig, info, uc);
+    if (handles(sig)) {
+        sigset_t handling = context->uc_sigmask | ~DARWIN_SYNCHRONOUS;
+        __pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+        bool handled = sig == SIGILL ? darwin_instruction_emulate(arrived, info, context) : darwin_jit_fault(context);
+        errno = saved;
+        if (handled) {
+            return DARWIN_SIGNAL_DONE;
         }
-        sigaction(sig, &action, nullptr);
-        raise(sig);
-        return;
+        sig = *arrived;
     }
-    if (darwin_hold_defer(sig, info, uc)) {
-        return;
+    bool inside = darwin_gate_inside();
+    bool faulted = (DARWIN_SYNCHRONOUS & sigmask(sig)) && !(inside && darwin_gate_doubts(context));
+    if (faulted && copy_recover(sig, info, context)) {
+        return DARWIN_SIGNAL_DONE;
     }
-    if ((action.sa_flags & SA_RESETHAND) && sig != SIGILL && sig != SIGTRAP) {
-        struct sigaction expected = action;
+    *action = atomic_load(&handlers[sig]);
+    if (inside) {
+        if (faulted) {
+            return intercept(sig) ? DARWIN_SIGNAL_CRASHES : DARWIN_SIGNAL_TERMINATES;
+        }
+        if (action->sa_handler != SIG_IGN) {
+            darwin_gate_defer(sig, info, context);
+        }
+        return DARWIN_SIGNAL_DONE;
+    }
+    if (action->sa_handler == SIG_IGN) {
+        return DARWIN_SIGNAL_DONE;
+    }
+    if (action->sa_handler == SIG_DFL) {
+        return intercept(sig) ? DARWIN_SIGNAL_CRASHES : DARWIN_SIGNAL_TERMINATES;
+    }
+    if ((action->sa_flags & SA_RESETHAND) && sig != SIGILL && sig != SIGTRAP) {
+        struct sigaction expected = *action;
         struct sigaction reset = {.sa_handler = SIG_DFL};
         if (atomic_compare_exchange_strong(&handlers[sig], &expected, reset) && !intercept(sig)) {
             sigaction(sig, &reset, nullptr);
         }
     }
-    uint32_t depth = darwin_hold_suspend(&uc->uc_sigmask);
-    if (depth) {
-        sigset_t blocked = uc->uc_sigmask | action.sa_mask | (action.sa_flags & SA_NODEFER ? 0 : sigmask(sig));
-        pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
-    }
-    if (action.sa_flags & SA_SIGINFO) {
-        action.sa_sigaction(sig, info, context);
-    } else {
-        action.sa_handler(sig);
-    }
-    darwin_hold_restore(depth);
+    sigset_t blocked = context->uc_sigmask | action->sa_mask | (action->sa_flags & SA_NODEFER ? 0 : sigmask(sig));
+    __pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
+    errno = saved;
+    return DARWIN_SIGNAL_RUNS;
 }
+DARWIN_UNGATED(darwin_signal_receive)
 
-static int shim_sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
+int darwin_sigaction(int sig, const struct sigaction *action, struct sigaction *old);
+
+// Only `old` belongs to the program.
+int darwin_sigaction(int sig, const struct sigaction *action, struct sigaction *old) {
     if (sig <= 0 || sig >= NSIG || sig == SIGKILL || sig == SIGSTOP) {
         return sigaction(sig, action, old);
     }
@@ -89,8 +103,9 @@ static int shim_sigaction(int sig, const struct sigaction *action, struct sigact
         next = *action;
         next.sa_mask = darwin_blockable(next.sa_mask);
         action = &next;
-        wrapper = (struct sigaction){.sa_sigaction = signal_handler,
-                                     .sa_mask = action->sa_mask,
+        // Until darwin_signal_receive knows what the thread has to block.
+        wrapper = (struct sigaction){.sa_sigaction = darwin_hooks.arrive,
+                                     .sa_mask = ~(sigset_t)0,
                                      .sa_flags = (action->sa_flags | SA_SIGINFO) & ~SA_RESETHAND};
         previous = atomic_exchange(&handlers[sig], *action);
         // execve(2) keeps that a signal is ignored.
@@ -103,104 +118,50 @@ static int shim_sigaction(int sig, const struct sigaction *action, struct sigact
     if (sigaction(sig, action, &host) != 0) {
         return -1;
     }
-    if (old) {
-        *old = host.sa_sigaction == signal_handler ? previous : host;
-    }
-    return 0;
+    return !old || copyout(host.sa_sigaction == darwin_hooks.arrive ? &previous : &host, old, sizeof(*old)) ? 0 : -1;
 }
-DARWIN_SHIM(sigaction)
+DARWIN_ENTRY(darwin_sigaction)
 
 static int shim_pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
-    sigset_t blockable = set ? darwin_blockable(*set) : 0;
-    return pthread_sigmask(how, set && how != SIG_UNBLOCK ? &blockable : set, old);
+    if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+        return EINVAL;
+    }
+    sigset_t changed = 0, previous;
+    if (set && !copyin(set, &changed, sizeof(changed))) {
+        return EFAULT;
+    }
+    if (how != SIG_UNBLOCK) {
+        changed = darwin_blockable(changed);
+    }
+    darwin_gate_mask(how, set ? &changed : nullptr, &previous);
+    return !old || copyout(&previous, old, sizeof(previous)) ? 0 : EFAULT;
 }
-DARWIN_SHIM(pthread_sigmask)
+DARWIN_CALL(pthread_sigmask)
 
 static int shim_sigprocmask(int how, const sigset_t *set, sigset_t *old) {
     int error = shim_pthread_sigmask(how, set, old);
     return error ? shim_fail(error) : 0;
 }
-DARWIN_SHIM(sigprocmask)
+DARWIN_CALL(sigprocmask)
 
-static int shim_sigsuspend(const sigset_t *mask) {
-    sigset_t set = mask ? darwin_blockable(*mask) : 0;
-    return sigsuspend(&set);
+static int shim___sigsuspend(sigset_t mask) {
+    return wait_sigsuspend(darwin_blockable(mask));
 }
-DARWIN_SHIM(sigsuspend)
+DARWIN_CALL_CANCELABLE(__sigsuspend)
 
 int darwin_signal_init(void) {
+    darwin_signal_interrupts = interrupts;
     const int faults[] = {SIGBUS, SIGSEGV, SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGSYS};
     for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); i++) {
         int sig = faults[i];
         if (intercept(sig)) {
             struct sigaction action;
-            if (sigaction(sig, nullptr, &action) || shim_sigaction(sig, &action, nullptr)) {
+            if (sigaction(sig, nullptr, &action) || darwin_sigaction(sig, &action, nullptr)) {
                 return errno;
             }
         }
     }
     return 0;
 }
+DARWIN_ENTRY(darwin_signal_init)
 #endif
-
-static sig_t shim_signal(int sig, sig_t handler) {
-    bool interrupts = sig > 0 && sig < NSIG && (interrupting & sigmask(sig));
-    struct sigaction action = {.sa_handler = handler, .sa_flags = interrupts ? 0 : SA_RESTART}, old;
-    return shim_sigaction(sig, &action, &old) ? SIG_ERR : old.sa_handler;
-}
-DARWIN_SHIM(signal)
-DARWIN_SHIM_AS(bsd_signal, shim_signal)
-
-static int shim_siginterrupt(int sig, int interrupt) {
-    struct sigaction action;
-    if (shim_sigaction(sig, nullptr, &action)) {
-        return -1;
-    }
-    if (interrupt) {
-        interrupting |= sigmask(sig);
-        action.sa_flags &= ~SA_RESTART;
-    } else {
-        interrupting &= ~sigmask(sig);
-        action.sa_flags |= SA_RESTART;
-    }
-    return shim_sigaction(sig, &action, nullptr);
-}
-DARWIN_SHIM(siginterrupt)
-
-static int shim_sigignore(int sig) {
-    struct sigaction action = {.sa_handler = SIG_IGN};
-    return shim_sigaction(sig, &action, nullptr);
-}
-DARWIN_SHIM(sigignore)
-
-static sig_t shim_sigset(int sig, sig_t handler) {
-    sigset_t mask = 0, previous;
-    sigaddset(&mask, sig);
-    struct sigaction action = {.sa_handler = handler}, old;
-    bool hold = handler == SIG_HOLD;
-    if (shim_sigaction(sig, hold ? nullptr : &action, &old) ||
-        sigprocmask(hold ? SIG_BLOCK : SIG_UNBLOCK, &mask, &previous)) {
-        return SIG_ERR;
-    }
-    return sigismember(&previous, sig) ? SIG_HOLD : old.sa_handler;
-}
-DARWIN_SHIM(sigset)
-
-static int shim_sigvec(int sig, const struct sigvec *vector, struct sigvec *old) {
-    struct sigaction action, previous;
-    if (vector) {
-        action = (struct sigaction){.sa_handler = vector->sv_handler,
-                                    .sa_mask = (sigset_t)vector->sv_mask,
-                                    .sa_flags = vector->sv_flags ^ SV_INTERRUPT};
-    }
-    if (shim_sigaction(sig, vector ? &action : nullptr, &previous)) {
-        return -1;
-    }
-    if (old) {
-        *old = (struct sigvec){.sv_handler = previous.sa_handler,
-                               .sv_mask = (int)previous.sa_mask,
-                               .sv_flags = previous.sa_flags ^ SV_INTERRUPT};
-    }
-    return 0;
-}
-DARWIN_SHIM(sigvec)

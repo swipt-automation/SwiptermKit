@@ -21,7 +21,9 @@ dev_t darwin_mount_device(const char *path, int flags);
 // Finds the socket or pipe of an image that the host file stands for.
 bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, struct darwin_vfd_file *file);
 
+// The first one also knows the names that SQLite of the host uses, which are not paths of files.
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
+bool darwin_host_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
 bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow);
 
 static inline const char *darwin_volume_relative_path(const darwin_node *node) {
@@ -42,8 +44,5 @@ bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]);
 // Puts the file of such a path where another process finds it as well, until the program ends.
 bool darwin_host_path_publish(const char *host, char published[PATH_MAX]);
 void darwin_host_paths_reset(void);
-void darwin_host_paths_lock(void);
-void darwin_host_paths_unlock(void);
-void darwin_host_paths_fork_child(void);
 // A path in the run directory for a file that no one has made yet.
 bool darwin_temporary_path(const char *name, char host[PATH_MAX]);

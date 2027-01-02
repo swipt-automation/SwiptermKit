@@ -2,7 +2,7 @@
 
 #include "runner/system/environment.h"
 #include "runner/system/locale.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 
@@ -11,8 +11,12 @@
 #include <getopt.h>
 #include <locale.h>
 #include <netdb.h>
+#include <os/lock.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/times.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <xlocale.h>
@@ -22,11 +26,11 @@ static libc_state *state(void) {
 }
 
 void libc_lock(void) {
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
 }
 
 void libc_unlock(void) {
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
 }
 
 // MARK: - Environment
@@ -44,10 +48,10 @@ char *guest_getenv(const char *name) {
     if (strcmp(name, "TMPDIR") == 0) {
         darwin_environment();
     }
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     char **variable = darwin_environment_find(name, length);
     char *value = variable ? *variable + length + 1 : nullptr;
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     return value;
 }
 WORKER_SHIM_AS(getenv, guest_getenv)
@@ -61,7 +65,7 @@ static int append_variable(char *entry) {
     }
     if (environment != libc->owned_environment || count + 2 > libc->environment_capacity) {
         size_t capacity = (count + 2) * 2;
-        char **next = guest_malloc(capacity * sizeof(char *));
+        char **next = runtime_malloc(capacity * sizeof(char *));
         if (!next) {
             return -1;
         }
@@ -69,7 +73,7 @@ static int append_variable(char *entry) {
             memcpy(next, environment, count * sizeof(char *));
         }
         if (environment == libc->owned_environment) {
-            guest_free(environment);
+            runtime_free(environment);
         }
         *_NSGetEnviron() = libc->owned_environment = environment = next;
         libc->environment_capacity = capacity;
@@ -85,14 +89,14 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
         return -1;
     }
     int result = 0;
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     char **variable = darwin_environment_find(name, length);
     if (!variable || overwrite) {
         size_t size = strlen(value) + 1;
         if (variable && strlen(*variable + length + 1) + 1 >= size) {
             memmove(*variable + length + 1, value, size);
         } else {
-            char *entry = guest_malloc(length + 1 + size);
+            char *entry = runtime_malloc(length + 1 + size);
             if (entry) {
                 memcpy(entry, name, length);
                 entry[length] = '=';
@@ -107,7 +111,7 @@ static int shim_setenv(const char *name, const char *value, int overwrite) {
             }
         }
     }
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     darwin_environment();
     return result;
 }
@@ -118,14 +122,14 @@ static int shim_unsetenv(const char *name) {
     if (!valid_name(name, length)) {
         return -1;
     }
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     char **variable;
     while ((variable = darwin_environment_find(name, length))) {
         do {
             variable[0] = variable[1];
         } while (*variable++);
     }
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     darwin_environment();
     return 0;
 }
@@ -138,14 +142,14 @@ static int shim_putenv(char *entry) {
         return -1;
     }
     int result = 0;
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     char **variable = darwin_environment_find(entry, length);
     if (variable) {
         *variable = entry;
     } else {
         result = append_variable(entry);
     }
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     darwin_environment();
     return result;
 }
@@ -185,7 +189,7 @@ static locale_t record_locale(locale_t locale) {
     if (!locale) {
         return nullptr;
     }
-    locale_record *record = take_locale(locale) ?: guest_malloc(sizeof(*record));
+    locale_record *record = take_locale(locale) ?: runtime_malloc(sizeof(*record));
     if (!record) {
         freelocale(locale);
         errno = ENOMEM;
@@ -214,7 +218,7 @@ static locale_t shim_duplocale(locale_t locale) {
 WORKER_SHIM(duplocale)
 
 static int shim_freelocale(locale_t locale) {
-    guest_free(take_locale(locale));
+    runtime_free(take_locale(locale));
     return freelocale(locale);
 }
 WORKER_SHIM(freelocale)
@@ -226,7 +230,7 @@ static void restore_locale(void) {
     while (libc->locales) {
         locale_record *other = libc->locales;
         libc->locales = other->next;
-        guest_free(other);
+        runtime_free(other);
     }
     locale_t locale = nullptr;
     for (size_t index = 0; record && index < LOCALE_CATEGORIES; ++index) {
@@ -237,7 +241,7 @@ static void restore_locale(void) {
         }
         locale = next;
     }
-    guest_free(record);
+    runtime_free(record);
     if (record_locale(locale)) {
         uselocale(locale);
     } else if (libc->uses_c_locale) {
@@ -253,7 +257,7 @@ static int shim_regcomp(regex_t *expression, const char *pattern, int flags) {
         return error;
     }
     size_t length = flags & REG_PEND ? (size_t)(expression->re_endp - pattern) : strlen(pattern);
-    regex_record *record = guest_malloc(sizeof(*record) + length + 1);
+    regex_record *record = runtime_malloc(sizeof(*record) + length + 1);
     if (!record) {
         regfree(expression);
         return REG_ESPACE;
@@ -265,10 +269,10 @@ static int shim_regcomp(regex_t *expression, const char *pattern, int flags) {
                              .flags = flags};
     memcpy(record->pattern, pattern, length);
     record->pattern[length] = '\0';
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     record->next = state()->expressions;
     state()->expressions = record;
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     return 0;
 }
 WORKER_SHIM(regcomp)
@@ -277,7 +281,7 @@ static void shim_regfree(regex_t *expression) {
     if (!expression || !expression->re_g) {
         return;
     }
-    darwin_unfair_lock(&state()->lock);
+    os_unfair_lock_lock(&state()->lock);
     regex_record **link = &state()->expressions;
     while (*link && (*link)->compiled != expression->re_g) {
         link = &(*link)->next;
@@ -286,9 +290,9 @@ static void shim_regfree(regex_t *expression) {
     if (record) {
         *link = record->next;
     }
-    darwin_unfair_unlock(&state()->lock);
+    os_unfair_lock_unlock(&state()->lock);
     regfree(expression);
-    guest_free(record);
+    runtime_free(record);
 }
 WORKER_SHIM(regfree)
 
@@ -368,7 +372,7 @@ static int capture_environment(libc_state *libc, void **storage) {
         libc->environment = environment;
         return 0;
     }
-    char **copy = guest_malloc((count + 1) * sizeof(*copy) + bytes);
+    char **copy = runtime_malloc((count + 1) * sizeof(*copy) + bytes);
     if (!copy) {
         return ENOMEM;
     }
@@ -436,7 +440,7 @@ WORKER_SHIM(wcsdup)
 static void shim_freeaddrinfo(struct addrinfo *list) {
     while (list) {
         struct addrinfo *next = list->ai_next;
-        guest_free(list);
+        runtime_free(list);
         list = next;
     }
 }
@@ -453,7 +457,7 @@ static int shim_getaddrinfo(const char *name, const char *service, const struct 
     struct addrinfo *first = nullptr, **link = &first;
     for (const struct addrinfo *item = list; item; item = item->ai_next) {
         size_t name_size = item->ai_canonname ? strlen(item->ai_canonname) + 1 : 0;
-        struct addrinfo *copy = guest_malloc(sizeof(*copy) + item->ai_addrlen + name_size);
+        struct addrinfo *copy = runtime_malloc(sizeof(*copy) + item->ai_addrlen + name_size);
         if (!copy) {
             shim_freeaddrinfo(first);
             freeaddrinfo(list);
@@ -476,3 +480,28 @@ static int shim_getaddrinfo(const char *name, const char *service, const struct 
     return 0;
 }
 WORKER_SHIM(getaddrinfo)
+
+// MARK: - Time
+
+int shim_getrusage(int who, struct rusage *usage);
+
+static clock_t clock_ticks(const struct timeval *time) {
+    return (clock_t)((uint64_t)time->tv_sec * CLK_TCK + (uint64_t)time->tv_usec * CLK_TCK / USEC_PER_SEC);
+}
+
+static clock_t shim_times(struct tms *times) {
+    struct rusage usage, children;
+    if (shim_getrusage(RUSAGE_SELF, &usage) != 0 || shim_getrusage(RUSAGE_CHILDREN, &children) != 0) {
+        return (clock_t)-1;
+    }
+    *times = (struct tms){
+        .tms_utime = clock_ticks(&usage.ru_utime),
+        .tms_stime = clock_ticks(&usage.ru_stime),
+        .tms_cutime = clock_ticks(&children.ru_utime),
+        .tms_cstime = clock_ticks(&children.ru_stime),
+    };
+    struct timeval now;
+    gettimeofday(&now, nullptr);
+    return clock_ticks(&now);
+}
+WORKER_SHIM(times)

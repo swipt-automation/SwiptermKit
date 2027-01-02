@@ -1,5 +1,6 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
 #include "shared/descriptors.h"
 #include "worker/control.h"
 #include "worker/shim.h"
@@ -36,10 +37,10 @@ DIR *guest_fdopendir(int fd) {
         errno = ENOTDIR;
         return nullptr;
     }
-    DIR *directory = guest_calloc(1, sizeof(*directory) + sizeof(positions));
+    DIR *directory = runtime_calloc(1, sizeof(*directory) + sizeof(positions));
     char *buffer = guest_malloc(BUFFER_SIZE);
     if (!directory || !buffer) {
-        guest_free(directory);
+        runtime_free(directory);
         guest_free(buffer);
         return nullptr;
     }
@@ -99,11 +100,11 @@ static int directory_free(DIR *directory) {
     int fd = directory->__dd_fd;
     for (position *item = directory->__dd_td->first; item;) {
         position *next = item->next;
-        guest_free(item);
+        runtime_free(item);
         item = next;
     }
     guest_free(directory->__dd_buf);
-    guest_free(directory);
+    runtime_free(directory);
     return fd;
 }
 
@@ -127,7 +128,7 @@ static void restart(DIR *directory, off_t block) {
 }
 
 static long shim_telldir(DIR *directory) {
-    position *item = guest_malloc(sizeof(*item));
+    position *item = runtime_malloc(sizeof(*item));
     if (!item) {
         return -1;
     }

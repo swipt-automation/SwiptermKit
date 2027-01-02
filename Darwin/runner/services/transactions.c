@@ -5,6 +5,7 @@
 #include "runner/runtime.h"
 #include "runner/services/xpc_connection.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 
 #include <objc/runtime.h>
 #include <os/object.h>
@@ -58,13 +59,13 @@ static void transaction_free(void *data) {
     if (ended->owner == darwin_self) {
         transaction_end();
     }
-    free(ended->name);
-    free(ended);
+    process_free(ended->name);
+    process_free(ended);
 }
 
 static id shim_os_transaction_create(const char *name) {
-    transaction *created = malloc(sizeof(*created));
-    *created = (transaction){strdup(name ?: ""), darwin_self};
+    transaction *created = process_malloc(sizeof(*created));
+    *created = (transaction){process_strdup(name ?: ""), darwin_self};
     transaction_begin();
     return darwin_attachment_create(created, transaction_free);
 }
@@ -76,7 +77,7 @@ static const char *shim_os_transaction_get_description(id object) {
 DARWIN_SHIM(os_transaction_get_description)
 
 static char *shim_os_transaction_copy_description(id object) {
-    return strdup(shim_os_transaction_get_description(object));
+    return guest_strdup(shim_os_transaction_get_description(object));
 }
 DARWIN_SHIM(os_transaction_copy_description)
 

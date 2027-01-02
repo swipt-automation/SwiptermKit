@@ -3,13 +3,14 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/files.h"
-#include "shared/hold.h"
 #include "shared/ipc.h"
 #include "shared/log.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +26,7 @@ static char *commands;
 static size_t command_size;
 
 int darwin_command_lookup(const char *path, bool *found) {
-    darwin_mutex_lock(&darwin_locks.command);
+    pthread_mutex_lock(&darwin_locks.command);
     uint64_t current = atomic_load_explicit(&darwin_runtime.registry->command_generation, memory_order_acquire);
     if (current != generation) {
         char file[DARWIN_PATH_MAX];
@@ -34,7 +35,7 @@ int darwin_command_lookup(const char *path, bool *found) {
         size_t size;
         int error = darwin_map_file(file, &next, &size);
         if (error) {
-            darwin_mutex_unlock(&darwin_locks.command);
+            pthread_mutex_unlock(&darwin_locks.command);
             return error;
         }
         if (commands) {
@@ -51,7 +52,7 @@ int darwin_command_lookup(const char *path, bool *found) {
             break;
         }
     }
-    darwin_mutex_unlock(&darwin_locks.command);
+    pthread_mutex_unlock(&darwin_locks.command);
     return 0;
 }
 
@@ -71,7 +72,7 @@ static int command_connect(const char *path, char *const *argv, const int stdio[
     ipc_add_strings(&request, darwin_guest.envp);
     bool sent = ipc_send(fd, &request);
     int error = errno;
-    free(request.data);
+    process_free(request.data);
     if (!sent) {
         close(fd);
         errno = error;

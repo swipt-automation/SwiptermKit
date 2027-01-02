@@ -59,9 +59,6 @@ struct darwin_image {
     uint64_t vm_base;
     uintptr_t base;
     size_t size;
-#ifndef DARWIN_WORKER
-    struct darwin_image_pin *segment_pins;
-#endif
     size_t load_order;
     darwin_dep *deps;
     uint32_t dep_count;

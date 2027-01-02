@@ -1,13 +1,15 @@
 #include "worker/calls.h"
 
 #include "runner/runtime.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "worker/control.h"
 #include "worker/glue.h"
-#include "worker/shim.h"
 #include "worker/process.h"
+#include "worker/shim.h"
 
 #include <errno.h>
+#include <os/lock.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -19,7 +21,7 @@ void calls_add_initializer(void *function, const uintptr_t arguments[5]) {
     calls_state *calls = state();
     if (calls->initializer_count % 64 == 0) {
         calls->initializers =
-            guest_realloc(calls->initializers, (calls->initializer_count + 64) * sizeof(*calls->initializers));
+            runtime_realloc(calls->initializers, (calls->initializer_count + 64) * sizeof(*calls->initializers));
     }
     call_frame *frame = &calls->initializers[calls->initializer_count++];
     *frame = (call_frame){.function = function};
@@ -27,7 +29,7 @@ void calls_add_initializer(void *function, const uintptr_t arguments[5]) {
 }
 
 static bool next_exit_handler(call_frame *frame, const void *image) {
-    darwin_unfair_lock(&worker_control->libc.lock);
+    os_unfair_lock_lock(&worker_control->libc.lock);
     exit_handler **link = &state()->exit_handlers;
     while (*link && image && (*link)->image != image) {
         link = &(*link)->next;
@@ -38,8 +40,8 @@ static bool next_exit_handler(call_frame *frame, const void *image) {
         frame->function = handler->function;
         frame->arguments[0] = (uintptr_t)handler->argument;
     }
-    darwin_unfair_unlock(&worker_control->libc.lock);
-    guest_free(handler);
+    os_unfair_lock_unlock(&worker_control->libc.lock);
+    runtime_free(handler);
     return handler != nullptr;
 }
 
@@ -89,15 +91,15 @@ WORKER_SHIM(_exit)
 WORKER_SHIM_AS(_Exit, shim__exit)
 
 static int add_handler(void (*function)(void *), void *argument, const void *image) {
-    exit_handler *handler = guest_malloc(sizeof(*handler));
+    exit_handler *handler = runtime_malloc(sizeof(*handler));
     if (!handler) {
         return -1;
     }
     *handler = (exit_handler){.function = function, .argument = argument, .image = image};
-    darwin_unfair_lock(&worker_control->libc.lock);
+    os_unfair_lock_lock(&worker_control->libc.lock);
     handler->next = state()->exit_handlers;
     state()->exit_handlers = handler;
-    darwin_unfair_unlock(&worker_control->libc.lock);
+    os_unfair_lock_unlock(&worker_control->libc.lock);
     return 0;
 }
 
@@ -122,12 +124,12 @@ WORKER_SHIM_AS(__cxa_finalize, worker_finalize_image)
 // MARK: - Forks
 
 static int shim_pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void)) {
-    atfork_handler *handler = guest_malloc(sizeof(*handler));
+    atfork_handler *handler = runtime_malloc(sizeof(*handler));
     if (!handler) {
         return ENOMEM;
     }
     calls_state *calls = state();
-    darwin_unfair_lock(&worker_control->libc.lock);
+    os_unfair_lock_lock(&worker_control->libc.lock);
     *handler = (atfork_handler){.prepare = prepare, .parent = parent, .child = child, .previous = calls->atfork_last};
     if (calls->atfork_last) {
         calls->atfork_last->next = handler;
@@ -135,7 +137,7 @@ static int shim_pthread_atfork(void (*prepare)(void), void (*parent)(void), void
         calls->atfork_first = handler;
     }
     calls->atfork_last = handler;
-    darwin_unfair_unlock(&worker_control->libc.lock);
+    os_unfair_lock_unlock(&worker_control->libc.lock);
     return 0;
 }
 WORKER_SHIM(pthread_atfork)

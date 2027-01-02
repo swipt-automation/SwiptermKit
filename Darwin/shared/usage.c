@@ -1,5 +1,7 @@
 #include "shared/usage.h"
 
+#include "shared/gate.h"
+
 #include <string.h>
 #include <sys/resource.h>
 
@@ -55,3 +57,4 @@ void darwin_usage_count(darwin_registry *registry, pid_t pid) {
                          advance(&slot->counted_energy, info.ri_energy_nj));
     }
 }
+DARWIN_ENTRY(darwin_usage_count)

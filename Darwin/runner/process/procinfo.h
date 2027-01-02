@@ -7,6 +7,8 @@
 
 pid_t darwin_visible_parent(pid_t pid);
 const char *darwin_proc_name(const char *path);
+// The process of a worker that the kernel knows as `host_pid`, or 0.
+pid_t darwin_member_of_host(pid_t host_pid);
 // Host frameworks such as NSXPCConnection expose audit tokens carrying the host pid.
 pid_t darwin_token_member(const audit_token_t *token);
 #ifdef DARWIN_WORKER

@@ -1,11 +1,8 @@
 #pragma once
 
-#include "shared/common.h"
+#include "shared/host_calls.h"
 
-typedef struct {
-    uintptr_t function;
-    uintptr_t replacement;
-} darwin_slot_change;
-
-// Lets the libraries of the shared cache call the replacements of functions, now and when more of them load.
-void darwin_slots_change(const darwin_slot_change *changes, size_t count);
+// Lets the slots in the pages from `first` to `last` call `replacements`, except for the functions without one. Can
+// be repeated after an error.
+int darwin_slots_change(const darwin_host_table *table, uint32_t first, uint32_t last,
+                        const uintptr_t replacements[DARWIN_HOST_FUNCTIONS], char **error_message);

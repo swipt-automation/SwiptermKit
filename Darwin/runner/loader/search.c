@@ -6,6 +6,7 @@
 #include "runner/loader/host.h"
 #include "runner/loader/macho.h"
 #include "runner/runtime.h"
+#include "shared/allocation.h"
 #include "shared/volume.h"
 
 #include <TargetConditionals.h>
@@ -57,7 +58,7 @@ static void normalize_path(char *path) {
 }
 
 void darwin_load_chain_release(darwin_load_chain *link) {
-    free(link->loader_directory);
+    runtime_free(link->loader_directory);
 }
 
 // The directory that @loader_path stands for: the one of the image itself, even when it was opened through a symbolic
@@ -66,7 +67,7 @@ static const char *loader_directory(darwin_load_chain *link) {
     if (link->loader_directory == nullptr) {
         const char *path = link->image->real_path;
         const char *slash = strrchr(path, '/');
-        link->loader_directory = strndup(path, slash != nullptr ? (size_t)(slash - path) : 0);
+        link->loader_directory = runtime_strndup(path, slash != nullptr ? (size_t)(slash - path) : 0);
     }
     return link->loader_directory;
 }
@@ -120,11 +121,11 @@ darwin_image *darwin_library_loaded(const darwin_library_file *file) {
 }
 
 int darwin_library_read(darwin_library_file *file) {
-    file->fd = darwin_node_ops(&file->node)->open(&file->node, O_RDONLY | O_CLOEXEC, nullptr);
+    file->fd = darwin_node_open(&file->node, O_RDONLY | O_CLOEXEC);
     if (file->fd < 0) {
         return errno;
     }
-    file->candidate = calloc(1, sizeof(darwin_image));
+    file->candidate = runtime_calloc(1, sizeof(darwin_image));
     return darwin_image_read(file->candidate, file->fd);
 }
 
@@ -252,17 +253,17 @@ static void add_versioned(darwin_library_file *file) {
     }
     versioned_library *library = versioned_named(name);
     if (library == nullptr) {
-        versioned = realloc(versioned, (versioned_count + 1) * sizeof(*versioned));
+        versioned = runtime_realloc(versioned, (versioned_count + 1) * sizeof(*versioned));
         library = &versioned[versioned_count++];
     } else if (darwin_library_version(header) > darwin_library_version(library->header)) {
-        free(library->header);
-        free(library->path);
+        runtime_free(library->header);
+        runtime_free(library->path);
     } else {
         return;
     }
     size_t size = sizeof(*header) + header->sizeofcmds;
-    library->header = memcpy(malloc(size), header, size);
-    library->path = strdup(file->path);
+    library->header = memcpy(runtime_malloc(size), header, size);
+    library->path = runtime_strdup(file->path);
 }
 
 static void add_versioned_directory(const char *directory, bool frameworks) {
@@ -306,8 +307,8 @@ static void withdraw_versioned(versioned_library *library) {
             }
         }
     }
-    free(header);
-    free(library->path);
+    runtime_free(header);
+    runtime_free(library->path);
 }
 
 static bool newer_than_system(const versioned_library *library) {
@@ -333,7 +334,7 @@ static const char *search_path(const char *variable) {
         return nullptr;
     }
     const char *value = getenv(variable);
-    char *path = value != nullptr ? strdup(value) : nullptr;
+    char *path = value != nullptr ? runtime_strdup(value) : nullptr;
     DARWIN_LOAD_CHAIN_SCOPED(chain) = {.image = darwin_main_image};
     size_t length = strlen(variable);
     for (darwin_commands commands = darwin_image_commands(darwin_main_image->header); darwin_next_command(&commands);) {
@@ -345,17 +346,17 @@ static const char *search_path(const char *variable) {
         if (strncmp(setting, variable, length) != 0 || setting[length] != '=') {
             continue;
         }
-        char *list = strdup(setting + length + 1);
+        char *list = runtime_strdup(setting + length + 1);
         char *rest = list;
         for (char *directory; (directory = strsep(&rest, ":")) != nullptr;) {
             char expanded[DARWIN_PATH_MAX], *joined;
             if (expand_path(&chain, directory, expanded, sizeof(expanded)) &&
-                asprintf(&joined, "%s:%s", path != nullptr ? path : "", expanded) >= 0) {
-                free(path);
+                runtime_asprintf(&joined, "%s:%s", path != nullptr ? path : "", expanded) >= 0) {
+                runtime_free(path);
                 path = joined;
             }
         }
-        free(list);
+        runtime_free(list);
     }
     return path;
 }

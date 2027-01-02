@@ -39,12 +39,9 @@ int darwin_image_map(darwin_image *image, int fd, char **error_message);
 void darwin_image_unmap(darwin_image *image);
 
 typedef struct {
+    // The signed copy of the slice.
     int fd;
-    off_t slice_offset;
-    bool allow_anonymous;
 #ifdef DARWIN_WORKER
-    int source_fd;
-    off_t source_slice_offset;
     uint64_t image_id;
     uintptr_t slot_base;
     size_t slot_size;
@@ -53,8 +50,8 @@ typedef struct {
 #endif
 } darwin_mapping;
 
-// Supplies the file whose signature is already registered with the kernel to map in place of `source_fd`. The loader
-// closes a descriptor other than `source_fd`. Returns an errno value.
+// Supplies a copy of the slice in `source_fd` whose signature the kernel accepts, which is the only source of code. The
+// loader closes its descriptor. Returns an errno value.
 typedef int (*darwin_mapping_prepare_fn)(const darwin_image *image, int source_fd, darwin_mapping *out,
                                          char **error_message);
 extern darwin_mapping_prepare_fn darwin_mapping_prepare;

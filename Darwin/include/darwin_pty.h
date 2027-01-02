@@ -7,6 +7,9 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 
+// Of slave_in_avail: darwin_client_pty_available asks the broker.
+enum : uint32_t { DARWIN_PTY_PENDING = UINT32_MAX };
+
 typedef struct {
     _Atomic uint32_t sequence;
     _Atomic uint32_t input_flags;
@@ -122,6 +125,8 @@ int darwin_client_pty_control(mach_port_t broker, const darwin_pty_handle *handl
 // Return ENOENT when the terminal does not exist.
 int darwin_client_pty_get_mode(mach_port_t broker, uint32_t pty, mode_t *mode);
 int darwin_client_pty_set_mode(mach_port_t broker, uint32_t pty, mode_t mode);
+// Returns how many bytes a read would get.
+uint32_t darwin_client_pty_available(mach_port_t broker, const darwin_pty_handle *handle);
 // Tells whether a descriptor that polls as readable is, after it discards markers of input that is gone.
 bool darwin_client_pty_readable(mach_port_t broker, const darwin_pty_handle *handle, int fd);
 

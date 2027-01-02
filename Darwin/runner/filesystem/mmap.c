@@ -4,8 +4,9 @@
 #include "runner/filesystem/resolve.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/fs_client.h"
-#include "shared/hold.h"
+#include "shared/lock.h"
 #ifdef DARWIN_WORKER
 #include "worker/arena.h"
 #undef mmap
@@ -26,7 +27,7 @@ enum : size_t {
     DIRECT_MIN = 256u << 10,
     // What a mapping may read into memory because the image cannot be mapped there.
     READ_MAX = 16u << 20,
-    EXTENTS_MAX = 1024,
+    EXTENTS_STEP = 1024,
     MMAP_INLINE_ENTRIES = 128,
 };
 
@@ -70,7 +71,7 @@ static void entry_add_locked(uintptr_t start, size_t length, vfd_mapping *mappin
     }
     if (entry == nullptr) {
         size_t next = mmap_ext_cap ? mmap_ext_cap * 2 : 128;
-        vfd_mmap_entry *grown = realloc(mmap_ext, next * sizeof(*grown));
+        vfd_mmap_entry *grown = runtime_realloc(mmap_ext, next * sizeof(*grown));
         if (grown == nullptr) {
             return;
         }
@@ -82,13 +83,19 @@ static void entry_add_locked(uintptr_t start, size_t length, vfd_mapping *mappin
     *entry = (vfd_mmap_entry){.start = start, .length = length, .mapping = mapping};
 }
 
-static vfd_mapping *mapping_create(fs_client *client, apfs_ino_t ino, size_t extent_capacity) {
-    vfd_mapping *mapping = calloc(1, sizeof(*mapping) + extent_capacity * sizeof(apfs_extent));
+static vfd_mapping *mapping_create(fs_client *client, apfs_ino_t ino) {
+    vfd_mapping *mapping = runtime_calloc(1, sizeof(*mapping));
     if (mapping != nullptr) {
         mapping->device = fs_client_device(client);
         mapping->ino = ino;
     }
     return mapping;
+}
+
+static void unmap_extents(fs_client *client, vfd_mapping *mapping) {
+    while (mapping->extent_count > 0) {
+        fs_client_unmap_extent(client, &mapping->extents[--mapping->extent_count]);
+    }
 }
 
 static void mapping_destroy(vfd_mapping *mapping) {
@@ -97,10 +104,8 @@ static void mapping_destroy(vfd_mapping *mapping) {
     if (mapping->leased) {
         fs_client_lease_release(client, mapping->ino, mapping->writable);
     }
-    for (size_t i = 0; i < mapping->extent_count; ++i) {
-        fs_client_unmap_extent(client, &mapping->extents[i]);
-    }
-    free(mapping);
+    unmap_extents(client, mapping);
+    runtime_free(mapping);
     errno = saved;
 }
 
@@ -127,24 +132,24 @@ static void entry_add(void *start, size_t length, int flags, vfd_mapping *mappin
         release_range((uintptr_t)start, (uintptr_t)start + length);
     }
     if (!mapping->leased && mapping->extent_count == 0) {
-        free(mapping);
+        runtime_free(mapping);
         return;
     }
-    darwin_unfair_lock(&mmap_lock);
+    os_unfair_lock_lock(&mmap_lock);
     entry_add_locked((uintptr_t)start, length, mapping);
-    darwin_unfair_unlock(&mmap_lock);
+    os_unfair_lock_unlock(&mmap_lock);
 }
 
 static void *map_materialized(void *address, size_t size, size_t length, int protection, int flags, bool writable,
                               fs_client *client, apfs_ino_t ino, off_t offset) {
-    vfd_mapping *mapping = mapping_create(client, ino, 0);
+    vfd_mapping *mapping = mapping_create(client, ino);
     if (mapping == nullptr) {
         return MAP_FAILED;
     }
     char path[PATH_MAX];
     int err = fs_client_materialize(client, ino, writable, path, nullptr);
     if (err != 0) {
-        free(mapping);
+        runtime_free(mapping);
         errno = -err;
         return MAP_FAILED;
     }
@@ -155,6 +160,9 @@ static void *map_materialized(void *address, size_t size, size_t length, int pro
         fd = darwin_fd_private(fd);
     }
     void *mapped = fd >= 0 ? raw_map(address, size, protection, flags, fd, offset) : MAP_FAILED;
+    if (mapped != MAP_FAILED) {
+        entry_add(mapped, length, flags, mapping);
+    }
     if (fd >= 0) {
         int saved = errno;
         (close)(fd);
@@ -162,22 +170,42 @@ static void *map_materialized(void *address, size_t size, size_t length, int pro
     }
     if (mapped == MAP_FAILED) {
         mapping_destroy(mapping);
-        return MAP_FAILED;
     }
-    entry_add(mapped, length, flags, mapping);
     return mapped;
 }
 
-static int read_file(const darwin_vfd_file *file, uint8_t *target, size_t size, uint64_t offset) {
+static int read_data(const darwin_vfd_file *file, uint8_t *target, size_t size, uint64_t offset) {
     for (size_t done = 0; done < size;) {
-        ssize_t n = fs_client_pread(file->client, file->ino, file->ofd_id, target + done, size - done, offset + done);
-        if (n < 0) {
-            return (int)-n;
+        fs_io io = fs_client_pread(file->client, file->ino, file->ofd_id, target + done, size - done, offset + done);
+        if (io.error != 0) {
+            return -io.error;
         }
-        if (n == 0) {
+        if (io.done == 0) {
             break;
         }
-        done += (size_t)n;
+        done += io.done;
+    }
+    return 0;
+}
+
+// Leaves holes in large ranges out, which then take no memory.
+static int read_file(const darwin_vfd_file *file, uint8_t *target, size_t size, uint64_t offset) {
+    if (size < DIRECT_MIN) {
+        return read_data(file, target, size, offset);
+    }
+    const uint64_t end = offset + size;
+    for (uint64_t start = offset, hole; start < end; start = hole) {
+        int err = fs_client_seek_data_hole(file->client, file->ino, start, false, &start);
+        if (err == 0 && start < end) {
+            err = fs_client_seek_data_hole(file->client, file->ino, start, true, &hole);
+        }
+        if (err != 0 || start >= end) {
+            return err == -ENXIO ? 0 : -err;
+        }
+        int error = read_data(file, target + (start - offset), (size_t)(MIN(hole, end) - start), start);
+        if (error != 0) {
+            return error;
+        }
     }
     return 0;
 }
@@ -202,26 +230,55 @@ static int fill_private(uint8_t *base, size_t size, uint64_t offset, const vfd_m
     return read_file(file, base + done, size - done, offset + done);
 }
 
+// Returns how much data the image cannot be mapped for as well.
+static int map_extents(fs_client *client, vfd_mapping **io_mapping, uint64_t start, uint64_t end, bool align,
+                       uint64_t *out_unmapped) {
+    *out_unmapped = 0;
+    for (size_t count = EXTENTS_STEP; count == EXTENTS_STEP && start < end;) {
+        const size_t known = (*io_mapping)->extent_count;
+        vfd_mapping *mapping =
+            runtime_realloc(*io_mapping, sizeof(*mapping) + (known + EXTENTS_STEP) * sizeof(apfs_extent));
+        if (mapping == nullptr) {
+            return ENOMEM;
+        }
+        *io_mapping = mapping;
+        uint64_t unmapped;
+        int err = fs_client_map_extents(client, mapping->ino, start, end, align, &mapping->extents[known], EXTENTS_STEP,
+                                        &count, &unmapped);
+        if (err != 0) {
+            return -err;
+        }
+        *out_unmapped += unmapped;
+        mapping->extent_count += count;
+        if (count > 0) {
+            const apfs_extent *last = &mapping->extents[mapping->extent_count - 1];
+            start = last->logical_offset + last->length;
+        }
+    }
+    return 0;
+}
+
 static void *map_private(void *address, size_t size, size_t length, int protection, int flags,
                          const darwin_vfd_file *file, uint64_t file_size, uint64_t offset) {
     fs_client *client = file->client;
     size_t used = offset < file_size ? (size_t)MIN((uint64_t)size, file_size - offset) : 0;
     bool direct = used >= DIRECT_MIN && fs_client_image_ro_fd(client) >= 0;
-    size_t capacity = direct ? EXTENTS_MAX : 0;
-    vfd_mapping *mapping = mapping_create(client, file->ino, capacity);
+    vfd_mapping *mapping = mapping_create(client, file->ino);
     if (mapping == nullptr) {
         return MAP_FAILED;
     }
-    int error = direct ? -fs_client_map_extents(client, file->ino, offset, offset + used, mapping->extents, capacity,
-                                                &mapping->extent_count)
-                       : 0;
-    size_t unmapped = used;
-    for (size_t i = 0; i < mapping->extent_count; ++i) {
-        unmapped -= mapping->extents[i].length;
-    }
-    if (error == 0 && unmapped > READ_MAX) {
-        mapping_destroy(mapping);
-        return map_materialized(address, size, length, protection, flags, false, client, file->ino, (off_t)offset);
+    int error = 0;
+    if (direct) {
+        const uint64_t end = offset + used / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE;
+        uint64_t unmapped;
+        error = map_extents(client, &mapping, offset, end, false, &unmapped);
+        if (error == 0 && unmapped > READ_MAX) {
+            unmap_extents(client, mapping);
+            error = map_extents(client, &mapping, offset, end, true, &unmapped);
+        }
+        if (error == 0 && unmapped > READ_MAX) {
+            error = ENOMEM;
+        }
     }
     void *base = MAP_FAILED;
     if (error == 0) {
@@ -231,15 +288,16 @@ static void *map_private(void *address, size_t size, size_t length, int protecti
     if (error == 0 && protection != (PROT_READ | PROT_WRITE) && mprotect(base, length, protection) != 0) {
         error = errno;
     }
+    if (error == 0) {
+        entry_add(base, length, flags, mapping);
+    } else if (base != MAP_FAILED) {
+        raw_unmap(base, length);
+    }
     if (error != 0) {
-        if (base != MAP_FAILED) {
-            raw_unmap(base, length);
-        }
         mapping_destroy(mapping);
         errno = error;
         return MAP_FAILED;
     }
-    entry_add(base, length, flags, mapping);
     return base;
 }
 
@@ -274,9 +332,11 @@ void *darwin_vfd_mmap(void *address, size_t size, int protection, int flags, int
         errno = ENOMEM;
         return MAP_FAILED;
     }
-    if ((flags & MAP_SHARED) != 0 || fs_client_materialized(client, ino)) {
-        // A shared mapping of a descriptor for writing can become writable later.
-        bool writable = (flags & MAP_SHARED) != 0 && acc == O_RDWR;
+    // Writes put data elsewhere in the image, so that only the host copy can show them to a shared mapping. One of a
+    // descriptor for writing can become writable later.
+    bool shared = (flags & MAP_SHARED) != 0 && !fs_client_read_only(client);
+    bool writable = shared && acc == O_RDWR;
+    if (shared || fs_client_materialized(client, ino)) {
         return map_materialized(address, size, length, protection, flags, writable, client, ino, offset);
     }
     apfs_stat st = {};
@@ -287,10 +347,11 @@ void *darwin_vfd_mmap(void *address, size_t size, int protection, int flags, int
     }
     return map_private(address, size, length, protection, flags, &file, st.size, (uint64_t)offset);
 }
+DARWIN_ENTRY(darwin_vfd_mmap)
 
 static void release_range(uintptr_t start, uintptr_t end) {
     vfd_mapping *unused = nullptr;
-    darwin_unfair_lock(&mmap_lock);
+    os_unfair_lock_lock(&mmap_lock);
     vfd_mmap_entry *entry;
     for (size_t i = 0; (entry = entry_at_locked(i)) != nullptr; ++i) {
         uintptr_t entry_end = entry->start + entry->length;
@@ -314,7 +375,7 @@ static void release_range(uintptr_t start, uintptr_t end) {
             }
         }
     }
-    darwin_unfair_unlock(&mmap_lock);
+    os_unfair_lock_unlock(&mmap_lock);
     while (unused != nullptr) {
         vfd_mapping *mapping = unused;
         unused = mapping->next_unused;
@@ -331,7 +392,7 @@ void darwin_vfd_munmap(void *address, size_t size) {
     release_range(start, start + length);
 }
 
-bool darwin_vfd_single_extent(int fd, size_t size, int *image_fd_out, off_t *offset_out) {
+static bool single_extent(int fd, size_t size, int *image_fd_out, off_t *offset_out) {
     darwin_vfd_file file;
     return darwin_vfd_get_file(fd, &file) &&
            fs_client_single_extent(file.client, file.ino, size, image_fd_out, offset_out);
@@ -340,16 +401,26 @@ bool darwin_vfd_single_extent(int fd, size_t size, int *image_fd_out, off_t *off
 void *darwin_fd_map(int fd, size_t size) {
     int image_fd = -1;
     off_t offset = 0;
-    if (darwin_vfd_single_extent(fd, size, &image_fd, &offset)) {
+    if (single_extent(fd, size, &image_fd, &offset)) {
         return raw_map(nullptr, size, PROT_READ, MAP_PRIVATE, image_fd, offset);
     }
     return darwin_vfd_is_virtual(fd) ? darwin_vfd_mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0)
                                      : raw_map(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
 }
+DARWIN_ENTRY(darwin_fd_map)
 
 void darwin_fd_unmap(void *address, size_t size) {
     darwin_vfd_munmap(address, size);
     raw_unmap(address, size);
+}
+DARWIN_ENTRY(darwin_fd_unmap)
+
+// No signal ends it.
+static int sync_memory(void *address, size_t size, int flags) {
+    darwin_gate_rest();
+    int result = msync(address, size, flags);
+    darwin_gate_resume();
+    return result;
 }
 
 bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
@@ -363,7 +434,7 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
 
     size_t capacity = sizeof(stack_files) / sizeof(*stack_files);
     size_t count = 0;
-    darwin_unfair_lock(&mmap_lock);
+    os_unfair_lock_lock(&mmap_lock);
     vfd_mmap_entry *entry;
     for (size_t i = 0; (entry = entry_at_locked(i)) != nullptr; ++i) {
         const vfd_mapping *mapping = entry->mapping;
@@ -373,7 +444,7 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
         if (count == capacity) {
             bool on_stack = files == stack_files;
             capacity *= 2;
-            files = reallocf(on_stack ? nullptr : files, capacity * sizeof(*files));
+            files = runtime_reallocf(on_stack ? nullptr : files, capacity * sizeof(*files));
             if (files == nullptr) {
                 break;
             }
@@ -384,12 +455,12 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
         files[count].device = mapping->device;
         files[count++].ino = mapping->ino;
     }
-    darwin_unfair_unlock(&mmap_lock);
+    os_unfair_lock_unlock(&mmap_lock);
     if (count == 0) {
         return false;
     }
     int error = files == nullptr ? ENOMEM : 0;
-    if (error == 0 && msync(address, size, flags) != 0) {
+    if (error == 0 && sync_memory(address, size, flags) != 0) {
         error = errno;
     }
     if (error == 0) {
@@ -399,7 +470,7 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
         }
     }
     if (files != stack_files) {
-        free(files);
+        runtime_free(files);
     }
     int res = error != 0 ? shim_fail(error) : 0;
     if (result_out) {
@@ -411,36 +482,28 @@ bool darwin_vfd_msync(void *address, size_t size, int flags, int *result_out) {
 void darwin_vfd_reset_mmaps(void) {
     darwin_host_paths_reset();
     release_range(0, UINTPTR_MAX);
-    darwin_unfair_lock(&mmap_lock);
+    os_unfair_lock_lock(&mmap_lock);
     mmap_ext = nullptr;
     mmap_ext_cap = 0;
     memset(mmap_inline, 0, sizeof(mmap_inline));
-    darwin_unfair_unlock(&mmap_lock);
+    os_unfair_lock_unlock(&mmap_lock);
 }
+DARWIN_ENTRY(darwin_vfd_reset_mmaps)
 
-void darwin_vfd_lock_mmaps(void) {
-    darwin_unfair_lock(&mmap_lock);
-}
-
-void darwin_vfd_unlock_mmaps(void) {
-    darwin_unfair_unlock(&mmap_lock);
-}
-
-void darwin_vfd_post_fork_reset_mmaps(void) {
-    mmap_lock = OS_UNFAIR_LOCK_INIT;
-}
-
+#ifndef DARWIN_WORKER
 static int shim_munmap(void *address, size_t size) {
     darwin_vfd_munmap(address, size);
-    return munmap(address, size);
+    int result = munmap(address, size);
+    return result;
 }
-DARWIN_SHIM(munmap)
+DARWIN_CALL(munmap)
+#endif
 
 static int shim_msync(void *address, size_t size, int flags) {
     int result = 0;
     if (darwin_vfd_msync(address, size, flags, &result)) {
         return result;
     }
-    return msync(address, size, flags);
+    return sync_memory(address, size, flags);
 }
-DARWIN_SHIM(msync)
+DARWIN_CALL_CANCELABLE(msync)

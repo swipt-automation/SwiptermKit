@@ -260,6 +260,7 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
         }
         worker_account(broker, worker, -1);
         worker->recycling = false;
+        worker->recycled = true;
         worker->state = WORKER_IDLE;
         worker->idle_since = broker_now();
         worker_account(broker, worker, +1);
@@ -339,7 +340,7 @@ void workers_replenish(darwin_broker *broker) {
     if (broker->stopping) {
         return;
     }
-    size_t queued = 0;
+    size_t queued = 0, need_new = 0;
     claim *claim, *next;
     TAILQ_FOREACH_SAFE(claim, &broker->claims, entry, next) {
         if (claim->state != CLAIM_QUEUED) {
@@ -349,7 +350,7 @@ void workers_replenish(darwin_broker *broker) {
         bool incompatible = false;
         worker *item;
         TAILQ_FOREACH(item, &broker->workers, entry) {
-            if (item->state != WORKER_IDLE || item->killed) {
+            if (item->state != WORKER_IDLE || item->killed || (claim->needs_new_worker && item->recycled)) {
                 continue;
             }
             // A fork restores pointers into the shared cache, which moves when the system replaces it.
@@ -367,11 +368,12 @@ void workers_replenish(darwin_broker *broker) {
             claim_fail(broker, claim, EAGAIN, nullptr);
         } else {
             ++queued;
+            need_new += claim->needs_new_worker;
         }
     }
     size_t wanted = queued + (broker->launch_paused ? 0 : broker->idle_target);
     for (size_t have = broker->idle_workers_count + broker->launching_workers_count + broker->recycling_workers_count;
-         have < wanted; ++have) {
+         have < wanted || broker->launching_workers_count < need_new; ++have) {
         if (!launch(broker)) {
             break;
         }
@@ -591,8 +593,12 @@ void claim_ready(darwin_broker *broker, worker *worker, broker_message *message)
         const broker_exit *failure = message->data;
         char *text = broker_message_copy_text(message, sizeof(*failure));
         bool take_file_emfile = failure->status == EMFILE && text && strstr(text, "receive descriptor") != nullptr;
-        if (take_file_emfile && claim->emfile_retries < 2) {
-            ++claim->emfile_retries;
+        bool in_the_way = claim->kind == DARWIN_ASSIGNMENT_FORK && worker->recycled &&
+                          (failure->status == EEXIST || (failure->status == EAGAIN && text &&
+                                                         strstr(text, "code of this worker is in the way") != nullptr));
+        if (in_the_way || (take_file_emfile && claim->emfile_retries < 2)) {
+            claim->needs_new_worker |= in_the_way;
+            claim->emfile_retries += !in_the_way;
             claim->worker = nullptr;
             claim->state = CLAIM_QUEUED;
             worker_kill(broker, worker);

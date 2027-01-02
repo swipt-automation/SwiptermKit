@@ -1,9 +1,9 @@
 #include "shared/identity.h"
 
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 
 #include <TargetConditionals.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/param.h>
@@ -56,7 +56,8 @@ static void identity_init(void) {
 }
 
 const darwin_identity *darwin_identity_current(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, identity_init);
+    static darwin_once once;
+    darwin_run_once(&once, identity_init);
     return &identity;
 }
+DARWIN_ENTRY(darwin_identity_current)

@@ -8,11 +8,13 @@
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
+#include "shared/log.h"
 
 #include <TargetConditionals.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -108,9 +110,9 @@ static darwin_host_library *named_locked(const char *path) {
 darwin_host_library *darwin_host_library_named(const char *name) {
     char path[DARWIN_PATH_MAX];
     darwin_host_library_path(name, path, sizeof(path));
-    darwin_mutex_lock(&darwin_locks.host_library);
+    pthread_mutex_lock(&darwin_locks.host_library);
     darwin_host_library *library = named_locked(path);
-    darwin_mutex_unlock(&darwin_locks.host_library);
+    pthread_mutex_unlock(&darwin_locks.host_library);
     return library;
 }
 
@@ -126,66 +128,90 @@ bool darwin_host_library_is_mapped(const char *host_executable) {
 }
 DARWIN_SHIM_AS(swipterm_host_library_is_mapped, darwin_host_library_is_mapped)
 
-darwin_host_library *darwin_host_library_open(const char *name) {
-    darwin_host_library *library = darwin_host_library_named(name);
-    if (library != nullptr) {
-        return library;
+static int load(const char *path, int mode, void **handle, char **error_message) {
+    int error = strcmp(path, "/usr/lib/libSystem.B.dylib") == 0 ? 0 : darwin_host_calls_prepare(path, error_message);
+    *handle = error == 0 ? dlopen(path, mode) : nullptr;
+    return error;
+}
+
+void *darwin_host_dlopen(const char *path, int mode) {
+    void *handle;
+    char *message = nullptr;
+    if (load(path, mode, &handle, &message) != 0) {
+        darwin_log("dyld: %s\n", message);
+        process_free(message);
+    }
+    return handle;
+}
+
+int darwin_host_library_open(const char *name, darwin_host_library **out, char **error_message) {
+    *out = darwin_host_library_named(name);
+    if (*out != nullptr) {
+        return 0;
     }
     char path[DARWIN_PATH_MAX];
     darwin_host_library_path(name, path, sizeof(path));
-    bool cached = _dyld_shared_cache_contains_path(path);
-    void *handle = cached ? dlopen(path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST) : nullptr;
-    if (handle == nullptr) {
-        return nullptr;
+    if (!_dyld_shared_cache_contains_path(path)) {
+        return 0;
     }
-    darwin_mutex_lock(&darwin_locks.host_library);
-    library = named_locked(path);
+    void *handle;
+    int error = load(path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST, &handle, error_message);
+    if (handle == nullptr) {
+        return error;
+    }
+    pthread_mutex_lock(&darwin_locks.host_library);
+    darwin_host_library *library = named_locked(path);
     if (library == nullptr) {
-        library = calloc(1, sizeof(*library));
-        library->path = strdup(path);
+        library = runtime_calloc(1, sizeof(*library));
+        library->path = runtime_strdup(path);
         library->handle = handle;
         handle = nullptr;
-        libraries = realloc(libraries, (library_count + 1) * sizeof(*libraries));
+        libraries = runtime_realloc(libraries, (library_count + 1) * sizeof(*libraries));
         libraries[library_count++] = library;
     }
-    darwin_mutex_unlock(&darwin_locks.host_library);
+    pthread_mutex_unlock(&darwin_locks.host_library);
     if (handle != nullptr) {
         dlclose(handle);
     }
-    return library;
+    *out = library;
+    return 0;
 }
 
 darwin_host_library *darwin_host_library_for_handle(const void *handle) {
-    darwin_mutex_lock(&darwin_locks.host_library);
+    pthread_mutex_lock(&darwin_locks.host_library);
     darwin_host_library *found = nullptr;
     for (size_t i = 0; i < library_count && found == nullptr; ++i) {
         if (handle == libraries[i] || handle == &libraries[i]->private_handle) {
             found = libraries[i];
         }
     }
-    darwin_mutex_unlock(&darwin_locks.host_library);
+    pthread_mutex_unlock(&darwin_locks.host_library);
     return found;
 }
 
 void *darwin_host_library_handle(darwin_host_library *library) {
 #ifdef DARWIN_WORKER
     if (library->handle == nullptr) {
-        library->handle = dlopen(library->path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST);
+        library->handle = darwin_host_dlopen(library->path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST);
     }
 #endif
     return library->handle;
 }
 
 #ifdef DARWIN_WORKER
-void darwin_host_libraries_restored(void) {
+int darwin_host_libraries_restored(char **error_message) {
     // A mapped library must have run its initializers before the program calls it again.
     for (size_t i = 0; i < library_count; ++i) {
         darwin_host_library *library = libraries[i];
         library->handle = nullptr;
         if (library->mappings != 0) {
-            darwin_host_library_handle(library);
+            int error = load(library->path, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST, &library->handle, error_message);
+            if (error != 0) {
+                return error;
+            }
         }
     }
+    return 0;
 }
 #endif
 
@@ -195,7 +221,6 @@ void darwin_host_library_map(darwin_host_library *library, bool local) {
         library->local = local;
         TAILQ_INSERT_TAIL(&darwin_mapped_hosts, library, mapping);
         if (library->handle != darwin_libsystem_handle) {
-            darwin_host_calls_install();
             darwin_foundation_install();
         }
         // Either writes messages to the standard error by itself.

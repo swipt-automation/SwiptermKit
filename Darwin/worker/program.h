@@ -32,7 +32,12 @@ int program_launch(darwin_assignment *assignment, char **error_message);
 void program_discard(void);
 void program_close_files(bool only_close_on_exec);
 void program_reset_limits(void);
+// The limits of the process, and whether the program changed one.
+extern struct rlimit program_limits[RLIM_NLIMITS];
+extern bool program_limits_changed;
 void program_limit_changed(int resource, const struct rlimit *limit);
+// Descriptors that the system opened in the process before the first program.
+extern fd_set program_host_files;
 // Remembers the descriptors that belong to the process instead of a program.
 void program_record_files(void);
 uint64_t program_host_fd_mask(void);
@@ -42,5 +47,3 @@ void program_host_file_closed(int fd);
 bool program_guarded_fd_type(int fd, uint32_t type);
 bool program_guarded_fd(int fd);
 bool program_has_guarded_files(void);
-bool program_prepare_replace(void);
-int worker_exec_move(const launch_program *launch, const launch_fd *fds, const payload_ports *ports);

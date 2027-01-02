@@ -609,13 +609,16 @@ static void begin_claim(darwin_broker *broker, process *process, broker_message 
     message->port_count = 0;
 }
 
-static int make_attachment(darwin_fs_attachment *attachment, mach_port_t ports[5]) {
+enum : size_t { ATTACHMENT_PORTS = 6 };
+
+static int make_attachment(darwin_fs_attachment *attachment, mach_port_t ports[ATTACHMENT_PORTS]) {
     ports[0] = attachment->shm_ro_entry;
     ports[1] = attachment->ring_rw_entry;
+    ports[2] = attachment->offsets_entry;
     const int files[] = {attachment->doorbell_fd, attachment->vnode_fd, attachment->image_ro_fd};
     int error = 0;
     for (size_t index = 0; index < 3; ++index) {
-        if (!error && fileport_makeport(files[index], &ports[2 + index]) < 0) {
+        if (!error && fileport_makeport(files[index], &ports[3 + index]) < 0) {
             error = errno;
         }
         close(files[index]);
@@ -632,7 +635,7 @@ static void attach_volume(darwin_broker *broker, worker *requester, dev_t device
     dispatch_group_async(broker->requests, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         struct request reply = request;
         darwin_fs_attachment attachment;
-        mach_port_t ports[5] = {};
+        mach_port_t ports[ATTACHMENT_PORTS] = {};
         int error = broker->options.fs_attach_worker(broker->options.context, worker_id, device, &attachment);
         if (!error) {
             error = make_attachment(&attachment, ports);
@@ -651,10 +654,11 @@ static void attach_volume(darwin_broker *broker, worker *requester, dev_t device
         } else {
             broker_fs_attachment sizes = {.shm_size = attachment.shm_size, .ring_size = attachment.ring_size};
             broker_reply_message(
-                &reply, (broker_message){.data = &sizes, .size = sizeof(sizes), .ports = ports, .port_count = 5},
+                &reply,
+                (broker_message){.data = &sizes, .size = sizeof(sizes), .ports = ports, .port_count = ATTACHMENT_PORTS},
                 MACH_MSG_TYPE_COPY_SEND);
         }
-        for (size_t index = 0; index < 5; ++index) {
+        for (size_t index = 0; index < ATTACHMENT_PORTS; ++index) {
             broker_right_release(&ports[index]);
         }
     });
@@ -667,30 +671,6 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
     }
     broker_sign_prepare options;
     memcpy(&options, message->data, sizeof(options));
-    if (!broker->options.sign) {
-        image_key key = {
-            .kind = IMAGE_KEY_STAT,
-            .stat =
-                {
-                    .dev = options.dev,
-                    .ino = options.ino,
-                    .file_size = options.file_size,
-                    .mtime_sec = options.mtime_sec,
-                    .mtime_nsec = options.mtime_nsec,
-                    .ctime_sec = options.ctime_sec,
-                    .ctime_nsec = options.ctime_nsec,
-                    .slice_offset = options.offset,
-                    .slice_size = options.size,
-                },
-        };
-        broker_sign_reply reply_data = {};
-        if (options.vmsize) {
-            slots_acquire(broker, requester, &key, options.vmsize, &reply_data.image_id, &reply_data.slot_base,
-                          &reply_data.slot_size);
-        }
-        broker_reply(&request, 0, &reply_data, sizeof(reply_data));
-        return;
-    }
     int source = -1;
     if (message->port_count > 0) {
         source = fileport_makefd(message->ports[0]);
@@ -715,7 +695,7 @@ static void sign(darwin_broker *broker, worker *requester, const broker_message 
         mach_port_t port = MACH_PORT_NULL;
         broker_sign_reply reply_data = {};
         if (!error) {
-            image_key key = {.kind = IMAGE_KEY_SHA256};
+            image_key key;
             memcpy(key.sha256, digest, sizeof(digest));
             uint64_t signed_vmsize = 0;
             bool cached = false;

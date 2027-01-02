@@ -1,5 +1,6 @@
 #include "broker/message.h"
 #include "runner/filesystem/host_files.h"
+#include "shared/allocation.h"
 #include "worker/events.h"
 #include "worker/process.h"
 #include "worker/shim.h"
@@ -48,7 +49,7 @@ static void close_receiver(process_source *watch) {
 
 static void dispose_receiver(void *context) {
     close_receiver(context);
-    free(context);
+    process_free(context);
 }
 
 static process_source *process_watch(dispatch_source_t source) {
@@ -66,9 +67,9 @@ static dispatch_source_t shim_dispatch_source_create(dispatch_source_type_t type
     if (!handle || !mask || (mask & ~flags)) {
         return nil;
     }
-    process_source *watch = calloc(1, sizeof(*watch));
+    process_source *watch = process_calloc(1, sizeof(*watch));
     if (!watch || mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &watch->port) != KERN_SUCCESS) {
-        free(watch);
+        process_free(watch);
         return nil;
     }
     watch->handle = handle;

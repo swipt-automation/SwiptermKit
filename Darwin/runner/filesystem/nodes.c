@@ -4,6 +4,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "shared/descriptors.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -62,6 +63,7 @@ bool darwin_node_permits(const darwin_node *node, darwin_access access) {
     };
     return darwin_sandbox_permits(operations[access], node, node->host.st_mode);
 }
+DARWIN_ENTRY(darwin_node_permits)
 
 bool darwin_node_permits_create(const darwin_node *node, mode_t type) {
     if (node->exists) {
@@ -84,6 +86,7 @@ bool darwin_node_permits_create(const darwin_node *node, mode_t type) {
     }
     return true;
 }
+DARWIN_ENTRY(darwin_node_permits_create)
 
 int darwin_node_stat(const darwin_node *node, struct stat *info) {
     if (!node->exists) {
@@ -92,6 +95,7 @@ int darwin_node_stat(const darwin_node *node, struct stat *info) {
     }
     return darwin_node_ops(node)->stat(node, -1, info);
 }
+DARWIN_ENTRY(darwin_node_stat)
 
 int darwin_node_access(const darwin_node *node, int mode, bool effective) {
     if (!node->exists) {
@@ -116,6 +120,7 @@ int darwin_node_access(const darwin_node *node, int mode, bool effective) {
     }
     return 0;
 }
+DARWIN_ENTRY(darwin_node_access)
 
 bool darwin_node_writable(const darwin_node *node, const char *operation) {
     if ((node->mount->options.flags & MNT_RDONLY) != 0) {
@@ -130,10 +135,12 @@ bool darwin_fd_writable(int fd, const char *operation, darwin_node *node) {
     bool need_path = !darwin_vfd_is_virtual(fd) || darwin_sandbox_profile() != nullptr;
     return darwin_fd_find(fd, node, need_path) && (node->mount == nullptr || darwin_node_writable(node, operation));
 }
+DARWIN_ENTRY(darwin_fd_writable)
 
 bool darwin_node_lookup(int dirfd, const char *path, bool follow, darwin_access access, darwin_node *node) {
     return darwin_node_resolve_at(dirfd, path, follow, node) && darwin_node_permits(node, access);
 }
+DARWIN_ENTRY(darwin_node_lookup)
 
 bool darwin_node_lookup_create(int dirfd, const char *path, mode_t type, darwin_node *node) {
     return darwin_node_resolve_open_at(dirfd, path, O_CREAT | O_EXCL, node) && darwin_node_permits_create(node, type);
@@ -146,3 +153,4 @@ darwin_attr darwin_node_new_attr(const darwin_node *node, mode_t mode) {
         .mode = (mode & S_IFMT) | (mode & ALLPERMS & ~darwin_current_umask()),
     };
 }
+DARWIN_ENTRY(darwin_node_new_attr)

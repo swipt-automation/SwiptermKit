@@ -2,10 +2,10 @@
 #include "runner/loader/image.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
-#include "shared/hold.h"
 
 #import <CoreData/CoreData.h>
 #import <objc/runtime.h>
+#include <pthread.h>
 #include <string.h>
 
 #define CORE_DATA "/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData"
@@ -89,7 +89,7 @@ static void prepare_model(void) {
 
 static const void *model_class(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, prepare_model);
+    pthread_once(&once, prepare_model);
     return (__bridge const void *)objc_lookUpClass("NSManagedObjectModel");
 }
 DARWIN_OVERRIDE(CORE_DATA, "_OBJC_CLASS_$_NSManagedObjectModel", .resolve = model_class)
@@ -136,7 +136,7 @@ static void prepare_store(void) {
 
 static const void *store_user(const char *name) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, prepare_store);
+    pthread_once(&once, prepare_store);
     return (__bridge const void *)objc_lookUpClass(name);
 }
 

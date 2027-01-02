@@ -3,8 +3,9 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/root.h"
 #include "runner/runtime.h"
-#include "runner/services/control.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
 #include "shared/descriptors.h"
 #include "shared/fs_client.h"
 #include "shared/ipc.h"
@@ -14,11 +15,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 
 static int mount_request(ipc_packet *request, pid_t *busy) {
-    uint64_t reply = darwin_control_request(request);
+    uint64_t reply = ipc_request(&darwin_runtime, request);
     ipc_dispose(request);
     if (busy != nullptr) {
         *busy = (pid_t)(reply >> 32);
@@ -31,13 +31,18 @@ static int mount_request(ipc_packet *request, pid_t *busy) {
 }
 
 static int mount_directory(const char *source, const char *path, uid_t owner, dev_t device, int flags) {
+    char directory[DARWIN_PATH_MAX], place[DARWIN_PATH_MAX];
+    if (!copyin_string(source, directory, sizeof(directory)) || !copyin_string(path, place, sizeof(place))) {
+        return -1;
+    }
     ipc_packet request = {.header = {.kind = IPC_MOUNT, .id = (uint32_t)device | (uint64_t)owner << 32}};
     ipc_append(&request, &flags, sizeof(flags));
-    ipc_add_string(&request, source);
-    ipc_add_string(&request, path);
+    ipc_add_string(&request, directory);
+    ipc_add_string(&request, place);
     return mount_request(&request, nullptr);
 }
-DARWIN_SHIM_AS(swipterm_mount, mount_directory)
+DARWIN_ENTRY(mount_directory)
+DARWIN_CALL_AS(swipterm_mount, mount_directory)
 
 static int unmount_volume(const char *path, int flags, pid_t *busy) {
     dev_t device = darwin_mount_device(path, flags);
@@ -48,14 +53,17 @@ static int unmount_volume(const char *path, int flags, pid_t *busy) {
         fs_client_drain_async(client);
     }
     uint64_t id = (uint32_t)device | (uint64_t)(flags & MNT_FORCE) << 32;
-    return mount_request(&(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = id}}, busy);
+    pid_t holder;
+    int result = mount_request(&(ipc_packet){.header = {.kind = IPC_UNMOUNT, .id = id}}, &holder);
+    return busy == nullptr || copyout(&holder, busy, sizeof(holder)) ? result : -1;
 }
-DARWIN_SHIM_AS(swipterm_unmount, unmount_volume)
+DARWIN_ENTRY(unmount_volume)
+DARWIN_CALL_AS(swipterm_unmount, unmount_volume)
 
 static int shim_unmount(const char *path, int flags) {
     return unmount_volume(path, flags, nullptr);
 }
-DARWIN_SHIM(unmount)
+DARWIN_CALL(unmount)
 
 static void statfs_place(const darwin_mount *mount, struct statfs *info) {
     mount = mount->volume;
@@ -92,10 +100,11 @@ int shim_statfs(const char *path, struct statfs *info) {
     if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node)) {
         return -1;
     }
-    return darwin_node_statfs(&node, info);
+    struct statfs found;
+    return darwin_node_statfs(&node, &found) == 0 && copyout(&found, info, sizeof(found)) ? 0 : -1;
 }
-DARWIN_SHIM(statfs)
-DARWIN_SHIM_AS(statfs64, shim_statfs)
+DARWIN_CALL(statfs)
+DARWIN_CALL_AS(statfs64, shim_statfs)
 
 int darwin_fd_statfs(int fd, struct statfs *info) {
     DARWIN_NODE(node);
@@ -104,16 +113,18 @@ int darwin_fd_statfs(int fd, struct statfs *info) {
     }
     // A mount of the host can be a single file, which the host may not tell about.
     const darwin_volume_ops *ops = darwin_node_ops(&node);
-    if ((ops->host_files ? fstatfs(fd, info) : ops->statfs(node.mount, info)) != 0) {
+    struct statfs found;
+    if ((ops->host_files ? fstatfs(fd, &found) : ops->statfs(node.mount, &found)) != 0) {
         return -1;
     }
     if (node.mount != nullptr) {
-        statfs_place(node.mount, info);
+        statfs_place(node.mount, &found);
     }
-    return 0;
+    return copyout(&found, info, sizeof(found)) ? 0 : -1;
 }
-DARWIN_SHIM_AS(fstatfs, darwin_fd_statfs)
-DARWIN_SHIM_AS(fstatfs64, darwin_fd_statfs)
+DARWIN_ENTRY(darwin_fd_statfs)
+DARWIN_CALL_AS(fstatfs, darwin_fd_statfs)
+DARWIN_CALL_AS(fstatfs64, darwin_fd_statfs)
 
 static int mount_compare(const void *left, const void *right) {
     return strcmp((*(darwin_mount *const *)left)->guest, (*(darwin_mount *const *)right)->guest);
@@ -122,29 +133,33 @@ static int mount_compare(const void *left, const void *right) {
 static int mounts_list(struct statfs *out, size_t capacity, bool images) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
     size_t count = mounts->count;
-    darwin_mount **sorted = malloc(count * sizeof(*sorted));
+    darwin_mount **sorted = runtime_malloc(count * sizeof(*sorted));
     memcpy(sorted, mounts->entries, count * sizeof(*sorted));
     qsort(sorted, count, sizeof(*sorted), mount_compare);
     size_t total = 0;
     struct statfs info;
-    for (size_t index = 0; index < count; ++index) {
+    bool copied = true;
+    for (size_t index = 0; copied && index < count; ++index) {
         if (!sorted[index]->directory || sorted[index]->volume != sorted[index] ||
             (images && sorted[index]->ops->host_files) || statfs_mount(sorted[index], &info) != 0) {
             continue;
         }
         if (total < capacity) {
-            out[total] = info;
+            copied = copyout(&info, &out[total], sizeof(info));
         }
         total++;
     }
-    free(sorted);
+    int saved = errno;
+    runtime_free(sorted);
     darwin_mounts_release(mounts);
-    return (int)total;
+    errno = saved;
+    return copied ? (int)total : -1;
 }
 
 int darwin_images_statfs(struct statfs *out, size_t capacity) {
     return mounts_list(out, capacity, true);
 }
+DARWIN_ENTRY(darwin_images_statfs)
 
 bool darwin_image_mount_point(dev_t device, char path[MNAMELEN]) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
@@ -173,96 +188,22 @@ int shim_getfsstat(struct statfs *buffer, int size, int mode) {
     (void)mode;
     size_t capacity = buffer == nullptr || size < 0 ? 0 : (size_t)size / sizeof(struct statfs);
     int total = mounts_list(buffer, capacity, false);
-    return buffer == nullptr ? total : (int)((size_t)total < capacity ? (size_t)total : capacity);
+    return buffer == nullptr || total < 0 ? total : (int)((size_t)total < capacity ? (size_t)total : capacity);
 }
-DARWIN_SHIM(getfsstat)
-DARWIN_SHIM_AS(getfsstat64, shim_getfsstat)
+DARWIN_CALL(getfsstat)
+DARWIN_CALL_AS(getfsstat64, shim_getfsstat)
 
-int shim_getmntinfo_r_np(struct statfs **result, int mode) {
-    (void)mode;
-    int total = mounts_list(nullptr, 0, false);
-    struct statfs *list = malloc((size_t)total * sizeof(*list));
-    if (list == nullptr) {
-        return 0;
-    }
-    int capacity = total;
-    total = mounts_list(list, (size_t)capacity, false);
-    total = total < capacity ? total : capacity;
-    *result = list;
-    return total;
-}
-DARWIN_SHIM(getmntinfo_r_np)
-
-int shim_getmntinfo(struct statfs **result, int mode) {
-    static struct statfs *mount_info;
-    struct statfs *list = nullptr;
-    int total = shim_getmntinfo_r_np(&list, mode);
-    if (total == 0) {
-        return 0;
-    }
-    free(mount_info);
-    mount_info = list;
-    *result = list;
-    return total;
-}
-DARWIN_SHIM(getmntinfo)
-DARWIN_SHIM_AS(getmntinfo64, shim_getmntinfo)
-
-static void statvfs_from(const struct statfs *source, struct statvfs *info) {
-    uint64_t blocks = source->f_blocks;
-    uint64_t free_blocks = source->f_bfree;
-    uint64_t available = source->f_bavail;
-    unsigned long fragment = source->f_bsize;
-    while (blocks > UINT_MAX) {
-        blocks >>= 1;
-        free_blocks >>= 1;
-        available >>= 1;
-        fragment <<= 1;
-    }
-    *info = (struct statvfs){
-        .f_bsize = source->f_iosize,
-        .f_frsize = fragment,
-        .f_blocks = (fsblkcnt_t)blocks,
-        .f_bfree = (fsblkcnt_t)free_blocks,
-        .f_bavail = (fsblkcnt_t)available,
-        .f_files = (fsfilcnt_t)(source->f_files > UINT_MAX ? UINT_MAX : source->f_files),
-        .f_ffree = (fsfilcnt_t)(source->f_ffree > UINT_MAX ? UINT_MAX : source->f_ffree),
-        .f_favail = (fsfilcnt_t)(source->f_ffree > UINT_MAX ? UINT_MAX : source->f_ffree),
-        .f_fsid = (unsigned long)source->f_fsid.val[0],
-        .f_flag = ((source->f_flags & MNT_RDONLY) != 0 ? ST_RDONLY : 0) |
-                  ((source->f_flags & MNT_NOSUID) != 0 ? ST_NOSUID : 0),
-        .f_namemax = NAME_MAX,
-    };
-}
-
-int shim_statvfs(const char *path, struct statvfs *info) {
-    DARWIN_NODE(node);
-    struct statfs source;
-    if (!darwin_node_resolve_at(AT_FDCWD, path, true, &node) || darwin_node_statfs(&node, &source) != 0) {
+ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *volume, uint64_t object) {
+    fsid_t fsid;
+    if (!copyin(volume, &fsid, sizeof(fsid))) {
         return -1;
     }
-    statvfs_from(&source, info);
-    return 0;
-}
-DARWIN_SHIM(statvfs)
-
-int shim_fstatvfs(int fd, struct statvfs *info) {
-    struct statfs source;
-    int result = darwin_fd_statfs(fd, &source);
-    if (result == 0) {
-        statvfs_from(&source, info);
-    }
-    return result;
-}
-DARWIN_SHIM(fstatvfs)
-
-ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object) {
     darwin_mounts *mounts = darwin_mounts_acquire(&darwin_runtime);
     char guest[DARWIN_PATH_MAX];
     bool found = false;
     for (size_t index = 0; index < mounts->count && !found; ++index) {
         const darwin_mount *mount = mounts->entries[index];
-        found = (int32_t)mount->device == fsid->val[0] && mount->ops->path_of_inode(mounts, mount, object, guest) == 0;
+        found = (int32_t)mount->device == fsid.val[0] && mount->ops->path_of_inode(mounts, mount, object, guest) == 0;
     }
     darwin_mounts_release(mounts);
     if (!found) {
@@ -275,7 +216,6 @@ ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object)
         errno = ENOSPC;
         return -1;
     }
-    memcpy(buffer, guest, length);
-    return (ssize_t)length;
+    return copyout(guest, buffer, length) ? (ssize_t)length : -1;
 }
-DARWIN_SHIM(fsgetpath)
+DARWIN_CALL(fsgetpath)

@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/clock_types.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,7 +25,6 @@
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <time.h>
-#include <mach/clock_types.h>
 #include <unistd.h>
 
 enum : uint32_t {
@@ -35,6 +35,12 @@ enum : uint32_t {
 enum : uint64_t {
     COMMIT_INTERVAL_NS = 2 * NSEC_PER_SEC,
     STORE_INTERVAL_NS = 2 * NSEC_PER_SEC,
+};
+
+// The limits for copies that nobody uses.
+enum : uint64_t {
+    UNUSED_COPIES_MAX = 64,
+    UNUSED_COPIES_SIZE_MAX = 512ull << 20,
 };
 
 // The last place of a directory that was removed while it was open.
@@ -64,6 +70,9 @@ typedef struct materialized {
     bool filling;
     bool storing;
     int error;
+    // Since when nobody uses the copy, which stays for the next one until the file changes, and what it takes up.
+    uint64_t unused_since;
+    uint64_t unused_size;
     char path[PATH_MAX];
 } materialized;
 
@@ -131,6 +140,7 @@ struct darwin_fs_volume {
 
     materialized *copies;
     LIST_HEAD(, stand_in) stand_ins;
+    LIST_HEAD(, darwin_fs_writer) writers;
     // Tells when host code writes to a copy, or -1.
     int host_events;
     // Whether the last writer of a copy is gone.
@@ -985,16 +995,7 @@ static bool copy_idle(const materialized *copy) {
     return copy != nullptr && copy->readers + copy->writers == 0 && !copy->filling && !copy->storing;
 }
 
-// Frees the copy if nobody holds it, except for one with changes that the image may not have.
-static void copy_reclaim(darwin_fs_volume *v, materialized *copy) {
-    // The image may belong to another process now. darwin_fs_volume_resume makes up for it.
-    if (v->suspended || copy_leads(copy)) {
-        v->copies_released = true;
-        return;
-    }
-    if (!copy_idle(copy)) {
-        return;
-    }
+static void copy_drop(darwin_fs_volume *v, materialized *copy) {
     materialized **link = &v->copies;
     while (*link != copy) {
         link = &(*link)->next;
@@ -1004,6 +1005,60 @@ static void copy_reclaim(darwin_fs_volume *v, materialized *copy) {
     copy_free(copy);
     shm_publish_inode(v, ino, nullptr, SHM_EXT_CLEAR);
     darwin_fs_unhold(v, ino);
+}
+
+static void copies_trim(darwin_fs_volume *v) {
+    for (;;) {
+        uint64_t count = 0;
+        uint64_t size = 0;
+        materialized *oldest = nullptr;
+        for (materialized *copy = v->copies; copy != nullptr; copy = copy->next) {
+            if (copy->unused_since == 0) {
+                continue;
+            }
+            ++count;
+            size += copy->unused_size;
+            if (oldest == nullptr || copy->unused_since < oldest->unused_since) {
+                oldest = copy;
+            }
+        }
+        if (count <= UNUSED_COPIES_MAX && size <= UNUSED_COPIES_SIZE_MAX) {
+            return;
+        }
+        copy_drop(v, oldest);
+    }
+}
+
+// Finds the copy that changes of the content have to reach as well.
+static materialized *copy_to_change(darwin_fs_volume *v, apfs_ino_t ino) {
+    materialized *copy = find_copy(v, ino);
+    if (copy != nullptr && copy->unused_since != 0) {
+        copy_drop(v, copy);
+        return nullptr;
+    }
+    return copy;
+}
+
+// Lets go of the copy if nobody holds it, except for one with changes that the image may not have.
+static void copy_reclaim(darwin_fs_volume *v, materialized *copy) {
+    // The image may belong to another process now. darwin_fs_volume_resume makes up for it.
+    if (v->suspended || copy_leads(copy)) {
+        v->copies_released = true;
+        return;
+    }
+    if (!copy_idle(copy)) {
+        return;
+    }
+    apfs_stat stat;
+    struct stat host;
+    if (copy->error != 0 || apfs_getattr(v->image, copy->ino, &stat) != 0 || (stat.flags & APFS_STAT_ORPHAN) != 0 ||
+        fstat(copy->fd, &host) != 0) {
+        copy_drop(v, copy);
+        return;
+    }
+    copy->unused_since = copy->unused_since ?: now_ns();
+    copy->unused_size = (uint64_t)host.st_blocks * S_BLKSIZE;
+    copies_trim(v);
 }
 
 static int copy_make(darwin_fs_volume *v, apfs_ino_t ino, const char *path, materialized **out) {
@@ -1027,6 +1082,14 @@ static int copy_make(darwin_fs_volume *v, apfs_ino_t ino, const char *path, mate
     v->copies = copy;
     *out = copy;
     return 0;
+}
+
+static int copy_set_times(const materialized *copy, const apfs_stat *stat) {
+    const struct timespec times[2] = {
+        {.tv_sec = (time_t)(stat->access_ns / NSEC_PER_SEC), .tv_nsec = (long)(stat->access_ns % NSEC_PER_SEC)},
+        {.tv_sec = (time_t)(stat->mod_ns / NSEC_PER_SEC), .tv_nsec = (long)(stat->mod_ns % NSEC_PER_SEC)},
+    };
+    return futimens(copy->fd, times) == 0 ? 0 : -errno;
 }
 
 // Others can change the file meanwhile, which reaches both the image and the copy.
@@ -1062,14 +1125,7 @@ static int copy_fill(darwin_fs_volume *v, const materialized *copy) {
     if (err == 0 && ftruncate(copy->fd, (off_t)stat.size) != 0) {
         err = -errno;
     }
-    if (err < 0) {
-        return err;
-    }
-    const struct timespec times[2] = {
-        {.tv_sec = (time_t)(stat.access_ns / NSEC_PER_SEC), .tv_nsec = (long)(stat.access_ns % NSEC_PER_SEC)},
-        {.tv_sec = (time_t)(stat.mod_ns / NSEC_PER_SEC), .tv_nsec = (long)(stat.mod_ns % NSEC_PER_SEC)},
-    };
-    return futimens(copy->fd, times) == 0 ? 0 : -errno;
+    return err < 0 ? err : copy_set_times(copy, &stat);
 }
 
 static int copies_list(const darwin_fs_volume *v, apfs_ino_t **inos, size_t *count) {
@@ -1123,6 +1179,7 @@ void darwin_fs_volume_store_copies(darwin_fs_volume *v) {
             }
             close(copy->stored);
             copy->stored = -1;
+            shm_publish_inode(v, copy->ino, nullptr, SHM_EXT_CLEAR);
         }
         copy_reclaim(v, copy);
     }
@@ -1135,10 +1192,16 @@ int darwin_fs_materialize(darwin_fs_volume *v, apfs_ino_t ino, bool writable, ch
     int err;
     if (copy != nullptr) {
         ++*(holders = writable ? &copy->writers : &copy->readers);
+        bool unused = copy->unused_since != 0;
+        copy->unused_since = 0;
         while ((err = wait_available(v, false)) == 0 && copy->filling) {
             pthread_cond_wait(&v->copy_cond, &v->lock);
         }
         err = err ?: copy->error;
+        apfs_stat stat;
+        if (err == 0 && unused) {
+            err = apfs_getattr(v->image, ino, &stat) ?: copy_set_times(copy, &stat);
+        }
     } else {
         apfs_stat stat;
         err = apfs_getattr(v->image, ino, &stat);
@@ -1625,6 +1688,7 @@ static void entry_removed(darwin_fs_volume *v, const apfs_stat *before) {
     if (stat_effective(v, before->ino, &stat) == 0 && (stat.flags & APFS_STAT_ORPHAN) == 0) {
         shm_publish_inode(v, before->ino, &stat, SHM_EXT_PRESERVE);
     } else {
+        copy_to_change(v, before->ino);
         shm_invalidate_inode(v, before->ino);
         char endpoint[PATH_MAX];
         if ((S_ISSOCK(before->mode) || S_ISFIFO(before->mode)) &&
@@ -1756,7 +1820,7 @@ ssize_t darwin_fs_read(darwin_fs_volume *v, apfs_ino_t ino, void *buffer, size_t
 // Without a descriptor the content goes to `offset`.
 static ssize_t write_content(darwin_fs_volume *v, apfs_ino_t ino, int descriptor, const void *buffer, size_t size,
                              uint64_t offset, uint64_t *file_size) {
-    const materialized *copy = find_copy(v, ino);
+    const materialized *copy = copy_to_change(v, ino);
     uint64_t old_size = watched_size(v, ino);
     apfs_stat stat = {};
     ssize_t n;
@@ -1799,7 +1863,7 @@ ssize_t darwin_fs_write_host(darwin_fs_volume *v, apfs_ino_t ino, int descriptor
 }
 
 int darwin_fs_truncate(darwin_fs_volume *v, apfs_ino_t ino, uint64_t size) {
-    const materialized *copy = find_copy(v, ino);
+    const materialized *copy = copy_to_change(v, ino);
     uint64_t old_size = watched_size(v, ino);
     int err = copy_leads(copy) ? 0 : apfs_setattr(v->image, ino, APFS_SETATTR_SIZE, &(apfs_stat){.size = size});
     if (err == 0 && copy != nullptr && ftruncate(copy->fd, (off_t)size) != 0) {
@@ -1815,8 +1879,41 @@ int darwin_fs_truncate(darwin_fs_volume *v, apfs_ino_t ino, uint64_t size) {
     return err;
 }
 
+void darwin_fs_writer_begin(darwin_fs_volume *v, darwin_fs_writer *writer, apfs_ino_t ino) {
+    if (writer->ino == 0) {
+        writer->ino = ino;
+        LIST_INSERT_HEAD(&v->writers, writer, link);
+    }
+}
+
+void darwin_fs_writer_end(darwin_fs_volume *v, darwin_fs_writer *writer) {
+    if (writer->ino != 0) {
+        writer->ino = 0;
+        LIST_REMOVE(writer, link);
+        pthread_cond_broadcast(&v->resume_cond);
+    }
+}
+
+bool darwin_fs_writer_waits(const darwin_fs_volume *v, const darwin_fs_writer *writer, apfs_ino_t ino) {
+    const darwin_fs_writer *other;
+    LIST_FOREACH(other, &v->writers, link) {
+        if (other != writer && other->ino == ino) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int darwin_fs_wait_writable(darwin_fs_volume *v, apfs_ino_t ino) {
+    while (!v->stopping && darwin_fs_writer_waits(v, nullptr, ino)) {
+        pthread_cond_wait(&v->resume_cond, &v->lock);
+        darwin_fs_volume_wait_resumed(v);
+    }
+    return v->stopping ? -EIO : 0;
+}
+
 int darwin_fs_punch_hole(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end) {
-    const materialized *copy = find_copy(v, ino);
+    const materialized *copy = copy_to_change(v, ino);
     int err = copy_leads(copy) ? 0 : apfs_punch_hole(v->image, ino, start, end);
     if (err == 0 && copy != nullptr &&
         fcntl(copy->fd, F_PUNCHHOLE, &(fpunchhole_t){.fp_offset = (off_t)start, .fp_length = (off_t)(end - start)}) !=
@@ -1964,10 +2061,11 @@ void darwin_fs_publish_extents(darwin_fs_volume *v, apfs_ino_t ino) {
 }
 
 int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end, apfs_extent *extents,
-                          size_t capacity, size_t *count) {
+                          size_t capacity, size_t *count, uint64_t *unmapped) {
     apfs_cache_shm_header *cache = (apfs_cache_shm_header *)((uint8_t *)v->shm + v->shm->block_cache_offset);
     const uint64_t committed = atomic_load_explicit(&cache->committed_xid, memory_order_relaxed);
     *count = 0;
+    *unmapped = 0;
     uint64_t offset = start;
     while (offset < end && *count < capacity) {
         apfs_extent found[32];
@@ -1979,6 +2077,10 @@ int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, u
             offset = extent->logical_offset + extent->length;
             const uint64_t first = DARWIN_PAGE_ROUND(MAX(extent->logical_offset, start));
             const uint64_t last = MIN(offset, end) / DARWIN_PAGE_SIZE * DARWIN_PAGE_SIZE;
+            if (extent->phys_block == 0) {
+                continue;
+            }
+            *unmapped += MIN(offset, end) - MAX(extent->logical_offset, start);
             if (extent->xid > committed || first >= last ||
                 (physical - extent->logical_offset) % DARWIN_PAGE_SIZE != 0) {
                 continue;
@@ -1992,6 +2094,7 @@ int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, u
             err = darwin_fs_pin_extent(v, mapped.phys_block, mapped.length / APFS_BLOCK_SIZE);
             if (err == 0) {
                 extents[(*count)++] = mapped;
+                *unmapped -= mapped.length;
             }
         }
         if (err != 0) {
@@ -2006,6 +2109,18 @@ int darwin_fs_map_extents(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, u
         }
     }
     return 0;
+}
+
+int darwin_fs_align(darwin_fs_volume *v, apfs_ino_t ino, uint64_t start, uint64_t end) {
+    int err = 0;
+    while (err == 0 && start < end && !v->read_only) {
+        err = apfs_align(v->image, ino, &start, end);
+        if (err == 0) {
+            darwin_fs_volume_yield(v);
+            err = wait_available(v, false);
+        }
+    }
+    return err != 0 || !needs_commit(v) ? err : commit(v, false);
 }
 
 int darwin_fs_pin_extent(darwin_fs_volume *v, uint64_t block, uint64_t count) {
@@ -2262,6 +2377,7 @@ int darwin_fs_volume_open(int fd, const darwin_fs_volume_options *options, darwi
     pthread_cond_init(&v->notified_cond, nullptr);
     darwin_fs_watcher_init(&v->host, -1);
     LIST_INIT(&v->stand_ins);
+    LIST_INIT(&v->writers);
     v->host_events = !options->read_only && options->run_path != nullptr ? kqueue() : -1;
     int err = apfs_open(fd, &engine, &v->image);
     if (err == 0) {

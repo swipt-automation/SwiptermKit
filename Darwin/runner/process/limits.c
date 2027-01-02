@@ -1,6 +1,7 @@
 #include "runner/process/limits.h"
 
 #include "runner/runtime.h"
+#include "shared/gate.h"
 
 #include <errno.h>
 #include <sys/param.h>
@@ -52,3 +53,4 @@ int darwin_process_limit_check(void) {
     }
     return count >= limit ? EAGAIN : 0;
 }
+DARWIN_ENTRY(darwin_process_limit_check)

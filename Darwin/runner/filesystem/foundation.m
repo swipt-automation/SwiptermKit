@@ -6,8 +6,10 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/loader/host.h"
 #include "runner/loader/image.h"
 #include "runner/runtime.h"
+#include "shared/allocation.h"
 #include "shared/directory.h"
 
 #import <Foundation/Foundation.h>
@@ -365,7 +367,8 @@ static void install_uttype(void);
 static Class uttype_class(void) {
     Class cls = objc_lookUpClass("UTType");
     if (cls == Nil) {
-        dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY);
+        darwin_host_dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers",
+                           RTLD_LAZY);
         cls = objc_lookUpClass("UTType");
     }
     if (cls != Nil) {
@@ -547,7 +550,7 @@ static uint8_t *read_guest_bytes(const char *guest, size_t max_length, size_t *l
     if (cap == 0) {
         cap = 1;
     }
-    uint8_t *buf = malloc(cap);
+    uint8_t *buf = guest_malloc(cap);
     if (buf == nullptr) {
         shim_close(fd);
         errno = ENOMEM;
@@ -563,9 +566,9 @@ static uint8_t *read_guest_bytes(const char *guest, size_t max_length, size_t *l
             if (max_length != NSUIntegerMax && next > max_length) {
                 next = max_length;
             }
-            uint8_t *grown = realloc(buf, next);
+            uint8_t *grown = guest_realloc(buf, next);
             if (grown == nullptr) {
-                free(buf);
+                guest_free(buf);
                 shim_close(fd);
                 errno = ENOMEM;
                 return nullptr;
@@ -586,7 +589,7 @@ static uint8_t *read_guest_bytes(const char *guest, size_t max_length, size_t *l
                 continue;
             }
             int saved = errno;
-            free(buf);
+            guest_free(buf);
             shim_close(fd);
             errno = saved;
             return nullptr;
@@ -984,7 +987,7 @@ static int side_copy_tree(const file_side *src, const file_side *dst) {
 
     enum : size_t { COPY_BUF = 64 << 10 };
 
-    uint8_t *buf = malloc(COPY_BUF);
+    uint8_t *buf = runtime_malloc(COPY_BUF);
     int err = buf == nullptr ? ENOMEM : 0;
     while (err == 0) {
         ssize_t n = src->is_guest ? darwin_fd_read(in_fd, buf, COPY_BUF) : (read)(in_fd, buf, COPY_BUF);
@@ -1011,7 +1014,7 @@ static int side_copy_tree(const file_side *src, const file_side *dst) {
             done += w;
         }
     }
-    free(buf);
+    runtime_free(buf);
     if (dst->is_guest) {
         if (shim_close(out_fd) != 0 && err == 0) {
             err = errno;
@@ -1062,12 +1065,12 @@ typedef struct {
 } enum_state;
 
 static void enum_frame_free(enum_frame *frame) {
-    free(frame->guest_dir);
-    free(frame->rel_dir);
+    process_free(frame->guest_dir);
+    process_free(frame->rel_dir);
     for (size_t i = 0; i < frame->count; ++i) {
-        free(frame->names[i]);
+        process_free(frame->names[i]);
     }
-    free(frame->names);
+    process_free(frame->names);
 }
 
 static int enum_name_cmp(const void *a, const void *b) {
@@ -1099,14 +1102,14 @@ static bool enum_push(enum_state *state, const char *guest_dir, const char *rel_
         }
         if (count == cap) {
             size_t next = cap == 0 ? 32 : cap * 2;
-            char **grown = realloc(names, next * sizeof(*names));
+            char **grown = process_realloc(names, next * sizeof(*names));
             if (grown == nullptr) {
                 break;
             }
             names = grown;
             cap = next;
         }
-        names[count] = strdup(entry->d_name);
+        names[count] = process_strdup(entry->d_name);
         if (names[count] != nullptr) {
             ++count;
         }
@@ -1117,12 +1120,12 @@ static bool enum_push(enum_state *state, const char *guest_dir, const char *rel_
     }
     if (state->depth == state->capacity) {
         size_t next = state->capacity == 0 ? 8 : state->capacity * 2;
-        enum_frame *grown = realloc(state->frames, next * sizeof(*grown));
+        enum_frame *grown = process_realloc(state->frames, next * sizeof(*grown));
         if (grown == nullptr) {
             for (size_t i = 0; i < count; ++i) {
-                free(names[i]);
+                process_free(names[i]);
             }
-            free(names);
+            process_free(names);
             return false;
         }
         state->frames = grown;
@@ -1130,8 +1133,8 @@ static bool enum_push(enum_state *state, const char *guest_dir, const char *rel_
     }
     bool is_subdir = state->depth > 0;
     state->frames[state->depth++] = (enum_frame){
-        .guest_dir = strdup(guest_dir),
-        .rel_dir = strdup(rel_dir),
+        .guest_dir = process_strdup(guest_dir),
+        .rel_dir = process_strdup(rel_dir),
         .names = names,
         .count = count,
         .index = 0,
@@ -1264,12 +1267,12 @@ static void enum_dealloc(__unsafe_unretained id self, SEL _cmd) {
         while (state->depth > 0) {
             enum_frame_free(&state->frames[--state->depth]);
         }
-        free(state->frames);
+        process_free(state->frames);
         if (state->error_handler != nullptr) {
             id released = (__bridge_transfer id)state->error_handler;
             (void)released;
         }
-        free(state);
+        process_free(state);
     }
     struct objc_super sup = {.receiver = self, .super_class = fc.NSDirectoryEnumerator};
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
@@ -1285,7 +1288,7 @@ static NSDirectoryEnumerator *make_enumerator(const char *guest, bool url_mode, 
         // enumeratorAtURL: still returns an enumerator and invokes errorHandler on unreadable root.
     }
     id instance = [[fc.SwiptermDirectoryEnumerator alloc] init];
-    enum_state *state = calloc(1, sizeof(*state));
+    enum_state *state = process_calloc(1, sizeof(*state));
     state->url_mode = url_mode;
     state->options = options;
     if (error_handler != nil) {
@@ -2014,7 +2017,7 @@ static NSData *fm_contents(NSFileManager *self, SEL _cmd, NSString *path) {
         return nil;
     }
     if (length == 0) {
-        free(bytes);
+        guest_free(bytes);
         return [fc.NSData data];
     }
     return [fc.NSData dataWithBytesNoCopy:bytes length:length freeWhenDone:YES];
@@ -2290,7 +2293,7 @@ static id __attribute__((ns_returns_retained)) data_init_from_guest(id __attribu
         return nil;
     }
     if (length == 0) {
-        free(bytes);
+        guest_free(bytes);
         return [self initWithBytes:"" length:0];
     }
     return [self initWithBytesNoCopy:bytes length:length freeWhenDone:YES];
@@ -2461,7 +2464,7 @@ static id __attribute__((ns_returns_retained)) string_init_from_guest(id __attri
     NSData *data =
         length == 0 ? [fc.NSData data] : [fc.NSData dataWithBytesNoCopy:bytes length:length freeWhenDone:YES];
     if (length == 0) {
-        free(bytes);
+        guest_free(bytes);
     }
     if (!detect_encoding) {
         id result = [self initWithData:data encoding:encoding];
@@ -3577,7 +3580,7 @@ static NSData *url_bookmark_contents(Class self, SEL _cmd, NSURL *bookmarkFileUR
         return nil;
     }
     if (length == 0) {
-        free(bytes);
+        guest_free(bytes);
         set_cocoa_error(error, NSFileReadCorruptFileError, ns_string(buf));
         return nil;
     }

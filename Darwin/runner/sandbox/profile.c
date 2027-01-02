@@ -1,13 +1,10 @@
 #include "runner/sandbox/profile.h"
 
-#ifdef DARWIN_WORKER
-#include "worker/shim.h"
-#endif
+#include "runner/sandbox/regex.h"
+#include "shared/allocation.h"
 
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <netinet/in.h>
-#include <regex.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,7 +38,7 @@ typedef enum : uint32_t {
 typedef struct filter {
     filter_kind kind;
     char *path;
-    regex_t regex;
+    darwin_regex *regex;
     darwin_vnode_types types;
     // Of an endpoint, whose port is 0 for all of them. Its children are what the path of a socket has to match.
     endpoint_traits traits;
@@ -56,28 +53,6 @@ typedef struct darwin_profile_rule {
     filter *filter;
 } rule;
 
-#ifdef DARWIN_WORKER
-static int profile_regcomp(regex_t *expression, const char *pattern, int flags) {
-    uintptr_t address = 0;
-    if (worker_symbol("regcomp", &address)) {
-        return ((int (*)(regex_t *, const char *, int))address)(expression, pattern, flags);
-    }
-    return regcomp(expression, pattern, flags);
-}
-
-static void profile_regfree(regex_t *expression) {
-    uintptr_t address = 0;
-    if (worker_symbol("regfree", &address)) {
-        ((void (*)(regex_t *))address)(expression);
-        return;
-    }
-    regfree(expression);
-}
-#else
-#define profile_regcomp regcomp
-#define profile_regfree regfree
-#endif
-
 static void filter_free(filter *filter) {
     if (filter == nullptr) {
         return;
@@ -85,12 +60,10 @@ static void filter_free(filter *filter) {
     for (size_t index = 0; index < filter->count; ++index) {
         filter_free(filter->children[index]);
     }
-    if (filter->kind == FILTER_REGEX) {
-        profile_regfree(&filter->regex);
-    }
-    free(filter->children);
-    free(filter->path);
-    free(filter);
+    darwin_regex_free(filter->regex);
+    runtime_free(filter->children);
+    runtime_free(filter->path);
+    runtime_free(filter);
 }
 
 void darwin_profile_free(darwin_profile *profile) {
@@ -98,15 +71,15 @@ void darwin_profile_free(darwin_profile *profile) {
         return;
     }
     for (size_t index = 0; index < profile->count; ++index) {
-        free(profile->rules[index].operation);
+        runtime_free(profile->rules[index].operation);
         if (index == 0 || profile->rules[index].filter != profile->rules[index - 1].filter) {
             filter_free(profile->rules[index].filter);
         }
     }
-    free(profile->encoded);
-    free(profile->rules);
+    runtime_free(profile->encoded);
+    runtime_free(profile->rules);
     darwin_profile_free(profile->outer);
-    free(profile);
+    runtime_free(profile);
 }
 
 // MARK: - Parsing
@@ -137,9 +110,9 @@ static void node_free(node *node) {
     for (size_t index = 0; index < node->count; ++index) {
         node_free(node->items[index]);
     }
-    free(node->items);
-    free(node->text);
-    free(node);
+    runtime_free(node->items);
+    runtime_free(node->text);
+    runtime_free(node);
 }
 
 static void parse_fail(parser *parser, const char *format, ...) {
@@ -148,15 +121,19 @@ static void parse_fail(parser *parser, const char *format, ...) {
     }
     va_list arguments;
     va_start(arguments, format);
-    if (vasprintf(&parser->error, format, arguments) < 0) {
-        parser->error = strdup("invalid profile");
+    if (runtime_vasprintf(&parser->error, format, arguments) < 0) {
+        parser->error = runtime_strdup("invalid profile");
     }
     va_end(arguments);
 }
 
+static bool space(char character) {
+    return character == ' ' || (character >= '\t' && character <= '\r');
+}
+
 static void skip_space(parser *parser) {
     for (;;) {
-        while (isspace((unsigned char)*parser->cursor)) {
+        while (space(*parser->cursor)) {
             ++parser->cursor;
         }
         if (*parser->cursor != ';') {
@@ -169,7 +146,7 @@ static void skip_space(parser *parser) {
 }
 
 static node *node_create(node_kind kind, char *text) {
-    node *created = calloc(1, sizeof(*created));
+    node *created = runtime_calloc(1, sizeof(*created));
     created->kind = kind;
     created->text = text;
     return created;
@@ -179,11 +156,11 @@ static node *node_create(node_kind kind, char *text) {
 static node *parse_string(parser *parser, bool raw) {
     size_t capacity = 64;
     size_t length = 0;
-    char *text = malloc(capacity);
+    char *text = runtime_malloc(capacity);
     for (;;) {
         char character = *parser->cursor++;
         if (character == '\0') {
-            free(text);
+            runtime_free(text);
             parse_fail(parser, "unterminated string");
             return nullptr;
         }
@@ -193,7 +170,7 @@ static node *parse_string(parser *parser, bool raw) {
         if (character == '\\' && !raw) {
             character = *parser->cursor++;
             if (character == '\0') {
-                free(text);
+                runtime_free(text);
                 parse_fail(parser, "unterminated string");
                 return nullptr;
             }
@@ -201,7 +178,7 @@ static node *parse_string(parser *parser, bool raw) {
         }
         if (length + 2 > capacity) {
             capacity *= 2;
-            text = realloc(text, capacity);
+            text = runtime_realloc(text, capacity);
         }
         text[length++] = character;
     }
@@ -234,7 +211,7 @@ static node *parse_node(parser *parser) {
                 node_free(list);
                 return nullptr;
             }
-            list->items = realloc(list->items, (list->count + 1) * sizeof(node *));
+            list->items = runtime_realloc(list->items, (list->count + 1) * sizeof(node *));
             list->items[list->count++] = item;
         }
     }
@@ -247,11 +224,11 @@ static node *parse_node(parser *parser) {
         return parse_string(parser, true);
     }
     const char *start = parser->cursor;
-    while (*parser->cursor != '\0' && !isspace((unsigned char)*parser->cursor) && *parser->cursor != '(' &&
-           *parser->cursor != ')' && *parser->cursor != ';') {
+    while (*parser->cursor != '\0' && !space(*parser->cursor) && *parser->cursor != '(' && *parser->cursor != ')' &&
+           *parser->cursor != ';') {
         ++parser->cursor;
     }
-    return node_create(NODE_SYMBOL, strndup(start, (size_t)(parser->cursor - start)));
+    return node_create(NODE_SYMBOL, runtime_strndup(start, (size_t)(parser->cursor - start)));
 }
 
 static bool node_is(const node *node, const char *symbol) {
@@ -265,31 +242,31 @@ static bool list_headed(const node *node, const char *symbol) {
 // Evaluates a string expression: a literal, (param "NAME") or (string-append ...).
 static char *evaluate_string(parser *parser, const node *expression) {
     if (expression->kind == NODE_STRING) {
-        return strdup(expression->text);
+        return runtime_strdup(expression->text);
     }
     if (list_headed(expression, "param") && expression->count == 2 && expression->items[1]->kind == NODE_STRING) {
         const char *name = expression->items[1]->text;
         for (const char *const *parameter = parser->parameters; parameter != nullptr && parameter[0] != nullptr;
              parameter += 2) {
             if (strcmp(parameter[0], name) == 0) {
-                return strdup(parameter[1] == nullptr ? "" : parameter[1]);
+                return runtime_strdup(parameter[1] == nullptr ? "" : parameter[1]);
             }
         }
         parse_fail(parser, "undefined parameter %s", name);
         return nullptr;
     }
     if (list_headed(expression, "string-append")) {
-        char *joined = strdup("");
+        char *joined = runtime_strdup("");
         for (size_t index = 1; index < expression->count; ++index) {
             char *part = evaluate_string(parser, expression->items[index]);
             if (part == nullptr) {
-                free(joined);
+                runtime_free(joined);
                 return nullptr;
             }
             char *next;
-            asprintf(&next, "%s%s", joined, part);
-            free(joined);
-            free(part);
+            runtime_asprintf(&next, "%s%s", joined, part);
+            runtime_free(joined);
+            runtime_free(part);
             joined = next;
         }
         return joined;
@@ -299,13 +276,13 @@ static char *evaluate_string(parser *parser, const node *expression) {
 }
 
 static filter *filter_create(filter_kind kind) {
-    filter *created = calloc(1, sizeof(*created));
+    filter *created = runtime_calloc(1, sizeof(*created));
     created->kind = kind;
     return created;
 }
 
 static void filter_add(filter *parent, filter *child) {
-    parent->children = realloc(parent->children, (parent->count + 1) * sizeof(filter *));
+    parent->children = runtime_realloc(parent->children, (parent->count + 1) * sizeof(filter *));
     parent->children[parent->count++] = child;
 }
 
@@ -367,15 +344,14 @@ static filter *parse_regex(parser *parser, const node *expression) {
             return nullptr;
         }
         filter *created = filter_create(FILTER_REGEX);
-        int error = profile_regcomp(&created->regex, pattern, REG_EXTENDED | REG_NOSUB);
-        if (error != 0) {
+        created->path = pattern;
+        created->regex = darwin_regex_compile(pattern);
+        if (created->regex == nullptr) {
             parse_fail(parser, "invalid regular expression %s", pattern);
-            free(pattern);
-            free(created);
+            filter_free(created);
             filter_free(any);
             return nullptr;
         }
-        created->path = pattern;
         filter_add(any, created);
     }
     return any;
@@ -431,7 +407,7 @@ static filter *parse_extension(parser *parser, const node *expression) {
         if (strcmp(class, "com.apple.sandbox.pty") == 0) {
             kind = FILTER_PTY;
         }
-        free(class);
+        runtime_free(class);
     }
     return filter_create(kind);
 }
@@ -490,7 +466,7 @@ static filter *parse_endpoint(parser *parser, const node *expression, filter_kin
         } else if (strcmp(address, "*") != 0) {
             valid = false;
         }
-        free(address);
+        runtime_free(address);
         if (!valid) {
             parse_fail(parser, "host must be * or localhost in network address");
             return nullptr;
@@ -549,8 +525,8 @@ static filter *parse_filter(parser *parser, const node *expression) {
 }
 
 static void rule_add(darwin_profile *profile, bool allow, const char *operation, filter *filter) {
-    profile->rules = realloc(profile->rules, (profile->count + 1) * sizeof(rule));
-    profile->rules[profile->count++] = (rule){.allow = allow, .operation = strdup(operation), .filter = filter};
+    profile->rules = runtime_realloc(profile->rules, (profile->count + 1) * sizeof(rule));
+    profile->rules[profile->count++] = (rule){.allow = allow, .operation = runtime_strdup(operation), .filter = filter};
 }
 
 static bool operation_relevant(const char *rule_operation) {
@@ -641,7 +617,7 @@ static void parse_forms(parser *parser, darwin_profile *profile) {
 
 darwin_profile *darwin_profile_compile(const char *source, const char *const *parameters, char **error) {
     parser parser = {.cursor = source, .parameters = parameters};
-    darwin_profile *profile = calloc(1, sizeof(*profile));
+    darwin_profile *profile = runtime_calloc(1, sizeof(*profile));
     parse_forms(&parser, profile);
     if (parser.error != nullptr) {
         darwin_profile_free(profile);
@@ -702,7 +678,7 @@ static bool filter_matches(const filter *filter, const darwin_profile_target *ta
     case FILTER_PREFIX:
         return strncmp(path, filter->path, strlen(filter->path)) == 0;
     case FILTER_REGEX:
-        return filter->regex.re_g != nullptr && regexec(&filter->regex, path, 0, nullptr, 0) == 0;
+        return darwin_regex_matches(filter->regex, path);
     case FILTER_ANY:
         for (size_t index = 0; index < filter->count; ++index) {
             if (filter_matches(filter->children[index], target)) {

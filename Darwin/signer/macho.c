@@ -454,6 +454,7 @@ static int fill_directory(int fd, const macho_file *file, uint32_t code_limit, c
         .hash_type = CD_HASH_SHA256,
         .page_shift = PAGE_SHIFT_4K,
         .team_offset = OSSwapHostToBigInt32(team != nullptr ? (uint32_t)team_offset : 0),
+        // Without CS_EXECSEG_MAIN_BINARY, for which TXM maps the code without the permission to execute it.
         .exec_segment_base = OSSwapHostToBigInt64(file->text->fileoff),
         .exec_segment_limit = OSSwapHostToBigInt64(file->text->filesize),
     };

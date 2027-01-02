@@ -7,18 +7,22 @@
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/slots.h"
-#include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "runner/state.h"
+#include "shared/allocation.h"
+#include "shared/files.h"
+#include "shared/log.h"
 #include "shared/volume.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,10 +33,12 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <unistd.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 
 int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned int options);
 int shim_getattrlistat(int dirfd, const char *path, void *list, void *buffer, size_t size, unsigned long options);
-int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags);
 int shim_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags);
 int shim_fchmod(int fd, mode_t mode);
 int shim_fchown(int fd, uid_t owner, gid_t group);
@@ -42,12 +48,21 @@ int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, un
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object);
 ssize_t shim___getdirentries64(int fd, char *buffer, size_t size, off_t *base);
 
+extern const void *_dyld_get_shared_cache_range(size_t *size);
 extern ssize_t fsgetpath(char *, size_t, fsid_t *, uint64_t);
 extern char *sandbox_extension_issue_file(const char *, const char *, uint32_t);
 extern char *sandbox_extension_issue_file_to_process(const char *, const char *, uint32_t, const audit_token_t *);
 extern char *sandbox_extension_issue_file_to_process_by_pid(const char *, const char *, uint32_t, pid_t);
 
+typedef struct {
+    bool pending;
+    char message[PATH_MAX + 128];
+} library_failure;
+DARWIN_THREAD_STATE(library_failure, host_failure)
+
 typedef enum : uint8_t {
+    // Not in this kind of process.
+    UNUSED,
     // A descriptor.
     ON_FILE,
     // Two of them.
@@ -63,14 +78,15 @@ typedef enum : uint8_t {
     ON_PATHS_AT,
     // The function decides by itself.
     ALWAYS,
+    // A library that the function is about to load.
+    ON_LIBRARY,
 } call_kind;
 
 typedef struct {
-    const char *name;
     call_kind kind;
     // The one that `kind` is about, or the first of them.
     uint8_t argument;
-    // What a program calls for `name` if this is null.
+    // What a program calls if this is null.
     const void *function;
 } host_call;
 
@@ -341,9 +357,9 @@ static int apply_extended_security(const darwin_node *node, int fd, void *list) 
     }
     if (result == 0) {
         char host[PATH_MAX];
-        result = fd >= 0                                             ? fchmodx_np(fd, host_sec)
-                 : darwin_node_ops(node)->host_path(node, host) == 0 ? chmodx_np(host, host_sec)
-                                                                     : -1;
+        result = fd >= 0                                  ? fchmodx_np(fd, host_sec)
+                 : darwin_node_host_path(node, host) == 0 ? chmodx_np(host, host_sec)
+                                                          : -1;
     }
     int saved = errno;
     filesec_free(host_sec);
@@ -410,9 +426,9 @@ static int fill_extended_security(const darwin_node *node, int fd, void *list, s
         }
     } else {
         char host[PATH_MAX];
-        acl_t acl = fd >= 0                                             ? acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
-                    : darwin_node_ops(node)->host_path(node, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
-                                                                        : nullptr;
+        acl_t acl = fd >= 0                                  ? acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
+                    : darwin_node_host_path(node, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
+                                                             : nullptr;
         if (acl != nullptr) {
             ssize_t acl_len = acl_size(acl);
             length = acl_len > 0 && acl_len <= (ssize_t)sizeof(raw) ? acl_copy_ext_native(raw, acl, acl_len) : -1;
@@ -630,13 +646,13 @@ static char *directory_entries(const char *path, size_t *size) {
     char *entries = nullptr;
     ssize_t count = 1;
     for (*size = 0; count > 0; *size += (size_t)MAX(count, 0)) {
-        entries = reallocf(entries, *size + BLOCK);
+        entries = guest_reallocf(entries, *size + BLOCK);
         off_t base;
         count = entries == nullptr ? -1 : shim___getdirentries64(fd, entries + *size, BLOCK, &base);
     }
     darwin_close_keep_errno(fd);
     if (count < 0) {
-        free(entries);
+        guest_free(entries);
         return nullptr;
     }
     return entries;
@@ -652,12 +668,12 @@ static DIR *host_opendir(const char *path) {
     // directory that this one stands in for.
     DIR *directory = opendir(darwin_runtime.run_path);
     if (directory == nullptr) {
-        free(entries);
+        guest_free(entries);
         return nullptr;
     }
     (close)(directory->__dd_fd);
     directory->__dd_fd = (open)("/dev/null", O_RDONLY | O_CLOEXEC);
-    free(directory->__dd_buf);
+    guest_free(directory->__dd_buf);
     directory->__dd_buf = entries;
     directory->__dd_loc = 0;
     directory->__dd_len = (int)size;
@@ -680,7 +696,7 @@ static char *host_getcwd(char *buffer, size_t size) {
         errno = size == 0 ? EINVAL : ERANGE;
         return nullptr;
     }
-    return buffer == nullptr ? strdup(host) : memcpy(buffer, host, length);
+    return buffer == nullptr ? guest_strdup(host) : memcpy(buffer, host, length);
 }
 #endif
 
@@ -709,159 +725,190 @@ static char *host_sandbox_extension_issue_file_to_process_by_pid(const char *ext
 
 // MARK: - Table
 
+// MARK: - Libraries that cannot be loaded
+
+static void *host_dlopen_failed(const char *path, int mode) {
+    (void)path;
+    (void)mode;
+    return nullptr;
+}
+
+static char *host_dlerror(void) {
+    library_failure *failure = host_failure_state();
+    if (!failure->pending) {
+        return dlerror();
+    }
+    failure->pending = false;
+    return failure->message;
+}
+
+static bool prepare_library(const char *path) {
+    char *message = nullptr;
+    library_failure *failure = host_failure_state();
+    failure->pending = darwin_host_calls_prepare(path, &message) != 0;
+    if (failure->pending) {
+        strlcpy(failure->message, message ?: path, sizeof(failure->message));
+    }
+    process_free(message);
+    return !failure->pending;
+}
+
+#define CALL(name) DARWIN_HOST_CALL_##name
+
 static const host_call calls[] = {
 #if TARGET_OS_IOS
-    {"open", ON_PATH, 0, host_open},
-    {"openat", ON_PATH_AT, 0, host_openat},
-    {"fopen", ON_PATH, 0, host_fopen},
-    {"fdopen", ON_HOST_FILE, 0, nullptr},
-    {"opendir", ON_PATH, 0, host_opendir},
-    {"getcwd", ALWAYS, 0, host_getcwd},
+    [CALL(open)] = {ON_PATH, 0, host_open},
+    [CALL(openat)] = {ON_PATH_AT, 0, host_openat},
+    [CALL(fopen)] = {ON_PATH, 0, host_fopen},
+    [CALL(fdopen)] = {ON_HOST_FILE, 0, nullptr},
+    [CALL(opendir)] = {ON_PATH, 0, host_opendir},
+    [CALL(getcwd)] = {ALWAYS, 0, host_getcwd},
 #else
-    {"open", ON_PATH, 0, nullptr},
-    {"openat", ON_PATH_AT, 0, nullptr},
+    [CALL(open)] = {ON_PATH, 0, nullptr},
+    [CALL(openat)] = {ON_PATH_AT, 0, nullptr},
 #endif
-    {"open_dprotected_np", ON_PATH, 0, nullptr},
-    {"__open_extended", ON_PATH, 0, host_open_extended},
-    {"guarded_open_np", ON_PATH, 0, host_guarded_open_np},
-    {"guarded_open_dprotected_np", ON_PATH, 0, host_guarded_open_dprotected_np},
-    {"close", ON_FILE, 0, nullptr},
-    {"guarded_close_np", ON_FILE, 0, host_guarded_close_np},
-    {"change_fdguard_np", ON_FILE, 0, host_change_fdguard_np},
-    {"dup", ON_FILE, 0, nullptr},
-    {"dup2", ON_FILES, 0, nullptr},
-    {"dup3", ON_FILES, 0, nullptr},
-    {"fcntl", ON_FILE, 0, host_fcntl},
-    {"ioctl", ON_FILE, 0, nullptr},
-    {"flock", ON_FILE, 0, nullptr},
-    {"read", ON_FILE, 0, nullptr},
-    {"readv", ON_FILE, 0, nullptr},
-    {"pread", ON_FILE, 0, nullptr},
-    {"preadv", ON_FILE, 0, nullptr},
-    {"write", ON_FILE, 0, nullptr},
-    {"writev", ON_FILE, 0, nullptr},
-    {"pwrite", ON_FILE, 0, nullptr},
-    {"pwritev", ON_FILE, 0, nullptr},
-    {"guarded_write_np", ON_FILE, 0, host_guarded_write_np},
-    {"guarded_pwrite_np", ON_FILE, 0, host_guarded_pwrite_np},
-    {"guarded_writev_np", ON_FILE, 0, host_guarded_writev_np},
-    {"lseek", ON_FILE, 0, nullptr},
-    {"ftruncate", ON_FILE, 0, nullptr},
-    {"truncate", ON_PATH, 0, nullptr},
-    {"fsync", ON_FILE, 0, nullptr},
-    {"fdatasync", ON_FILE, 0, nullptr},
+    [CALL(open_dprotected_np)] = {ON_PATH, 0, nullptr},
+    [CALL(__open_extended)] = {ON_PATH, 0, host_open_extended},
+    [CALL(guarded_open_np)] = {ON_PATH, 0, host_guarded_open_np},
+    [CALL(guarded_open_dprotected_np)] = {ON_PATH, 0, host_guarded_open_dprotected_np},
+    [CALL(close)] = {ON_FILE, 0, nullptr},
+    [CALL(guarded_close_np)] = {ON_FILE, 0, host_guarded_close_np},
+    [CALL(change_fdguard_np)] = {ON_FILE, 0, host_change_fdguard_np},
+    [CALL(dup)] = {ON_FILE, 0, nullptr},
+    [CALL(dup2)] = {ON_FILES, 0, nullptr},
+    [CALL(dup3)] = {ON_FILES, 0, nullptr},
+    [CALL(fcntl)] = {ON_FILE, 0, host_fcntl},
+    [CALL(ioctl)] = {ON_FILE, 0, nullptr},
+    [CALL(flock)] = {ON_FILE, 0, nullptr},
+    [CALL(read)] = {ON_FILE, 0, nullptr},
+    [CALL(readv)] = {ON_FILE, 0, nullptr},
+    [CALL(pread)] = {ON_FILE, 0, nullptr},
+    [CALL(preadv)] = {ON_FILE, 0, nullptr},
+    [CALL(write)] = {ON_FILE, 0, nullptr},
+    [CALL(writev)] = {ON_FILE, 0, nullptr},
+    [CALL(pwrite)] = {ON_FILE, 0, nullptr},
+    [CALL(pwritev)] = {ON_FILE, 0, nullptr},
+    [CALL(guarded_write_np)] = {ON_FILE, 0, host_guarded_write_np},
+    [CALL(guarded_pwrite_np)] = {ON_FILE, 0, host_guarded_pwrite_np},
+    [CALL(guarded_writev_np)] = {ON_FILE, 0, host_guarded_writev_np},
+    [CALL(lseek)] = {ON_FILE, 0, nullptr},
+    [CALL(ftruncate)] = {ON_FILE, 0, nullptr},
+    [CALL(truncate)] = {ON_PATH, 0, nullptr},
+    [CALL(fsync)] = {ON_FILE, 0, nullptr},
+    [CALL(fdatasync)] = {ON_FILE, 0, nullptr},
 #ifdef DARWIN_WORKER
     // The library can keep the memory when the program ends.
-    {"mmap", ON_HOST_FILE, 4, nullptr},
+    [CALL(mmap)] = {ON_HOST_FILE, 4, nullptr},
 #else
-    {"mmap", ON_FILE, 4, nullptr},
-    {"munmap", ALWAYS, 0, nullptr},
-    {"msync", ALWAYS, 0, nullptr},
+    [CALL(mmap)] = {ON_FILE, 4, nullptr},
+    [CALL(munmap)] = {ALWAYS, 0, nullptr},
+    [CALL(msync)] = {ALWAYS, 0, nullptr},
 #endif
-    {"sendfile", ON_HOST_FILE, 0, nullptr},
-    {"fileport_makeport", ON_HOST_FILE, 0, nullptr},
-    {"stat", ON_PATH, 0, nullptr},
-    {"lstat", ON_PATH, 0, nullptr},
-    {"fstat", ON_FILE, 0, nullptr},
-    {"fstatat", ON_PATH_AT, 0, nullptr},
-    {"__stat64_extended", ON_PATH, 0, host_stat_extended},
-    {"__lstat64_extended", ON_PATH, 0, host_lstat_extended},
-    {"__fstat64_extended", ON_FILE, 0, host_fstat_extended},
-    {"statfs", ON_PATH, 0, host_statfs},
-    {"fstatfs", ON_FILE, 0, host_fstatfs},
-    {"statfs_ext", ON_PATH, 0, host_statfs_ext},
-    {"fstatfs_ext", ON_FILE, 0, host_fstatfs_ext},
-    {"getfsstat", ALWAYS, 0, host_getfsstat},
-    {"pathconf", ON_PATH, 0, nullptr},
-    {"fpathconf", ON_FILE, 0, nullptr},
-    {"getattrlist", ON_PATH, 0, host_getattrlist},
-    {"getattrlistat", ON_PATH_AT, 0, host_getattrlistat},
-    {"fgetattrlist", ON_FILE, 0, host_fgetattrlist},
-    {"getattrlistbulk", ON_FILE, 0, nullptr},
-    {"setattrlist", ON_PATH, 0, nullptr},
-    {"setattrlistat", ON_PATH_AT, 0, nullptr},
-    {"fsetattrlist", ON_FILE, 0, nullptr},
-    {"fsgetpath", ALWAYS, 0, host_fsgetpath},
-    {"access", ON_PATH, 0, nullptr},
-    {"faccessat", ON_PATH_AT, 0, nullptr},
-    {"accessx_np", ALWAYS, 0, host_accessx_np},
-    {"__access_extended", ALWAYS, 0, host_accessx_np},
-    {"chmod", ON_PATH, 0, nullptr},
-    {"fchmod", ON_FILE, 0, nullptr},
-    {"fchmodat", ON_PATH_AT, 0, nullptr},
-    {"__chmod_extended", ON_PATH, 0, host_chmod_extended},
-    {"__fchmod_extended", ON_FILE, 0, host_fchmod_extended},
-    {"chown", ON_PATH, 0, nullptr},
-    {"lchown", ON_PATH, 0, nullptr},
-    {"fchown", ON_FILE, 0, nullptr},
-    {"fchownat", ON_PATH_AT, 0, nullptr},
-    {"chflags", ON_PATH, 0, nullptr},
-    {"fchflags", ON_FILE, 0, nullptr},
-    {"fchflagsat", ON_PATH_AT, 0, nullptr},
-    {"utimes", ON_PATH, 0, nullptr},
-    {"futimes", ON_FILE, 0, nullptr},
-    {"futimens", ON_FILE, 0, nullptr},
-    {"utimensat", ON_PATH_AT, 0, nullptr},
-    {"getxattr", ON_PATH, 0, nullptr},
-    {"fgetxattr", ON_FILE, 0, nullptr},
-    {"setxattr", ON_PATH, 0, nullptr},
-    {"fsetxattr", ON_FILE, 0, nullptr},
-    {"listxattr", ON_PATH, 0, nullptr},
-    {"flistxattr", ON_FILE, 0, nullptr},
-    {"removexattr", ON_PATH, 0, nullptr},
-    {"fremovexattr", ON_FILE, 0, nullptr},
-    {"fsctl", ON_PATH, 0, nullptr},
-    {"ffsctl", ON_FILE, 0, nullptr},
-    {"mkdir", ON_PATH, 0, nullptr},
-    {"mkdirat", ON_PATH_AT, 0, nullptr},
-    {"__mkdir_extended", ON_PATH, 0, host_mkdir_extended},
-    {"mkfifo", ON_PATH, 0, nullptr},
-    {"mkfifoat", ON_PATH_AT, 0, nullptr},
-    {"mknod", ON_PATH, 0, nullptr},
-    {"mknodat", ON_PATH_AT, 0, nullptr},
-    {"symlink", ON_PATH, 1, nullptr},
-    {"symlinkat", ON_PATH_AT, 1, nullptr},
-    {"readlink", ON_PATH, 0, nullptr},
-    {"readlinkat", ON_PATH_AT, 0, nullptr},
-    {"freadlink", ON_FILE, 0, nullptr},
-    {"unlink", ON_PATH, 0, nullptr},
-    {"unlinkat", ON_PATH_AT, 0, nullptr},
-    {"rmdir", ON_PATH, 0, nullptr},
-    {"rename", ON_PATHS, 0, host_rename},
-    {"renamex_np", ON_PATHS, 0, host_renamex_np},
-    {"renameat", ON_PATHS_AT, 0, host_renameat},
-    {"renameatx_np", ON_PATHS_AT, 0, host_renameatx_np},
-    {"link", ON_PATHS, 0, host_link},
-    {"linkat", ON_PATHS_AT, 0, host_linkat},
-    {"clonefile", ON_PATHS, 0, host_clonefile},
-    {"clonefileat", ON_PATHS_AT, 0, host_clonefileat},
-    {"fclonefileat", ALWAYS, 0, host_fclonefileat},
-    {"chdir", ON_PATH, 0, nullptr},
-    {"fchdir", ON_FILE, 0, nullptr},
-    {"__pthread_chdir", ON_PATH, 0, nullptr},
-    {"__pthread_fchdir", ON_FILE, 0, nullptr},
-    {"__getdirentries64", ON_FILE, 0, nullptr},
-    {"sandbox_extension_issue_file", ALWAYS, 0, host_sandbox_extension_issue_file},
-    {"sandbox_extension_issue_file_to_process", ALWAYS, 0, host_sandbox_extension_issue_file_to_process},
-    {"sandbox_extension_issue_file_to_process_by_pid", ALWAYS, 0, host_sandbox_extension_issue_file_to_process_by_pid},
+    [CALL(sendfile)] = {ON_HOST_FILE, 0, nullptr},
+    [CALL(fileport_makeport)] = {ON_HOST_FILE, 0, nullptr},
+    [CALL(stat)] = {ON_PATH, 0, nullptr},
+    [CALL(lstat)] = {ON_PATH, 0, nullptr},
+    [CALL(fstat)] = {ON_FILE, 0, nullptr},
+    [CALL(fstatat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(__stat64_extended)] = {ON_PATH, 0, host_stat_extended},
+    [CALL(__lstat64_extended)] = {ON_PATH, 0, host_lstat_extended},
+    [CALL(__fstat64_extended)] = {ON_FILE, 0, host_fstat_extended},
+    [CALL(statfs)] = {ON_PATH, 0, host_statfs},
+    [CALL(fstatfs)] = {ON_FILE, 0, host_fstatfs},
+    [CALL(statfs_ext)] = {ON_PATH, 0, host_statfs_ext},
+    [CALL(fstatfs_ext)] = {ON_FILE, 0, host_fstatfs_ext},
+    [CALL(getfsstat)] = {ALWAYS, 0, host_getfsstat},
+    [CALL(pathconf)] = {ON_PATH, 0, nullptr},
+    [CALL(fpathconf)] = {ON_FILE, 0, nullptr},
+    [CALL(getattrlist)] = {ON_PATH, 0, host_getattrlist},
+    [CALL(getattrlistat)] = {ON_PATH_AT, 0, host_getattrlistat},
+    [CALL(fgetattrlist)] = {ON_FILE, 0, host_fgetattrlist},
+    [CALL(getattrlistbulk)] = {ON_FILE, 0, nullptr},
+    [CALL(setattrlist)] = {ON_PATH, 0, nullptr},
+    [CALL(setattrlistat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(fsetattrlist)] = {ON_FILE, 0, nullptr},
+    [CALL(fsgetpath)] = {ALWAYS, 0, host_fsgetpath},
+    [CALL(access)] = {ON_PATH, 0, nullptr},
+    [CALL(faccessat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(accessx_np)] = {ALWAYS, 0, host_accessx_np},
+    [CALL(__access_extended)] = {ALWAYS, 0, host_accessx_np},
+    [CALL(chmod)] = {ON_PATH, 0, nullptr},
+    [CALL(fchmod)] = {ON_FILE, 0, nullptr},
+    [CALL(fchmodat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(__chmod_extended)] = {ON_PATH, 0, host_chmod_extended},
+    [CALL(__fchmod_extended)] = {ON_FILE, 0, host_fchmod_extended},
+    [CALL(chown)] = {ON_PATH, 0, nullptr},
+    [CALL(lchown)] = {ON_PATH, 0, nullptr},
+    [CALL(fchown)] = {ON_FILE, 0, nullptr},
+    [CALL(fchownat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(chflags)] = {ON_PATH, 0, nullptr},
+    [CALL(fchflags)] = {ON_FILE, 0, nullptr},
+    [CALL(fchflagsat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(utimes)] = {ON_PATH, 0, nullptr},
+    [CALL(futimes)] = {ON_FILE, 0, nullptr},
+    [CALL(futimens)] = {ON_FILE, 0, nullptr},
+    [CALL(utimensat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(getxattr)] = {ON_PATH, 0, nullptr},
+    [CALL(fgetxattr)] = {ON_FILE, 0, nullptr},
+    [CALL(setxattr)] = {ON_PATH, 0, nullptr},
+    [CALL(fsetxattr)] = {ON_FILE, 0, nullptr},
+    [CALL(listxattr)] = {ON_PATH, 0, nullptr},
+    [CALL(flistxattr)] = {ON_FILE, 0, nullptr},
+    [CALL(removexattr)] = {ON_PATH, 0, nullptr},
+    [CALL(fremovexattr)] = {ON_FILE, 0, nullptr},
+    [CALL(fsctl)] = {ON_PATH, 0, nullptr},
+    [CALL(ffsctl)] = {ON_FILE, 0, nullptr},
+    [CALL(mkdir)] = {ON_PATH, 0, nullptr},
+    [CALL(mkdirat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(__mkdir_extended)] = {ON_PATH, 0, host_mkdir_extended},
+    [CALL(mkfifo)] = {ON_PATH, 0, nullptr},
+    [CALL(mkfifoat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(mknod)] = {ON_PATH, 0, nullptr},
+    [CALL(mknodat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(symlink)] = {ON_PATH, 1, nullptr},
+    [CALL(symlinkat)] = {ON_PATH_AT, 1, nullptr},
+    [CALL(readlink)] = {ON_PATH, 0, nullptr},
+    [CALL(readlinkat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(freadlink)] = {ON_FILE, 0, nullptr},
+    [CALL(unlink)] = {ON_PATH, 0, nullptr},
+    [CALL(unlinkat)] = {ON_PATH_AT, 0, nullptr},
+    [CALL(rmdir)] = {ON_PATH, 0, nullptr},
+    [CALL(rename)] = {ON_PATHS, 0, host_rename},
+    [CALL(renamex_np)] = {ON_PATHS, 0, host_renamex_np},
+    [CALL(renameat)] = {ON_PATHS_AT, 0, host_renameat},
+    [CALL(renameatx_np)] = {ON_PATHS_AT, 0, host_renameatx_np},
+    [CALL(link)] = {ON_PATHS, 0, host_link},
+    [CALL(linkat)] = {ON_PATHS_AT, 0, host_linkat},
+    [CALL(clonefile)] = {ON_PATHS, 0, host_clonefile},
+    [CALL(clonefileat)] = {ON_PATHS_AT, 0, host_clonefileat},
+    [CALL(fclonefileat)] = {ALWAYS, 0, host_fclonefileat},
+    [CALL(chdir)] = {ON_PATH, 0, nullptr},
+    [CALL(fchdir)] = {ON_FILE, 0, nullptr},
+    [CALL(__pthread_chdir)] = {ON_PATH, 0, nullptr},
+    [CALL(__pthread_fchdir)] = {ON_FILE, 0, nullptr},
+    [CALL(__getdirentries64)] = {ON_FILE, 0, nullptr},
+    [CALL(sandbox_extension_issue_file)] = {ALWAYS, 0, host_sandbox_extension_issue_file},
+    [CALL(sandbox_extension_issue_file_to_process)] = {ALWAYS, 0, host_sandbox_extension_issue_file_to_process},
+    [CALL(sandbox_extension_issue_file_to_process_by_pid)] = {ALWAYS, 0,
+                                                              host_sandbox_extension_issue_file_to_process_by_pid},
+    [CALL(dlopen)] = {ON_LIBRARY, 0, host_dlopen_failed},
+    [CALL(dlerror)] = {ALWAYS, 0, host_dlerror},
 };
 
-enum : size_t { CALL_COUNT = sizeof(calls) / sizeof(*calls) };
+static_assert(sizeof(calls) == DARWIN_HOST_CALL_COUNT * sizeof(*calls));
+static_assert(DARWIN_HOST_FUNCTIONS <= DARWIN_HOST_CALLS);
 
-// libsystem_kernel has several functions for some calls. A program does not see the difference.
-static const char *const variants[] = {"%s", "%s$NOCANCEL", "__%s", "__%s_nocancel", "%s$INODE64", "%s64"};
-
-enum : size_t { VARIANT_COUNT = sizeof(variants) / sizeof(*variants) };
-
-static_assert(CALL_COUNT * VARIANT_COUNT <= DARWIN_HOST_CALLS);
-
-static uintptr_t originals[CALL_COUNT][VARIANT_COUNT];
-static uintptr_t replacements[CALL_COUNT];
+static const darwin_host_table *table;
+// The second one is no cancellation point.
+static uintptr_t replacements[DARWIN_HOST_CALL_COUNT][2];
 extern const uint32_t darwin_host_call_stubs[DARWIN_HOST_CALLS][2];
 
 static bool concerns(const host_call *call, const uint64_t *arguments) {
     const uint64_t *argument = &arguments[call->argument];
     switch (call->kind) {
+    case UNUSED:
+    case ON_LIBRARY:
+        return false;
     case ON_FILE:
         return darwin_vfd_is_virtual((int)argument[0]);
     case ON_FILES:
@@ -882,11 +929,24 @@ static bool concerns(const host_call *call, const uint64_t *arguments) {
     }
 }
 
+static uintptr_t original(uint32_t index) {
+    size_t size;
+    const uint8_t *function = (const uint8_t *)_dyld_get_shared_cache_range(&size) + table->functions[index];
+#if __has_feature(ptrauth_calls)
+    function = ptrauth_sign_unauthenticated(function, ptrauth_key_asia, 0);
+#endif
+    return (uintptr_t)function;
+}
+
 uintptr_t darwin_host_call_target(uint32_t index, uintptr_t caller, uint64_t *arguments);
 
 uintptr_t darwin_host_call_target(uint32_t index, uintptr_t caller, uint64_t *arguments) {
     (void)caller;
-    const host_call *call = &calls[index / VARIANT_COUNT];
+    // The kernel layer uses the C library as well.
+    if (darwin_gate_inside()) {
+        return original(index);
+    }
+    const host_call *call = &calls[index / DARWIN_HOST_CALL_VARIANTS];
     int saved = errno;
     bool concerned = concerns(call, arguments);
     if (concerned && call->kind == ON_PATH) {
@@ -897,42 +957,113 @@ uintptr_t darwin_host_call_target(uint32_t index, uintptr_t caller, uint64_t *ar
         *path = (uint64_t)path_in_container((const char *)*path);
     } else if (call->kind == ON_HOST_FILE) {
         darwin_vfd_use_host((int)arguments[call->argument]);
+    } else if (call->kind == ON_LIBRARY) {
+        concerned = !prepare_library((const char *)arguments[call->argument]);
     }
     errno = saved;
-    return concerned ? replacements[index / VARIANT_COUNT] : originals[index / VARIANT_COUNT][index % VARIANT_COUNT];
+    bool plain = strcasestr(darwin_host_call_variants[index % DARWIN_HOST_CALL_VARIANTS], "nocancel");
+    return concerned ? replacements[index / DARWIN_HOST_CALL_VARIANTS][plain] : original(index);
 }
 
-static void install(void) {
-    void *kernel = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    darwin_slot_change *changes = malloc(DARWIN_HOST_CALLS * sizeof(*changes));
-    size_t count = 0;
-    for (size_t i = 0; i < CALL_COUNT; ++i) {
-        replacements[i] = (uintptr_t)calls[i].function;
-        if (replacements[i] == 0 && !darwin_shim_lookup(calls[i].name, &replacements[i])) {
-            continue;
-        }
-        for (size_t j = 0; j < VARIANT_COUNT; ++j) {
-            char name[64];
-            snprintf(name, sizeof(name), variants[j], calls[i].name);
-            originals[i][j] = (uintptr_t)dlsym(kernel, name);
-            size_t known = 0;
-            while (known < count && changes[known].function != originals[i][j]) {
-                ++known;
-            }
-            if (originals[i][j] != 0 && known == count) {
-                changes[count++] = (darwin_slot_change){
-                    .function = originals[i][j],
-                    .replacement = (uintptr_t)darwin_host_call_stubs[i * VARIANT_COUNT + j],
-                };
-            }
+// MARK: - Libraries
+
+static bool shared_prepared;
+// Those that have what they call replaced already, or are about to.
+static bool *prepared;
+static uint16_t *pending;
+static size_t pending_count;
+static uintptr_t stubs[DARWIN_HOST_FUNCTIONS];
+
+static void add_image(int image) {
+    if (image >= 0 && !prepared[image]) {
+        prepared[image] = true;
+        pending[pending_count++] = (uint16_t)image;
+    }
+}
+
+// Leaves all of them unprepared after an error, because what loads one of them again loads the others as well.
+static int prepare_pending(char **error_message) {
+    const darwin_host_image *images = darwin_host_table_images(table);
+    const uint16_t *dependencies = darwin_host_table_dependencies(table);
+    int error = shared_prepared ? 0 : darwin_slots_change(table, 0, images[0].first_page, stubs, error_message);
+    shared_prepared = error == 0;
+    for (size_t i = 0; i < pending_count && error == 0; ++i) {
+        const darwin_host_image *image = &images[pending[i]];
+        error = darwin_slots_change(table, image[0].first_page, image[1].first_page, stubs, error_message);
+        for (uint32_t j = image[0].first_dependency; j < image[1].first_dependency; ++j) {
+            add_image(dependencies[j]);
         }
     }
-    darwin_slots_change(changes, count);
-    free(changes);
-    dlclose(kernel);
+    for (size_t i = 0; i < pending_count && error != 0; ++i) {
+        prepared[pending[i]] = false;
+    }
+    pending_count = 0;
+    return error;
 }
 
-void darwin_host_calls_install(void) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, install);
+static int open_table(char **error_message) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", darwin_runtime.run_path, DARWIN_HOST_TABLE_NAME);
+    void *data;
+    size_t size;
+    int error = darwin_map_file(path, &data, &size);
+    if (error != 0) {
+        return darwin_error(error_message, "map", path, error);
+    }
+    for (size_t i = 0; i < DARWIN_HOST_CALL_COUNT; ++i) {
+        darwin_shim shim = {.address = calls[i].function};
+        if (calls[i].kind == UNUSED || (!shim.address && !darwin_shim_lookup(darwin_host_call_names[i], &shim))) {
+            continue;
+        }
+        replacements[i][0] = (uintptr_t)shim.address;
+        replacements[i][1] = (uintptr_t)(shim.plain ?: shim.address);
+        for (size_t j = i * DARWIN_HOST_CALL_VARIANTS; j < (i + 1) * DARWIN_HOST_CALL_VARIANTS; ++j) {
+            stubs[j] = (uintptr_t)darwin_host_call_stubs[j];
+        }
+    }
+    table = data;
+    prepared = process_calloc(table->image_count, sizeof(*prepared));
+    pending = process_malloc(table->image_count * sizeof(*pending));
+    return 0;
+}
+
+int darwin_host_calls_prepare(const char *library, char **error_message) {
+    static _Atomic bool installed;
+    const char **loaded = nullptr;
+    uint32_t count = 0;
+    // dyld runs initializers, which can load libraries, with the lock that these functions take.
+    if (!atomic_load_explicit(&installed, memory_order_acquire)) {
+        count = _dyld_image_count();
+        loaded = process_malloc(count * sizeof(*loaded));
+        for (uint32_t i = 0; i < count; ++i) {
+            loaded[i] = _dyld_get_image_name(i) ?: "";
+        }
+    }
+    char *cause = nullptr;
+    pthread_mutex_lock(&darwin_locks.host_library);
+    int error = table != nullptr ? 0 : open_table(&cause);
+    if (error == 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            add_image(darwin_host_table_find(table, loaded[i]));
+        }
+        int image = library == nullptr ? -1 : darwin_host_table_find(table, library);
+        add_image(image);
+        if (library != nullptr && image < 0 && (access)(library, F_OK) == 0) {
+            // What a library outside of the cache needs is unknown.
+            for (uint32_t i = 0; i < table->image_count; ++i) {
+                add_image((int)i);
+            }
+        }
+        error = prepare_pending(&cause);
+    }
+    if (error == 0) {
+        atomic_store_explicit(&installed, true, memory_order_release);
+    }
+    pthread_mutex_unlock(&darwin_locks.host_library);
+    process_free(loaded);
+    if (error != 0) {
+        darwin_set_error(error_message, "%s: %s", library ?: "dlopen", cause ?: strerror(error));
+    }
+    process_free(cause);
+    return error;
 }

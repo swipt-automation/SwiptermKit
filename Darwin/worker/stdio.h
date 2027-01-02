@@ -41,7 +41,7 @@ void stdio_start(void);
 // Forgets all streams without writing to or closing their descriptors.
 void stdio_discard(void);
 // Chooses the buffering of an unused standard stream again, since libc would only choose it at the first use.
-void stdio_reopened(int fd);
+void stdio_reopened(void);
 void stdio_capture(void);
 void stdio_restored(void);
 

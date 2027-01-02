@@ -8,11 +8,12 @@
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/loader/host.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -441,7 +442,7 @@ static int vfs_full_path(sqlite3_vfs *vfs, const char *name, int size, char *pat
 static volume_vfs *default_vfs;
 
 static volume_vfs *make_vfs(sqlite3_vfs *base, bool guest) {
-    volume_vfs *made = calloc(1, sizeof(*made));
+    volume_vfs *made = process_calloc(1, sizeof(*made));
     *made = (volume_vfs){.vfs = *base, .base = base, .guest = guest};
     snprintf(made->name, sizeof(made->name), "%s%s", guest ? "container-" : "", base->zName);
     made->vfs.zName = made->name;
@@ -486,10 +487,14 @@ static void prepare(sqlite3_vfs *unix) {
     default_vfs = make_vfs(unix, false);
 }
 
-void darwin_sqlite_install(void) {
-    darwin_mutex_lock(&lock);
+bool darwin_sqlite_install(void) {
+    pthread_mutex_lock(&lock);
     if (host.open_v2 == nullptr) {
-        void *library = dlopen(SQLITE, RTLD_LAZY | RTLD_LOCAL);
+        void *library = darwin_host_dlopen(SQLITE, RTLD_LAZY | RTLD_LOCAL);
+        if (library == nullptr) {
+            pthread_mutex_unlock(&lock);
+            return false;
+        }
         host.open_v2 = dlsym(library, "sqlite3_open_v2");
         host.exec = dlsym(library, "sqlite3_exec");
         host.vfs_find = dlsym(library, "sqlite3_vfs_find");
@@ -507,13 +512,17 @@ void darwin_sqlite_install(void) {
         }
         host.vfs_register(&default_vfs->vfs, true);
     }
-    darwin_mutex_unlock(&lock);
+    pthread_mutex_unlock(&lock);
+    return true;
 }
 
 // MARK: - Connections of programs
 
 static int guest_open_v2(const char *filename, sqlite3 **database, int flags, const char *name) {
-    darwin_sqlite_install();
+    if (!darwin_sqlite_install()) {
+        *database = nullptr;
+        return SQLITE_CANTOPEN;
+    }
     char volume[64];
     if (name == nullptr ? host.vfs_find(nullptr) == &default_vfs->vfs : strncmp(name, "unix", 4) == 0) {
         snprintf(volume, sizeof(volume), "container-%s", name != nullptr ? name : default_vfs->name);
@@ -532,7 +541,7 @@ static int guest_open16(const void *filename, sqlite3 **database) {
     while (source[units] != 0) {
         ++units;
     }
-    char *name = malloc(3 * units + 1);
+    char *name = runtime_malloc(3 * units + 1);
     if (name == nullptr) {
         *database = nullptr;
         return SQLITE_NOMEM;
@@ -561,7 +570,7 @@ static int guest_open16(const void *filename, sqlite3 **database) {
     }
     name[length] = '\0';
     int result = guest_open(name, database);
-    free(name);
+    runtime_free(name);
     if (result == SQLITE_OK) {
         // Applies to a new database only, as the function does.
         host.exec(*database, "PRAGMA encoding = 'UTF-16'", nullptr, nullptr, nullptr);

@@ -6,6 +6,7 @@
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
@@ -67,7 +68,7 @@ void *darwin_creation_begin(const char *host) {
     created.existing = strlen(prefix);
     creation *token = nullptr;
     if (result == 0 && !owned(missing)) {
-        token = malloc(sizeof(*token));
+        token = runtime_malloc(sizeof(*token));
         *token = created;
     }
     errno = saved;
@@ -84,7 +85,7 @@ void darwin_host_created(const char *host) {
         return;
     }
     darwin_attr attr = {.uid = darwin_cred_current()->uid, .gid = node.parent.gid, .mode = node.host.st_mode};
-    darwin_node_ops(&node)->set_attr(&node, -1, &attr);
+    darwin_node_set_attr(&node, -1, &attr);
 }
 
 static void give_tree(char *host) {
@@ -118,7 +119,7 @@ void darwin_creation_end(void *token) {
         }
         give_tree(created->path);
     }
-    free(created);
+    runtime_free(created);
     errno = saved;
 }
 DARWIN_SHIM_AS(swipterm_creation_end, darwin_creation_end)

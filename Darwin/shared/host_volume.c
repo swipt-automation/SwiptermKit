@@ -1,9 +1,13 @@
+#include "shared/allocation.h"
+
 #include "shared/descriptors.h"
 #include "shared/files.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
+#include "shared/wait.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -292,7 +296,7 @@ static int host_set_flags(const darwin_node *node, int fd, uint32_t flags) {
     uint32_t hidden = darwin_meta_hidden_flags();
     flags = (flags & ~hidden) | (info.st_flags & hidden);
     char host[PATH_MAX];
-    return fd >= 0 ? fchflags(fd, flags) : host_host_path(node, host) == 0 ? lchflags(host, flags) : -1;
+    return fd >= 0 ? fchflags(fd, flags) : host_host_path(node, host) == 0 ? darwin_host_lchflags(host, flags) : -1;
 }
 
 static int host_get_attributes(const darwin_node *node, int fd, struct attrlist *list, void *buffer, size_t size,
@@ -365,7 +369,7 @@ static ssize_t host_listxattr(const darwin_node *node, int fd, char *names, size
     if (length <= 0) {
         return length;
     }
-    char *all = malloc((size_t)length);
+    char *all = runtime_malloc((size_t)length);
     if (all == nullptr) {
         return -1;
     }
@@ -388,7 +392,7 @@ static ssize_t host_listxattr(const darwin_node *node, int fd, char *names, size
         }
     }
     int saved = errno;
-    free(all);
+    runtime_free(all);
     errno = saved;
     return kept;
 }
@@ -397,7 +401,7 @@ static ssize_t host_listxattr(const darwin_node *node, int fd, char *names, size
 
 static int open_node(const darwin_node *node, int flags) {
     darwin_at at = darwin_node_location(node);
-    return openat(at.fd, at.name, flags | O_CLOEXEC | O_NOFOLLOW_ANY);
+    return wait_openat(at.fd, at.name, flags | O_CLOEXEC | O_NOFOLLOW_ANY, 0);
 }
 
 static ssize_t host_read(const darwin_node *node, void *buffer, size_t size, off_t offset) {
@@ -405,7 +409,7 @@ static ssize_t host_read(const darwin_node *node, void *buffer, size_t size, off
     if (fd < 0) {
         return -1;
     }
-    ssize_t length = pread(fd, buffer, size, offset);
+    ssize_t length = wait_pread(fd, buffer, size, offset);
     close_keep_errno(fd);
     return length;
 }
@@ -415,7 +419,7 @@ static ssize_t host_write(const darwin_node *node, const void *buffer, size_t si
     if (fd < 0) {
         return -1;
     }
-    ssize_t length = pwrite(fd, buffer, size, offset);
+    ssize_t length = wait_pwrite(fd, buffer, size, offset);
     close_keep_errno(fd);
     return length;
 }
@@ -425,7 +429,7 @@ static ssize_t host_append(const darwin_node *node, const void *buffer, size_t s
     if (fd < 0) {
         return -1;
     }
-    ssize_t length = write(fd, buffer, size);
+    ssize_t length = wait_write(fd, buffer, size);
     close_keep_errno(fd);
     return length;
 }
@@ -458,10 +462,14 @@ static int host_truncate(const darwin_node *node, off_t size) {
     return result;
 }
 
+// Since iOS 16. __builtin_available is no option in the kernel layer, because it calls dispatch_once(3) and dlsym(3).
+extern ssize_t weak_freadlink(int fd, char *buffer, size_t size) __asm__("_freadlink") __attribute__((weak_import));
+extern int weak_mkfifoat(int fd, const char *path, mode_t mode) __asm__("_mkfifoat") __attribute__((weak_import));
+
 static ssize_t host_readlink(const darwin_node *node, int fd, char *target, size_t size) {
     if (fd >= 0) {
-        if (__builtin_available(iOS 16, *)) {
-            return freadlink(fd, target, size);
+        if (weak_freadlink) {
+            return weak_freadlink(fd, target, size);
         }
         if (node->mount == nullptr) {
             errno = EINVAL;
@@ -472,23 +480,30 @@ static ssize_t host_readlink(const darwin_node *node, int fd, char *target, size
     return readlinkat(at.fd, at.name, target, size);
 }
 
+extern ssize_t __getdirentries64(int fd, void *buffer, size_t size, off_t *base);
+
 static int host_list(const darwin_node *node, bool (^entry)(const char *name, uint8_t type)) {
     int fd = darwin_fd_private(open_node(node, O_RDONLY | O_DIRECTORY));
-    DIR *listing = fd < 0 ? nullptr : fdopendir(fd);
-    if (listing == nullptr) {
-        return fd < 0 ? -1 : close_keep_errno(fd);
+    if (fd < 0) {
+        return -1;
     }
-    errno = 0;
-    for (struct dirent *item; (item = readdir(listing)) != nullptr; errno = 0) {
-        if (strcmp(item->d_name, ".") != 0 && strcmp(item->d_name, "..") != 0 && !entry(item->d_name, item->d_type)) {
-            errno = 0;
-            break;
+
+    enum : size_t { BUFFER_SIZE = 32 << 10 };
+
+    char *buffer = process_malloc(BUFFER_SIZE);
+    ssize_t length = buffer ? 0 : -1;
+    bool more = true;
+    for (off_t base; buffer && more && (length = __getdirentries64(fd, buffer, BUFFER_SIZE, &base)) > 0;) {
+        const struct dirent *item;
+        for (ssize_t offset = 0; more && offset < length; offset += item->d_reclen) {
+            item = (const struct dirent *)(buffer + offset);
+            more = item->d_ino == 0 || strcmp(item->d_name, ".") == 0 || strcmp(item->d_name, "..") == 0 ||
+                   entry(item->d_name, item->d_type);
         }
     }
-    int error = errno;
-    closedir(listing);
-    errno = error;
-    return error == 0 ? 0 : -1;
+    close_keep_errno(fd);
+    process_free(buffer);
+    return length < 0 ? -1 : 0;
 }
 
 // MARK: - Creation
@@ -508,9 +523,9 @@ static int complete(darwin_node *node, int fd, const darwin_attr *attr) {
 }
 
 static int make_pipe(const darwin_node *node, mode_t mode) {
-    if (__builtin_available(iOS 16, *)) {
+    if (weak_mkfifoat) {
         darwin_at at = darwin_node_location(node);
-        return mkfifoat(at.fd, at.name, mode);
+        return weak_mkfifoat(at.fd, at.name, mode);
     }
     char host[PATH_MAX];
     return host_host_path(node, host) == 0 ? mkfifo(host, mode) : -1;
@@ -588,7 +603,7 @@ static int open_location(darwin_at at, int flags, mode_t mode, const darwin_prot
     // The caller did what these ask for, except for O_EXEC, which the host does not permit.
     flags &= ~(O_RESOLVE_BENEATH | O_NOFOLLOW | O_EXEC);
     return protection == nullptr
-               ? openat(at.fd, at.name, flags, mode)
+               ? wait_openat(at.fd, at.name, flags, mode)
                : openat_dprotected_np(at.fd, at.name, flags, protection->protection_class, protection->flags, mode);
 }
 
@@ -605,33 +620,6 @@ static int host_create(darwin_node *node, int flags, const darwin_attr *attr, co
         complete(node, fd, attr);
     }
     return darwin_fd_created(fd);
-}
-
-// MARK: - Events
-
-struct darwin_watch {
-    dispatch_source_t source;
-};
-
-static darwin_watch *host_watch(const darwin_node *node, uint32_t events, dispatch_queue_t queue,
-                                void (^changed)(uint32_t events)) {
-    int fd = open_node(node, O_EVTONLY);
-    if (fd < 0) {
-        return nullptr;
-    }
-    darwin_watch *watch = malloc(sizeof(*watch));
-    watch->source = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd, events, queue);
-    dispatch_source_t source = watch->source;
-    dispatch_source_set_event_handler(source, ^{ changed((uint32_t)dispatch_source_get_data(source)); });
-    dispatch_source_set_cancel_handler(source, ^{ (close)(fd); });
-    dispatch_activate(source);
-    return watch;
-}
-
-static void host_unwatch(darwin_watch *watch) {
-    dispatch_source_cancel(watch->source);
-    dispatch_release(watch->source);
-    free(watch);
 }
 
 const darwin_volume_ops darwin_host_volume = {
@@ -671,6 +659,5 @@ const darwin_volume_ops darwin_host_volume = {
     .release = host_release,
     .endpoint = host_host_path,
     .path_of_inode = host_path_of_inode,
-    .watch = host_watch,
-    .unwatch = host_unwatch,
 };
+DARWIN_UNGATED(darwin_host_volume)

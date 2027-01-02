@@ -2,32 +2,34 @@
 
 #include "broker/message.h"
 #include "broker/protocol.h"
-#include "runner/loader/missing.h"
 #include "runner/process/process.h"
 #include "runner/runtime.h"
-#include "shared/hold.h"
+#include "shared/copy.h"
+#include "shared/lock.h"
+#include "shared/wait.h"
 #include "worker/control.h"
 #include "worker/glue.h"
+#include "worker/handlers.h"
 #include "worker/jit.h"
-#include "worker/shim.h"
 #include "worker/process.h"
+#include "worker/shim.h"
 
-#include <dlfcn.h>
 #include <errno.h>
 #include <mach/arm/thread_status.h>
 #include <mach/semaphore.h>
 #include <mach/task.h>
 #include <os/lock.h>
-#include <sched.h>
-#include <setjmp.h>
 #include <string.h>
 #include <sys/param.h>
 #include <unistd.h>
 
 extern int __pthread_kill(mach_port_t thread, int signal);
-extern int __sigreturn(void *context, int style, uintptr_t token);
+extern int __pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
+extern int __sigaltstack(const stack_t *stack, stack_t *old);
 
 static_assert(sizeof(signal_frame) <= SIGNAL_FRAME_SIZE);
+
+static const sigset_t synchronous = DARWIN_SYNCHRONOUS;
 
 static signals_state *state(void) {
     return &worker_control->signals;
@@ -62,125 +64,41 @@ static bool is_fault(int number) {
     return number == SIGSEGV || number == SIGBUS || number == SIGILL;
 }
 
-// MARK: - Critical sections
-
-static const sigset_t synchronous =
-    sigmask(SIGSEGV) | sigmask(SIGBUS) | sigmask(SIGILL) | sigmask(SIGFPE) | sigmask(SIGTRAP) | sigmask(SIGSYS);
-
-// Thread-specific data of the host, since nothing sets up the thread-local variables of the module.
-typedef union {
-    void *value;
-
-    struct {
-        uint16_t depth;
-        // What `depth` is outside of all sections, which is only non-zero for a helper of the runtime.
-        uint8_t base;
-        // The signal whose crash report the thread writes.
-        uint8_t reporting;
-        // Signals of faults that another process or the program itself sent meanwhile, and which of them were pending
-        // for the thread before.
-        uint16_t deferred;
-        uint16_t pending;
-    };
-} critical_state;
-
-static_assert(sizeof(critical_state) == sizeof(void *) && SIGSYS <= 16);
-
-static pthread_key_t critical_key;
-// Holds the address of the last instruction that may have faulted in a critical section, and how often it came back in
-// the bits above.
-static pthread_key_t suspect_key;
-
-static critical_state critical_load(void) {
-    return (critical_state){.value = pthread_getspecific(critical_key)};
-}
-
-static void critical_store(critical_state critical) {
-    pthread_setspecific(critical_key, critical.value);
-}
+// MARK: - Masks of the runtime
 
 static void block_asynchronous(void) {
     sigset_t asynchronous = ~synchronous;
-    pthread_sigmask(SIG_SETMASK, &asynchronous, nullptr);
-}
-
-static guest_thread *pick_thread(int number);
-
-// All signals must be blocked, and `mask` is what the thread blocks afterwards.
-static void critical_leave(sigset_t mask) {
-    critical_state critical = critical_load();
-    sigset_t deferred = 0, pending = critical.pending;
-    if (--critical.depth == critical.base) {
-        deferred = critical.deferred;
-        critical.deferred = critical.pending = 0;
-    }
-    critical_store(critical);
-    if (deferred) {
-        pthread_setspecific(suspect_key, nullptr);
-    }
-    for (int number = 1; deferred; ++number) {
-        if (!(deferred & sigmask(number))) {
-            continue;
-        }
-        deferred &= ~sigmask(number);
-        mach_port_t target = pthread_mach_thread_np(pthread_self());
-        if (!(pending & sigmask(number)) && (!thread_self() || (mask & sigmask(number)))) {
-            const guest_thread *thread = pick_thread(number);
-            if (thread && (!(thread->mask & sigmask(number)) || (thread->waiting & sigmask(number)))) {
-                target = thread->port;
-            }
-        }
-        __pthread_kill(target, number);
-    }
+    __pthread_sigmask(SIG_SETMASK, &asynchronous, nullptr);
 }
 
 void signals_block(sigset_t *previous) {
-    sigset_t all;
-    sigfillset(&all);
-    pthread_sigmask(SIG_SETMASK, &all, previous);
+    darwin_gate_mask(SIG_SETMASK, &(sigset_t){~(sigset_t)0}, previous);
 }
+DARWIN_ENTRY(signals_block)
 
 void signals_block_async(sigset_t *previous) {
-    sigset_t mask;
-    signals_block(&mask);
-    darwin_hold_take(&mask);
-    critical_state critical = critical_load();
-    if (critical.depth++ == critical.base && (mask & synchronous)) {
-        sigset_t pending = 0;
-        sigpending(&pending);
-        critical.pending = (uint16_t)(pending & synchronous);
-    }
-    critical_store(critical);
-    block_asynchronous();
-    if (previous) {
-        *previous = mask;
-    }
+    darwin_gate_mask(SIG_SETMASK, &(sigset_t){~synchronous}, previous);
 }
+DARWIN_ENTRY(signals_block_async)
 
 void signals_unblock_async(const sigset_t *mask) {
-    signals_block(nullptr);
-    critical_leave(*mask);
-    pthread_sigmask(SIG_SETMASK, mask, nullptr);
+    darwin_gate_mask(SIG_SETMASK, mask, nullptr);
 }
+DARWIN_ENTRY(signals_unblock_async)
 
-void signals_thread_started(bool helper) {
-    critical_store((critical_state){.depth = 1, .base = helper, .deferred = critical_load().deferred});
+void signals_hold(void) {
     block_asynchronous();
+    darwin_gate_abandon();
 }
-
-void signals_hold(bool keep) {
-    signals_block(nullptr);
-    darwin_hold_suspend(&(sigset_t){});
-    critical_state critical = keep ? critical_load() : (critical_state){};
-    critical_store((critical_state){.depth = 1, .deferred = critical.deferred, .pending = critical.pending});
-    block_asynchronous();
-}
+DARWIN_UNGATED(signals_hold)
 
 sigset_t signals_pending(void) {
+    const darwin_gate *gate = darwin_gate_current();
     sigset_t pending = 0;
     sigpending(&pending);
-    return pending | critical_load().deferred;
+    return pending | gate->faults | (gate->number ? sigmask(gate->number) : 0);
 }
+DARWIN_ENTRY(signals_pending)
 
 // MARK: - Events
 
@@ -201,9 +119,8 @@ static struct {
     } received[NSIG];
 
     uint64_t continued;
+    // Whether the proxy closed the gates for a stop.
     bool stopped;
-    mach_port_t suspended[64];
-    size_t suspended_count;
     _Atomic uint32_t stops;
     _Atomic bool restoring;
     _Atomic int sending;
@@ -217,11 +134,7 @@ enum : uint32_t {
 
 static guest_thread *pick_thread(int number) {
     threads_state *threads = &worker_control->threads;
-    sigset_t mask;
-    signals_block_async(&mask);
-    while (!proxy.stopped && !os_unfair_lock_trylock(&threads->lock)) {
-        sched_yield();
-    }
+    os_unfair_lock_lock(&threads->lock);
     guest_thread *found = nullptr, *oldest = nullptr;
     for (guest_thread *thread = threads->first; thread; thread = thread->next) {
         if (thread->exiting || thread->foreign) {
@@ -236,57 +149,44 @@ static guest_thread *pick_thread(int number) {
             found = thread;
         }
     }
-    if (!proxy.stopped) {
-        os_unfair_lock_unlock(&threads->lock);
-    }
-    signals_unblock_async(&mask);
+    os_unfair_lock_unlock(&threads->lock);
     return found ?: oldest;
 }
 
 static void suspend_guest(void) {
-    if (proxy.stopped) {
-        return;
+    if (!proxy.stopped) {
+        darwin_gates_close(true);
+        proxy.stopped = true;
     }
-    threads_state *threads = &worker_control->threads;
-    sigset_t mask;
-    signals_block_async(&mask);
-    while (!os_unfair_lock_trylock(&threads->lock)) {
-        sched_yield();
-    }
-    for (guest_thread *thread = threads->first; thread; thread = thread->next) {
-        if (!thread->exiting && !thread->foreign && proxy.suspended_count < 64 &&
-            thread_suspend(thread->port) == KERN_SUCCESS) {
-            proxy.suspended[proxy.suspended_count++] = thread->port;
-        }
-    }
-    proxy.stopped = true;
-    os_unfair_lock_unlock(&threads->lock);
-    signals_unblock_async(&mask);
 }
 
 static void resume_guest(void) {
-    proxy.stopped = false;
-    while (proxy.suspended_count) {
-        thread_resume(proxy.suspended[--proxy.suspended_count]);
+    if (proxy.stopped) {
+        proxy.stopped = false;
+        darwin_gates_open();
     }
 }
 
 // EVFILT_SIGNAL does not see pthread_kill(2). kill(2) takes the first thread that does not block the signal right now,
 // or any when all do, so the calling thread offers itself and signal_enter passes the signal on.
 static void send_signal(int number) {
+    while (number == SIGUSR2 && proxy.restoring) {
+        darwin_yield();
+    }
     sigset_t set = sigmask(number), previous;
-    pthread_sigmask(SIG_UNBLOCK, &set, &previous);
+    __pthread_sigmask(SIG_UNBLOCK, &set, &previous);
     proxy.sending = number;
     (kill)((getpid)(), number);
     proxy.sending = 0;
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    __pthread_sigmask(SIG_SETMASK, &previous, nullptr);
 }
 
-static void receive_signal(const darwin_event *event) {
+// Returns the signal that the program gets.
+static int receive_signal(const darwin_event *event) {
     int number = event->signal.number;
     if (number == SIGSTOP) {
         suspend_guest();
-        return;
+        return 0;
     }
     proxy.received[number].sequence = event->signal.sequence;
     proxy.received[number].code = event->signal.code;
@@ -299,22 +199,18 @@ static void receive_signal(const darwin_event *event) {
     if (state()->actions[number].sa_handler == SIG_DFL && default_of(number) == ACTION_STOP) {
         guest_thread *thread = pick_thread(number);
         if (!thread || !((thread->mask | thread->waiting) & sigmask(number))) {
-            darwin_client_stopped(worker_process.broker, number, event->signal.sequence);
             suspend_guest();
-            return;
+            darwin_client_stopped(worker_process.broker, number, event->signal.sequence);
+            return 0;
         }
     }
-    while (number == SIGUSR2 && proxy.restoring) {
-        sched_yield();
-    }
-    send_signal(number);
+    return number;
 }
 
-static void receive_event(const darwin_event *event) {
+static int receive_event(const darwin_event *event) {
     switch ((uint32_t)event->kind) {
     case DARWIN_EVENT_SIGNAL:
-        receive_signal(event);
-        break;
+        return receive_signal(event);
     case DARWIN_EVENT_GROUP:
         worker_process.parent = event->group.parent;
         worker_process.group = event->group.group;
@@ -325,11 +221,12 @@ static void receive_event(const darwin_event *event) {
         jit_detach();
         break;
     case EVENT_STOP:
-        ++proxy.stops;
         if (event->signal.sequence > proxy.continued) {
-            darwin_client_stopped(worker_process.broker, event->signal.number, event->signal.sequence);
             suspend_guest();
+            darwin_client_stopped(worker_process.broker, event->signal.number, event->signal.sequence);
         }
+        // The thread that waits for this must not go on before it is suspended.
+        ++proxy.stops;
         break;
     case EVENT_SETTLE:
         atomic_store_explicit((_Atomic bool *)(uintptr_t)event->signal.sequence, true, memory_order_release);
@@ -337,58 +234,68 @@ static void receive_event(const darwin_event *event) {
     default:
         break;
     }
+    return 0;
 }
 
-static void *serve(void *) {
-    signals_thread_started(true);
-    pthread_setname_np("darwin-signals");
+void signals_serve(void) {
+    block_asynchronous();
+    darwin_gate_serve();
     for (;;) {
         semaphore_wait(proxy.wake);
         mach_port_t events = proxy.events;
         darwin_event event;
         while (events && darwin_client_receive_event(events, &event) == 0) {
             proxy.busy = true;
-            while (proxy.paused) {
+            // A thread that is suspended may be about to wait for the pause.
+            while (proxy.paused && !proxy.stopped) {
                 proxy.busy = false;
                 semaphore_wait(proxy.unpaused);
                 proxy.busy = true;
             }
-            receive_event(&event);
+            darwin_gate_enter();
+            int number = receive_event(&event);
+            darwin_gate_leave();
+            if (number) {
+                send_signal(number);
+            }
             proxy.busy = false;
         }
+        darwin_gate_enter();
         resume_guest();
+        darwin_gate_leave();
         semaphore_signal(proxy.ended);
     }
-    return nullptr;
+}
+DARWIN_UNGATED(signals_serve)
+
+static bool interrupts(int number) {
+    const struct sigaction *action = &state()->actions[number];
+    return action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN && !(action->sa_flags & SA_RESTART);
 }
 
-int signals_init(void) {
+void signals_prepare(void) {
     semaphore_create(mach_task_self(), &proxy.wake, SYNC_POLICY_FIFO, 0);
     semaphore_create(mach_task_self(), &proxy.ended, SYNC_POLICY_FIFO, 0);
     semaphore_create(mach_task_self(), &proxy.unpaused, SYNC_POLICY_FIFO, 0);
-    int error = pthread_key_create(&critical_key, nullptr) ?: pthread_key_create(&suspect_key, nullptr);
-    if (error) {
-        return error;
-    }
-    sigset_t previous;
-    signals_block(&previous);
-    pthread_t thread;
-    error = pthread_create(&thread, nullptr, serve, nullptr);
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-    return error;
+    darwin_signal_interrupts = interrupts;
 }
+DARWIN_ENTRY(signals_prepare)
 
 void signals_pause(void) {
     proxy.paused = true;
+    darwin_gate_rest();
     while (proxy.busy) {
-        sched_yield();
+        darwin_yield();
     }
+    darwin_gate_resume();
 }
+DARWIN_ENTRY(signals_pause)
 
 void signals_resume(void) {
     proxy.paused = false;
     semaphore_signal(proxy.unpaused);
 }
+DARWIN_ENTRY(signals_resume)
 
 void signals_attach(mach_port_t events) {
     memset(proxy.received, 0, sizeof(proxy.received));
@@ -396,19 +303,21 @@ void signals_attach(mach_port_t events) {
     proxy.events = events;
     semaphore_signal(proxy.wake);
 }
+DARWIN_ENTRY(signals_attach)
 
 void signals_detach(void) {
     mach_port_t events = proxy.events;
     if (events) {
         mach_port_mod_refs(mach_task_self(), events, MACH_PORT_RIGHT_RECEIVE, -1);
+        darwin_gate_rest();
         while (semaphore_wait(proxy.ended) == KERN_ABORTED) {}
+        darwin_gate_resume();
         proxy.events = MACH_PORT_NULL;
     }
 }
+DARWIN_ENTRY(signals_detach)
 
 void signals_settle(void) {
-    sigset_t previous;
-    signals_block_async(&previous);
     mach_port_t events = proxy.events;
     if (events) {
         _Atomic bool done = false;
@@ -416,13 +325,15 @@ void signals_settle(void) {
         broker_message message = {.kind = BROKER_EVENT, .data = &event, .size = sizeof(event)};
         broker_destination destination = {.port = events, .type = MACH_MSG_TYPE_MAKE_SEND_ONCE, .wait = true};
         if (broker_send(destination, &message) == KERN_SUCCESS) {
+            darwin_gate_rest();
             while (!atomic_load_explicit(&done, memory_order_acquire)) {
-                sched_yield();
+                darwin_yield();
             }
+            darwin_gate_resume();
         }
     }
-    signals_unblock_async(&previous);
 }
+DARWIN_ENTRY(signals_settle)
 
 static void stop_by_default(int number) {
     darwin_event event = {.kind = (darwin_event_kind)EVENT_STOP,
@@ -432,7 +343,7 @@ static void stop_by_default(int number) {
     broker_destination destination = {.port = proxy.events, .type = MACH_MSG_TYPE_MAKE_SEND_ONCE, .wait = true};
     if (broker_send(destination, &message) == KERN_SUCCESS) {
         while (proxy.stops == stops) {
-            sched_yield();
+            darwin_yield();
         }
     }
 }
@@ -464,17 +375,10 @@ static int install_action(int number, bool force) {
     struct sigaction host = {.sa_handler = action->sa_handler};
     bool custom = action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN;
     if (custom || is_fault(number) || (action->sa_handler == SIG_DFL && default_of(number) != ACTION_IGNORE)) {
-        host.sa_sigaction = glue_signal;
-        host.sa_mask = action->sa_mask;
-        host.sa_flags = action->sa_flags & ~(custom ? SA_RESETHAND : 0);
-        // Those of faults stay blocked only until signal_enter knows what this one is.
-        if (!custom || (synchronous & sigmask(number))) {
-            sigfillset(&host.sa_mask);
-        }
-        if (!custom) {
-            host.sa_flags = SA_RESTART | SA_ONSTACK;
-        }
-        host.sa_flags |= SA_SIGINFO;
+        host.sa_sigaction = darwin_hooks.arrive;
+        // Until signals_deliver knows what the thread has to block.
+        host.sa_mask = ~(sigset_t)0;
+        host.sa_flags = (custom ? action->sa_flags & ~SA_RESETHAND : SA_RESTART | SA_ONSTACK) | SA_SIGINFO;
     }
     if (number == SIGCHLD) {
         host.sa_flags |= action->sa_flags & (SA_NOCLDSTOP | SA_NOCLDWAIT);
@@ -517,6 +421,7 @@ int signals_publish(void) {
     os_unfair_lock_unlock(&publish_lock);
     return error;
 }
+DARWIN_ENTRY(signals_publish)
 
 int signals_publish_executed(void) {
     os_unfair_lock_lock(&publish_lock);
@@ -527,6 +432,7 @@ int signals_publish_executed(void) {
     os_unfair_lock_unlock(&publish_lock);
     return error;
 }
+DARWIN_ENTRY(signals_publish_executed)
 
 sigset_t signals_ignored(void) {
     sigset_t ignored = 0;
@@ -537,6 +443,7 @@ sigset_t signals_ignored(void) {
     }
     return ignored;
 }
+DARWIN_ENTRY(signals_ignored)
 
 void signals_restored(void) {
     for (int number = 1; number < NSIG; ++number) {
@@ -545,6 +452,7 @@ void signals_restored(void) {
         }
     }
 }
+DARWIN_ENTRY(signals_restored)
 
 void signals_discard(void) {
     sigset_t pending = 0;
@@ -561,6 +469,7 @@ void signals_discard(void) {
         }
     }
 }
+DARWIN_ENTRY(signals_discard)
 
 void signals_start(sigset_t ignored) {
     memset(state(), 0, sizeof(*state()));
@@ -575,6 +484,7 @@ void signals_start(sigset_t ignored) {
         }
     }
 }
+DARWIN_ENTRY(signals_start)
 
 int guest_sigaction(int number, const struct sigaction *action, struct sigaction *old) {
     if (number <= 0 || number >= NSIG || (action && (number == SIGKILL || number == SIGSTOP))) {
@@ -586,22 +496,16 @@ int guest_sigaction(int number, const struct sigaction *action, struct sigaction
     if (action) {
         struct sigaction next = *action;
         next.sa_mask = darwin_blockable(next.sa_mask) & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
-        sigset_t mask;
-        signals_block_async(&mask);
         *current = next;
         int result = install(number);
         signals_publish();
-        signals_unblock_async(&mask);
         if (result != 0) {
             return -1;
         }
     }
-    if (old) {
-        *old = previous;
-    }
-    return 0;
+    return !old || copyout(&previous, old, sizeof(previous)) ? 0 : -1;
 }
-WORKER_SHIM_AS(sigaction, guest_sigaction)
+DARWIN_ENTRY(guest_sigaction)
 
 // MARK: - Handlers
 
@@ -629,51 +533,24 @@ static void restore_context(ucontext_t *context) {
     context->uc_sigmask = frame->context.uc_sigmask;
     context->uc_onstack = frame->context.uc_onstack;
     thread->mask = frame->context.uc_sigmask;
-    signals_block(nullptr);
-    critical_leave(context->uc_sigmask);
-    darwin_hold_restore(frame->holds);
 }
 
-// mach_o::UnsafeHeader::hasMachOMagic in /usr/lib/dyld dereferences a null header from _dyld_get_image_uuid when
-// libsystem_trace inspects guest os_state handlers unknown to dyld.
-static bool is_header_check(const uint32_t *pc) {
-    if ((pc[0] & 0xffffffe0) != 0xb9400000) {
+static bool handle_fault(int *number, siginfo_t *info, ucontext_t *context) {
+    if (*number == SIGILL) {
+        return darwin_instruction_emulate(number, info, context);
+    }
+    if (*number != SIGSEGV && *number != SIGBUS) {
         return false;
     }
-    for (int i = 1; i < 12; ++i) {
-        if (pc[i] == 0xd65f03c0) {
-            return true;
-        }
+    bool inside = darwin_gate_inside();
+    if (!inside) {
+        darwin_gate_enter();
     }
-    return false;
-}
-
-static bool recover_null_header(const siginfo_t *info, ucontext_t *context) {
-    _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
-    const uint32_t *pc = (const uint32_t *)arm_thread_state64_get_pc(*state);
-    Dl_info image = {};
-    if (info->si_addr || state->__x[0] || !dladdr(pc, &image) || strcmp(image.dli_fname, "/usr/lib/dyld") != 0 ||
-        !is_header_check(pc)) {
-        return false;
+    bool handled = jit_handle_fault((uintptr_t)info->si_addr, context);
+    if (!inside) {
+        darwin_gate_leave();
     }
-    state->__x[0] = 0;
-    arm_thread_state64_set_pc_fptr(*state, (void *)arm_thread_state64_get_lr(*state));
-    return true;
-}
-
-static bool handle_fault(int number, const siginfo_t *info, ucontext_t *context) {
-    if (number == SIGILL) {
-        return darwin_instruction_emulate(context);
-    }
-    if (number != SIGSEGV && number != SIGBUS) {
-        return false;
-    }
-    if (jit_handle_fault((uintptr_t)info->si_addr, context) || recover_null_header(info, context)) {
-        return true;
-    }
-    darwin_missing_symbol_check((uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss));
-    darwin_missing_symbol_check((uintptr_t)info->si_addr);
-    return false;
+    return handled;
 }
 
 static bool was_sent(int number, const siginfo_t *info) {
@@ -714,114 +591,97 @@ static void describe(int number, siginfo_t *info) {
     info->si_status = proxy.received[number].status;
 }
 
-// Returns false for a signal that the program may see.
-static bool handle_critical(int number, bool sent, const ucontext_t *context) {
-    critical_state critical = critical_load();
-    if (!(synchronous & sigmask(number))) {
-        return false;
-    }
-    if (critical.reporting && !critical.depth) {
-        if (!sent) {
-            worker_terminate(critical.reporting);
-        }
-        return true;
-    }
-    // A thread that is not one of the program may just not be yet.
-    if (!critical.depth && thread_self()) {
-        return false;
-    }
-    if (sent && critical.depth == critical.base) {
-        return false;
-    }
-    if (!sent) {
-        // Only a fault keeps coming back at once when the thread continues.
-        enum { ADDRESS_BITS = 56, FAULT_RETURNS = 8 };
-
-        uintptr_t instruction = (uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss);
-        uintptr_t suspect = (uintptr_t)pthread_getspecific(suspect_key);
-        uintptr_t returns = 0;
-        if ((critical.deferred & sigmask(number)) && (suspect & ((1ull << ADDRESS_BITS) - 1)) == instruction) {
-            returns = (suspect >> ADDRESS_BITS) + 1;
-        }
-        if (returns == FAULT_RETURNS) {
-            if (critical.depth) {
-                sigaction(number, &(struct sigaction){.sa_handler = SIG_DFL}, nullptr);
-            }
-            return critical.depth != 0;
-        }
-        pthread_setspecific(suspect_key, (const void *)(returns << ADDRESS_BITS | instruction));
-    }
-    critical.deferred |= (uint16_t)sigmask(number);
-    critical_store(critical);
-    return true;
+// Whether the runtime put signals off outside of the kernel layer. It leaves those of faults alone even then.
+static bool puts_off(const guest_thread *thread, sigset_t blocked) {
+    const sigset_t unblockable = synchronous | sigmask(SIGKILL) | sigmask(SIGSTOP), all = ~(sigset_t)0;
+    return (blocked | unblockable) == all && (thread->mask | unblockable) != all;
 }
 
-static void report_crash(int number, const siginfo_t *info, const ucontext_t *context) {
-    critical_state critical = critical_load();
-    critical.reporting = (uint8_t)number;
-    critical_store(critical);
-    pthread_sigmask(SIG_UNBLOCK, &synchronous, nullptr);
-    darwin_crash_report(number, info, context);
-}
-
-bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *frame) {
-    ucontext_t *interrupted = context;
-    darwin_hold_recall(number, info);
-    bool sent = synchronous & sigmask(number) ? !may_be_fault(number, info, interrupted) : was_sent(number, info);
+signal_verdict signals_filter(int *arrived, siginfo_t *info, ucontext_t *context) {
+    int number = *arrived;
+    const guest_thread *thread = thread_self();
+    const darwin_gate *gate = darwin_gate_current();
+    darwin_gate_recall(number, info, context);
+    bool raised = (synchronous & sigmask(number)) != 0;
+    bool sent = raised ? !may_be_fault(number, info, context) : was_sent(number, info);
     // A debugger that detached sent it.
     if (number == SIGCONT && !sent) {
-        return false;
+        return SIGNAL_DONE;
     }
-    sent |= !thread_self() && proxy.sending == number;
-    if (handle_critical(number, sent, interrupted)) {
-        return false;
+    sent |= !thread && proxy.sending == number;
+    if (raised && gate && gate->reporting) {
+        *arrived = gate->reporting;
+        return sent ? SIGNAL_DONE : SIGNAL_TERMINATES;
     }
-    if (!thread_self() && sent) {
-        guest_thread *thread = pick_thread(number);
-        if (thread) {
-            __pthread_kill(thread->port, number);
-        }
-        return false;
-    }
-    if (thread_self() && thread_self()->pending_restore) {
+    bool inside = gate && gate->inside;
+    if (thread && thread->pending_restore && !inside) {
         block_asynchronous();
-        restore_context(interrupted);
-        return false;
+        restore_context(context);
+        return SIGNAL_DONE;
     }
+    if (!inside && !thread && sent) {
+        darwin_gate_enter();
+        const guest_thread *target = pick_thread(number);
+        if (target) {
+            __pthread_kill(target->port, number);
+        }
+        darwin_gate_leave();
+        return SIGNAL_DONE;
+    }
+    if (!inside && raised && sent && thread && puts_off(thread, context->uc_sigmask)) {
+        __pthread_kill(thread->port, number);
+        context->uc_sigmask |= sigmask(number);
+        return SIGNAL_DONE;
+    }
+    if (raised && !sent) {
+        int saved = errno;
+        sigset_t handling = context->uc_sigmask | ~synchronous;
+        __pthread_sigmask(SIG_SETMASK, &handling, nullptr);
+        bool handled = handle_fault(arrived, info, context);
+        errno = saved;
+        if (handled) {
+            return SIGNAL_DONE;
+        }
+        number = *arrived;
+        if (!inside || !darwin_gate_doubts(context)) {
+            if (copy_recover(number, info, context)) {
+                return SIGNAL_DONE;
+            }
+            if (inside) {
+                return SIGNAL_CRASHES;
+            }
+        }
+    }
+    if (inside) {
+        if (state()->actions[number].sa_handler != SIG_IGN) {
+            darwin_gate_defer(number, info, context);
+        }
+        return SIGNAL_DONE;
+    }
+    return raised && !sent ? SIGNAL_FAULTS : SIGNAL_ARRIVES;
+}
+DARWIN_UNGATED(signals_filter)
+
+signal_verdict signals_deliver(int number, const siginfo_t *info, ucontext_t *interrupted, signal_frame *frame) {
     int saved = errno;
     struct sigaction action = state()->actions[number];
-    if (action.sa_handler != SIG_IGN && darwin_hold_defer(number, info, interrupted)) {
-        return false;
-    }
-    bool custom = action.sa_handler != SIG_DFL && action.sa_handler != SIG_IGN;
-    if (!custom || (synchronous & sigmask(number))) {
-        sigset_t handling = interrupted->uc_sigmask | ~synchronous;
-        pthread_sigmask(SIG_SETMASK, &handling, nullptr);
-    }
-    if (handle_fault(number, info, interrupted)) {
-        errno = saved;
-        return false;
-    }
     if (action.sa_handler == SIG_IGN) {
-        return false;
+        return SIGNAL_DONE;
     }
     if (action.sa_handler == SIG_DFL) {
         if (default_of(number) == ACTION_TERMINATE) {
-            report_crash(number, info, interrupted);
-            worker_terminate(number);
+            return SIGNAL_CRASHES;
         }
         if (default_of(number) == ACTION_STOP) {
             stop_by_default(number);
         }
         errno = saved;
-        return false;
+        return SIGNAL_DONE;
     }
     if ((action.sa_flags & SA_RESETHAND) && number != SIGILL && number != SIGTRAP) {
         state()->actions[number] = (struct sigaction){};
         install(number);
     }
-    thread_current()->interruptions += !(action.sa_flags & SA_RESTART);
-    frame->holds = darwin_hold_suspend(&interrupted->uc_sigmask);
     frame->handler = (void *)action.sa_sigaction;
     frame->generation = worker_control->fork_generation;
     frame->info = *info;
@@ -836,12 +696,11 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
         blocked |= sigmask(number);
     }
     thread_current()->mask = blocked;
-    if (synchronous & sigmask(number)) {
-        pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
-    }
+    __pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     errno = saved;
-    return true;
+    return SIGNAL_RUNS;
 }
+DARWIN_UNGATED(signals_deliver)
 
 void signal_leave(signal_frame *frame) {
     guest_thread *thread = thread_self();
@@ -849,125 +708,69 @@ void signal_leave(signal_frame *frame) {
     const ucontext_t *interrupted = (const ucontext_t *)frame->arguments[2];
     if (frame->generation == worker_control->fork_generation) {
         thread->mask = interrupted->uc_sigmask;
-        darwin_hold_restore(frame->holds);
         return;
     }
     frame->context = *interrupted;
     frame->machine = *interrupted->uc_mcontext;
     // This is a forked child, for which the kernel made no signal frame.
-    sigset_t blocked;
-    signals_block_async(nullptr);
+    block_asynchronous();
     proxy.restoring = true;
     sigset_t pending;
     sigpending(&pending);
     thread->pending_signal = (pending & sigmask(SIGUSR2)) != 0;
     thread->pending_restore = frame;
-    struct sigaction host = {.sa_sigaction = glue_signal, .sa_mask = UINT32_MAX, .sa_flags = SA_SIGINFO};
+    struct sigaction host = {.sa_sigaction = darwin_hooks.arrive, .sa_mask = UINT32_MAX, .sa_flags = SA_SIGINFO};
     apply_host_action(SIGUSR2, &host, true);
     __pthread_kill(thread->port, SIGUSR2);
-    blocked = ~(synchronous | sigmask(SIGUSR2));
-    pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
+    sigset_t blocked = ~(synchronous | sigmask(SIGUSR2));
+    __pthread_sigmask(SIG_SETMASK, &blocked, nullptr);
     __builtin_trap();
 }
-
-// MARK: - Jumps
-
-enum : unsigned { RESET_ALTERNATE_STACK = 0x80000000 };
-
-typedef struct {
-    uint64_t registers[21];
-    sigset_t mask;
-    int alternate;
-} saved_jump;
-
-static_assert(sizeof(saved_jump) <= sizeof(jmp_buf));
-
-static bool on_alternate_stack(uintptr_t address) {
-    const stack_t *stack = &thread_current()->alternate;
-    return !(stack->ss_flags & SS_DISABLE) && address - (uintptr_t)stack->ss_sp < stack->ss_size;
-}
-
-void signals_leave_alternate_stack(void) {
-    stack_t current;
-    if (sigaltstack(nullptr, &current) == 0 && (current.ss_flags & SS_ONSTACK)) {
-        __sigreturn(nullptr, (int)RESET_ALTERNATE_STACK, 0);
-    }
-}
-
-void worker_save_mask(saved_jump *jump);
-
-void worker_save_mask(saved_jump *jump) {
-    jump->mask = thread_current()->mask;
-    jump->alternate = on_alternate_stack(jump->registers[12]);
-}
-
-void worker_restore_mask(const saved_jump *jump);
-
-void worker_restore_mask(const saved_jump *jump) {
-    if (!jump->alternate && on_alternate_stack((uintptr_t)__builtin_frame_address(0))) {
-        signals_leave_alternate_stack();
-    }
-    guest_sigmask(SIG_SETMASK, &jump->mask, nullptr);
-}
-
-extern int worker_save(jmp_buf), worker_setjmp(jmp_buf), worker_sigsetjmp(sigjmp_buf, int);
-extern void worker_restore(jmp_buf, int), worker_longjmp(jmp_buf, int), worker_siglongjmp(sigjmp_buf, int);
-WORKER_SHIM_AS(setjmp, worker_setjmp)
-WORKER_SHIM_AS(_setjmp, worker_save)
-WORKER_SHIM_AS(sigsetjmp, worker_sigsetjmp)
-WORKER_SHIM_AS(longjmp, worker_longjmp)
-WORKER_SHIM_AS(_longjmp, worker_restore)
-WORKER_SHIM_AS(siglongjmp, worker_siglongjmp)
+DARWIN_UNGATED(signal_leave)
 
 // MARK: - Masks
 
 int guest_sigmask(int how, const sigset_t *set, sigset_t *old) {
     guest_thread *thread = thread_current();
-    sigset_t blockable = set ? darwin_blockable(*set) : 0, previous;
-    if (set && how != SIG_UNBLOCK) {
-        set = &blockable;
+    sigset_t changed = 0, previous;
+    if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+        return EINVAL;
     }
-    sigset_t *held = darwin_hold_mask();
-    int error = 0;
-    if (held) {
-        previous = *held;
-    } else {
-        error = pthread_sigmask(how, set, &previous);
+    if (set && !copyin(set, &changed, sizeof(changed))) {
+        return EFAULT;
     }
-    if (!error && set) {
-        sigset_t next = how == SIG_BLOCK ? previous | *set : how == SIG_UNBLOCK ? previous & ~*set : *set;
-        // A handler that ran meanwhile put back the mask from before it.
+    if (how != SIG_UNBLOCK) {
+        changed = darwin_blockable(changed);
+    }
+    darwin_gate_mask(how, set ? &changed : nullptr, &previous);
+    if (set) {
+        sigset_t next = how == SIG_BLOCK ? previous | changed : how == SIG_UNBLOCK ? previous & ~changed : changed;
         thread->mask = next & ~(sigmask(SIGKILL) | sigmask(SIGSTOP));
-        if (held) {
-            *held = thread->mask;
-        }
     }
-    if (!error && old) {
-        *old = previous;
-    }
-    return error;
+    return !old || copyout(&previous, old, sizeof(previous)) ? 0 : EFAULT;
 }
-WORKER_SHIM_AS(pthread_sigmask, guest_sigmask)
+DARWIN_ENTRY(guest_sigmask)
+WORKER_CALL_AS(pthread_sigmask, guest_sigmask)
 
 static int shim_sigprocmask(int how, const sigset_t *set, sigset_t *old) {
     int error = guest_sigmask(how, set, old);
     return error ? shim_fail(error) : 0;
 }
-WORKER_SHIM(sigprocmask)
+WORKER_CALL(sigprocmask)
 
 static int shim_sigblock(int mask) {
     sigset_t set = (sigset_t)mask, old = 0;
     guest_sigmask(SIG_BLOCK, &set, &old);
     return (int)old;
 }
-WORKER_SHIM(sigblock)
+WORKER_CALL(sigblock)
 
 static int shim_sigsetmask(int mask) {
     sigset_t set = (sigset_t)mask, old = 0;
     guest_sigmask(SIG_SETMASK, &set, &old);
     return (int)old;
 }
-WORKER_SHIM(sigsetmask)
+WORKER_CALL(sigsetmask)
 
 static int change_mask(int how, int number) {
     if (number <= 0 || number >= NSIG) {
@@ -980,23 +783,22 @@ static int change_mask(int how, int number) {
 static int shim_sighold(int number) {
     return change_mask(SIG_BLOCK, number);
 }
-WORKER_SHIM(sighold)
+WORKER_CALL(sighold)
 
 static int shim_sigrelse(int number) {
     return change_mask(SIG_UNBLOCK, number);
 }
-WORKER_SHIM(sigrelse)
+WORKER_CALL(sigrelse)
 
-static int shim_sigsuspend(const sigset_t *mask) {
+static int shim___sigsuspend(sigset_t mask) {
     guest_thread *thread = thread_current();
     sigset_t previous = thread->mask;
-    sigset_t set = mask ? darwin_blockable(*mask) : 0;
-    thread->mask = set;
-    int result = sigsuspend(&set);
+    thread->mask = darwin_blockable(mask);
+    int result = wait_sigsuspend(thread->mask);
     thread->mask = previous;
     return result;
 }
-WORKER_SHIM(sigsuspend)
+WORKER_CALL_CANCELABLE(__sigsuspend)
 
 static int shim_sigpause(int number) {
     sigset_t set = thread_current()->mask;
@@ -1004,50 +806,53 @@ static int shim_sigpause(int number) {
         return shim_fail(EINVAL);
     }
     set &= ~sigmask(number);
-    return shim_sigsuspend(&set);
+    return shim___sigsuspend(set);
 }
-WORKER_SHIM(sigpause)
+WORKER_CALL_CANCELABLE(sigpause)
 
-static int shim_sigwait(const sigset_t *set, int *number) {
+int signals_wait(const sigset_t *set, int *number) {
     guest_thread *thread = thread_current();
-    thread->waiting = *set;
-    int error = sigwait(set, number);
+    if (!copyin(set, &thread->waiting, sizeof(thread->waiting))) {
+        return -1;
+    }
+    int result = (int)DARWIN_WAIT_RESTARTING(SYS___sigwait_nocancel, set, number);
     thread->waiting = 0;
-    return error;
+    return result;
 }
-WORKER_SHIM(sigwait)
+DARWIN_ENTRY_CANCELABLE(signals_wait)
 
 bool signals_blocked(int number) {
     return (thread_current()->mask & sigmask(number)) != 0;
 }
+DARWIN_ENTRY(signals_blocked)
 
 int guest_alternate_stack(const stack_t *stack, stack_t *old) {
-    int result = sigaltstack(stack, old);
+    stack_t next;
+    if (stack && !copyin(stack, &next, sizeof(next))) {
+        return -1;
+    }
+    int result = __sigaltstack(stack ? &next : nullptr, old);
     if (result == 0 && stack) {
-        thread_current()->alternate = *stack;
+        thread_current()->alternate = next;
     }
     return result;
 }
-WORKER_SHIM_AS(sigaltstack, guest_alternate_stack)
+DARWIN_ENTRY(guest_alternate_stack)
+WORKER_CALL_AS(__sigaltstack, guest_alternate_stack)
 
-uint64_t signals_interruptions(void) {
-    return thread_current()->interruptions;
+void signals_catch(int number) {
+    if (state()->actions[number].sa_handler == SIG_IGN) {
+        state()->actions[number].sa_handler = SIG_DFL;
+    }
+    install(number);
 }
-
-void signals_abort(void) {
-    state()->actions[SIGABRT].sa_handler =
-        state()->actions[SIGABRT].sa_handler == SIG_IGN ? SIG_DFL : state()->actions[SIGABRT].sa_handler;
-    install(SIGABRT);
-    guest_sigmask(SIG_UNBLOCK, &(sigset_t){sigmask(SIGABRT)}, nullptr);
-    __pthread_kill(thread_current()->port, SIGABRT);
-    worker_terminate(SIGABRT);
-}
-WORKER_SHIM_AS(abort, signals_abort)
+DARWIN_ENTRY(signals_catch)
 
 int signals_send(int number) {
     proxy.received[number].sequence = 0;
     return (kill)((getpid)(), number);
 }
+DARWIN_ENTRY(signals_send)
 
 int signals_raise(int number) {
     if (number == SIGSTOP || number == SIGKILL || number == SIGCONT) {
@@ -1060,6 +865,7 @@ int signals_raise(int number) {
     int error = __pthread_kill(thread_current()->port, number);
     return error ? shim_fail(errno) : 0;
 }
+DARWIN_ENTRY(signals_raise)
 
 static int shim_raise(int number) {
     if (number < 0 || number >= NSIG) {
@@ -1067,12 +873,11 @@ static int shim_raise(int number) {
     }
     return signals_raise(number);
 }
-WORKER_SHIM(raise)
+WORKER_CALL(raise)
 
-static int shim_pthread_kill(pthread_t thread, int number) {
+void signals_forget(int number) {
     if (number > 0 && number < NSIG) {
         proxy.received[number].sequence = 0;
     }
-    return pthread_kill(thread_native(thread), number);
 }
-WORKER_SHIM(pthread_kill)
+DARWIN_ENTRY(signals_forget)

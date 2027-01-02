@@ -2,8 +2,32 @@
 
 #include "shared/common.h"
 
+#include <sys/param.h>
+
 // <sys/proc_info.h> and <libproc.h>, which the iOS SDK lacks.
 enum {
+    XNU_PROC_INFO_CALL_LISTPIDS = 1,
+    XNU_PROC_INFO_CALL_PIDINFO = 2,
+    XNU_PROC_INFO_CALL_PIDFDINFO = 3,
+    XNU_PROC_INFO_CALL_SETCONTROL = 5,
+    XNU_PROC_INFO_CALL_PIDFILEPORTINFO = 6,
+    XNU_PROC_INFO_CALL_TERMINATE = 7,
+    XNU_PROC_INFO_CALL_DIRTYCONTROL = 8,
+    XNU_PROC_INFO_CALL_PIDRUSAGE = 9,
+    XNU_PROC_INFO_CALL_PIDORIGINATORINFO = 10,
+    XNU_PROC_INFO_CALL_CANUSEFGHW = 12,
+    XNU_PROC_INFO_CALL_PIDDYNKQUEUEINFO = 13,
+    XNU_PROC_INFO_CALL_UDATA_INFO = 14,
+    XNU_PROC_INFO_CALL_SET_DYLD_IMAGES = 15,
+    XNU_PROC_INFO_CALL_TERMINATE_RSR = 16,
+
+    XNU_PROC_ALL_PIDS = 1,
+    XNU_PROC_PGRP_ONLY = 2,
+    XNU_PROC_TTY_ONLY = 3,
+    XNU_PROC_UID_ONLY = 4,
+    XNU_PROC_RUID_ONLY = 5,
+    XNU_PROC_PPID_ONLY = 6,
+
     XNU_PROC_PIDLISTFDS = 1,
     XNU_PROC_PIDTASKALLINFO = 2,
     XNU_PROC_PIDTBSDINFO = 3,
@@ -42,6 +66,33 @@ enum {
     XNU_SOCKINFO_IN = 1,
     XNU_SOCKINFO_TCP = 2,
 };
+
+struct xnu_proc_bsdinfo {
+    uint32_t pbi_flags;
+    uint32_t pbi_status;
+    uint32_t pbi_xstatus;
+    uint32_t pbi_pid;
+    uint32_t pbi_ppid;
+    uid_t pbi_uid;
+    gid_t pbi_gid;
+    uid_t pbi_ruid;
+    gid_t pbi_rgid;
+    uid_t pbi_svuid;
+    gid_t pbi_svgid;
+    uint32_t rfu_1;
+    char pbi_comm[MAXCOMLEN];
+    char pbi_name[2 * MAXCOMLEN];
+    uint32_t pbi_nfiles;
+    uint32_t pbi_pgid;
+    uint32_t pbi_pjobc;
+    uint32_t e_tdev;
+    uint32_t e_tpgid;
+    int32_t pbi_nice;
+    uint64_t pbi_start_tvsec;
+    uint64_t pbi_start_tvusec;
+};
+
+static_assert(sizeof(struct xnu_proc_bsdinfo) == 136);
 
 // struct proc_fdinfo
 typedef struct {

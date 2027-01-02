@@ -5,8 +5,10 @@
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
+#include "shared/copy.h"
 #include "shared/ipc.h"
 #include "shared/usb_protocol.h"
+#include "shared/wait.h"
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
 #endif
@@ -20,6 +22,8 @@
 
 enum {
     SLAVE_MAJOR = 16,
+    // The microseconds of tcsendbreak(3).
+    BREAK_TIME = 400000,
 };
 
 // From <IOKit/serial/ioss.h>, which the iOS SDK lacks.
@@ -34,16 +38,18 @@ static int connect_usb(void) {
 #endif
     return ipc_socket(&darwin_runtime, "usb.sock", false);
 }
-DARWIN_SHIM_AS(swipterm_usb_connect, connect_usb)
+DARWIN_ENTRY(connect_usb)
+DARWIN_CALL_AS(swipterm_usb_connect, connect_usb)
 
 static bool transfer(int fd, void *data, size_t size, bool sending) {
     uint8_t *bytes = data;
     while (size) {
-        ssize_t count = sending ? (write)(fd, bytes, size) : (read)(fd, bytes, size);
-        if (count < 0 && errno == EINTR) {
+        ssize_t count = sending ? (write)(fd, bytes, size) : wait_read(fd, bytes, size);
+        if (sending && count < 0 && errno == EINTR) {
             continue;
         }
         if (count <= 0) {
+            errno = count ? errno : ENXIO;
             return false;
         }
         bytes += count;
@@ -79,7 +85,7 @@ bool darwin_serial_open(const struct stat *info, int *connection) {
     uint32_t terminal = minor(info->st_rdev);
     int32_t error;
     if (!call(fd, USB_SERIAL_OPEN, &terminal, sizeof(terminal), &error, sizeof(error))) {
-        error = ENXIO;
+        error = errno == EINTR ? EINTR : ENXIO;
     }
     if (error) {
         (close)(fd);
@@ -106,7 +112,7 @@ static int control(uint32_t terminal, usb_serial_action action, uint32_t set, ui
     usb_serial_control request = {terminal, action, set, clear};
     usb_serial_state state;
     if (!call(fd, USB_SERIAL_CONTROL, &request, sizeof(request), &state, sizeof(state))) {
-        state.error = ENXIO;
+        state.error = errno == EINTR ? EINTR : ENXIO;
     }
     (close)(fd);
     if (state.error) {
@@ -173,7 +179,7 @@ int darwin_serial_ioctl(uint32_t terminal, unsigned long request, void *argument
     case TIOCDRAIN:
         return control(terminal, USB_SERIAL_DRAIN, 0, 0, nullptr);
     case TIOCFLUSH:
-        value = argument && *(const int *)argument ? *(const int *)argument : FREAD | FWRITE;
+        value = *(const int *)argument ?: FREAD | FWRITE;
         return perform(TIOCFLUSH, &value) == 0 ? control(terminal, USB_SERIAL_FLUSH, (uint32_t)value, 0, nullptr) : -1;
     default:
         return perform(request, argument);
@@ -181,12 +187,10 @@ int darwin_serial_ioctl(uint32_t terminal, unsigned long request, void *argument
 }
 
 int darwin_serial_send_break(uint32_t terminal) {
-    enum { BREAK_TIME = 400000 };
-
     if (control(terminal, USB_SERIAL_BREAK, true, 0, nullptr) != 0) {
         return -1;
     }
-    usleep(BREAK_TIME);
+    wait_select(0, nullptr, nullptr, nullptr, &(struct timeval){.tv_usec = BREAK_TIME});
     return control(terminal, USB_SERIAL_BREAK, false, 0, nullptr);
 }
 
@@ -216,21 +220,28 @@ static int shim_ioctl(int fd, unsigned long request, ...) {
     }
     uint32_t terminal;
     if (!serial_port(fd, &terminal)) {
-        int result = ioctl(fd, request, argument);
+        int result = wait_ioctl(fd, request, (uintptr_t)argument);
         if (result == 0 && request == TIOCPTYGRANT) {
             darwin_terminal_granted(fd);
         }
         return result;
     }
-    return darwin_serial_ioctl(terminal, request, argument,
-                               ^(unsigned long number, void *value) { return ioctl(fd, number, value); });
+    return copy_ioctl(request, argument, ^int(void *copy) {
+        return darwin_serial_ioctl(terminal, request, copy, ^(unsigned long number, void *value) {
+            return wait_ioctl(fd, number, (uintptr_t)value);
+        });
+    });
 }
-DARWIN_SHIM(ioctl)
+DARWIN_CALL(ioctl)
 
 static int shim_tcsetattr(int fd, int action, const struct termios *attributes) {
-    uint32_t terminal;
-    if (!darwin_vfd_is_virtual(fd) && !serial_port(fd, &terminal)) {
-        return tcsetattr(fd, action, attributes);
+    struct termios copy;
+    if (action & TCSASOFT) {
+        if (!copyin(attributes, &copy, sizeof(copy))) {
+            return -1;
+        }
+        copy.c_cflag |= CIGNORE;
+        attributes = &copy;
     }
     switch (action & ~TCSASOFT) {
     case TCSANOW:
@@ -243,26 +254,32 @@ static int shim_tcsetattr(int fd, int action, const struct termios *attributes) 
         return shim_fail(EINVAL);
     }
 }
-DARWIN_SHIM(tcsetattr)
+DARWIN_CALL(tcsetattr)
 
 static int shim_tcdrain(int fd) {
     return shim_ioctl(fd, TIOCDRAIN, nullptr);
 }
-DARWIN_SHIM(tcdrain)
+DARWIN_CALL_CANCELABLE(tcdrain)
 
 static int shim_tcflush(int fd, int queue) {
-    uint32_t terminal;
-    if (!serial_port(fd, &terminal)) {
-        return tcflush(fd, queue);
+    if (queue != TCIFLUSH && queue != TCOFLUSH && queue != TCIOFLUSH) {
+        return shim_fail(EINVAL);
     }
     int which = queue == TCIFLUSH ? FREAD : queue == TCOFLUSH ? FWRITE : FREAD | FWRITE;
     return shim_ioctl(fd, TIOCFLUSH, &which);
 }
-DARWIN_SHIM(tcflush)
+DARWIN_CALL(tcflush)
 
-static int shim_tcsendbreak(int fd, int duration) {
+static int shim_tcsendbreak(int fd, int) {
     uint32_t terminal;
-    return serial_port(fd, &terminal) ? darwin_serial_send_break(terminal) : tcsendbreak(fd, duration);
+    if (serial_port(fd, &terminal)) {
+        return darwin_serial_send_break(terminal);
+    }
+    if (ioctl(fd, TIOCSBRK, nullptr) != 0) {
+        return -1;
+    }
+    wait_select(0, nullptr, nullptr, nullptr, &(struct timeval){.tv_usec = BREAK_TIME});
+    return ioctl(fd, TIOCCBRK, nullptr);
 }
-DARWIN_SHIM(tcsendbreak)
+DARWIN_CALL(tcsendbreak)
 #endif

@@ -1,15 +1,15 @@
 #include "shared/mounts.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
 #include "shared/descriptors.h"
 #include "shared/files.h"
-#include "shared/hold.h"
+#include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/metadata.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,17 +24,17 @@ void darwin_mount_release(darwin_mount *mount) {
         (close)(mount->fd);
     }
     for (size_t index = 0; index < mount->made_count; ++index) {
-        free(mount->made[index]);
+        process_free(mount->made[index]);
     }
-    free(mount->made);
-    free((char *)mount->guest);
-    free((char *)mount->host);
+    process_free(mount->made);
+    process_free((char *)mount->guest);
+    process_free((char *)mount->host);
     darwin_meta_cache_free(mount->metadata_cache);
-    free(mount);
+    process_free(mount);
 }
 
 darwin_mounts *darwin_mounts_create(size_t capacity) {
-    darwin_mounts *mounts = calloc(1, sizeof(*mounts) + capacity * sizeof(darwin_mount *));
+    darwin_mounts *mounts = process_calloc(1, sizeof(*mounts) + capacity * sizeof(darwin_mount *));
     if (mounts == nullptr) {
         return nullptr;
     }
@@ -55,7 +55,7 @@ void darwin_mounts_insert(darwin_mounts *mounts, darwin_mount *mount) {
 void darwin_mounts_swap(darwin_vfs *vfs, darwin_mounts *mounts) {
     darwin_mounts *previous = atomic_exchange(&vfs->mounts, mounts);
     while (atomic_load(&vfs->readers) != 0) {
-        sched_yield();
+        darwin_yield();
     }
     darwin_mounts_release(previous);
 }
@@ -65,12 +65,10 @@ darwin_mounts *darwin_mounts_acquire(darwin_container *container) {
     if (vfs->refresh) {
         vfs->refresh(container);
     }
-    darwin_hold();
     atomic_fetch_add(&vfs->readers, 1);
     darwin_mounts *mounts = atomic_load(&vfs->mounts);
     atomic_fetch_add_explicit(&mounts->refs, 1, memory_order_relaxed);
     atomic_fetch_sub(&vfs->readers, 1);
-    darwin_unhold();
     return mounts;
 }
 
@@ -90,18 +88,17 @@ void darwin_mounts_release(darwin_mounts *mounts) {
     for (size_t i = 0; i < mounts->count; ++i) {
         darwin_mount_release(mounts->entries[i]);
     }
-    free(mounts);
+    process_free(mounts);
     errno = saved;
 }
 
 int darwin_mounts_init(darwin_container *container, char **error_message) {
     (void)error_message;
-    pthread_mutex_init(&container->vfs.lock, nullptr);
+    container->vfs.lock = OS_UNFAIR_LOCK_INIT;
     return 0;
 }
 
 void darwin_mounts_free(darwin_container *container) {
     darwin_vfs *vfs = &container->vfs;
     darwin_mounts_release(atomic_exchange(&vfs->mounts, nullptr));
-    pthread_mutex_destroy(&vfs->lock);
 }

@@ -1,12 +1,17 @@
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/loader/host.h"
 #include "runner/shim.h"
 #include "runner/system/locale.h"
-#include "shared/hold.h"
+#include "runner/system/sysctl.h"
+#include "shared/allocation.h"
+#include "shared/common.h"
 
 #include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
+#include <limits.h>
 #include <locale.h>
 #include <os/lock.h>
 #include <pthread.h>
@@ -15,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <ttyent.h>
 #include <unistd.h>
@@ -38,19 +44,19 @@ typedef struct {
 static void shim_OSAtomicFifoEnqueue(fifo_head *queue, void *element, size_t offset) {
     void *next = nullptr;
     memcpy((char *)element + offset, &next, sizeof(next));
-    darwin_unfair_lock(&queue->lock);
+    os_unfair_lock_lock(&queue->lock);
     if (queue->last) {
         memcpy((char *)queue->last + offset, &element, sizeof(element));
     } else {
         queue->first = element;
     }
     queue->last = element;
-    darwin_unfair_unlock(&queue->lock);
+    os_unfair_lock_unlock(&queue->lock);
 }
 DARWIN_SHIM(OSAtomicFifoEnqueue)
 
 static void *shim_OSAtomicFifoDequeue(fifo_head *queue, size_t offset) {
-    darwin_unfair_lock(&queue->lock);
+    os_unfair_lock_lock(&queue->lock);
     void *element = queue->first;
     if (element) {
         memcpy(&queue->first, (char *)element + offset, sizeof(queue->first));
@@ -58,7 +64,7 @@ static void *shim_OSAtomicFifoDequeue(fifo_head *queue, size_t offset) {
             queue->last = nullptr;
         }
     }
-    darwin_unfair_unlock(&queue->lock);
+    os_unfair_lock_unlock(&queue->lock);
     return element;
 }
 DARWIN_SHIM(OSAtomicFifoDequeue)
@@ -77,7 +83,7 @@ DARWIN_SHIM(os_unfair_lock_lock_with_flags)
 static int (*query_bootarg_state)(uint64_t *);
 
 static void find_bootarg_query(void) {
-    void *handle = dlopen("/usr/lib/libmis.dylib", RTLD_LAZY | RTLD_LOCAL);
+    void *handle = darwin_host_dlopen("/usr/lib/libmis.dylib", RTLD_LAZY | RTLD_LOCAL);
     if (handle) {
         query_bootarg_state = dlsym(handle, "amfi_interface_query_bootarg_state");
     }
@@ -85,7 +91,7 @@ static void find_bootarg_query(void) {
 
 static int shim_amfi_interface_query_bootarg_state(uint64_t *state) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    darwin_once(&once, find_bootarg_query);
+    pthread_once(&once, find_bootarg_query);
     return query_bootarg_state ? query_bootarg_state(state) : ENOENT;
 }
 DARWIN_SHIM(amfi_interface_query_bootarg_state)
@@ -121,7 +127,7 @@ DARWIN_SHIM(strchrnul)
 
 static int shim_vdprintf(int fd, const char *format, va_list arguments) {
     char *text;
-    int length = vasprintf(&text, format, arguments);
+    int length = runtime_vasprintf(&text, format, arguments);
     if (length < 0) {
         return -1;
     }
@@ -134,7 +140,7 @@ static int shim_vdprintf(int fd, const char *format, va_list arguments) {
             written += (int)count;
         }
     }
-    free(text);
+    runtime_free(text);
     return length;
 }
 DARWIN_SHIM(vdprintf)
@@ -199,3 +205,83 @@ static locale_t shim_newlocale(int mask, const char *locale, locale_t base) {
 }
 DARWIN_SHIM(newlocale)
 #endif
+
+static long shim_sysconf(int name) {
+    int mib[2] = {};
+    bool yesno = false;
+    switch (name) {
+    case _SC_ARG_MAX:
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_ARGMAX;
+        break;
+    case _SC_NGROUPS_MAX:
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_NGROUPS;
+        break;
+    case _SC_VERSION:
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_POSIX1;
+        break;
+    case _SC_SAVED_IDS:
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_SAVED_IDS;
+        yesno = true;
+        break;
+    case _SC_AIO_LISTIO_MAX:
+    case _SC_AIO_MAX:
+        mib[0] = CTL_KERN;
+        mib[1] = KERN_AIOMAX;
+        break;
+    case _SC_NPROCESSORS_CONF:
+        mib[0] = CTL_HW;
+        mib[1] = HW_NCPU;
+        break;
+    case _SC_NPROCESSORS_ONLN:
+        mib[0] = CTL_HW;
+        mib[1] = HW_AVAILCPU;
+        break;
+    case _SC_SEM_NSEMS_MAX: {
+        int value = 0;
+        size_t size = sizeof(value);
+        return shim_sysctlbyname("kern.sysv.semmns", &value, &size, nullptr, 0) == 0 ? value : -1;
+    }
+    case _SC_XOPEN_SHM: {
+        int saved = errno;
+        int64_t value = 0;
+        size_t size = sizeof(value);
+        int result = shim_sysctlbyname("kern.sysv.shmmin", &value, &size, nullptr, 0);
+        errno = saved;
+        return result == 0 ? 1 : -1;
+    }
+    case _SC_OPEN_MAX:
+    case _SC_STREAM_MAX:
+        return shim_getdtablesize();
+    case _SC_PAGESIZE:
+        return DARWIN_PAGE_SIZE;
+    case _SC_PHYS_PAGES: {
+        uint64_t memory = 0;
+        size_t size = sizeof(memory);
+        return shim_sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 ? (long)(memory / DARWIN_PAGE_SIZE)
+                                                                                : -1;
+    }
+    case _SC_TZNAME_MAX:
+    case _SC_TTY_NAME_MAX: {
+        int saved = errno;
+        long value = sysconf(name);
+        if (value == -1 && (errno == EPERM || errno == EACCES)) {
+            errno = saved;
+            return NAME_MAX;
+        }
+        return value;
+    }
+    default:
+        return sysconf(name);
+    }
+    int value = 0;
+    size_t size = sizeof(value);
+    if (shim_sysctl(mib, 2, &value, &size, nullptr, 0) != 0) {
+        return -1;
+    }
+    return yesno && value == 0 ? -1 : value;
+}
+DARWIN_SHIM(sysconf)

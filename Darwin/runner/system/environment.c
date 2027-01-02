@@ -2,10 +2,11 @@
 
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/container.h"
-#include "shared/hold.h"
 
 #include <crt_externs.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -28,7 +29,7 @@ static void environment_lock(void) {
 #ifdef DARWIN_WORKER
     libc_lock();
 #else
-    darwin_mutex_lock(&darwin_locks.environment);
+    pthread_mutex_lock(&darwin_locks.environment);
 #endif
 }
 
@@ -36,7 +37,7 @@ static void environment_unlock(void) {
 #ifdef DARWIN_WORKER
     libc_unlock();
 #else
-    darwin_mutex_unlock(&darwin_locks.environment);
+    pthread_mutex_unlock(&darwin_locks.environment);
 #endif
 }
 
@@ -70,7 +71,7 @@ char **darwin_environment_copy(void) {
     for (; variables && variables[count]; ++count) {
         size += strlen(variables[count]) + 1;
     }
-    char **copy = malloc((count + 1) * sizeof(*copy) + size);
+    char **copy = runtime_malloc((count + 1) * sizeof(*copy) + size);
     if (copy) {
         char *cursor = (char *)&copy[count + 1];
         for (size_t i = 0; i < count; ++i) {

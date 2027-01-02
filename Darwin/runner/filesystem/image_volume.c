@@ -2,12 +2,17 @@
 // operation depends on it.
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/kernel.h"
 #include "runner/system/users.h"
+#include "shared/allocation.h"
 #include "shared/credentials.h"
 #include "shared/descriptors.h"
 #include "shared/fs_client.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
+#include "shared/wait.h"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -304,6 +309,44 @@ static int write_volume_attributes(attribute_writer *writer, const darwin_node *
     return 0;
 }
 
+static darwin_identity *identities;
+static size_t identity_count;
+
+void darwin_identities_set(darwin_identity *entries, size_t count) {
+    os_unfair_lock_lock(&darwin_kernel_locks.exec);
+    darwin_identity *previous = identities;
+    identities = entries;
+    identity_count = count;
+    os_unfair_lock_unlock(&darwin_kernel_locks.exec);
+    runtime_free(previous);
+}
+DARWIN_ENTRY(darwin_identities_set)
+
+void darwin_identity_uuid(bool group, id_t id, uuid_t uuid) {
+    static const uint8_t prefixes[2][12] = {
+        {0xFF, 0xFF, 0xEE, 0xEE, 0xDD, 0xDD, 0xCC, 0xCC, 0xBB, 0xBB, 0xAA, 0xAA},
+        {0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF, 0xAB, 0xCD, 0xEF},
+    };
+
+    memcpy(uuid, prefixes[group], sizeof(prefixes[group]));
+    uint32_t number = htonl(id);
+    memcpy(uuid + sizeof(prefixes[group]), &number, sizeof(number));
+}
+DARWIN_ENTRY(darwin_identity_uuid)
+
+static void find_uuid(bool group, id_t id, uuid_t uuid) {
+    darwin_identity_uuid(group, id, uuid);
+    os_unfair_lock_lock(&darwin_kernel_locks.exec);
+    for (size_t index = 0; index < identity_count; ++index) {
+        const darwin_identity *identity = &identities[index];
+        if (identity->group == group && identity->id == id) {
+            memcpy(uuid, identity->uuid, sizeof(uuid_t));
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&darwin_kernel_locks.exec);
+}
+
 static int image_get_attributes(const darwin_node *node, int, struct attrlist *list, void *buffer, size_t size,
                                 uint32_t options) {
     bool extended = (options & FSOPT_ATTR_CMN_EXTENDED) != 0;
@@ -436,13 +479,13 @@ static int image_get_attributes(const darwin_node *node, int, struct attrlist *l
             break;
         case ATTR_CMN_UUID: {
             uuid_t identifier = {};
-            shim_mbr_uid_to_uuid(info.st_uid, identifier);
+            find_uuid(false, info.st_uid, identifier);
             write_attribute(&writer, identifier, sizeof(identifier));
             break;
         }
         case ATTR_CMN_GRPUUID: {
             uuid_t identifier = {};
-            shim_mbr_gid_to_uuid(info.st_gid, identifier);
+            find_uuid(true, info.st_gid, identifier);
             write_attribute(&writer, identifier, sizeof(identifier));
             break;
         }
@@ -736,11 +779,14 @@ static ssize_t image_listxattr(const darwin_node *node, int, char *names, size_t
 // MARK: - Content
 
 static ssize_t image_read(const darwin_node *node, void *buffer, size_t size, off_t offset) {
-    return finish_size(fs_client_pread(client_of(node), node->ino, 0, buffer, size, (uint64_t)offset));
+    fs_io io = fs_client_pread(client_of(node), node->ino, 0, buffer, size, (uint64_t)offset);
+    return finish_size(io.error ?: (ssize_t)io.done);
 }
 
 static ssize_t image_write(const darwin_node *node, const void *buffer, size_t size, off_t offset) {
-    return finish_size(fs_client_pwrite(client_of(node), node->ino, 0, buffer, size, (uint64_t)offset, nullptr));
+    const struct iovec vector = {.iov_base = (void *)buffer, .iov_len = size};
+    fs_io io = fs_client_pwrite(client_of(node), node->ino, 0, &vector, 1, (uint64_t)offset);
+    return finish_size(io.error ?: (ssize_t)io.done);
 }
 
 static int image_truncate(const darwin_node *node, off_t size) {
@@ -765,8 +811,8 @@ static int image_list(const darwin_node *node, bool (^entry)(const char *name, u
     size_t count = 0;
     uint64_t cookie = 0;
     do {
-        if (finish(fs_client_readdir(client_of(node), node->ino, 0, &cookie, entries,
-                                     sizeof(entries) / sizeof(entries[0]), &count)) != 0) {
+        if (finish(fs_client_readdir(client_of(node), node->ino, &cookie, entries, sizeof(entries) / sizeof(entries[0]),
+                                     &count)) != 0) {
             return -1;
         }
         for (size_t i = 0; i < count; ++i) {
@@ -907,7 +953,7 @@ static int install(uint32_t ofd, const darwin_node *node, int flags) {
     }
     int fd = darwin_vfd_install(
         &(darwin_vfd_file){.client = client_of(node), .ino = node->ino, .ofd_id = ofd, .device = node->mount->device},
-        flags, (flags & O_CLOEXEC) != 0, (flags & O_CLOFORK) != 0);
+        (flags & O_CLOEXEC) != 0, (flags & O_CLOFORK) != 0);
     if (fd < 0) {
         int saved = errno;
         fs_client_close(client_of(node), ofd);
@@ -930,7 +976,7 @@ static int image_open(const darwin_node *node, int flags, const darwin_protectio
             return -1;
         }
         flags &= ~(O_CREAT | O_EXCL | O_RESOLVE_BENEATH | O_NOFOLLOW_ANY | O_EXEC);
-        return darwin_fd_created(open(host, flags | O_NOFOLLOW));
+        return darwin_fd_created(wait_open(host, flags | O_NOFOLLOW, 0));
     }
     uint32_t ofd = 0;
     int kept = (flags & (O_EXLOCK | O_SHLOCK)) != 0 ? ~O_TRUNC : ~0;

@@ -2,8 +2,8 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
 #include "worker/control.h"
 #include "worker/shim.h"
 #include "worker/terminal.h"
@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/param.h>
@@ -148,13 +149,13 @@ void stdio_discard(void) {
 
 static void set_buffer(size_t index, int mode, size_t size) {
     stdio_state *stdio = state();
-    void *buffer = guest_malloc(size);
+    void *buffer = runtime_malloc(size);
     void *previous = stdio->buffers[index];
     if (buffer && setvbuf(&stdio->streams[index], buffer, mode, size) == 0) {
         stdio->buffers[index] = buffer;
-        guest_free(previous);
+        runtime_free(previous);
     } else {
-        guest_free(buffer);
+        runtime_free(buffer);
     }
 }
 
@@ -190,14 +191,11 @@ void stdio_start(void) {
     setvbuf(&state()->streams[2], nullptr, _IONBF, 0);
 }
 
-void stdio_reopened(int fd) {
-    if (fd < 0 || fd > STDERR_FILENO) {
-        return;
-    }
+void stdio_reopened(void) {
     int saved = errno;
     for (size_t index = 0; index < 3; ++index) {
         const FILE *stream = &state()->streams[index];
-        if (!state()->used[index] && stream->_file == fd && stream->_p == stream->_bf._base && !stream->_r) {
+        if (!state()->used[index] && stream->_file >= 0 && stream->_p == stream->_bf._base && !stream->_r) {
             attach_buffer(index);
         }
     }
@@ -227,18 +225,18 @@ static bool stream_free(const FILE *stream) {
 static ssize_t take_stream(void) {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     ssize_t found = -1;
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
     for (size_t index = 3; index < STDIO_STREAMS; ++index) {
         if (stream_free(&state()->streams[index])) {
             void *buffer = state()->buffers[index];
             clear_stream(index);
-            guest_free(buffer);
+            runtime_free(buffer);
             state()->streams[index]._cookie = &state()->streams[index];
             found = (ssize_t)index;
             break;
         }
     }
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
     if (found < 0) {
         errno = EMFILE;
     }
@@ -307,7 +305,7 @@ WORKER_SHIM(fdopen)
 
 static void retire(size_t index, void *buffer) {
     clear_stream(index);
-    guest_free(buffer);
+    runtime_free(buffer);
 }
 
 int stdio_close(FILE *stream) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "worker/launch.h"
 #include "worker/layout.h"
 
 #include <mach/mach.h>
@@ -19,7 +20,6 @@ extern uintptr_t arena_files;
 
 enum : size_t {
     ARENA_ACTIVE_IMAGES = 256,
-    ARENA_IMAGE_EXEC_RANGES = 16,
 };
 
 static inline bool arena_contains(const void *address) {
@@ -84,63 +84,50 @@ typedef struct {
     size_t slice_size;
 } arena_source_key;
 
-typedef struct {
-    uint64_t address;
-    uint64_t size;
-    int64_t offset;
-} arena_exec_range;
-
+// A slot that the program uses, for an image that is the same in every process.
 typedef struct {
     uint64_t image_id;
     uint64_t base;
     uint64_t size;
-    arena_exec_range exec_ranges[ARENA_IMAGE_EXEC_RANGES];
-    size_t exec_count;
 } arena_active_image;
 
-typedef struct {
-    uint64_t image_id;
-    uint64_t base;
-    uint64_t size;
-    off_t data_offset;
-} arena_cached_image;
+typedef arena_active_image arena_cached_image;
 
-// Code that comes from a file, which a forked child maps again since the kernel only trusts pages of the file.
-typedef struct {
-    uint64_t address;
-    uint64_t size;
-    int64_t offset;
-    // The file port, whose name is private to the process.
-    mach_port_t port;
-} code_mapping;
-
-// Maps the code at an address within a mapping that already exists. Returns an errno value.
-int arena_map_code(void *address, size_t size, int protection, int fd, off_t offset);
+typedef enum {
+    // Something else is there.
+    ARENA_SLOT_TAKEN,
+    ARENA_SLOT_NEW,
+    // The code of the image is mapped already.
+    ARENA_SLOT_KNOWN,
+} arena_slot_state;
 
 bool arena_find_cached_by_source(const arena_source_key *key, arena_cached_image *out);
-bool arena_find_cached_by_id(uint64_t image_id, arena_cached_image *out);
-void arena_cache_update_source(uint64_t image_id, const arena_source_key *key, off_t data_offset);
-bool arena_can_cache_image(void);
-bool arena_can_activate_image(void);
-bool arena_slot_active(uintptr_t base);
-bool arena_image_overlaps_exec(uintptr_t address, size_t size);
+// Remembers the source of an image that is known.
+arena_slot_state arena_check_slot(uint64_t image_id, uintptr_t base, size_t size, const arena_source_key *key);
 
 int arena_begin_image(uint64_t image_id, uintptr_t base, size_t size);
 int arena_activate_cached_image(uint64_t image_id);
 int arena_map_image_data(void *address, size_t size, int protection, int fd, off_t offset);
-int arena_map_image_code(uint64_t image_id, void *address, size_t size, int protection, int fd, off_t offset);
-void arena_undo_image_code(uint64_t image_id, uintptr_t address);
-int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd, off_t data_offset);
-int arena_record_image_port(uint64_t image_id, int code_fd);
+// Maps code from a signed file at an address within a mapping that already exists. The program may not get more than
+// `maximum`. Returns an errno value.
+int arena_map_code(void *address, size_t size, int protection, vm_prot_t maximum, int fd, off_t offset);
+int arena_commit_image(uint64_t image_id, const arena_source_key *key, int fd);
 int arena_dup_cached_fd(uint64_t image_id);
 void arena_release_image(uintptr_t base, size_t size);
+// Changes what the program may do with code from a file, or the most that it may.
+kern_return_t arena_protect_code(uintptr_t address, size_t size, bool set_maximum, vm_prot_t protection);
+// Records that the kernel mapped a range once more.
+void arena_copy_code(uintptr_t source, size_t size, uintptr_t target);
 
-// Require arena_lock() to be held by the caller.
-bool arena_is_active_code(uint64_t address);
-mach_port_t arena_active_image_port(uint64_t image_id);
+// Require arena_lock() to be held by the caller, or the gates to be closed.
+const arena_active_image *arena_active_image_at(uint64_t address);
+// Whether the program has all of the code of the image as it is in the file.
+bool arena_image_complete(const arena_active_image *image);
 
-int arena_fork_restore_code(uint64_t image_id, uint64_t slot_base, uint64_t slot_size, uint64_t address, uint64_t size,
-                            off_t offset, int protection, mach_port_t *port_slot, char **error_message);
+// For the child of a fork, which gets the code of its parent. They return an errno value.
+bool arena_has_code(uint64_t address, uint64_t size);
+int arena_restore_code(const fork_region *region, mach_port_t port, char **error_message);
+int arena_restore_jit(const fork_region *region);
 
 typedef struct {
     uint64_t address;
@@ -151,6 +138,15 @@ typedef struct {
     // Never touched, so that only its protection matters.
     bool empty;
 } arena_region;
+
+// Where the first two find the address may be memory of the program.
+kern_return_t shim_mach_vm_allocate(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t size, int flags);
+kern_return_t guest_vm_map(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t size, mach_vm_offset_t mask,
+                           int flags, mem_entry_name_port_t object, memory_object_offset_t offset, boolean_t copy,
+                           vm_prot_t protection, vm_prot_t maximum, vm_inherit_t inheritance);
+kern_return_t guest_vm_remap(vm_map_t task, mach_vm_address_t *address, mach_vm_size_t size, mach_vm_offset_t mask,
+                             int flags, vm_map_t source, mach_vm_address_t source_address, boolean_t copy,
+                             vm_prot_t *protection, vm_prot_t *maximum, vm_inherit_t inheritance);
 
 // Visits the mappings of the program and the permanent state in order.
 void arena_enumerate(void (^visit)(const arena_region *region));

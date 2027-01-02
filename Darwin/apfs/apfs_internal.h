@@ -14,6 +14,17 @@ typedef enum {
     APFS_BTREE_SNAPMETA = 4,
 } apfs_btree_kind;
 
+enum {
+    // Of the memory of the host, which maps files in units of these.
+    APFS_PAGE_SIZE = 16384,
+    APFS_PAGE_BLOCKS = APFS_PAGE_SIZE / APFS_BLOCK_SIZE,
+};
+
+// Where in a page a block is, or APFS_ANYWHERE.
+typedef uint32_t apfs_block_place;
+
+enum : apfs_block_place { APFS_ANYWHERE = APFS_PAGE_BLOCKS };
+
 typedef struct {
     uint64_t xid;
     uint32_t dirty_pos;
@@ -299,8 +310,10 @@ uint16_t apfs_sfq_main_node_limit(uint64_t total_blocks);
 int apfs_sm_load(apfs_volume *vol, uint64_t sm_paddr, const apfs_mapping_list *mappings);
 void apfs_sm_destroy(apfs_volume *vol);
 int apfs_sm_alloc_meta(apfs_volume *vol, uint64_t *out_paddr);
-int apfs_sm_alloc_data(apfs_volume *vol, uint64_t wanted_blocks, bool align_16k, uint64_t *out_paddr,
+int apfs_sm_alloc_data(apfs_volume *vol, uint64_t wanted_blocks, apfs_block_place place, uint64_t *out_paddr,
                        uint64_t *out_count);
+// Allocates the blocks from `paddr` on, or none if these are in use or end within a page.
+int apfs_sm_extend_data(apfs_volume *vol, uint64_t paddr, uint64_t wanted_blocks, uint64_t *out_count);
 int apfs_sm_free_main(apfs_volume *vol, uint64_t paddr, uint64_t count);
 int apfs_sm_prepare_commit(apfs_volume *vol);
 int apfs_sm_emit_ephemeral(apfs_volume *vol, uint32_t *io_data_idx, apfs_mapping_list *mappings);
@@ -378,6 +391,10 @@ int apfs_stream_shrink(apfs_volume *vol, apfs_stream *stream, uint64_t size, uin
 // Makes a hole of the whole blocks from `start` on, and returns where it stopped, which is before `end` when there are
 // many extents.
 int apfs_stream_punch(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end, uint64_t *out_end);
+// Finds the next pages that the kernel cannot map although they have no hole. The range is empty when there are none.
+int apfs_stream_find_split(apfs_volume *vol, const apfs_stream *stream, uint64_t *io_start, uint64_t *io_end);
+// Moves such pages to where it can.
+int apfs_stream_join(apfs_volume *vol, apfs_stream *stream, uint64_t start, uint64_t end);
 // Changes `stream` to a new one that shares the blocks of the old one, up to `size`.
 int apfs_stream_copy(apfs_volume *vol, apfs_stream *stream, uint64_t size);
 // Does so if the stream has several owners.

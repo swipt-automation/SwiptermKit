@@ -1,12 +1,13 @@
 #include "shared/directory.h"
 
+#include "shared/allocation.h"
 #include "shared/container.h"
-#include "shared/hold.h"
 #include "shared/namespace.h"
 #include "shared/plist.h"
 #include "shared/volume.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,25 +22,25 @@ static void directory_free(struct darwin_directory *directory) {
     }
     for (size_t index = 0; index < directory->user_count; ++index) {
         user_entry *user = &directory->users[index];
-        free(user->name);
-        free(user->names);
-        free(user->gecos);
-        free(user->home);
-        free(user->shell);
-        free(user->uuid);
-        free(user->password);
+        process_free(user->name);
+        process_free(user->names);
+        process_free(user->gecos);
+        process_free(user->home);
+        process_free(user->shell);
+        process_free(user->uuid);
+        process_free(user->password);
     }
     for (size_t index = 0; index < directory->group_count; ++index) {
         group_entry *group = &directory->groups[index];
-        free(group->name);
-        free(group->names);
-        free(group->uuid);
-        free(group->members);
-        free(group->member_uuids);
+        process_free(group->name);
+        process_free(group->names);
+        process_free(group->uuid);
+        process_free(group->members);
+        process_free(group->member_uuids);
     }
-    free(directory->users);
-    free(directory->groups);
-    free(directory);
+    process_free(directory->users);
+    process_free(directory->groups);
+    process_free(directory);
 }
 
 void darwin_users_free(darwin_container *container) {
@@ -51,21 +52,21 @@ void darwin_users_free(darwin_container *container) {
 static char *record_string(xpc_object_t record, const char *key) {
     xpc_object_t values = xpc_dictionary_get_array(record, key);
     const char *value = values && xpc_array_get_count(values) ? xpc_array_get_string(values, 0) : nullptr;
-    return value ? strdup(value) : nullptr;
+    return value ? process_strdup(value) : nullptr;
 }
 
 static char *record_list(xpc_object_t record, const char *key) {
     xpc_object_t values = xpc_dictionary_get_array(record, key);
     size_t count = values ? xpc_array_get_count(values) : 0;
     size_t used = 0;
-    char *list = calloc(1, 1);
+    char *list = process_calloc(1, 1);
     for (size_t index = 0; index < count; ++index) {
         const char *value = xpc_array_get_string(values, index);
         if (!value) {
             continue;
         }
         size_t length = strlen(value);
-        list = realloc(list, used + length + 2);
+        list = process_realloc(list, used + length + 2);
         if (used > 0) {
             list[used++] = ',';
         }
@@ -83,7 +84,7 @@ static bool record_id(xpc_object_t record, const char *key, uint32_t *id) {
     char *end;
     long long number = strtoll(value, &end, 10);
     bool valid = *value != '\0' && *end == '\0';
-    free(value);
+    process_free(value);
     *id = (uint32_t)number;
     return valid;
 }
@@ -116,7 +117,7 @@ static char *shadow_setting(xpc_object_t record) {
         int64_t rounds = xpc_dictionary_get_int64(parameters, "iterations");
         if (salt && entropy && rounds > 0 && rounds <= UINT32_MAX) {
             size_t size = sizeof(PBKDF2_PREFIX) + 16 + 2 * (salt_size + entropy_size) + 2;
-            setting = malloc(size);
+            setting = process_malloc(size);
             int used = snprintf(setting, size, PBKDF2_PREFIX "%u$", (uint32_t)rounds);
             darwin_hex_append(setting + used, salt, salt_size);
             used += (int)(2 * salt_size);
@@ -134,11 +135,17 @@ static int records_read(const darwin_node *records, struct darwin_directory *dir
     if (!records->exists) {
         return 0;
     }
-    __block int error = 0;
-    int listed = darwin_node_ops(records)->list(records, ^bool(const char *name, uint8_t) {
+    char **names;
+    size_t count;
+    int error = darwin_node_names(records, &names, &count);
+    if (error) {
+        return error;
+    }
+    for (size_t index = 0; index < count && !error; ++index) {
+        const char *name = names[index];
         size_t length = strlen(name);
         if (*name == '.' || length < 7 || strcmp(name + length - 6, ".plist") != 0) {
-            return true;
+            continue;
         }
         DARWIN_NODE(node);
         xpc_object_t record = darwin_node_child(records, name, &node) ? darwin_plist_load(&node) : nullptr;
@@ -148,9 +155,9 @@ static int records_read(const darwin_node *records, struct darwin_directory *dir
         } else if (errno != ENOENT && errno != EFTYPE) {
             error = errno;
         }
-        return error == 0;
-    });
-    return listed != 0 ? errno : error;
+    }
+    darwin_names_free(names, count);
+    return error;
 }
 
 static void user_record_add(struct darwin_directory *directory, xpc_object_t record) {
@@ -165,7 +172,7 @@ static void user_record_add(struct darwin_directory *directory, xpc_object_t rec
     user.shell = record_string(record, "shell");
     user.uuid = record_string(record, "generateduid");
     user.password = shadow_setting(record);
-    directory->users = realloc(directory->users, (directory->user_count + 1) * sizeof(user_entry));
+    directory->users = process_realloc(directory->users, (directory->user_count + 1) * sizeof(user_entry));
     directory->users[directory->user_count++] = user;
 }
 
@@ -178,7 +185,7 @@ static void group_record_add(struct darwin_directory *directory, xpc_object_t re
     group.uuid = record_string(record, "generateduid");
     group.members = record_list(record, "users");
     group.member_uuids = record_list(record, "groupmembers");
-    directory->groups = realloc(directory->groups, (directory->group_count + 1) * sizeof(group_entry));
+    directory->groups = process_realloc(directory->groups, (directory->group_count + 1) * sizeof(group_entry));
     directory->groups[directory->group_count++] = group;
 }
 
@@ -206,7 +213,7 @@ static bool same_stamp(record_stamp left, record_stamp right) {
 }
 
 struct darwin_directory *darwin_directory_lock(darwin_container *container) {
-    darwin_mutex_lock(&container->directory_lock);
+    pthread_mutex_lock(&container->directory_lock);
     struct darwin_directory *directory = container->directory;
     DARWIN_NODE(base);
     DARWIN_NODE(users);
@@ -228,7 +235,7 @@ struct darwin_directory *darwin_directory_lock(darwin_container *container) {
         return directory;
     }
     directory_free(directory);
-    directory = calloc(1, sizeof(*directory));
+    directory = process_calloc(1, sizeof(*directory));
     directory->device = device;
     directory->users_stamp = users_stamp;
     directory->groups_stamp = groups_stamp;
@@ -241,7 +248,7 @@ struct darwin_directory *darwin_directory_lock(darwin_container *container) {
 }
 
 void darwin_directory_unlock(darwin_container *container) {
-    darwin_mutex_unlock(&container->directory_lock);
+    pthread_mutex_unlock(&container->directory_lock);
 }
 
 static bool list_contains(const char *list, const char *item) {

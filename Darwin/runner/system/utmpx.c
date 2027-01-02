@@ -1,3 +1,4 @@
+#include "shared/allocation.h"
 #include "shared/utmpx/utmpx.h"
 
 #include "runner/filesystem/filesystem.h"
@@ -6,7 +7,6 @@
 #include "runner/shim.h"
 #include "runner/system/wtmpx.h"
 #include "shared/directory.h"
-#include "shared/hold.h"
 #include "shared/log.h"
 
 #include <errno.h>
@@ -46,23 +46,23 @@ static struct _utmpx current = {.open = database_open, .lock = database_lock};
 static struct wtmp_reader history = {.fd = -1, .dir = -1};
 
 static void shim_setutxent(void) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_setutxent(&current);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(setutxent)
 
 static void shim_endutxent(void) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_endutxent(&current);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(endutxent)
 
 static struct utmpx *shim_getutxent(void) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_getutxent(&current);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxent)
@@ -71,19 +71,19 @@ static struct utmpx *shim_getutxid(const struct utmpx *record) {
     if (record->ut_type == EMPTY) {
         return nullptr;
     }
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx temp;
     const struct utmpx *entry = darwin_utmpx_working_copy(record, &temp, 1);
     struct utmpx *result = entry ? darwin_getutxid(&current, entry) : nullptr;
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxid)
 
 static struct utmpx *shim_getutxline(const struct utmpx *line) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_getutxline(&current, line);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxline)
@@ -93,7 +93,7 @@ static struct utmpx *shim_pututxline(const struct utmpx *record) {
         errno = EINVAL;
         return nullptr;
     }
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx filled = *record;
     int type = record->ut_type & ~(UTMPX_AUTOFILL_MASK | UTMPX_DEAD_IF_CORRESPONDING_MASK);
     if ((record->ut_type & UTMPX_AUTOFILL_MASK) != 0 && (type == USER_PROCESS || type == LOGIN_PROCESS) &&
@@ -115,29 +115,29 @@ static struct utmpx *shim_pututxline(const struct utmpx *record) {
             darwin_utmpx_notify(&darwin_runtime);
         }
     }
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(pututxline)
 
 static void shim_setutxent_wtmp(int forward) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_wtmpx_set(&history, forward);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(setutxent_wtmp)
 
 static void shim_endutxent_wtmp(void) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     darwin_wtmpx_end(&history);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
 }
 DARWIN_SHIM(endutxent_wtmp)
 
 static struct utmpx *shim_getutxent_wtmp(void) {
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     struct utmpx *result = darwin_wtmpx_get(&history);
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return result;
 }
 DARWIN_SHIM(getutxent_wtmp)
@@ -146,21 +146,21 @@ static int database_path(const char *path, bool log) {
     char *name = nullptr;
     if (path) {
         size_t length = strlen(path);
-        if (!length || length >= PATH_MAX || path[length - 1] != 'x' || !(name = strdup(path))) {
+        if (!length || length >= PATH_MAX || path[length - 1] != 'x' || !(name = runtime_strdup(path))) {
             return 0;
         }
     }
-    darwin_mutex_lock(&darwin_locks.utmpx);
+    pthread_mutex_lock(&darwin_locks.utmpx);
     if (log) {
         darwin_wtmpx_end(&history);
-        free(history.file);
+        runtime_free(history.file);
         history.file = name;
     } else {
         darwin_endutxent(&current);
-        free(current.utfile);
+        runtime_free(current.utfile);
         current.utfile = name;
     }
-    darwin_mutex_unlock(&darwin_locks.utmpx);
+    pthread_mutex_unlock(&darwin_locks.utmpx);
     return 1;
 }
 
@@ -183,7 +183,7 @@ static struct lastlogx *shim_getlastlogxbyname(const char *user, struct lastlogx
     struct utmpx *record;
     while ((record = darwin_wtmpx_get(&reader))) {
         if (record->ut_type == USER_PROCESS && !strncmp(record->ut_user, user, sizeof(record->ut_user))) {
-            result = log ?: malloc(sizeof(*log));
+            result = log ?: guest_malloc(sizeof(*log));
             if (result) {
                 result->ll_tv = record->ut_tv;
                 memcpy(result->ll_line, record->ut_line, sizeof(result->ll_line));

@@ -3,7 +3,7 @@
 #include "apfs/apfs.h"
 #include "shared/common.h"
 
-#include <pthread.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -85,7 +85,7 @@ typedef struct {
 } darwin_mount_record;
 
 typedef struct {
-    pthread_mutex_t lock;
+    os_unfair_lock lock;
     _Atomic uint32_t readers;
     _Atomic(darwin_mounts *) mounts;
     void (*refresh)(darwin_container *container);

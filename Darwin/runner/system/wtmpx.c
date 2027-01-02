@@ -26,6 +26,7 @@
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -42,7 +43,7 @@ void darwin_wtmpx_end(struct wtmp_reader *reader) {
     }
     reader->left = 0;
     if (reader->buf) {
-        free(reader->buf);
+        runtime_free(reader->buf);
         reader->buf = NULL;
     }
 }
@@ -57,7 +58,8 @@ void darwin_wtmpx_set(struct wtmp_reader *reader, int forward) {
     if (forward >= 0) {
         reader->dir = forward ? 1 : -1;
     }
-    if (reader->buf == NULL && (reader->buf = (struct utmpx32 *)malloc(WTMP_COUNT * sizeof(struct utmpx32))) == NULL) {
+    if (reader->buf == NULL &&
+        (reader->buf = (struct utmpx32 *)runtime_malloc(WTMP_COUNT * sizeof(struct utmpx32))) == NULL) {
         return;
     }
     if (reader->fd >= 0) {

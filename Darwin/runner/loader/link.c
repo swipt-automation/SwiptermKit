@@ -7,11 +7,12 @@
 #include "runner/runtime.h"
 #include "runner/services/jobs.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #ifdef DARWIN_WORKER
 #include "worker/control.h"
@@ -59,7 +60,7 @@ static void notify(image_callback callback, darwin_image *image) {
 
 static void shim__dyld_register_func_for_add_image(image_callback callback) {
     darwin_loader_lock();
-    added = realloc(added, (added_count + 1) * sizeof(*added));
+    added = runtime_realloc(added, (added_count + 1) * sizeof(*added));
     added[added_count++] = callback;
     size_t count = darwin_images_published;
     for (size_t i = 0; i < count; ++i) {
@@ -71,7 +72,7 @@ DARWIN_SHIM(_dyld_register_func_for_add_image)
 
 static void shim__dyld_register_func_for_remove_image(image_callback callback) {
     darwin_loader_lock();
-    removed = realloc(removed, (removed_count + 1) * sizeof(*removed));
+    removed = runtime_realloc(removed, (removed_count + 1) * sizeof(*removed));
     removed[removed_count++] = callback;
     darwin_loader_unlock();
 }
@@ -96,7 +97,7 @@ static void notify_bulk(bulk_callback callback, size_t first, size_t end) {
 
 static void shim__dyld_register_for_bulk_image_loads(bulk_callback callback) {
     darwin_loader_lock();
-    bulk_callbacks = realloc(bulk_callbacks, (bulk_count + 1) * sizeof(*bulk_callbacks));
+    bulk_callbacks = runtime_realloc(bulk_callbacks, (bulk_count + 1) * sizeof(*bulk_callbacks));
     bulk_callbacks[bulk_count++] = callback;
     notify_bulk(callback, 0, darwin_images_published);
     darwin_loader_unlock();
@@ -151,9 +152,9 @@ int darwin_link_images(size_t first, char **error_message) {
             headers[count++] = (const struct mach_header *)image->base;
         }
     }
-    darwin_mutex_lock(&darwin_locks.images);
+    pthread_mutex_lock(&darwin_locks.images);
     darwin_images_published = end;
-    darwin_mutex_unlock(&darwin_locks.images);
+    pthread_mutex_unlock(&darwin_locks.images);
     darwin_xpc_images_added(darwin_images.items + first, end - first);
     darwin_dyld_added(darwin_images.items + first, end - first, first == 0);
 
@@ -232,7 +233,7 @@ void darwin_initialize(darwin_image *image) {
     for (size_t index = 0; index < upward.count; ++index) {
         initialize_bottom_up(upward.items[index], &upward);
     }
-    free(upward.items);
+    runtime_free(upward.items);
 }
 
 void darwin_initialize_program(void) {

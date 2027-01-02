@@ -1,0 +1,478 @@
+#include "shared/gate.h"
+
+#include "shared/allocation.h"
+#include "shared/lock.h"
+
+#include <mach/thread_switch.h>
+#include <os/lock.h>
+#include <pthread.h>
+
+extern int __pthread_kill(mach_port_t thread, int signal);
+extern int __pthread_sigmask(int how, const sigset_t *set, sigset_t *old);
+
+extern const char gate_wait_begin[], gate_wait_end[], gate_wait_interrupted[], gate_wait_closed[];
+
+void gate_park(darwin_gate *gate);
+void gate_test_cancel(darwin_gate *gate);
+bool gate_finish(darwin_gate *gate, intptr_t result);
+
+uintptr_t darwin_gate_key;
+DARWIN_UNGATED(darwin_gate_key)
+darwin_gate_hooks darwin_hooks;
+bool (*darwin_signal_interrupts)(int number);
+
+static os_unfair_lock gates_lock = OS_UNFAIR_LOCK_INIT;
+static darwin_gate *gates;
+// Those that stand at a closed gate wait for this.
+static darwin_condition opened;
+
+static const sigset_t all_signals = ~(sigset_t)0;
+
+// For a thread inside. The one that closes the gates holds the lock until it opens them, so that no thread is suspended
+// when the lock wakes it.
+static void lock_gates(void) {
+    darwin_gate *gate = darwin_gate_current();
+    gate->resting = true;
+    os_unfair_lock_lock(&gates_lock);
+    gate->resting = false;
+}
+
+void darwin_gate_init(uintptr_t key, const darwin_gate_hooks *hooks) {
+    darwin_hooks = *hooks;
+    darwin_gate_key = key;
+}
+DARWIN_UNGATED(darwin_gate_init)
+
+darwin_gate *gate_create(void) {
+    sigset_t previous;
+    __pthread_sigmask(SIG_SETMASK, &all_signals, &previous);
+    int saved = errno;
+    darwin_gate *gate = process_calloc(1, sizeof(*gate));
+    if (!gate) {
+        __builtin_trap();
+    }
+    gate->port = mach_thread_self();
+    mach_port_deallocate(mach_task_self(), gate->port);
+    // It may have been before the gate was there.
+    gate->canceled = true;
+    os_unfair_lock_lock(&gates_lock);
+    gate->next = gates;
+    gates = gate;
+    os_unfair_lock_unlock(&gates_lock);
+    darwin_hooks.store(gate);
+    errno = saved;
+    __pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    return gate;
+}
+
+void darwin_gate_destroy(darwin_gate *gate) {
+    sigset_t previous;
+    __pthread_sigmask(SIG_SETMASK, &all_signals, &previous);
+    os_unfair_lock_lock(&gates_lock);
+    for (darwin_gate **link = &gates; *link; link = &(*link)->next) {
+        if (*link == gate) {
+            *link = gate->next;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gates_lock);
+    if (gate->reply) {
+        mach_port_mod_refs(mach_task_self(), gate->reply, MACH_PORT_RIGHT_RECEIVE, -1);
+    }
+    process_free(gate->state);
+    process_free(gate);
+    __pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+}
+DARWIN_UNGATED(darwin_gate_destroy)
+
+void gate_test_cancel(darwin_gate *gate) {
+    gate->canceled = false;
+    bool disabled = darwin_hooks.cancel();
+    gate->cancel_disabled = disabled;
+    if (disabled) {
+        gate->canceled = true;
+    }
+}
+
+// Leaves the kernel layer with the signals pending, which are blocked. Returns what the thread blocks then.
+static sigset_t release(darwin_gate *gate) {
+    int number = gate->number;
+    sigset_t faults = gate->faults;
+    // The wait did not end because of a signal that it blocked.
+    gate->masked = gate->masked && number && !(gate->waiting & sigmask(number));
+    gate->faults = 0;
+    gate->suspect = gate->returns = 0;
+    gate->signaled = gate->kicked = false;
+    gate->cancelable = false;
+    gate->inside = false;
+    if (number) {
+        __pthread_kill(gate->port, number);
+    }
+    for (int fault = 1; faults >> (fault - 1); ++fault) {
+        if (faults & sigmask(fault)) {
+            __pthread_kill(gate->port, fault);
+        }
+    }
+    return gate->masked ? gate->waiting : gate->mask;
+}
+
+static void deliver(darwin_gate *gate) {
+    __pthread_sigmask(SIG_SETMASK, &all_signals, nullptr);
+    sigset_t mask = gate->mask, next = release(gate);
+    __pthread_sigmask(SIG_SETMASK, &next, nullptr);
+    // The program can have ignored it since.
+    gate->number = 0;
+    if (gate->masked) {
+        gate->masked = false;
+        __pthread_sigmask(SIG_SETMASK, &mask, nullptr);
+    }
+}
+
+bool darwin_gate_return(ucontext_t *context, int error) {
+    darwin_gate *gate = darwin_gate_current();
+    bool restarts = error == EINTR && gate->restarts && !gate->kicked;
+    if (gate->signaled) {
+        restarts = restarts && !(gate->number && darwin_signal_interrupts(gate->number));
+        context->uc_sigmask = release(gate);
+    } else {
+        gate->masked = false;
+        gate->kicked = false;
+        gate->cancelable = false;
+        gate->inside = false;
+    }
+    // The next call does what follows.
+    return restarts;
+}
+
+void darwin_gate_follow_up(void) {
+    darwin_gate *gate = darwin_gate_current();
+    if (darwin_hooks.follow_up && gate) {
+        gate->follows = true;
+    }
+}
+
+void darwin_gate_mask(int how, const sigset_t *set, sigset_t *old) {
+    const sigset_t asynchronous = ~DARWIN_SYNCHRONOUS;
+    darwin_gate *gate = darwin_gate_current();
+    sigset_t previous;
+    __pthread_sigmask(SIG_SETMASK, &asynchronous, &previous);
+    bool signaled = gate && gate->signaled;
+    if (signaled) {
+        previous = gate->mask;
+    }
+    sigset_t next = !set ? previous : how == SIG_BLOCK ? previous | *set : how == SIG_UNBLOCK ? previous & ~*set : *set;
+    if (signaled) {
+        gate->mask = next;
+    } else {
+        __pthread_sigmask(SIG_SETMASK, &next, nullptr);
+    }
+    if (old) {
+        *old = previous;
+    }
+}
+DARWIN_ENTRY(darwin_gate_mask)
+
+void darwin_gate_repost(void) {
+    const darwin_gate *gate = darwin_gate_current();
+    if (gate->number) {
+        __pthread_kill(gate->port, gate->number);
+    }
+}
+
+// Returns whether the call starts over.
+bool gate_finish(darwin_gate *gate, intptr_t result) {
+    int saved = errno;
+    bool interrupted = (int)result == -1 && saved == EINTR, restarts = interrupted && gate->restarts;
+    bool kicked = gate->kicked, cancels = kicked && interrupted && gate->cancelable;
+    gate->cancelable = false;
+    gate->kicked = false;
+    if (!gate->signaled) {
+        restarts = interrupted && kicked;
+        gate->masked = false;
+        gate->inside = false;
+    }
+    // A signal can have come right before that.
+    if (gate->signaled) {
+        restarts = restarts && !(gate->number && darwin_signal_interrupts(gate->number));
+        deliver(gate);
+    }
+    if (cancels) {
+        gate_test_cancel(gate);
+    }
+    if (gate->follows) {
+        gate->follows = false;
+        darwin_hooks.follow_up();
+    }
+    errno = saved;
+    return restarts;
+}
+
+void darwin_gate_enter(void) {
+    darwin_gate *gate = darwin_gate_current() ?: gate_create();
+    if (gate->inside) {
+        __builtin_trap();
+    }
+    gate->inside = true;
+    gate->restarts = gate->cancelable = false;
+    atomic_signal_fence(memory_order_seq_cst);
+    if (gate->closed) {
+        gate_park(gate);
+    }
+}
+DARWIN_UNGATED(darwin_gate_enter)
+
+void darwin_gate_leave(void) {
+    darwin_gate *gate = darwin_gate_current();
+    gate_finish(gate, 0);
+}
+DARWIN_UNGATED(darwin_gate_leave)
+
+void darwin_gate_defer(int number, const siginfo_t *info, ucontext_t *context) {
+    darwin_gate *gate = darwin_gate_current();
+    if (DARWIN_SYNCHRONOUS & sigmask(number)) {
+        gate->faults |= sigmask(number);
+    } else if (gate->number) {
+        __pthread_kill(gate->port, number);
+    } else {
+        gate->number = number;
+        gate->info = *info;
+    }
+    if (!gate->signaled) {
+        gate->mask = context->uc_sigmask;
+        gate->signaled = true;
+    }
+    context->uc_sigmask |= ~DARWIN_SYNCHRONOUS;
+    _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(*state);
+    if (pc >= (uintptr_t)gate_wait_begin && pc < (uintptr_t)gate_wait_end) {
+        arm_thread_state64_set_pc_fptr(*state, (void *)gate_wait_interrupted);
+    }
+}
+
+void darwin_gate_recall(int number, siginfo_t *info, ucontext_t *context) {
+    darwin_gate *gate = darwin_gate_current();
+    if (!gate || gate->number != number || gate->signaled) {
+        return;
+    }
+    *info = gate->info;
+    gate->number = 0;
+    if (gate->masked) {
+        gate->masked = false;
+        context->uc_sigmask = gate->mask;
+    }
+}
+
+bool darwin_gate_doubts(ucontext_t *context) {
+    // Only a fault keeps coming back at once when the thread continues.
+    enum { FAULT_RETURNS = 8 };
+
+    darwin_gate *gate = darwin_gate_current();
+    uintptr_t instruction = (uintptr_t)arm_thread_state64_get_pc(context->uc_mcontext->__ss);
+    if (gate->suspect != instruction) {
+        gate->suspect = instruction;
+        gate->returns = 0;
+        gate->earlier = gate->faults;
+    }
+    if (++gate->returns <= FAULT_RETURNS) {
+        return true;
+    }
+    gate->suspect = 0;
+    gate->faults = gate->earlier;
+    if (gate->signaled && !gate->number && !gate->faults) {
+        gate->signaled = false;
+        context->uc_sigmask = gate->mask;
+    }
+    return false;
+}
+
+void darwin_gate_abandon(void) {
+    darwin_gate *gate = darwin_gate_current();
+    if (gate) {
+        gate->inside = gate->restarts = gate->cancelable = false;
+        gate->canceled = gate->cancel_disabled = gate->cancel_pending = false;
+        gate->signaled = gate->kicked = gate->masked = gate->follows = false;
+        gate->number = gate->reporting = 0;
+        gate->faults = gate->mask = gate->waiting = gate->earlier = 0;
+        gate->suspect = gate->returns = 0;
+    }
+}
+DARWIN_UNGATED(darwin_gate_abandon)
+
+void darwin_gate_report(int number) {
+    const sigset_t faults = DARWIN_SYNCHRONOUS;
+    (darwin_gate_current() ?: gate_create())->reporting = number;
+    __pthread_sigmask(SIG_UNBLOCK, &faults, nullptr);
+}
+DARWIN_UNGATED(darwin_gate_report)
+
+void darwin_gate_report_end(void) {
+    darwin_gate_current()->reporting = 0;
+}
+DARWIN_UNGATED(darwin_gate_report_end)
+
+static bool pc_of(mach_port_t thread, arm_thread_state64_t *state, uintptr_t *pc) {
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    if (thread_get_state(thread, ARM_THREAD_STATE64, (thread_state_t)state, &count) != KERN_SUCCESS) {
+        return false;
+    }
+    *pc = (uintptr_t)arm_thread_state64_get_pc(*state);
+    return true;
+}
+
+// The thread is suspended.
+static void end_wait(mach_port_t thread) {
+    arm_thread_state64_t state;
+    uintptr_t pc = 0;
+    // In the kernel, it stands after the instruction, or before it once the system call is to be made again.
+    if (pc_of(thread, &state, &pc) && pc == (uintptr_t)gate_wait_end &&
+        (thread_abort_safely(thread) != KERN_SUCCESS || !pc_of(thread, &state, &pc))) {
+        pc = 0;
+    }
+    if (pc >= (uintptr_t)gate_wait_begin && pc < (uintptr_t)gate_wait_end) {
+        arm_thread_state64_set_pc_fptr(state, (void *)gate_wait_interrupted);
+        thread_set_state(thread, ARM_THREAD_STATE64, (thread_state_t)&state, ARM_THREAD_STATE64_COUNT);
+    }
+}
+
+// Suspends the thread before it looks, so that either sees what the other did.
+void darwin_gate_cancel(mach_port_t thread) {
+    lock_gates();
+    for (darwin_gate *gate = gates; gate; gate = gate->next) {
+        if (gate->port == thread) {
+            const bool other = gate != darwin_gate_current();
+            gate->canceled = gate->cancel_pending = true;
+            if (other && thread_suspend(thread) != KERN_SUCCESS) {
+                break;
+            }
+            if (gate->inside && gate->cancelable && !gate->cancel_disabled) {
+                gate->kicked = true;
+                if (other) {
+                    end_wait(thread);
+                }
+            }
+            if (other) {
+                thread_resume(thread);
+            }
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&gates_lock);
+}
+DARWIN_ENTRY(darwin_gate_cancel)
+
+// MARK: - Closing
+
+void darwin_gate_rest(void) {
+    darwin_gate *gate = darwin_gate_current();
+    atomic_signal_fence(memory_order_seq_cst);
+    gate->resting = true;
+}
+
+// The one who closes a gate suspends its thread before it looks, so that either sees what the other did.
+static void resume(darwin_gate *gate) {
+    int saved = errno;
+    do {
+        gate->resting = true;
+        for (;;) {
+            uint32_t sequence = opened.sequence;
+            if (!gate->closed) {
+                break;
+            }
+            __ulock_wait(DARWIN_ULOCK_WAIT, &opened.sequence, sequence, 0);
+        }
+        gate->resting = false;
+        atomic_signal_fence(memory_order_seq_cst);
+    } while (gate->closed);
+    errno = saved;
+}
+
+void darwin_gate_resume(void) {
+    resume(darwin_gate_current());
+}
+
+void gate_park(darwin_gate *gate) {
+    resume(gate);
+}
+
+void darwin_gate_serve(void) {
+    (darwin_gate_current() ?: gate_create())->serves = true;
+}
+DARWIN_UNGATED(darwin_gate_serve)
+
+// The last destructors of a thread can make a gate that stays behind.
+static bool ended(kern_return_t result) {
+    return result == KERN_TERMINATED || result == KERN_INVALID_ARGUMENT || result == MACH_SEND_INVALID_DEST;
+}
+
+static bool hold(darwin_gate *gate, bool suspend) {
+    arm_thread_state64_t state;
+    mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+    kern_return_t result = thread_suspend(gate->port);
+    if (result == KERN_SUCCESS) {
+        // One that is about to end does not stop.
+        result = thread_get_state(gate->port, ARM_THREAD_STATE64, (thread_state_t)&state, &count);
+    }
+    if (ended(result)) {
+        return true;
+    }
+    if (result != KERN_SUCCESS) {
+        __builtin_trap();
+    }
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(state);
+    bool stops =
+        !gate->inside || gate->resting || (pc >= (uintptr_t)gate_wait_begin && pc <= (uintptr_t)gate_wait_closed);
+    gate->suspended = stops && suspend;
+    if (!gate->suspended) {
+        thread_resume(gate->port);
+    }
+    return stops;
+}
+
+static bool hold_others(const darwin_gate *self, bool suspend, bool serving) {
+    bool all = true;
+    for (darwin_gate *gate = gates; gate; gate = gate->next) {
+        if (gate != self && !gate->held && gate->serves == serving) {
+            gate->closed = true;
+            gate->held = hold(gate, suspend && !serving);
+            all &= gate->held;
+        }
+    }
+    return all;
+}
+
+void darwin_gates_close(bool suspend) {
+    enum { SPINS = 64 };
+
+    const darwin_gate *self = darwin_gate_current();
+    lock_gates();
+    // Those that serve have to until all others stopped.
+    for (unsigned tries = 0; !hold_others(self, suspend, false) || !hold_others(self, suspend, true); ++tries) {
+        if (tries < SPINS) {
+            darwin_yield();
+        } else {
+            thread_switch(MACH_PORT_NULL, SWITCH_OPTION_WAIT, 1);
+        }
+    }
+}
+
+void darwin_gates_open(void) {
+    for (darwin_gate *gate = gates; gate; gate = gate->next) {
+        gate->closed = gate->held = false;
+        if (gate->suspended) {
+            gate->suspended = false;
+            thread_resume(gate->port);
+        }
+    }
+    darwin_condition_broadcast(&opened);
+    os_unfair_lock_unlock(&gates_lock);
+}
+
+void darwin_gates_forked(void) {
+    gates_lock = OS_UNFAIR_LOCK_INIT;
+    darwin_gate *gate = darwin_gate_current();
+    gates = gate;
+    gate->next = nullptr;
+    gate->port = mach_thread_self();
+    mach_port_deallocate(mach_task_self(), gate->port);
+    gate->reply = MACH_PORT_NULL;
+}

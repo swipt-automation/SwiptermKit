@@ -1,10 +1,14 @@
 #include "worker/events.h"
 
+#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
+#include "shared/wait.h"
 #include "shared/wait_limit.h"
 #include "worker/control.h"
-#include "worker/shim.h"
 #include "worker/process.h"
+#include "worker/shim.h"
 #include "worker/terminal.h"
 
 #include <errno.h>
@@ -21,15 +25,12 @@ typedef enum : uint32_t {
     STATE_ENDED = 1 << 1,
 } terminal_state;
 
-static size_t available(const darwin_pty_handle *handle) {
-    return handle->endpoint.master ? handle->page->master_out_avail : handle->page->slave_in_avail;
-}
-
 static uint32_t state_of(const darwin_pty_handle *handle) {
     const darwin_pty_page *page = handle->page;
     bool ended = handle->endpoint.master ? page->master_eof != 0
                                          : page->master_closed || page->revoked_gen > handle->endpoint.revoked_gen;
-    return (ended ? STATE_ENDED | STATE_READABLE : 0) | (available(handle) ? STATE_READABLE : 0);
+    return (ended ? STATE_ENDED | STATE_READABLE : 0) |
+           (darwin_client_pty_available(worker_process.broker, handle) ? STATE_READABLE : 0);
 }
 
 // Tells what a terminal has, or returns false for another descriptor.
@@ -69,7 +70,7 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
     struct pollfd stack_host[64];
     struct pollfd *host = files;
     if (any_virtual) {
-        host = count <= 64 ? stack_host : malloc(count * sizeof(*host));
+        host = count <= 64 ? stack_host : runtime_malloc(count * sizeof(*host));
         if (!host) {
             errno = ENOMEM;
             return -1;
@@ -105,7 +106,7 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
             uint64_t left = (uint64_t)remaining->tv_sec * 1000 + (uint64_t)(remaining->tv_nsec + 999999) / 1000000;
             milliseconds = (int)MIN(left, (uint64_t)INT_MAX);
         }
-        int result = poll(host, count, milliseconds);
+        int result = wait_poll(host, count, milliseconds);
         if (result < 0) {
             result_out = -1;
             break;
@@ -143,17 +144,21 @@ static int poll_files(struct pollfd *files, nfds_t count, const struct timespec 
     }
     if (host != files && host != stack_host) {
         int saved = errno;
-        free(host);
+        runtime_free(host);
         errno = saved;
     }
     return result_out;
 }
 
 static int shim_poll(struct pollfd *files, nfds_t count, int timeout) {
-    struct timespec time = {.tv_sec = timeout / 1000, .tv_nsec = timeout % 1000 * 1000000L};
-    return poll_files(files, count, timeout < 0 ? nullptr : &time);
+    if (!darwin_fd_poll_permitted(count)) {
+        return -1;
+    }
+    const struct timespec time = {.tv_sec = timeout / 1000, .tv_nsec = timeout % 1000 * 1000000L};
+    return copy_poll(files, count,
+                     ^int(struct pollfd *copy) { return poll_files(copy, count, timeout < 0 ? nullptr : &time); });
 }
-WORKER_SHIM(poll)
+WORKER_CALL_CANCELABLE(poll)
 
 // MARK: - select
 
@@ -171,10 +176,10 @@ static void set_change(fd_set *set, int fd, bool present) {
     *word = present ? *word | bit : *word & ~bit;
 }
 
-static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
-                       const sigset_t *mask) {
-    if ((!reading && !writing && !failing) || count <= 0 || count > (1 << 16)) {
-        return pselect(count, reading, writing, failing, timeout, mask);
+static int select_files(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
+                        const sigset_t *mask) {
+    if (!reading && !writing && !failing) {
+        return wait_pselect(count, reading, writing, failing, timeout, mask);
     }
     bool any_virtual = false;
     for (int fd = 0; fd < count; ++fd) {
@@ -186,7 +191,7 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
         }
     }
     if (!reading && !any_virtual) {
-        return pselect(count, reading, writing, failing, timeout, mask);
+        return wait_pselect(count, reading, writing, failing, timeout, mask);
     }
     size_t size = set_size(count);
     fd_mask wanted_read[size / sizeof(fd_mask)], wanted_write[size / sizeof(fd_mask)],
@@ -235,7 +240,7 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
             storage = (struct timespec){};
             remaining = &storage;
         }
-        int result = pselect(host_count, reading, writing, failing, remaining, mask);
+        int result = wait_pselect(host_count, reading, writing, failing, remaining, mask);
         if (result < 0) {
             return -1;
         }
@@ -278,29 +283,46 @@ static int wait_select(int count, fd_set *reading, fd_set *writing, fd_set *fail
 }
 
 static int shim_select(int count, fd_set *reading, fd_set *writing, fd_set *failing, struct timeval *timeout) {
+    struct timeval interval;
     struct timespec time;
     if (timeout) {
-        if (timeout->tv_sec < 0 || timeout->tv_usec < 0 || timeout->tv_usec >= (int)USEC_PER_SEC) {
+        if (!copyin(timeout, &interval, sizeof(interval))) {
+            return -1;
+        }
+        if (interval.tv_sec < 0 || interval.tv_usec < 0 || interval.tv_usec >= (int)USEC_PER_SEC) {
             return shim_fail(EINVAL);
         }
-        TIMEVAL_TO_TIMESPEC(timeout, &time);
+        TIMEVAL_TO_TIMESPEC(&interval, &time);
     }
-    return wait_select(count, reading, writing, failing, timeout ? &time : nullptr, nullptr);
+    const struct timespec *limit = timeout ? &time : nullptr;
+    return copy_select(count, reading, writing, failing,
+                       ^int(int limited, fd_set *readable, fd_set *writable, fd_set *failed) {
+                           return select_files(limited, readable, writable, failed, limit, nullptr);
+                       });
 }
-WORKER_SHIM(select)
+WORKER_CALL_CANCELABLE(select)
 
 static int shim_pselect(int count, fd_set *reading, fd_set *writing, fd_set *failing, const struct timespec *timeout,
                         const sigset_t *mask) {
     guest_thread *thread = thread_current();
-    sigset_t previous = thread->mask;
-    if (mask) {
-        thread->mask = *mask;
+    sigset_t previous = thread->mask, blocked;
+    struct timespec time;
+    if ((mask && !copyin(mask, &blocked, sizeof(blocked))) || (timeout && !copyin(timeout, &time, sizeof(time)))) {
+        return -1;
     }
-    int result = wait_select(count, reading, writing, failing, timeout, mask);
+    if (mask) {
+        thread->mask = blocked;
+    }
+    const sigset_t *waiting = mask ? &blocked : nullptr;
+    const struct timespec *limit = timeout ? &time : nullptr;
+    int result = copy_select(count, reading, writing, failing,
+                             ^int(int limited, fd_set *readable, fd_set *writable, fd_set *failed) {
+                                 return select_files(limited, readable, writable, failed, limit, waiting);
+                             });
     thread->mask = previous;
     return result;
 }
-WORKER_SHIM(pselect)
+WORKER_CALL_CANCELABLE(pselect)
 
 // MARK: - kqueue
 
@@ -310,7 +332,7 @@ terminal_input events_confirm_terminal(int fd, int64_t *size, bool *ended) {
         return TERMINAL_OTHER;
     }
     bool ready = darwin_client_pty_readable(worker_process.broker, &handle, fd);
-    *size = (int64_t)available(&handle);
+    *size = (int64_t)darwin_client_pty_available(worker_process.broker, &handle);
     *ended = (state_of(&handle) & STATE_ENDED) != 0;
     terminal_leave();
     return ready ? TERMINAL_READABLE : TERMINAL_IDLE;
@@ -326,3 +348,4 @@ int events_watch_process(pid_t process, uint32_t flags, mach_port_t port, uint64
     mach_port_deallocate(mach_task_self(), port);
     return error;
 }
+DARWIN_ENTRY(events_watch_process)

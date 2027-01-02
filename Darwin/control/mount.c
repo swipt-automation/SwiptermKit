@@ -245,7 +245,7 @@ int darwin_mount_add(darwin_container *container, const char *source, const char
         return error;
     }
     char guest[DARWIN_PATH_MAX];
-    pthread_mutex_lock(&container->vfs.lock);
+    os_unfair_lock_lock(&container->vfs.lock);
     error = path_make(container, guest_path, mount->directory, guest, &mount->made, &mount->made_count);
     if (error != 0) {
         darwin_error(error_message, "make the mount point", guest_path, error);
@@ -264,7 +264,7 @@ int darwin_mount_add(darwin_container *container, const char *source, const char
         }
     }
     darwin_mount_release(mount);
-    pthread_mutex_unlock(&container->vfs.lock);
+    os_unfair_lock_unlock(&container->vfs.lock);
     if (error == 0) {
         darwin_launch_mounted(container);
     }
@@ -317,23 +317,23 @@ static int unmount_device_locked(darwin_container *container, const darwin_mount
 }
 
 int darwin_unmount_device(darwin_container *container, dev_t device, uid_t uid, bool force, pid_t *busy) {
-    pthread_mutex_lock(&container->vfs.lock);
+    os_unfair_lock_lock(&container->vfs.lock);
     darwin_mounts *mounts = darwin_mounts_acquire(container);
     int error = unmount_device_locked(container, mounts, device, uid, force, busy);
     darwin_mounts_release(mounts);
-    pthread_mutex_unlock(&container->vfs.lock);
+    os_unfair_lock_unlock(&container->vfs.lock);
     return error;
 }
 
 int swipterm_darwin_unmount(darwin_container *container, const char *guest_path) {
     DARWIN_NODE(node);
-    pthread_mutex_lock(&container->vfs.lock);
+    os_unfair_lock_lock(&container->vfs.lock);
     int error = EINVAL;
     if (!darwin_namespace_resolve(container, guest_path, false, &node)) {
         error = errno;
     } else if (node.guest[0] != '\0' && strcmp(node.mount->guest, node.guest) == 0) {
         error = unmount_locked(container, node.mount);
     }
-    pthread_mutex_unlock(&container->vfs.lock);
+    os_unfair_lock_unlock(&container->vfs.lock);
     return error;
 }

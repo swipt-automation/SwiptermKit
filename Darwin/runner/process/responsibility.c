@@ -1,9 +1,10 @@
 #include "runner/process/spawn.h"
 
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 
 typedef struct disclaimer {
@@ -11,6 +12,7 @@ typedef struct disclaimer {
     struct disclaimer *next;
 } disclaimer;
 
+static pthread_mutex_t disclaimers_lock = PTHREAD_MUTEX_INITIALIZER;
 static disclaimer *disclaimers;
 
 static disclaimer **find_disclaimer(const posix_spawnattr_t *attributes) {
@@ -26,10 +28,10 @@ static int shim_responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attribu
         return EINVAL;
     }
     int error = 0;
-    darwin_mutex_lock(&darwin_locks.fd);
+    pthread_mutex_lock(&disclaimers_lock);
     disclaimer **entry = find_disclaimer(attributes);
     if (enabled && !*entry) {
-        *entry = calloc(1, sizeof(**entry));
+        *entry = runtime_calloc(1, sizeof(**entry));
         if (*entry) {
             (*entry)->attributes = *attributes;
         } else {
@@ -38,9 +40,9 @@ static int shim_responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attribu
     } else if (!enabled && *entry) {
         disclaimer *old = *entry;
         *entry = old->next;
-        free(old);
+        runtime_free(old);
     }
-    darwin_mutex_unlock(&darwin_locks.fd);
+    pthread_mutex_unlock(&disclaimers_lock);
     return error;
 }
 DARWIN_SHIM(responsibility_spawnattrs_setdisclaim)
@@ -52,12 +54,10 @@ static int shim_posix_spawnattr_destroy(posix_spawnattr_t *attributes) {
 DARWIN_SHIM(posix_spawnattr_destroy)
 
 bool darwin_spawn_disclaims(const posix_spawnattr_t *attributes) {
-    return *find_disclaimer(attributes) != nullptr;
-}
-
-pid_t darwin_responsible_pid(const darwin_slot *slot) {
-    pid_t responsible = slot->responsible;
-    return responsible > 0 ? responsible : slot->pid;
+    pthread_mutex_lock(&disclaimers_lock);
+    bool disclaims = *find_disclaimer(attributes) != nullptr;
+    pthread_mutex_unlock(&disclaimers_lock);
+    return disclaims;
 }
 
 static pid_t shim_responsibility_get_responsible_for_pid(pid_t pid) {

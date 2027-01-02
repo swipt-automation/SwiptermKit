@@ -1817,6 +1817,58 @@ int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t e
     return err;
 }
 
+static int align_part(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end) {
+    parsed_inode in;
+    int err = load_inode(vol, ino, &in);
+    if (err == 0) {
+        err = check_has_contents(&in);
+    }
+    if (err != 0) {
+        return err;
+    }
+    if (!in.has_stream) {
+        *io_start = end;
+        return 0;
+    }
+    uint64_t start = *io_start;
+    uint64_t split_end = end;
+    err = apfs_stream_find_split(vol, &in.stream, &start, &split_end);
+    if (err != 0 || start == split_end) {
+        *io_start = end;
+        return err;
+    }
+    err = prepare_stream(vol, &in, in.stream.info.size);
+    if (err == 0) {
+        err = apfs_stream_join(vol, &in.stream, start, split_end);
+    }
+    if (err != 0) {
+        return err;
+    }
+    *io_start = split_end;
+    vol->op.moved_ino = ino;
+    return store_inode(vol, ino, &in);
+}
+
+int apfs_align(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end) {
+    if (vol->read_only) {
+        *io_start = end;
+        return 0;
+    }
+    uint64_t next = *io_start;
+    int err = 0;
+    do {
+        next = *io_start;
+        err = apfs_op_begin(vol, false);
+        if (err == 0) {
+            err = align_part(vol, ino, &next, end);
+        }
+    } while (apfs_op_end(vol, &err));
+    if (err == 0) {
+        *io_start = next;
+    }
+    return err;
+}
+
 static int clone_xattrs(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_ino, bool security) {
     xattr_names_ctx xattrs;
     int err = get_xattr_names(vol, src_ino, &xattrs);

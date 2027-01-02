@@ -1,12 +1,16 @@
 #include "shared/fs_client.h"
 
+#include "shared/allocation.h"
+#include "shared/copy.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/mach_vm_compat.h"
+#include "shared/wait.h"
 
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,12 +18,11 @@
 #include <sys/param.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-extern int pthread_chdir_np(const char *path);
-extern int pthread_fchdir_np(int fd);
+extern int __pthread_chdir(const char *path);
+extern int __pthread_fchdir(int fd);
 
 struct fs_client {
     fs_client *next;
@@ -29,8 +32,8 @@ struct fs_client {
     _Atomic bool ready;
     bool disconnected;
     fs_link link;
-    pthread_mutex_t lock;
-    pthread_cond_t cond;
+    os_unfair_lock lock;
+    darwin_condition cond;
     uint32_t used_slots;
     _Atomic uint32_t async_slots;
     _Atomic uint32_t async_inflight;
@@ -41,12 +44,11 @@ struct fs_client {
 
 static struct {
     // Held to add a client or to connect it.
-    pthread_mutex_t lock;
+    os_unfair_lock lock;
     _Atomic(fs_client *) clients;
     const char *run_path;
-    fs_client_connect_fn connect;
     pid_t pid;
-} program = {.lock = PTHREAD_MUTEX_INITIALIZER};
+} program = {.lock = OS_UNFAIR_LOCK_INIT};
 
 bool fs_client_ready(const fs_client *client) {
     return atomic_load_explicit(&client->ready, memory_order_acquire);
@@ -62,7 +64,7 @@ static inline void cpu_yield(void) {
 #if defined(__aarch64__)
     __asm__ volatile("yield");
 #else
-    sched_yield();
+    darwin_yield();
 #endif
 }
 
@@ -81,114 +83,6 @@ static int configure_socket(int fd) {
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
     return private_fd(fd);
-}
-
-static int write_all(int fd, const void *buf, size_t len) {
-    const uint8_t *p = buf;
-    while (len > 0) {
-        ssize_t n = (write)(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int read_all(int fd, void *buf, size_t len) {
-    uint8_t *p = buf;
-    while (len > 0) {
-        ssize_t n = (read)(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -errno;
-        }
-        if (n == 0) {
-            return -ECONNRESET;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
-}
-
-static int connect_fs_sock(const char *run_path) {
-    struct sockaddr_un addr = {.sun_family = AF_UNIX};
-    strlcpy(addr.sun_path, "fs.sock", sizeof(addr.sun_path));
-    addr.sun_len = (uint8_t)SUN_LEN(&addr);
-    int fd = configure_socket(socket(AF_UNIX, SOCK_STREAM, 0));
-    if (fd < 0) {
-        return -errno;
-    }
-    if (pthread_chdir_np(run_path) != 0) {
-        int err = errno;
-        (close)(fd);
-        return -err;
-    }
-    int rc = connect(fd, (struct sockaddr *)&addr, addr.sun_len);
-    int err = errno;
-    pthread_fchdir_np(-1);
-    if (rc != 0) {
-        (close)(fd);
-        return -err;
-    }
-    return fd;
-}
-
-static int recv_hello(int sock, fs_hello_rsp *rsp, int *fds, size_t expected_fds) {
-    struct iovec iov = {rsp, sizeof(*rsp)};
-    _Alignas(struct cmsghdr) char cbuf[CMSG_SPACE(8 * sizeof(int))];
-    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof(cbuf)};
-    ssize_t n;
-    do {
-        n = recvmsg(sock, &msg, 0);
-    } while (n < 0 && errno == EINTR);
-    if (n <= 0) {
-        return n == 0 ? -ECONNRESET : -errno;
-    }
-    size_t got_fds = 0;
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != nullptr; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) {
-            continue;
-        }
-        size_t count = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-        const int *in = (const int *)CMSG_DATA(c);
-        for (size_t i = 0; i < count; ++i) {
-            if (got_fds < expected_fds) {
-                fds[got_fds++] = in[i];
-            } else {
-                (close)(in[i]);
-            }
-        }
-    }
-    if ((size_t)n < sizeof(*rsp)) {
-        int err = read_all(sock, (uint8_t *)rsp + n, sizeof(*rsp) - (size_t)n);
-        if (err < 0) {
-            for (size_t i = 0; i < got_fds; ++i) {
-                (close)(fds[i]);
-            }
-            return err;
-        }
-    }
-    if (rsp->error != 0) {
-        for (size_t i = 0; i < got_fds; ++i) {
-            (close)(fds[i]);
-        }
-        return -rsp->error;
-    }
-    if (got_fds != expected_fds) {
-        for (size_t i = 0; i < got_fds; ++i) {
-            (close)(fds[i]);
-        }
-        return -EPROTO;
-    }
-    return 0;
 }
 
 static void close_fd_if(int *fd) {
@@ -329,12 +223,10 @@ static void reap_async_slots_locked(fs_client *client) {
 
 // The caller holds the slot until release_slot.
 static int take_slot(fs_client *client, uint32_t *slot_out) {
-    darwin_hold();
-    darwin_mutex_lock(&client->lock);
+    os_unfair_lock_lock(&client->lock);
     for (;;) {
         if (client->disconnected) {
-            darwin_mutex_unlock(&client->lock);
-            darwin_unhold();
+            os_unfair_lock_unlock(&client->lock);
             return -EIO;
         }
         reap_async_slots_locked(client);
@@ -342,7 +234,7 @@ static int take_slot(fs_client *client, uint32_t *slot_out) {
         if (free_mask != 0) {
             uint32_t idx = (uint32_t)__builtin_ctz(free_mask);
             client->used_slots |= 1u << idx;
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             *slot_out = idx;
             return 0;
         }
@@ -351,18 +243,18 @@ static int take_slot(fs_client *client, uint32_t *slot_out) {
             uint32_t idx = (uint32_t)__builtin_ctz(async);
             atomic_store_explicit(&client->async_slots, async & ~(1u << idx), memory_order_release);
             atomic_fetch_add_explicit(&client->async_inflight, 1, memory_order_release);
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             wait_slot(client, idx);
             atomic_store_explicit(&client->link.ring->slots[idx].state, FS_SLOT_FREE, memory_order_release);
-            darwin_mutex_lock(&client->lock);
+            os_unfair_lock_lock(&client->lock);
             if (atomic_fetch_sub_explicit(&client->async_inflight, 1, memory_order_acq_rel) == 1) {
-                pthread_cond_broadcast(&client->cond);
+                darwin_condition_broadcast(&client->cond);
             }
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             *slot_out = idx;
             return 0;
         }
-        pthread_cond_wait(&client->cond, &client->lock);
+        darwin_condition_wait(&client->cond, &client->lock);
     }
 }
 
@@ -374,11 +266,10 @@ static int acquire_slot(fs_client *client, uint32_t *slot_out) {
 static void release_slot(fs_client *client, uint32_t idx) {
     fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
     atomic_store_explicit(&slot->state, FS_SLOT_FREE, memory_order_release);
-    darwin_mutex_lock(&client->lock);
+    os_unfair_lock_lock(&client->lock);
     client->used_slots &= ~(1u << idx);
-    pthread_cond_broadcast(&client->cond);
-    darwin_mutex_unlock(&client->lock);
-    darwin_unhold();
+    darwin_condition_broadcast(&client->cond);
+    os_unfair_lock_unlock(&client->lock);
 }
 
 static void kick_slot(fs_client *client, uint32_t idx) {
@@ -398,34 +289,33 @@ static void kick_slot(fs_client *client, uint32_t idx) {
 // Waits until something comes through the doorbell. The caller has the lock, which is free meanwhile.
 static void wait_doorbell_locked(fs_client *client) {
     if (client->doorbell_reading) {
-        pthread_cond_wait(&client->cond, &client->lock);
+        darwin_condition_wait(&client->cond, &client->lock);
         return;
     }
     client->doorbell_reading = true;
-    darwin_mutex_unlock(&client->lock);
+    os_unfair_lock_unlock(&client->lock);
+    (poll)(&(struct pollfd){.fd = client->link.doorbell_fd, .events = POLLIN}, 1, -1);
+    os_unfair_lock_lock(&client->lock);
     uint8_t bytes[64];
     struct iovec vector = {bytes, sizeof(bytes)};
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))];
     struct msghdr message = {
         .msg_iov = &vector, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
-    ssize_t n = recvmsg(client->link.doorbell_fd, &message, 0);
+    ssize_t n = recvmsg(client->link.doorbell_fd, &message, MSG_DONTWAIT);
     int error = errno;
     const struct cmsghdr *rights = n > 0 ? CMSG_FIRSTHDR(&message) : nullptr;
     int fd = -1;
     if (rights != nullptr) {
         memcpy(&fd, CMSG_DATA(rights), sizeof(fd));
         fd = private_fd(fd);
-    }
-    darwin_mutex_lock(&client->lock);
-    // A descriptor comes with the first byte of what is read together.
-    if (rights != nullptr) {
+        // A descriptor comes with the first byte of what is read together.
         client->passed_fds[bytes[0]] = fd < 0 ? -2 : fd;
     }
     client->doorbell_reading = false;
     if (n == 0 || (n < 0 && error != EINTR && error != EAGAIN)) {
         client->disconnected = true;
     }
-    pthread_cond_broadcast(&client->cond);
+    darwin_condition_broadcast(&client->cond);
 }
 
 static int wait_slot(fs_client *client, uint32_t idx) {
@@ -452,20 +342,20 @@ static int wait_slot(fs_client *client, uint32_t idx) {
     }
 
     for (;;) {
-        darwin_mutex_lock(&client->lock);
+        os_unfair_lock_lock(&client->lock);
         atomic_store_explicit(&slot->client_sleeping, 1, memory_order_seq_cst);
         if (atomic_load_explicit(&slot->state, memory_order_seq_cst) == FS_SLOT_DONE) {
             atomic_store_explicit(&slot->client_sleeping, 0, memory_order_relaxed);
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             return -slot->error;
         }
         if (client->disconnected) {
             atomic_store_explicit(&slot->client_sleeping, 0, memory_order_relaxed);
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             return -EIO;
         }
         wait_doorbell_locked(client);
-        darwin_mutex_unlock(&client->lock);
+        os_unfair_lock_unlock(&client->lock);
     }
 }
 
@@ -479,87 +369,43 @@ void fs_client_drain_async(fs_client *client) {
                                      atomic_load_explicit(&client->async_inflight, memory_order_acquire) == 0)) {
         return;
     }
-    darwin_hold();
     for (;;) {
-        darwin_mutex_lock(&client->lock);
+        os_unfair_lock_lock(&client->lock);
         if (client->disconnected) {
             atomic_store_explicit(&client->async_slots, 0, memory_order_release);
             while (atomic_load_explicit(&client->async_inflight, memory_order_acquire) != 0) {
-                pthread_cond_wait(&client->cond, &client->lock);
+                darwin_condition_wait(&client->cond, &client->lock);
             }
-            darwin_mutex_unlock(&client->lock);
+            os_unfair_lock_unlock(&client->lock);
             break;
         }
         reap_async_slots_locked(client);
         uint32_t async = atomic_load_explicit(&client->async_slots, memory_order_relaxed);
         if (async == 0) {
             if (atomic_load_explicit(&client->async_inflight, memory_order_acquire) != 0) {
-                pthread_cond_wait(&client->cond, &client->lock);
-                darwin_mutex_unlock(&client->lock);
+                darwin_condition_wait(&client->cond, &client->lock);
+                os_unfair_lock_unlock(&client->lock);
                 continue;
             }
-            pthread_cond_broadcast(&client->cond);
-            darwin_mutex_unlock(&client->lock);
+            darwin_condition_broadcast(&client->cond);
+            os_unfair_lock_unlock(&client->lock);
             break;
         }
         uint32_t idx = (uint32_t)__builtin_ctz(async);
         atomic_store_explicit(&client->async_slots, async & ~(1u << idx), memory_order_release);
         atomic_fetch_add_explicit(&client->async_inflight, 1, memory_order_release);
-        darwin_mutex_unlock(&client->lock);
+        os_unfair_lock_unlock(&client->lock);
         wait_slot(client, idx);
         atomic_store_explicit(&client->link.ring->slots[idx].state, FS_SLOT_FREE, memory_order_release);
-        darwin_mutex_lock(&client->lock);
+        os_unfair_lock_lock(&client->lock);
         client->used_slots &= ~(1u << idx);
         atomic_fetch_sub_explicit(&client->async_inflight, 1, memory_order_acq_rel);
-        pthread_cond_broadcast(&client->cond);
-        darwin_mutex_unlock(&client->lock);
+        darwin_condition_broadcast(&client->cond);
+        os_unfair_lock_unlock(&client->lock);
     }
-    darwin_unhold();
 }
 
 // MARK: - Lifecycle
-
-static int connect_socket(const fs_client *client, fs_link *link) {
-    int sock = connect_fs_sock(client->run_path);
-    if (sock < 0) {
-        return sock;
-    }
-    bool mapped = link->shm != nullptr;
-    fs_hello_req req = {
-        .magic = FS_RING_MAGIC,
-        .version = FS_RING_VERSION,
-        .kind = mapped ? FS_HELLO_FORK : FS_HELLO_NEW,
-    };
-    int err = write_all(sock, &req, sizeof(req));
-    fs_hello_rsp rsp = {};
-    int fds[4] = {-1, -1, -1, -1};
-    if (err == 0) {
-        err = recv_hello(sock, &rsp, fds, mapped ? 2 : 4);
-    }
-    if (err != 0) {
-        (close)(sock);
-        return err;
-    }
-    link->doorbell_fd = sock;
-    link->vnode_fd = fds[1];
-    link->ring_size = rsp.ring_size;
-    void *ring = mmap(nullptr, rsp.ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
-    err = ring == MAP_FAILED ? -errno : 0;
-    link->ring = err == 0 ? ring : nullptr;
-    (close)(fds[0]);
-    if (!mapped) {
-        link->image_fd = fds[3];
-        link->shm_size = rsp.shm_size;
-        void *shm = mmap(nullptr, rsp.shm_size, PROT_READ, MAP_SHARED, fds[2], 0);
-        if (shm == MAP_FAILED) {
-            err = err ?: -errno;
-        } else {
-            link->shm = shm;
-        }
-        (close)(fds[2]);
-    }
-    return err;
-}
 
 static void disconnect(fs_client *client) {
     atomic_store_explicit(&client->ready, false, memory_order_relaxed);
@@ -574,8 +420,8 @@ static void disconnect(fs_client *client) {
 // Leaves the link of a client that was connected before a fork incomplete, except for what both processes can share.
 static int connect_client(fs_client *client) {
     fs_link *link = &client->link;
-    bool shared = link->shm != nullptr;
-    int err = program.connect != nullptr ? program.connect(client->device, link) : connect_socket(client, link);
+    bool shared = link->offsets != nullptr;
+    int err = fs_link_connect(client->device, client->run_path, link);
     if (err == 0) {
         link->doorbell_fd = configure_socket(link->doorbell_fd);
         link->vnode_fd = configure_socket(link->vnode_fd);
@@ -597,9 +443,9 @@ static int connect_client(fs_client *client) {
 }
 
 static int client_start(fs_client *client, uint64_t token, fs_session_header *header, fs_inherited_fd **fds) {
-    darwin_mutex_lock(&program.lock);
+    os_unfair_lock_lock(&program.lock);
     if (token == 0 && fs_client_ready(client)) {
-        darwin_mutex_unlock(&program.lock);
+        os_unfair_lock_unlock(&program.lock);
         return 0;
     }
     int err = client->link.ring == nullptr ? connect_client(client) : 0;
@@ -612,7 +458,7 @@ static int client_start(fs_client *client, uint64_t token, fs_session_header *he
             const uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
             memcpy(header, data, sizeof(*header));
             size_t size = header->fd_count * sizeof(fs_inherited_fd);
-            *fds = malloc(size);
+            *fds = process_malloc(size);
             if (*fds == nullptr) {
                 err = -ENOMEM;
             } else {
@@ -622,14 +468,14 @@ static int client_start(fs_client *client, uint64_t token, fs_session_header *he
         release_slot(client, idx);
     }
     atomic_store_explicit(&client->ready, err == 0, memory_order_release);
-    darwin_mutex_unlock(&program.lock);
+    os_unfair_lock_unlock(&program.lock);
     return err;
 }
 
-void fs_clients_init(const char *run_path, fs_client_connect_fn connect) {
+void fs_clients_init(const char *run_path) {
     program.run_path = run_path;
-    program.connect = connect;
 }
+DARWIN_ENTRY(fs_clients_init)
 
 fs_client *fs_client_next(const fs_client *client) {
     return client == nullptr ? atomic_load_explicit(&program.clients, memory_order_acquire) : client->next;
@@ -646,21 +492,21 @@ fs_client *fs_client_of(dev_t device) {
     if (client != nullptr) {
         return client;
     }
-    darwin_mutex_lock(&program.lock);
+    os_unfair_lock_lock(&program.lock);
     client = find_client(device);
-    if (client == nullptr && (client = calloc(1, sizeof(*client))) != nullptr) {
+    if (client == nullptr && (client = process_calloc(1, sizeof(*client))) != nullptr) {
         client->device = device;
         client->link = (fs_link){.doorbell_fd = -1, .vnode_fd = -1, .image_fd = -1};
         for (uint32_t i = 0; i < FS_RING_SLOTS; ++i) {
             client->passed_fds[i] = -1;
         }
-        pthread_mutex_init(&client->lock, nullptr);
-        pthread_cond_init(&client->cond, nullptr);
+        client->lock = OS_UNFAIR_LOCK_INIT;
+        client->cond = (darwin_condition){};
         fs_volume_directory(program.run_path, device, client->run_path);
         client->next = atomic_load_explicit(&program.clients, memory_order_relaxed);
         atomic_store_explicit(&program.clients, client, memory_order_release);
     }
-    darwin_mutex_unlock(&program.lock);
+    os_unfair_lock_unlock(&program.lock);
     return client;
 }
 
@@ -676,7 +522,7 @@ int fs_clients_begin(pid_t pid, fs_transfer_ref transfer, fs_client_inherit_bloc
             return err;
         }
         inherit(client, &header, fds);
-        free(fds);
+        process_free(fds);
         transfer = header.next;
     }
     return 0;
@@ -704,10 +550,12 @@ void fs_clients_end(void) {
         atomic_store_explicit(&client->ready, false, memory_order_release);
     }
 }
+DARWIN_ENTRY(fs_clients_end)
 
 dev_t fs_client_device(const fs_client *client) {
     return client->device;
 }
+DARWIN_ENTRY(fs_client_device)
 
 bool fs_client_case_insensitive(fs_client *client) {
     return fs_client_ready(client) && client->link.shm->case_insensitive != 0;
@@ -730,6 +578,7 @@ uint64_t fs_client_dir_path_gen(fs_client *client) {
 int fs_client_image_ro_fd(fs_client *client) {
     return client->link.image_fd;
 }
+DARWIN_ENTRY(fs_client_image_ro_fd)
 
 int fs_client_vnode_fd(const fs_client *client) {
     return client->link.vnode_fd;
@@ -769,89 +618,32 @@ int fs_client_endpoint_path(const fs_client *client, apfs_ino_t ino, char out[PA
     return fs_endpoint_path(client->run_path, client->device, ino, out);
 }
 
-bool fs_client_ofd_info(fs_client *client, uint32_t ofd_id, apfs_ino_t *ino_out, uint32_t *status_flags_out,
-                        bool *shared_out) {
-    if (!fs_client_ready(client) || ofd_id == 0 || ofd_id >= FS_OFD_SLOTS) {
-        return false;
-    }
-    const fs_shm_ofd *slot = &shm_ofds(client)[ofd_id];
-    for (int tries = 0; tries < 8; ++tries) {
-        uint64_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
-        if (s1 & 1u) {
-            cpu_yield();
-            continue;
-        }
-        uint32_t in_use = slot->in_use;
-        apfs_ino_t ino = slot->ino;
-        uint32_t flags = slot->status_flags;
-        uint32_t shared = slot->shared;
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&slot->seq, memory_order_relaxed) == s1) {
-            if (!in_use) {
-                return false;
-            }
-            if (ino_out != nullptr) {
-                *ino_out = ino;
-            }
-            if (status_flags_out != nullptr) {
-                *status_flags_out = flags;
-            }
-            if (shared_out != nullptr) {
-                *shared_out = shared != 0;
-            }
-            return true;
-        }
-    }
-    return false;
+apfs_ino_t fs_client_ofd_ino(const fs_client *client, uint32_t ofd_id) {
+    return shm_ofds(client)[ofd_id].ino;
 }
 
-bool fs_client_get_dir_cookie(fs_client *client, uint32_t ofd_id, uint64_t *cookie_out) {
-    if (!fs_client_ready(client) || ofd_id == 0 || ofd_id >= FS_OFD_SLOTS) {
-        return false;
-    }
-    const fs_shm_ofd *slot = &shm_ofds(client)[ofd_id];
-    for (int tries = 0; tries < 8; ++tries) {
-        uint64_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
-        if (s1 & 1u) {
-            cpu_yield();
-            continue;
-        }
-        uint32_t in_use = slot->in_use;
-        uint64_t cookie = slot->dir_cookie;
-        atomic_thread_fence(memory_order_acquire);
-        if (atomic_load_explicit(&slot->seq, memory_order_relaxed) == s1) {
-            if (!in_use) {
-                return false;
-            }
-            if (cookie_out != nullptr) {
-                *cookie_out = cookie;
-            }
-            return true;
-        }
-    }
-    return false;
+uint32_t fs_client_status_flags(const fs_client *client, uint32_t ofd_id) {
+    return atomic_load_explicit(&shm_ofds(client)[ofd_id].status_flags, memory_order_acquire);
 }
 
-int fs_client_set_dir_cookie(fs_client *client, uint32_t ofd_id, uint64_t cookie) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
-    }
-    client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_SET_DIR_COOKIE, .arg0 = ofd_id, .arg1 = cookie};
-    err = submit_slot(client, idx);
-    release_slot(client, idx);
-    return err;
+bool fs_client_ofd_locked(const fs_client *client, uint32_t ofd_id) {
+    return atomic_load_explicit(&shm_ofds(client)[ofd_id].locked, memory_order_acquire) != 0;
+}
+
+_Atomic int64_t *fs_client_offset(const fs_client *client, uint32_t ofd_id) {
+    return &client->link.offsets[ofd_id];
 }
 
 bool fs_client_materialized(fs_client *client, apfs_ino_t ino) {
     fs_shm_inode snap;
     return shm_read_inode(client, ino, &snap, nullptr) && (snap.flags & FS_INO_MATERIALIZED) != 0;
 }
+DARWIN_ENTRY(fs_client_materialized)
 
 bool fs_client_read_only(fs_client *client) {
     return fs_client_ready(client) && client->link.shm->read_only != 0;
 }
+DARWIN_ENTRY(fs_client_read_only)
 
 bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, int *image_fd_out, off_t *offset_out) {
     if (size <= APFS_BLOCK_SIZE || !fs_client_read_only(client) || client->link.image_fd < 0) {
@@ -861,7 +653,7 @@ bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, i
     bool found = shm_read_inode(client, ino, &snap, nullptr);
     if (!found || (snap.flags & FS_INO_EXTENTS_COMPLETE) == 0) {
         uint8_t byte;
-        if (fs_client_pread(client, ino, 0, &byte, 1, 0) < 0) {
+        if (fs_client_pread(client, ino, 0, &byte, 1, 0).error != 0) {
             return false;
         }
         found = shm_read_inode(client, ino, &snap, nullptr);
@@ -884,10 +676,9 @@ bool fs_client_single_extent(fs_client *client, apfs_ino_t ino, uint64_t size, i
 
 // MARK: - Transfer & Fork
 
-int fs_client_transfer_prepare(fs_client *client, fs_transfer_kind kind, uint32_t cwd_ofd,
-                               const fs_transfer_item *items, uint32_t count, fs_transfer_ref *transfer) {
-    fs_client_drain_async(client);
-    if (count > (FS_RING_SLOT_DATA - sizeof(fs_session_header)) / sizeof(fs_transfer_item)) {
+int fs_client_transfer_prepare(fs_client *client, fs_transfer_kind kind, uint32_t cwd_ofd, const fs_inherited_fd *files,
+                               uint32_t count, fs_transfer_ref *transfer) {
+    if (count > (FS_RING_SLOT_DATA - sizeof(fs_session_header)) / sizeof(*files)) {
         return -EMFILE;
     }
     uint32_t idx;
@@ -899,12 +690,12 @@ int fs_client_transfer_prepare(fs_client *client, fs_transfer_kind kind, uint32_
     *slot = (fs_ring_slot_hdr){
         .op = FS_OP_TRANSFER_PREPARE,
         .flags = kind,
-        .in_len = (uint32_t)(sizeof(fs_session_header) + count * sizeof(*items)),
+        .in_len = (uint32_t)(sizeof(fs_session_header) + count * sizeof(*files)),
     };
     uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
     memcpy(data, &(fs_session_header){.next = *transfer, .cwd_ofd = cwd_ofd, .fd_count = count},
            sizeof(fs_session_header));
-    memcpy(data + sizeof(fs_session_header), items, count * sizeof(*items));
+    memcpy(data + sizeof(fs_session_header), files, count * sizeof(*files));
     err = submit_slot(client, idx);
     if (err == 0) {
         *transfer = (fs_transfer_ref){.device = client->device, .token = slot->res0};
@@ -929,36 +720,19 @@ void fs_transfer_abort(fs_transfer_ref transfer) {
         release_slot(client, idx);
     }
 }
-
-void fs_clients_fork_prepare(void) {
-    darwin_mutex_lock(&program.lock);
-    fs_client *client = nullptr;
-    while ((client = fs_client_next(client)) != nullptr) {
-        darwin_mutex_lock(&client->lock);
-        while (client->link.ring != nullptr) {
-            reap_async_slots_locked(client);
-            if (client->used_slots == 0 && !client->doorbell_reading) {
-                break;
-            }
-            pthread_cond_wait(&client->cond, &client->lock);
-        }
-    }
-}
-
-void fs_clients_fork_parent(void) {
-    fs_client *client = nullptr;
-    while ((client = fs_client_next(client)) != nullptr) {
-        darwin_mutex_unlock(&client->lock);
-    }
-    darwin_mutex_unlock(&program.lock);
-}
+DARWIN_ENTRY(fs_transfer_abort)
 
 void fs_clients_fork_child(void) {
-    pthread_mutex_init(&program.lock, nullptr);
     fs_client *client = nullptr;
     while ((client = fs_client_next(client)) != nullptr) {
-        pthread_mutex_init(&client->lock, nullptr);
-        pthread_cond_init(&client->cond, nullptr);
+        client->used_slots = 0;
+        client->async_slots = 0;
+        client->async_inflight = 0;
+        client->doorbell_reading = false;
+        for (uint32_t i = 0; i < FS_RING_SLOTS; ++i) {
+            close_fd_if(&client->passed_fds[i]);
+            client->passed_fds[i] = -1;
+        }
         client->disconnected = false;
         disconnect(client);
     }
@@ -1042,6 +816,7 @@ int fs_client_getattr(fs_client *client, apfs_ino_t ino, apfs_stat *out) {
     release_slot(client, idx);
     return err;
 }
+DARWIN_ENTRY(fs_client_getattr)
 
 int fs_client_setattr(fs_client *client, apfs_ino_t ino, uint32_t mask, const apfs_stat *attr, apfs_stat *out) {
     uint32_t idx;
@@ -1148,11 +923,12 @@ int fs_client_close(fs_client *client, uint32_t ofd_id) {
     release_slot(client, idx);
     return err;
 }
+DARWIN_ENTRY(fs_client_close)
 
 void fs_client_close_async(fs_client *client, uint32_t ofd_id) {
-    darwin_mutex_lock(&client->lock);
+    os_unfair_lock_lock(&client->lock);
     if (!fs_client_ready(client) || client->disconnected) {
-        darwin_mutex_unlock(&client->lock);
+        os_unfair_lock_unlock(&client->lock);
         return;
     }
     reap_async_slots_locked(client);
@@ -1164,10 +940,10 @@ void fs_client_close_async(fs_client *client, uint32_t ofd_id) {
         atomic_store_explicit(&client->async_slots, async, memory_order_release);
         client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_CLOSE, .arg0 = ofd_id};
         kick_slot(client, idx);
-        darwin_mutex_unlock(&client->lock);
+        os_unfair_lock_unlock(&client->lock);
         return;
     }
-    darwin_mutex_unlock(&client->lock);
+    os_unfair_lock_unlock(&client->lock);
     fs_client_close(client, ofd_id);
 }
 
@@ -1182,19 +958,7 @@ int fs_client_dup_ofd(fs_client *client, uint32_t ofd_id) {
     release_slot(client, idx);
     return err;
 }
-
-int fs_client_promote_ofd(fs_client *client, uint32_t ofd_id, int64_t local_offset) {
-    uint32_t idx;
-    int err = acquire_slot(client, &idx);
-    if (err < 0) {
-        return err;
-    }
-    client->link.ring->slots[idx] =
-        (fs_ring_slot_hdr){.op = FS_OP_PROMOTE_OFD, .arg0 = ofd_id, .arg1 = (uint64_t)local_offset};
-    err = submit_slot(client, idx);
-    release_slot(client, idx);
-    return err;
-}
+DARWIN_ENTRY(fs_client_dup_ofd)
 
 int fs_client_setfl(fs_client *client, uint32_t ofd_id, uint32_t status_flags) {
     uint32_t idx;
@@ -1208,6 +972,38 @@ int fs_client_setfl(fs_client *client, uint32_t ofd_id, uint32_t status_flags) {
     return err;
 }
 
+// Returns 1, or 0 when the block is not there, or -1 when the destination is not.
+static int cache_read(const apfs_cache_shm_header *hdr, uint64_t paddr, uint32_t off, void *dst, uint32_t len) {
+    const apfs_cache_slot_pub *slots = (const apfs_cache_slot_pub *)((const uint8_t *)hdr + hdr->meta_offset);
+    const uint8_t *pages = (const uint8_t *)hdr + hdr->pages_offset;
+    uint64_t base = apfs_cache_bucket_index(paddr, hdr->bucket_count) * APFS_CACHE_WAYS;
+    for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
+        uint64_t idx = base + w;
+        const apfs_cache_slot_pub *s = &slots[idx];
+        if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
+            continue;
+        }
+        for (int tries = 0; tries < 8; tries++) {
+            uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
+            if (s1 & 1u) {
+                continue;
+            }
+            if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
+                break;
+            }
+            if (!copyout(pages + idx * APFS_BLOCK_SIZE + off, dst, len)) {
+                return -1;
+            }
+            atomic_thread_fence(memory_order_acquire);
+            if (atomic_load_explicit(&s->seq, memory_order_relaxed) == s1) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Returns -1 when it takes the server, or the destination is not all there.
 static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, size_t count, uint64_t offset) {
     if (!fs_client_ready(client)) {
         return -1;
@@ -1253,7 +1049,9 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
             if (next_ext_start != UINT64_MAX && next_ext_start - cur < hole) {
                 hole = (size_t)(next_ext_start - cur);
             }
-            memset(dst + done, 0, hole);
+            if (!copyout_zeros(dst + done, hole)) {
+                return -1;
+            }
             done += hole;
             continue;
         }
@@ -1264,7 +1062,11 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
         if (blen > want - done) {
             blen = (uint32_t)(want - done);
         }
-        if (apfs_cache_shm_read(cache, paddr, boff, dst + done, blen)) {
+        int cached = cache_read(cache, paddr, boff, dst + done, blen);
+        if (cached < 0) {
+            return cached;
+        }
+        if (cached > 0) {
             done += blen;
             continue;
         }
@@ -1289,175 +1091,184 @@ static ssize_t pread_fast(const fs_client *client, apfs_ino_t ino, void *buf, si
     return (ssize_t)done;
 }
 
-ssize_t fs_client_pread(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, void *buf, size_t count, uint64_t offset) {
+// Copies between memory of the program and a slot. XNU does so page by page of the file, and what precedes a page that
+// faults counts as transferred. Returns how much that is.
+static size_t copy_pages(const void *from, void *to, size_t size, uint64_t offset) {
+    size_t done = 0;
+    while (done < size) {
+        size_t part = MIN(size - done, DARWIN_PAGE_SIZE - (offset + done) % DARWIN_PAGE_SIZE);
+        if (copy_bytes((const uint8_t *)from + done, (uint8_t *)to + done, part).number) {
+            break;
+        }
+        done += part;
+    }
+    return done;
+}
+
+fs_io fs_client_pread(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, void *buf, size_t count, uint64_t offset) {
     if (count == 0) {
-        return 0;
+        return (fs_io){};
     }
     ssize_t fast = pread_fast(client, ino, buf, count, offset);
-    if (fast >= 0) {
-        return fast;
+    if (fast != -1) {
+        return (fs_io){.done = (size_t)fast};
     }
-    uint8_t *dst = buf;
-    size_t done = 0;
-    while (done < count) {
-        size_t chunk = count - done > FS_RING_SLOT_DATA ? FS_RING_SLOT_DATA : count - done;
+    fs_io io = {};
+    while (io.error == 0 && io.done < count) {
+        size_t chunk = MIN(count - io.done, FS_RING_SLOT_DATA);
         uint32_t idx;
-        int err = acquire_slot(client, &idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
+        io.error = acquire_slot(client, &idx);
+        if (io.error < 0) {
+            break;
         }
         fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
         *slot = (fs_ring_slot_hdr){
             .op = FS_OP_PREAD,
             .arg0 = ino,
-            .arg1 = offset + done,
+            .arg1 = offset + io.done,
             .arg2 = chunk,
             .arg3 = ofd_id,
         };
+        io.error = submit_slot(client, idx);
+        size_t got = io.error < 0 ? 0 : slot->out_len;
+        size_t copied =
+            copy_pages(fs_ring_slot_data(client->link.ring, idx), (uint8_t *)buf + io.done, got, offset + io.done);
+        release_slot(client, idx);
+        io.done += copied;
+        if (copied < got) {
+            io.error = -EFAULT;
+        } else if (got < chunk) {
+            break;
+        }
+    }
+    return io;
+}
+
+// `file` is what the operation has as its first argument.
+static fs_io write_parts(fs_client *client, fs_op op, uint64_t file, uint32_t ofd_id, const struct iovec *vectors,
+                         int count, uint64_t offset) {
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        total += vectors[i].iov_len;
+    }
+    if (total == 0) {
+        return (fs_io){};
+    }
+    uint32_t idx;
+    int err = acquire_slot(client, &idx);
+    if (err < 0) {
+        return (fs_io){.error = err};
+    }
+    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
+    uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
+    size_t done = 0, taken = 0, chunk, wrote;
+    bool copied = true;
+    do {
+        chunk = 0;
+        while (copied && chunk < FS_RING_SLOT_DATA && done + chunk < total) {
+            size_t part = MIN(vectors->iov_len - taken, FS_RING_SLOT_DATA - chunk);
+            size_t got =
+                copy_pages((const uint8_t *)vectors->iov_base + taken, data + chunk, part, offset + done + chunk);
+            copied = got == part;
+            chunk += got;
+            taken += got;
+            if (taken == vectors->iov_len) {
+                ++vectors;
+                taken = 0;
+            }
+        }
+        if (chunk == 0 && done == 0) {
+            break;
+        }
+        // Without data it ends what the parts before began.
+        *slot = (fs_ring_slot_hdr){
+            .op = op,
+            .flags = copied && done + chunk < total ? FS_WRITE_MORE : 0,
+            .arg0 = file,
+            .arg1 = offset + done,
+            .arg3 = ofd_id,
+            .in_len = (uint32_t)chunk,
+        };
         err = submit_slot(client, idx);
-        size_t got = slot->out_len;
-        if (err == 0 && got > 0) {
-            memcpy(dst + done, fs_ring_slot_data(client->link.ring, idx), got);
+        wrote = err < 0 ? 0 : (size_t)slot->res0;
+        done += wrote;
+    } while (err == 0 && copied && wrote == chunk && done < total);
+    release_slot(client, idx);
+    return (fs_io){.done = done, .error = err < 0 ? err : copied ? 0 : -EFAULT};
+}
+
+fs_io fs_client_pwrite(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, const struct iovec *vectors, int count,
+                       uint64_t offset) {
+    return write_parts(client, FS_OP_PWRITE, ino, ofd_id, vectors, count, offset);
+}
+
+static int seek_host(fs_client *client, uint32_t idx, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos) {
+    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
+    *slot = (fs_ring_slot_hdr){
+        .op = FS_OP_SEEK_HOST,
+        .arg0 = ofd_id,
+        .arg1 = (uint64_t)offset,
+        .arg3 = (uint64_t)whence,
+    };
+    int err = submit_slot(client, idx);
+    if (err == 0) {
+        *out_pos = (int64_t)slot->res0;
+    }
+    return err;
+}
+
+// Copies what the slot has got from the file, and has the file go on behind what could be copied.
+static fs_io copyout_host(fs_client *client, uint32_t idx, uint32_t ofd_id, void *buf, size_t size) {
+    const uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
+    if (copyout(data, buf, size)) {
+        return (fs_io){.done = size};
+    }
+    int64_t start, reached;
+    int err = seek_host(client, idx, ofd_id, -(int64_t)size, SEEK_CUR, &start);
+    if (err < 0) {
+        return (fs_io){.error = err};
+    }
+    size_t copied = copy_pages(data, buf, size, (uint64_t)start);
+    err = seek_host(client, idx, ofd_id, (int64_t)copied, SEEK_CUR, &reached);
+    return (fs_io){.done = copied, .error = err < 0 ? err : -EFAULT};
+}
+
+fs_io fs_client_read_host(fs_client *client, uint32_t ofd_id, void *buf, size_t count) {
+    fs_io io = {};
+    while (io.error == 0 && io.done < count) {
+        size_t chunk = MIN(count - io.done, FS_RING_SLOT_DATA);
+        uint32_t idx;
+        io.error = acquire_slot(client, &idx);
+        if (io.error < 0) {
+            break;
+        }
+        fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
+        *slot = (fs_ring_slot_hdr){.op = FS_OP_READ_HOST, .arg0 = ofd_id, .arg2 = chunk};
+        io.error = submit_slot(client, idx);
+        size_t got = io.error < 0 ? 0 : slot->out_len;
+        if (got > 0) {
+            fs_io copied = copyout_host(client, idx, ofd_id, (uint8_t *)buf + io.done, got);
+            io = (fs_io){.done = io.done + copied.done, .error = copied.error};
         }
         release_slot(client, idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        done += got;
         if (got < chunk) {
             break;
         }
     }
-    return (ssize_t)done;
+    return io;
 }
 
-ssize_t fs_client_pwrite(fs_client *client, apfs_ino_t ino, uint32_t ofd_id, const void *buf, size_t count,
-                         uint64_t offset, uint64_t *out_new_size) {
-    if (count == 0) {
-        return 0;
-    }
-    const uint8_t *src = buf;
-    size_t done = 0;
-    uint64_t new_size = 0;
-    while (done < count) {
-        size_t chunk = count - done > FS_RING_SLOT_DATA ? FS_RING_SLOT_DATA : count - done;
-        uint32_t idx;
-        int err = acquire_slot(client, &idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-        *slot = (fs_ring_slot_hdr){
-            .op = FS_OP_PWRITE,
-            .arg0 = ino,
-            .arg1 = offset + done,
-            .arg2 = chunk,
-            .arg3 = ofd_id,
-            .in_len = (uint32_t)chunk,
-        };
-        memcpy(fs_ring_slot_data(client->link.ring, idx), src + done, chunk);
-        err = submit_slot(client, idx);
-        size_t wrote = (size_t)slot->res0;
-        new_size = slot->res1;
-        release_slot(client, idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        done += wrote;
-        if (wrote < chunk) {
-            break;
-        }
-    }
-    if (out_new_size != nullptr) {
-        *out_new_size = new_size;
-    }
-    return (ssize_t)done;
+fs_io fs_client_write(fs_client *client, uint32_t ofd_id, const struct iovec *vectors, int count) {
+    return write_parts(client, FS_OP_WRITE, ofd_id, ofd_id, vectors, count, 0);
 }
 
-ssize_t fs_client_read_shared(fs_client *client, uint32_t ofd_id, void *buf, size_t count) {
-    if (count == 0) {
-        return 0;
-    }
-    uint8_t *dst = buf;
-    size_t done = 0;
-    while (done < count) {
-        size_t chunk = count - done > FS_RING_SLOT_DATA ? FS_RING_SLOT_DATA : count - done;
-        uint32_t idx;
-        int err = acquire_slot(client, &idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-        *slot = (fs_ring_slot_hdr){.op = FS_OP_READ_SHARED, .arg0 = ofd_id, .arg2 = chunk};
-        err = submit_slot(client, idx);
-        size_t got = slot->out_len;
-        if (err == 0 && got > 0) {
-            memcpy(dst + done, fs_ring_slot_data(client->link.ring, idx), got);
-        }
-        release_slot(client, idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        done += got;
-        if (got < chunk) {
-            break;
-        }
-    }
-    return (ssize_t)done;
-}
-
-ssize_t fs_client_write_shared(fs_client *client, uint32_t ofd_id, const void *buf, size_t count) {
-    if (count == 0) {
-        return 0;
-    }
-    const uint8_t *src = buf;
-    size_t done = 0;
-    while (done < count) {
-        size_t chunk = count - done > FS_RING_SLOT_DATA ? FS_RING_SLOT_DATA : count - done;
-        uint32_t idx;
-        int err = acquire_slot(client, &idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-        *slot = (fs_ring_slot_hdr){
-            .op = FS_OP_WRITE_SHARED,
-            .arg0 = ofd_id,
-            .arg2 = chunk,
-            .in_len = (uint32_t)chunk,
-        };
-        memcpy(fs_ring_slot_data(client->link.ring, idx), src + done, chunk);
-        err = submit_slot(client, idx);
-        size_t wrote = (size_t)slot->res0;
-        release_slot(client, idx);
-        if (err < 0) {
-            return done > 0 ? (ssize_t)done : err;
-        }
-        done += wrote;
-        if (wrote < chunk) {
-            break;
-        }
-    }
-    return (ssize_t)done;
-}
-
-int fs_client_lseek_shared(fs_client *client, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos) {
+int fs_client_seek_host(fs_client *client, uint32_t ofd_id, int64_t offset, int whence, int64_t *out_pos) {
     uint32_t idx;
     int err = acquire_slot(client, &idx);
     if (err < 0) {
         return err;
     }
-    fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){
-        .op = FS_OP_LSEEK_SHARED,
-        .arg0 = ofd_id,
-        .arg1 = (uint64_t)offset,
-        .arg3 = (uint64_t)whence,
-    };
-    err = submit_slot(client, idx);
-    if (err == 0 && out_pos != nullptr) {
-        *out_pos = (int64_t)slot->res0;
-    }
+    err = seek_host(client, idx, ofd_id, offset, whence, out_pos);
     release_slot(client, idx);
     return err;
 }
@@ -1533,8 +1344,8 @@ int fs_client_seek_data_hole(fs_client *client, apfs_ino_t ino, uint64_t offset,
     return err;
 }
 
-int fs_client_readdir_iter(fs_client *client, apfs_ino_t dir_ino, uint32_t ofd_id, uint64_t *io_cookie,
-                           size_t max_entries, fs_dirent_emit_fn emit, void *ctx, bool *eof_out) {
+int fs_client_readdir_iter(fs_client *client, apfs_ino_t dir_ino, uint64_t *io_cookie, size_t max_entries,
+                           fs_dirent_emit_fn emit, void *ctx, bool *eof_out) {
     if (eof_out != nullptr) {
         *eof_out = false;
     }
@@ -1548,9 +1359,8 @@ int fs_client_readdir_iter(fs_client *client, apfs_ino_t dir_ino, uint32_t ofd_i
     *slot = (fs_ring_slot_hdr){
         .op = FS_OP_READDIR,
         .arg0 = dir_ino,
-        .arg1 = ofd_id,
-        .arg2 = start_cookie,
-        .arg3 = max_entries,
+        .arg1 = start_cookie,
+        .arg2 = max_entries,
     };
     err = submit_slot(client, idx);
     if (err == 0) {
@@ -1617,11 +1427,10 @@ static bool readdir_array_emit(void *vctx, apfs_ino_t ino, uint64_t next_cookie,
     return true;
 }
 
-int fs_client_readdir(fs_client *client, apfs_ino_t dir_ino, uint32_t ofd_id, uint64_t *io_cookie, apfs_dirent *out,
-                      size_t max_entries, size_t *out_count) {
+int fs_client_readdir(fs_client *client, apfs_ino_t dir_ino, uint64_t *io_cookie, apfs_dirent *out, size_t max_entries,
+                      size_t *out_count) {
     readdir_array_ctx ctx = {.out = out, .max_entries = max_entries, .count = 0};
-    int err =
-        fs_client_readdir_iter(client, dir_ino, ofd_id, io_cookie, max_entries, readdir_array_emit, &ctx, nullptr);
+    int err = fs_client_readdir_iter(client, dir_ino, io_cookie, max_entries, readdir_array_emit, &ctx, nullptr);
     if (err == 0 && out_count != nullptr) {
         *out_count = ctx.count;
     }
@@ -1881,7 +1690,9 @@ static ssize_t get_value(fs_client *client, uint32_t idx, uint8_t *value) {
     int err = submit_slot(client, idx);
     size_t length = (size_t)slot->res0, done = 0;
     while (err == 0 && slot->out_len > 0) {
-        memcpy(value + done, data, slot->out_len);
+        if (!copyout(data, value + done, slot->out_len)) {
+            return -EFAULT;
+        }
         done += slot->out_len;
         if (done == length) {
             break;
@@ -1930,8 +1741,8 @@ static int put_value(fs_client *client, uint32_t idx, const uint8_t *value, size
         size_t part = MIN(size - done, FS_RING_SLOT_DATA);
         client->link.ring->slots[idx] =
             (fs_ring_slot_hdr){.op = FS_OP_VALUE_PUT, .arg0 = done, .arg1 = size, .in_len = (uint32_t)part};
-        memcpy(fs_ring_slot_data(client->link.ring, idx), value + done, part);
-        err = submit_slot(client, idx);
+        err =
+            copyin(value + done, fs_ring_slot_data(client->link.ring, idx), part) ? submit_slot(client, idx) : -EFAULT;
         done += part;
     }
     return err;
@@ -1962,10 +1773,7 @@ int fs_client_setxattr(fs_client *client, apfs_ino_t ino, const char *name, cons
         };
         uint8_t *data = fs_ring_slot_data(client->link.ring, idx);
         memcpy(data, name, name_size);
-        if (part > 0) {
-            memcpy(data + name_size, (const uint8_t *)value + done, part);
-        }
-        err = submit_slot(client, idx);
+        err = copyin((const uint8_t *)value + done, data + name_size, part) ? submit_slot(client, idx) : -EFAULT;
         done += part;
         flags = 0;
         if (done == size) {
@@ -2037,7 +1845,7 @@ static int await_lock(fs_client *client, uint64_t wait) {
     if (fd >= 0) {
         fcntl(fd, F_SETFL, 0);
         uint8_t byte;
-        (read)(fd, &byte, 1);
+        wait_read(fd, &byte, 1);
         (close)(fd);
     }
     int result = lock_operation(client, &(fs_ring_slot_hdr){.op = FS_OP_LOCK_END_WAIT, .arg0 = wait}, nullptr, nullptr);
@@ -2081,24 +1889,34 @@ int fs_client_lock_query(fs_client *client, uint32_t ofd_id, fs_lock_kind kind, 
     return lock_operation(client, &operation, nullptr, conflict);
 }
 
-int fs_client_map_extents(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end, apfs_extent *out,
-                          size_t capacity, size_t *count) {
+int fs_client_map_extents(fs_client *client, apfs_ino_t ino, uint64_t start, uint64_t end, bool align, apfs_extent *out,
+                          size_t capacity, size_t *count, uint64_t *unmapped) {
     *count = 0;
+    *unmapped = 0;
     uint32_t idx;
     int err = acquire_slot(client, &idx);
     if (err < 0) {
         return err;
     }
     fs_ring_slot_hdr *slot = &client->link.ring->slots[idx];
-    *slot = (fs_ring_slot_hdr){.op = FS_OP_MAP_EXTENTS, .arg0 = ino, .arg1 = start, .arg2 = end, .arg3 = capacity};
+    *slot = (fs_ring_slot_hdr){
+        .op = FS_OP_MAP_EXTENTS,
+        .flags = align ? FS_MAP_ALIGN : 0,
+        .arg0 = ino,
+        .arg1 = start,
+        .arg2 = end,
+        .arg3 = capacity,
+    };
     err = submit_slot(client, idx);
     if (err == 0) {
         *count = slot->res0;
+        *unmapped = slot->res1;
         memcpy(out, fs_ring_slot_data(client->link.ring, idx), *count * sizeof(*out));
     }
     release_slot(client, idx);
     return err;
 }
+DARWIN_ENTRY(fs_client_map_extents)
 
 int fs_client_unmap_extent(fs_client *client, const apfs_extent *extent) {
     uint32_t idx;
@@ -2112,6 +1930,7 @@ int fs_client_unmap_extent(fs_client *client, const apfs_extent *extent) {
     release_slot(client, idx);
     return err;
 }
+DARWIN_ENTRY(fs_client_unmap_extent)
 
 int fs_client_materialize(fs_client *client, apfs_ino_t ino, bool writable, char host_path_out[PATH_MAX],
                           uint64_t *size_out) {
@@ -2172,14 +1991,14 @@ int fs_client_open_host(fs_client *client, uint32_t ofd_id, int *fd_out) {
     client->link.ring->slots[idx] = (fs_ring_slot_hdr){.op = FS_OP_OPEN_HOST, .arg0 = ofd_id};
     err = submit_slot(client, idx);
     if (err == 0) {
-        darwin_mutex_lock(&client->lock);
+        os_unfair_lock_lock(&client->lock);
         while (client->passed_fds[idx] == -1 && !client->disconnected) {
             wait_doorbell_locked(client);
         }
         *fd_out = client->passed_fds[idx];
         client->passed_fds[idx] = -1;
         err = *fd_out == -1 ? -EIO : *fd_out < 0 ? -EMFILE : 0;
-        darwin_mutex_unlock(&client->lock);
+        os_unfair_lock_unlock(&client->lock);
     }
     release_slot(client, idx);
     return err;
@@ -2258,8 +2077,7 @@ int fs_client_scm_export(fs_client *client, uint32_t ofd_id, int *token_fd_out) 
     return 0;
 }
 
-int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, apfs_ino_t *ino_out,
-                  uint32_t *status_flags_out) {
+int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, apfs_ino_t *ino_out) {
     fs_scm_wire_token wire;
     if (!read_scm_token(token_fd, &wire)) {
         return -EFTYPE;
@@ -2280,7 +2098,6 @@ int fs_scm_redeem(int token_fd, fs_client **client_out, uint32_t *ofd_id_out, ap
         *client_out = client;
         *ofd_id_out = (uint32_t)slot->res0;
         *ino_out = slot->stat_buf.ino;
-        *status_flags_out = (uint32_t)slot->res1;
     }
     release_slot(client, idx);
     return err;

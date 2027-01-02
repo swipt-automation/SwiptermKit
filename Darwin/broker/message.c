@@ -1,5 +1,8 @@
 #include "broker/message.h"
 
+#include "shared/allocation.h"
+#include "shared/gate.h"
+
 #include <string.h>
 
 typedef struct {
@@ -75,6 +78,30 @@ kern_return_t broker_send(broker_destination destination, const broker_message *
     return result;
 }
 
+// Since iOS 16, and in no header of the SDK (xnu-12377.1.9, osfmk/mach/message.h).
+extern mach_msg_return_t mach_msg2_trap(void *data, uint64_t options, uint64_t bits_and_send_size,
+                                        uint64_t remote_and_local_port, uint64_t voucher_and_id,
+                                        uint64_t descriptor_count_and_receive_name, uint64_t receive_size_and_priority,
+                                        uint64_t timeout) __attribute__((weak_import));
+
+static kern_return_t receive_interruptibly(mach_port_t port, mach_msg_option_t options, wire_message *wire,
+                                           size_t capacity) {
+    // The numbers of mach_msg_trap and mach_msg2_trap (xnu-12377.1.9, osfmk/mach/syscall_sw.h). The kernel of iOS has
+    // the first no more (IPC_HAS_LEGACY_MACH_MSG_TRAP in osfmk/ipc/ipc_policy.h). The second takes the port in the high
+    // half of an argument and the capacity in the low half of the next (mach_msg2 in osfmk/mach/message.h).
+    enum { MESSAGE_TRAP = -31, MESSAGE2_TRAP = -47 };
+
+    kern_return_t result;
+    if (mach_msg2_trap) {
+        result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, 0, 0, (uint64_t)port << 32, capacity,
+                                          MACH_MSG_TIMEOUT_NONE, MESSAGE2_TRAP);
+    } else {
+        result = (kern_return_t)gate_wait((uintptr_t)wire, (uintptr_t)options, 0, capacity, port, MACH_MSG_TIMEOUT_NONE,
+                                          MACH_PORT_NULL, 0, MESSAGE_TRAP);
+    }
+    return result == KERN_ABORTED ? MACH_RCV_INTERRUPTED : result;
+}
+
 kern_return_t broker_receive(mach_port_t port, mach_msg_option_t options, broker_packet *packet) {
     packet->message = (broker_message){};
     packet->mapping = 0;
@@ -82,8 +109,10 @@ kern_return_t broker_receive(mach_port_t port, mach_msg_option_t options, broker
     size_t capacity = sizeof(packet->buffer);
     kern_return_t result;
     for (;;) {
-        result = mach_msg(&wire->header, MACH_RCV_MSG | MACH_RCV_LARGE | options, 0, (mach_msg_size_t)capacity, port,
-                          MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
+        result = options & MACH_RCV_INTERRUPT
+                     ? receive_interruptibly(port, MACH_RCV_MSG | MACH_RCV_LARGE | options, wire, capacity)
+                     : mach_msg(&wire->header, MACH_RCV_MSG | MACH_RCV_LARGE | options, 0, (mach_msg_size_t)capacity,
+                                port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
         if (result != MACH_RCV_TOO_LARGE) {
             break;
         }
@@ -125,6 +154,7 @@ kern_return_t broker_receive(mach_port_t port, mach_msg_option_t options, broker
     }
     return MACH_MSG_SUCCESS;
 }
+DARWIN_ENTRY(broker_receive)
 
 void broker_message_add_text(broker_message *message, const char *text) {
     message->tail = text;
@@ -132,7 +162,7 @@ void broker_message_add_text(broker_message *message, const char *text) {
 }
 
 char *broker_message_copy_text(const broker_message *message, size_t size) {
-    return message->size > size ? strndup((const char *)message->data + size, message->size - size) : nullptr;
+    return message->size > size ? process_strndup((const char *)message->data + size, message->size - size) : nullptr;
 }
 
 void broker_packet_dispose(broker_packet *packet) {
@@ -141,3 +171,4 @@ void broker_packet_dispose(broker_packet *packet) {
         packet->mapping = 0;
     }
 }
+DARWIN_ENTRY(broker_packet_dispose)

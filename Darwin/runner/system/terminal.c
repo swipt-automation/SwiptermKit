@@ -1,16 +1,15 @@
 #ifndef DARWIN_WORKER
 
-#include "runner/filesystem/vfd.h"
 #include "runner/process/procinfo.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
-#include "runner/shim.h"
+#include "shared/allocation.h"
+#include "shared/gate.h"
 
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <termios.h>
 #include <unistd.h>
-#include <util.h>
 
 enum : int {
     MASTER_MAJOR = 15,
@@ -30,7 +29,7 @@ static bool holds_master(pid_t pid, int number) {
                 proc_pidfdinfo(pid, files[i].fd, XNU_PROC_PIDFDVNODEINFO, &info, sizeof(info)) == sizeof(info) &&
                 S_ISCHR(info.vnode.stat.vst_mode) && (dev_t)info.vnode.stat.vst_rdev == makedev(MASTER_MAJOR, number);
     }
-    free(files);
+    runtime_free(files);
     return found;
 }
 
@@ -51,52 +50,25 @@ bool darwin_terminal_identity(const struct stat *slave, uint32_t *identity) {
     return found;
 }
 
-static void issue_extension(int fd, bool master) {
+void darwin_terminal_opened(int slave) {
     int saved = errno;
-    char name[128];
     struct stat info;
-    if (master ? ptsname_r(fd, name, sizeof(name)) == 0 && stat(name, &info) == 0 : fstat(fd, &info) == 0) {
+    if (fstat(slave, &info) == 0) {
         darwin_sandbox_issue_pty(&info);
     }
     errno = saved;
 }
-
-static int shim_grantpt(int fd) {
-    int result = grantpt(fd);
-    if (result == 0) {
-        issue_extension(fd, true);
-    }
-    return result;
-}
-DARWIN_SHIM(grantpt)
+DARWIN_ENTRY(darwin_terminal_opened)
 
 void darwin_terminal_granted(int master) {
-    issue_extension(master, true);
-}
-
-static int shim_openpty(int *master, int *slave, char *name, struct termios *termios, struct winsize *size) {
-    int result = openpty(master, slave, name, termios, size);
-    if (result == 0) {
-        issue_extension(*slave, false);
+    int saved = errno;
+    char name[128];
+    struct stat info;
+    if (ioctl(master, TIOCPTYGNAME, name) == 0 && stat(name, &info) == 0) {
+        darwin_sandbox_issue_pty(&info);
     }
-    return result;
+    errno = saved;
 }
-DARWIN_SHIM(openpty)
-
-static pid_t shim_forkpty(int *master, char *name, struct termios *termios, struct winsize *size) {
-    pid_t pid = forkpty(master, name, termios, size);
-    if (pid == 0) {
-        issue_extension(STDIN_FILENO, false);
-    } else if (pid > 0) {
-        issue_extension(*master, true);
-    }
-    return pid;
-}
-DARWIN_SHIM(forkpty)
-
-static int shim_tcgetattr(int fd, struct termios *attributes) {
-    return darwin_vfd_is_virtual(fd) ? darwin_vfd_ioctl(fd, TIOCGETA, attributes) : tcgetattr(fd, attributes);
-}
-DARWIN_SHIM(tcgetattr)
+DARWIN_ENTRY(darwin_terminal_granted)
 
 #endif

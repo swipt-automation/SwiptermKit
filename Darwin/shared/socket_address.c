@@ -8,8 +8,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-extern int pthread_chdir_np(const char *path);
-extern int pthread_fchdir_np(int fd);
+extern int __pthread_chdir(const char *path);
+extern int __pthread_fchdir(int fd);
 
 int darwin_socket_address_set(const char *socket_directory, const char *host, darwin_socket_address *out) {
     *out = (darwin_socket_address){};
@@ -43,13 +43,13 @@ int darwin_socket_address_set(const char *socket_directory, const char *host, da
 }
 
 bool darwin_socket_address_enter(const darwin_socket_address *address) {
-    return !*address->directory || pthread_chdir_np(address->directory) == 0;
+    return !*address->directory || __pthread_chdir(address->directory) == 0;
 }
 
 void darwin_socket_address_leave(const darwin_socket_address *address) {
     if (*address->directory) {
         int saved = errno;
-        pthread_fchdir_np(-1);
+        __pthread_fchdir(-1);
         errno = saved;
     }
 }

@@ -1,28 +1,24 @@
 #include "runner/loader/signature.h"
 
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
 #include "shared/plist.h"
 
 #include <CommonCrypto/CommonDigest.h>
-#include <fcntl.h>
 #include <libkern/OSByteOrder.h>
-#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 enum : uint32_t {
     CS_ADHOC = 0x2,
     CS_RUNTIME = 0x10000,
-    CS_EXECSEG_MAIN_BINARY = 0x1,
     // Offsets into a CodeDirectory, and the versions that introduced its later fields.
     CD_VERSION = 8,
     CD_FLAGS = 12,
     CD_IDENTIFIER_OFFSET = 20,
     CD_PLATFORM = 38,
     CD_TEAM_OFFSET = 48,
-    CD_EXEC_SEGMENT_FLAGS = 80,
     CD_SUPPORTS_TEAM = 0x20200,
-    CD_SUPPORTS_EXEC_SEGMENT = 0x20400,
 };
 
 // A superblob starts with its magic, its length and the count of its slots, each of which has a type and an offset.
@@ -139,7 +135,7 @@ bool darwin_signature_platform(const darwin_image *image) {
 }
 
 static char *copy_string(const char *string) {
-    return string != nullptr ? strdup(string) : nullptr;
+    return string != nullptr ? runtime_strdup(string) : nullptr;
 }
 
 static uint8_t *copy_blob(const darwin_image *image, uint32_t slot, uint32_t magic, size_t *size_out) {
@@ -148,7 +144,7 @@ static uint8_t *copy_blob(const darwin_image *image, uint32_t slot, uint32_t mag
     if (blob == nullptr || size == 0) {
         return nullptr;
     }
-    uint8_t *copy = malloc(size);
+    uint8_t *copy = runtime_malloc(size);
     if (copy != nullptr) {
         memcpy(copy, blob, size);
         *size_out = size;
@@ -196,11 +192,11 @@ static xpc_object_t read_entitlements(int fd, off_t offset, size_t available) {
         return nullptr;
     }
     size -= sizeof(header);
-    void *plist = malloc(size);
+    void *plist = runtime_malloc(size);
     xpc_object_t values = plist && read_exactly(fd, plist, size, offset + (off_t)sizeof(header))
                               ? xpc_create_from_plist(plist, size)
                               : nullptr;
-    free(plist);
+    runtime_free(plist);
     if (values && xpc_get_type(values) != XPC_TYPE_DICTIONARY) {
         xpc_release(values);
         return nullptr;
@@ -240,86 +236,4 @@ void darwin_signature_read_jit(int fd, off_t offset, size_t size, darwin_jit_tra
         }
     }
     jit->denies_jit = hardened && !permitted;
-}
-
-static void write_slot(uint8_t *signature, uint32_t index, uint32_t type, size_t offset) {
-    OSWriteBigInt32(signature, SUPERBLOB_HEADER + index * SLOT_SIZE, type);
-    OSWriteBigInt32(signature, SUPERBLOB_HEADER + index * SLOT_SIZE + 4, (uint32_t)offset);
-}
-
-// CoreTrust rejects the macOS platform policy of Apple-signed guest binaries, and TXM strips
-// execute permission from mappings whose CodeDirectory has CS_EXECSEG_MAIN_BINARY set.
-// Build an in-memory ad-hoc signature with that bit cleared so the file can be mapped executable.
-static uint8_t *adhoc_signature(const darwin_image *image, size_t *size) {
-    size_t length;
-    uint32_t count;
-    const uint8_t *signature = embedded_signature(image, &length, &count);
-    if (signature == nullptr) {
-        return nullptr;
-    }
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        kept += slot_type(signature, i) != DARWIN_CSSLOT_CMS;
-    }
-    size_t capacity = length + SLOT_SIZE + BLOB_HEADER;
-    size_t cursor = SUPERBLOB_HEADER + ((size_t)kept + 1) * SLOT_SIZE;
-    uint8_t *output = calloc(1, capacity);
-    for (uint32_t i = 0, slot = 0; i < count; ++i) {
-        uint32_t type = slot_type(signature, i);
-        if (type == DARWIN_CSSLOT_CMS) {
-            continue;
-        }
-        size_t blob_size = 0;
-        const uint8_t *blob = slot_blob(signature, length, i, &blob_size);
-        if (blob == nullptr || blob_size > capacity - BLOB_HEADER - cursor) {
-            free(output);
-            return nullptr;
-        }
-        uint8_t *copy = output + cursor;
-        write_slot(output, slot++, type, cursor);
-        memcpy(copy, blob, blob_size);
-        if (type == DARWIN_CSSLOT_REQUIREMENTS && blob_size > SUPERBLOB_HEADER) {
-            blob_size = SUPERBLOB_HEADER;
-            OSWriteBigInt32(copy, 4, (uint32_t)blob_size);
-            OSWriteBigInt32(copy, 8, 0);
-        } else if (OSReadBigInt32(blob, 0) == DARWIN_CSMAGIC_CODEDIRECTORY && blob_size >= CD_TEAM_OFFSET + 4) {
-            uint32_t version = OSReadBigInt32(blob, CD_VERSION);
-            OSWriteBigInt32(copy, CD_FLAGS, OSReadBigInt32(blob, CD_FLAGS) | CS_ADHOC);
-            if (version >= CD_SUPPORTS_TEAM) {
-                OSWriteBigInt32(copy, CD_TEAM_OFFSET, 0);
-            }
-            if (version >= CD_SUPPORTS_EXEC_SEGMENT && blob_size >= CD_EXEC_SEGMENT_FLAGS + 8) {
-                uint64_t flags = OSReadBigInt64(blob, CD_EXEC_SEGMENT_FLAGS);
-                OSWriteBigInt64(copy, CD_EXEC_SEGMENT_FLAGS, flags & ~(uint64_t)CS_EXECSEG_MAIN_BINARY);
-            }
-        }
-        cursor += blob_size;
-    }
-    write_slot(output, kept, DARWIN_CSSLOT_CMS, cursor);
-    OSWriteBigInt32(output, cursor, DARWIN_CSMAGIC_BLOBWRAPPER);
-    OSWriteBigInt32(output, cursor + 4, BLOB_HEADER);
-    *size = cursor + BLOB_HEADER;
-    OSWriteBigInt32(output, 0, DARWIN_CSMAGIC_EMBEDDED_SIGNATURE);
-    OSWriteBigInt32(output, 4, (uint32_t)*size);
-    OSWriteBigInt32(output, 8, kept + 1);
-    return output;
-}
-
-bool darwin_signature_register(const darwin_image *image, int fd, off_t file_start) {
-    if (image->signature == nullptr || darwin_vfd_is_virtual(fd)) {
-        return false;
-    }
-    fsignatures_t request = {.fs_file_start = file_start};
-    uint8_t *signature = adhoc_signature(image, &request.fs_blob_size);
-    if (signature != nullptr) {
-        request.fs_blob_start = signature;
-        bool registered = fcntl(fd, F_ADDSIGS, &request) == 0;
-        free(signature);
-        if (registered) {
-            return true;
-        }
-    }
-    request.fs_blob_start = (void *)(uintptr_t)image->signature->dataoff;
-    request.fs_blob_size = image->signature->datasize;
-    return image->signature->datasize != 0 && fcntl(fd, F_ADDFILESIGS_RETURN, &request) == 0;
 }

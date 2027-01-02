@@ -46,6 +46,7 @@ typedef enum : int32_t {
     BROKER_PTY_READ,
     BROKER_PTY_CONTROL,
     BROKER_PTY_CHECK_TOSTOP,
+    BROKER_PTY_AVAILABLE,
     BROKER_PTY_REARM_MARKER,
     BROKER_PTY_MODE,
 } broker_kind;
@@ -109,11 +110,6 @@ typedef struct {
     uint64_t vmsize;
     uint64_t dev;
     uint64_t ino;
-    int64_t file_size;
-    int64_t mtime_sec;
-    int64_t mtime_nsec;
-    int64_t ctime_sec;
-    int64_t ctime_nsec;
 } broker_sign_prepare;
 
 typedef struct {

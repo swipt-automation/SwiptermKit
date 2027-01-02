@@ -1,21 +1,16 @@
 #include "runner/process/process.h"
 
-#include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/filesystem.h"
-#include "runner/filesystem/mounts.h"
-#include "runner/filesystem/vfd.h"
 #include "runner/loader/image.h"
 #include "runner/process/limits.h"
-#include "runner/process/spawn.h"
 #include "runner/runtime.h"
 #include "runner/services/control.h"
 #include "runner/shim.h"
-#include "runner/system/ports.h"
-#include "shared/fs_client.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -27,11 +22,7 @@ struct darwin_locks darwin_locks = {
     .xpc = PTHREAD_MUTEX_INITIALIZER,
     .bundles = PTHREAD_MUTEX_INITIALIZER,
     .command = PTHREAD_MUTEX_INITIALIZER,
-    .exec = PTHREAD_MUTEX_INITIALIZER,
     .popen = PTHREAD_MUTEX_INITIALIZER,
-    .fd = PTHREAD_MUTEX_INITIALIZER,
-    .ports = PTHREAD_MUTEX_INITIALIZER,
-    .handoff = PTHREAD_MUTEX_INITIALIZER,
     .sign = PTHREAD_MUTEX_INITIALIZER,
     .databases = PTHREAD_MUTEX_INITIALIZER,
     .copies = PTHREAD_MUTEX_INITIALIZER,
@@ -41,92 +32,64 @@ struct darwin_locks darwin_locks = {
 };
 
 static pthread_mutex_t *const fork_locks[] = {
-    &darwin_locks.host_library, &darwin_locks.route,       &darwin_locks.missing,
-    &darwin_locks.exec,         &darwin_locks.popen,       &darwin_locks.command,
-    &darwin_locks.xpc,          &darwin_locks.bundles,     &darwin_runtime.directory_lock,
-    &darwin_locks.images,       &darwin_locks.ports,       &darwin_locks.handoff,
-    &darwin_locks.sign,         &darwin_locks.environment,
+    &darwin_locks.utmpx,     &darwin_locks.host_library, &darwin_locks.route,
+    &darwin_locks.missing,   &darwin_locks.popen,        &darwin_locks.command,
+    &darwin_locks.xpc,       &darwin_locks.bundles,      &darwin_runtime.directory_lock,
+    &darwin_locks.images,    &darwin_locks.sign,         &darwin_locks.environment,
+    &darwin_locks.databases, &darwin_locks.copies,       &darwin_locks.removals,
 };
 
-static int fork_barrier[2];
-static uint32_t fork_holds;
-static fs_transfer_ref pending_transfer;
+static sigset_t fork_mask;
+static _Thread_local int fork_error;
 
 static void fork_prepare(void) {
-    fork_holds = darwin_hold_depth();
+    darwin_gate_mask(SIG_SETMASK, &(sigset_t){~(sigset_t)0}, &fork_mask);
     darwin_loader_lock();
     for (size_t i = 0; i < sizeof(fork_locks) / sizeof(*fork_locks); ++i) {
-        darwin_mutex_lock(fork_locks[i]);
+        pthread_mutex_lock(fork_locks[i]);
     }
-    darwin_mounts_lock();
-    darwin_mutex_lock(&darwin_locks.fd);
-    darwin_vfd_fork_prepare(&pending_transfer);
-    if (pipe(fork_barrier) < 0) {
-        fork_barrier[0] = -1;
-    }
-    darwin_fd_fork_prepare();
+    darwin_directories_fork_prepare();
+    darwin_streams_fork_prepare();
+    darwin_fork_begin();
 }
 
-static void fork_unlock(bool child) {
-    darwin_fd_fork_done(child);
-    if (fork_barrier[0] >= 0) {
-        int saved = errno;
-        close(fork_barrier[1]);
-        if (!child) {
-            char byte;
-            while (read(fork_barrier[0], &byte, 1) < 0 && errno == EINTR) {}
-        }
-        close(fork_barrier[0]);
-        errno = saved;
-    }
-    darwin_mutex_unlock(&darwin_locks.fd);
-    darwin_mounts_unlock(child);
+static void fork_done(bool child) {
+    darwin_streams_fork_done(child);
+    darwin_directories_fork_done(child);
     for (size_t i = sizeof(fork_locks) / sizeof(*fork_locks); i > 0; --i) {
-        darwin_mutex_unlock(fork_locks[i - 1]);
+        pthread_mutex_unlock(fork_locks[i - 1]);
     }
     darwin_loader_unlock();
 }
 
 static void fork_parent(void) {
-    fs_clients_fork_parent();
-    fork_unlock(false);
+    fork_error = darwin_fork_parent();
+    fork_done(false);
+    darwin_gate_mask(SIG_SETMASK, &fork_mask, nullptr);
 }
 
 static void fork_child(void) {
-    darwin_slot *slot = darwin_slot_claim(&darwin_runtime, darwin_cred_current());
-    if (!slot || darwin_program_link(&darwin_runtime, darwin_self, slot) || darwin_memory_init()) {
-        _exit(127);
-    }
-    slot->max_files = darwin_self->max_files;
-    slot->responsible = darwin_responsible_pid(darwin_self);
-    slot->quarantine = darwin_self->quarantine;
-    slot->service = (bool)darwin_self->service;
-    slot->process_limits[0] = (uint32_t)darwin_self->process_limits[0];
-    slot->process_limits[1] = (uint32_t)darwin_self->process_limits[1];
-    slot->dyld_info = darwin_self->dyld_info;
-    darwin_self = slot;
-    if (darwin_slot_publish(slot, getpid())) {
-        _exit(127);
-    }
-    darwin_vfd_fork_child();
-    fork_unlock(true);
-    // The descriptors are in place already.
-    if (fs_clients_begin(getpid(), pending_transfer,
-                         ^(fs_client *, const fs_session_header *, const fs_inherited_fd *){}) != 0) {
-        _exit(127);
-    }
-    darwin_ports_forked();
+    darwin_fork_child();
+    fork_done(true);
     darwin_control_forked();
-    darwin_hold_forked(fork_holds);
+    darwin_gate_mask(SIG_SETMASK, &fork_mask, nullptr);
 }
 
 int darwin_fork_init(void) {
     return pthread_atfork(fork_prepare, fork_parent, fork_child);
 }
 
+pid_t darwin_forked(pid_t child) {
+    if (child <= 0 || !fork_error) {
+        return child;
+    }
+    darwin_fork_cancel(child);
+    return shim_fail(fork_error);
+}
+
 static pid_t shim_fork(void) {
     int error = darwin_process_limit_check();
-    return error ? shim_fail(error) : fork();
+    return error ? shim_fail(error) : darwin_forked(fork());
 }
 DARWIN_SHIM(fork)
 DARWIN_SHIM_AS(__fork, shim_fork)

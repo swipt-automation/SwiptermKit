@@ -108,24 +108,17 @@ static endpoint *find_endpoint(const darwin_broker *broker, const pty *pty, uint
 }
 
 static size_t output_size(const pty *pty) {
-    return pty->output.tail - pty->output.head;
+    return pty->line.output.tail - pty->line.output.head;
 }
 
 static bool has_notice(const pty *pty) {
-    return pty->active && ((pty->packet && pty->notices) || (pty->user_control && pty->user_command));
+    return pty->active && ((pty->packet && pty->line.notices) || (pty->user_control && pty->user_command));
 }
 
 // What the master can read.
 static size_t master_size(const pty *pty) {
-    size_t size = pty->stopped ? 0 : output_size(pty);
+    size_t size = pty->line.stopped ? 0 : output_size(pty);
     return size ?: has_notice(pty);
-}
-
-void pty_set_stopped(pty *pty, bool stopped) {
-    if (pty->stopped != stopped) {
-        pty->stopped = stopped;
-        pty->notices = stopped ? pty->notices | TIOCPKT_STOP : TIOCPKT_START;
-    }
 }
 
 static void mark(const endpoint *endpoint) {
@@ -133,9 +126,36 @@ static void mark(const endpoint *endpoint) {
     send(endpoint->fd, &byte, 1, MSG_DONTWAIT);
 }
 
+static void store_attributes(pty *pty) {
+    darwin_pty_page *page = pty->page;
+    uint32_t sequence = atomic_load_explicit(&page->sequence, memory_order_relaxed);
+    atomic_store_explicit(&page->sequence, sequence + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    const struct termios *termios = &pty->line.termios;
+    atomic_store_explicit(&page->input_flags, (uint32_t)termios->c_iflag, memory_order_relaxed);
+    atomic_store_explicit(&page->output_flags, (uint32_t)termios->c_oflag, memory_order_relaxed);
+    atomic_store_explicit(&page->control_flags, (uint32_t)termios->c_cflag, memory_order_relaxed);
+    atomic_store_explicit(&page->local_flags, (uint32_t)termios->c_lflag, memory_order_relaxed);
+    atomic_store_explicit(&page->input_speed, (uint32_t)termios->c_ispeed, memory_order_relaxed);
+    atomic_store_explicit(&page->output_speed, (uint32_t)termios->c_ospeed, memory_order_relaxed);
+    for (size_t index = 0; index < NCCS; ++index) {
+        atomic_store_explicit(&page->characters[index], termios->c_cc[index], memory_order_relaxed);
+    }
+    uint64_t window;
+    static_assert(sizeof(window) == sizeof(pty->window));
+    memcpy(&window, &pty->window, sizeof(window));
+    atomic_store_explicit(&page->window, window, memory_order_relaxed);
+    store(page->sequence, sequence + 2);
+}
+
 static void publish(pty *pty) {
     darwin_pty_page *page = pty->page;
-    uint32_t input = pty->master_closed ? 0 : (uint32_t)line_available(pty);
+    if (atomic_load_explicit(&page->local_flags, memory_order_relaxed) != (uint32_t)pty->line.termios.c_lflag) {
+        store_attributes(pty);
+    }
+    uint32_t input = pty->master_closed         ? 0
+                     : line_pending(&pty->line) ? DARWIN_PTY_PENDING
+                                                : (uint32_t)line_available(&pty->line);
     if (input == 0 && atomic_load_explicit(&page->slave_in_avail, memory_order_relaxed) != 0) {
         store(page->slave_epoch, ++pty->slave_epoch);
     }
@@ -180,53 +200,23 @@ static void set_session(pty *pty, pid_t session) {
     store(pty->page->session, session);
 }
 
-static void store_attributes(pty *pty) {
-    darwin_pty_page *page = pty->page;
-    uint32_t sequence = atomic_load_explicit(&page->sequence, memory_order_relaxed);
-    atomic_store_explicit(&page->sequence, sequence + 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    const struct termios *termios = &pty->termios;
-    atomic_store_explicit(&page->input_flags, (uint32_t)termios->c_iflag, memory_order_relaxed);
-    atomic_store_explicit(&page->output_flags, (uint32_t)termios->c_oflag, memory_order_relaxed);
-    atomic_store_explicit(&page->control_flags, (uint32_t)termios->c_cflag, memory_order_relaxed);
-    atomic_store_explicit(&page->local_flags, (uint32_t)termios->c_lflag, memory_order_relaxed);
-    atomic_store_explicit(&page->input_speed, (uint32_t)termios->c_ispeed, memory_order_relaxed);
-    atomic_store_explicit(&page->output_speed, (uint32_t)termios->c_ospeed, memory_order_relaxed);
-    for (size_t index = 0; index < NCCS; ++index) {
-        atomic_store_explicit(&page->characters[index], termios->c_cc[index], memory_order_relaxed);
-    }
-    uint64_t window;
-    static_assert(sizeof(window) == sizeof(pty->window));
-    memcpy(&window, &pty->window, sizeof(window));
-    atomic_store_explicit(&page->window, window, memory_order_relaxed);
-    store(page->sequence, sequence + 2);
-}
-
 static void notice_flow_characters(pty *pty) {
-    const struct termios *termios = &pty->termios;
+    const struct termios *termios = &pty->line.termios;
     bool used = (termios->c_iflag & IXON) && termios->c_cc[VSTOP] == CSTOP && termios->c_cc[VSTART] == CSTART;
     if (pty->flow_characters != used) {
         pty->flow_characters = used;
-        pty->notices &= ~(TIOCPKT_NOSTOP | TIOCPKT_DOSTOP);
-        pty->notices |= used ? TIOCPKT_DOSTOP : TIOCPKT_NOSTOP;
+        pty->line.notices &= ~(TIOCPKT_NOSTOP | TIOCPKT_DOSTOP);
+        pty->line.notices |= used ? TIOCPKT_DOSTOP : TIOCPKT_NOSTOP;
     }
 }
 
-static void set_termios(darwin_broker *broker, pty *pty, const struct termios *termios) {
-    bool canonical = termios->c_lflag & ICANON;
-    bool changed = canonical != !!(pty->termios.c_lflag & ICANON);
-    pty->termios = *termios;
-    if (!(termios->c_iflag & IXON)) {
-        pty_set_stopped(pty, false);
-    }
+static void set_termios(pty *pty, const struct termios *termios, bool flush) {
+    line_set_termios(&pty->line, termios, flush);
     notice_flow_characters(pty);
     if (pty->packet && (termios->c_lflag & EXTPROC)) {
-        pty->notices |= TIOCPKT_IOCTL;
+        pty->line.notices |= TIOCPKT_IOCTL;
     }
     store_attributes(pty);
-    if (changed) {
-        line_set_canonical(broker, pty, canonical);
-    }
 }
 
 static void set_window(darwin_broker *broker, pty *pty, const struct winsize *window) {
@@ -285,9 +275,9 @@ static int create(darwin_broker *broker, const struct termios *termios, const st
     store(item->page->mode, S_IRUSR | S_IWUSR | S_IWGRP);
     TAILQ_INIT(&item->slaves);
     if (termios) {
-        item->termios = *termios;
+        item->line.termios = *termios;
     } else {
-        default_termios(&item->termios);
+        default_termios(&item->line.termios);
     }
     item->flow_characters = true;
     notice_flow_characters(item);
@@ -329,8 +319,8 @@ static void destroy(darwin_broker *broker, pty *pty) {
     }
     broker_right_release(&pty->page_entry);
     vm_deallocate(mach_task_self(), (vm_address_t)pty->page, vm_page_size);
-    free(pty->input.items);
-    free(pty->output.bytes);
+    free(pty->line.input.items);
+    free(pty->line.output.bytes);
     free(pty);
 }
 
@@ -420,25 +410,49 @@ static void collect(pty *pty, bool discard) {
                 break;
             }
             if (!discard) {
-                line_output(pty, bytes, (size_t)size);
+                line_output(&pty->line, bytes, (size_t)size);
             }
             pending -= (int)size;
         }
     }
 }
 
-void pty_flush(pty *pty, bool input, bool output) {
-    if (input) {
-        pty->input.head = pty->input.committed = pty->input.tail = 0;
-        pty->literal = false;
-    }
+static void flush(pty *pty, bool input, bool output) {
     if (output) {
         collect(pty, true);
-        pty->output.head = pty->output.tail = 0;
-        pty->stopped = pty->discarding = false;
     }
-    pty->notices |= (input ? TIOCPKT_FLUSHREAD : 0) | (output ? TIOCPKT_FLUSHWRITE : 0);
+    line_flush(&pty->line, input, output);
     publish(pty);
+}
+
+static void apply(darwin_broker *broker, pty *pty, const line_effects *effects) {
+    if (effects->flush_slaves) {
+        collect(pty, true);
+    }
+    if (!effects->signals || !pty->foreground) {
+        return;
+    }
+    publish(pty);
+    for (int signal = 1; signal < NSIG; ++signal) {
+        if (sigismember(&effects->signals, signal)) {
+            group_signal(broker, pty->foreground, signal, 0);
+        }
+    }
+}
+
+static void type(darwin_broker *broker, pty *pty, const uint8_t *bytes, size_t size) {
+    line_effects effects = {};
+    line_input(&pty->line, bytes, size, &effects);
+    apply(broker, pty, &effects);
+}
+
+static void settle(darwin_broker *broker, pty *pty) {
+    if (pty->line.termios.c_lflag & PENDIN) {
+        line_effects effects = {};
+        line_settle(&pty->line, &effects);
+        apply(broker, pty, &effects);
+        broker->dirty |= BROKER_DIRTY_WAITERS | BROKER_DIRTY_PTYS;
+    }
 }
 
 static void close_slave(darwin_broker *broker, pty *pty, endpoint *endpoint) {
@@ -467,7 +481,7 @@ static void close_master(darwin_broker *broker, pty *pty) {
         free(pty->master);
         pty->master = nullptr;
     }
-    pty_flush(pty, true, true);
+    flush(pty, true, true);
     endpoint *item;
     TAILQ_FOREACH(item, &pty->slaves, entry) {
         if (item->fd >= 0) {
@@ -512,7 +526,7 @@ void pty_revoke(darwin_broker *broker, pty *pty) {
     }
     pty->active = 0;
     pty->exclusive = false;
-    pty_flush(pty, true, false);
+    flush(pty, true, false);
     if (!pty->master_eof && pty->ever_opened) {
         set_eof(broker, pty, true);
     }
@@ -538,7 +552,7 @@ void pty_event(darwin_broker *broker, uint32_t id, bool closed) {
     }
     size_t total = 0;
     while (total < PTY_EVENT_READ_LIMIT &&
-           (endpoint->master ? line_has_room(pty) : !pty->stopped && output_size(pty) < OUTPUT_LIMIT)) {
+           (endpoint->master ? line_has_room(&pty->line) : !pty->line.stopped && output_size(pty) < OUTPUT_LIMIT)) {
         uint8_t bytes[4096];
         size_t want = MIN(sizeof(bytes), (size_t)PTY_EVENT_READ_LIMIT - total);
         ssize_t size = recv(endpoint->fd, bytes, want, 0);
@@ -555,9 +569,9 @@ void pty_event(darwin_broker *broker, uint32_t id, bool closed) {
         }
         total += (size_t)size;
         if (endpoint->master) {
-            line_input(broker, pty, bytes, (size_t)size);
+            type(broker, pty, bytes, (size_t)size);
         } else {
-            line_output(pty, bytes, (size_t)size);
+            line_output(&pty->line, bytes, (size_t)size);
         }
     }
     if (total > 0) {
@@ -576,18 +590,18 @@ void ptys_update(darwin_broker *broker) {
         endpoint *item;
         TAILQ_FOREACH(item, &pty->slaves, entry) {
             if (item->fd >= 0) {
-                set_reading(broker, item, !pty->stopped && output_size(pty) < OUTPUT_LIMIT);
+                set_reading(broker, item, !pty->line.stopped && output_size(pty) < OUTPUT_LIMIT);
             }
         }
         if (pty->master) {
-            set_reading(broker, pty->master, line_has_room(pty));
+            set_reading(broker, pty->master, line_has_room(&pty->line));
         }
         darwin_pty_event events = 0;
-        if (pty->hosted && !pty->stopped && output_size(pty) > 0 && pty->host_epoch != pty->master_epoch) {
+        if (pty->hosted && !pty->line.stopped && output_size(pty) > 0 && pty->host_epoch != pty->master_epoch) {
             pty->host_epoch = pty->master_epoch;
             events |= DARWIN_PTY_EVENT_OUTPUT;
         }
-        if (pty->write_blocked && line_has_room(pty)) {
+        if (pty->write_blocked && line_has_room(&pty->line)) {
             pty->write_blocked = false;
             events |= DARWIN_PTY_EVENT_WRITABLE;
         }
@@ -647,38 +661,38 @@ static void run_prefixed_read(darwin_broker *broker, pty *pty, waiter *waiter) {
     size_t limit = MIN(waiter->read.size, (size_t)BROKER_READ_MAX);
     size_t size = 1, taken = 0;
     bool noticed = has_notice(pty);
-    uint8_t *notice = pty->packet ? &pty->notices : &pty->user_command;
+    uint8_t *notice = pty->packet ? &pty->line.notices : &pty->user_command;
     uint8_t value = noticed ? *notice : TIOCPKT_DATA;
     bytes[0] = value;
     if (noticed) {
         if (pty->packet && (value & TIOCPKT_IOCTL)) {
-            size_t length = MIN(limit - size, sizeof(pty->termios));
-            memcpy(bytes + size, &pty->termios, length);
+            size_t length = MIN(limit - size, sizeof(pty->line.termios));
+            memcpy(bytes + size, &pty->line.termios, length);
             size += length;
         }
         *notice = 0;
     } else {
         taken = MIN(output_size(pty), limit - size);
-        memcpy(bytes + size, pty->output.bytes + pty->output.head, taken);
+        memcpy(bytes + size, pty->line.output.bytes + pty->line.output.head, taken);
         size += taken;
-        pty->output.head += taken;
+        pty->line.output.head += taken;
     }
     publish(pty);
     reply_read(waiter, bytes, size, master_size(pty) == 0, &sent);
     if (!sent) {
-        pty->output.head -= taken;
+        pty->line.output.head -= taken;
         if (noticed) {
             *notice = value;
         }
     }
-    if (pty->output.head == pty->output.tail) {
-        pty->output.head = pty->output.tail = 0;
+    if (pty->line.output.head == pty->line.output.tail) {
+        pty->line.output.head = pty->line.output.tail = 0;
     }
     broker->dirty |= BROKER_DIRTY_PTYS;
 }
 
 static bool run_master_read(darwin_broker *broker, pty *pty, waiter *waiter) {
-    size_t available = pty->stopped ? 0 : output_size(pty);
+    size_t available = pty->line.stopped ? 0 : output_size(pty);
     bool sent;
     if ((pty->packet || pty->user_control) && master_size(pty) > 0) {
         run_prefixed_read(broker, pty, waiter);
@@ -686,16 +700,16 @@ static bool run_master_read(darwin_broker *broker, pty *pty, waiter *waiter) {
     }
     if (available > 0) {
         size_t size = MIN(available, waiter->read.size);
-        size_t head = pty->output.head;
-        const uint8_t *bytes = pty->output.bytes + head;
-        pty->output.head += size;
+        size_t head = pty->line.output.head;
+        const uint8_t *bytes = pty->line.output.bytes + head;
+        pty->line.output.head += size;
         publish(pty);
         reply_read(waiter, bytes, size, size == available, &sent);
         if (!sent) {
-            pty->output.head = head;
+            pty->line.output.head = head;
         } else {
-            if (pty->output.head == pty->output.tail) {
-                pty->output.head = pty->output.tail = 0;
+            if (pty->line.output.head == pty->line.output.tail) {
+                pty->line.output.head = pty->line.output.tail = 0;
             }
             broker->dirty |= BROKER_DIRTY_PTYS;
         }
@@ -714,12 +728,15 @@ static bool run_master_read(darwin_broker *broker, pty *pty, waiter *waiter) {
 }
 
 static bool input_ready(const pty *pty, waiter *waiter) {
-    if (pty->termios.c_lflag & ICANON) {
-        return line_available(pty) > 0;
+    if (pty->line.termios.c_lflag & ICANON) {
+        return line_available(&pty->line) > 0;
     }
-    size_t size = pty->input.tail - pty->input.head;
-    size_t minimum = pty->termios.c_cc[VMIN];
-    uint64_t interval = pty->termios.c_cc[VTIME] * (NSEC_PER_SEC / 10);
+    size_t size = pty->line.input.tail - pty->line.input.head;
+    size_t minimum = pty->line.termios.c_cc[VMIN];
+    if (waiter->read.nonblocking) {
+        return size > 0 || minimum == 0;
+    }
+    uint64_t interval = pty->line.termios.c_cc[VTIME] * (NSEC_PER_SEC / 10);
     if (size > 0 && size >= minimum) {
         return true;
     }
@@ -748,6 +765,7 @@ static bool run_read(darwin_broker *broker, waiter *waiter) {
     if (waiter->read.endpoint.master) {
         return run_master_read(broker, pty, waiter);
     }
+    settle(broker, pty);
     switch (check_job(broker, pty, waiter, SIGTTIN, waiter->read.blocked)) {
     case JOB_ALLOWED:
         break;
@@ -762,22 +780,24 @@ static bool run_read(darwin_broker *broker, waiter *waiter) {
         return false;
     }
     uint8_t bytes[BROKER_READ_MAX];
-    size_t head = pty->input.head, committed = pty->input.committed;
-    ssize_t size = ready ? line_read(broker, pty, bytes, waiter->read.size) : 0;
+    size_t head = pty->line.input.head, committed = pty->line.input.committed;
+    line_effects effects = {};
+    ssize_t size = ready ? line_read(&pty->line, bytes, waiter->read.size, &effects) : 0;
+    apply(broker, pty, &effects);
     if (size < 0) {
         return false;
     }
     publish(pty);
-    bool clear = line_available(pty) == 0;
-    if (!ready || (size == 0 && waiter->read.nonblocking && pty->input.head == head)) {
+    bool clear = line_available(&pty->line) == 0;
+    if (!ready) {
         broker_pty_read_reply reply = {.clear_marker = clear};
         broker_reply(&waiter->request, EAGAIN, &reply, sizeof(reply));
         return true;
     }
     reply_read(waiter, bytes, (size_t)size, clear, &sent);
     if (!sent) {
-        pty->input.head = head;
-        pty->input.committed = committed;
+        pty->line.input.head = head;
+        pty->line.input.committed = committed;
     } else {
         broker->dirty |= BROKER_DIRTY_PTYS;
     }
@@ -788,14 +808,11 @@ static int control(darwin_broker *broker, pty *pty, process *process, const darw
     bool leader = process->id == process->session;
     switch (control->action) {
     case DARWIN_PTY_SET_TERMIOS: {
-        if (control->argument == TCSAFLUSH) {
-            pty_flush(pty, true, false);
-        }
         struct termios termios = control->termios;
         // Only TIOCEXT changes this one.
-        termios.c_lflag = (termios.c_lflag & ~(tcflag_t)EXTPROC) | (pty->termios.c_lflag & EXTPROC);
+        termios.c_lflag = (termios.c_lflag & ~(tcflag_t)EXTPROC) | (pty->line.termios.c_lflag & EXTPROC);
         termios.c_ispeed = termios.c_ispeed ?: termios.c_ospeed;
-        set_termios(broker, pty, &termios);
+        set_termios(pty, &termios, control->argument == TCSAFLUSH);
         return 0;
     }
     case DARWIN_PTY_SET_WINDOW:
@@ -836,25 +853,25 @@ static int control(darwin_broker *broker, pty *pty, process *process, const darw
     case DARWIN_PTY_DRAIN:
         return 0;
     case DARWIN_PTY_FLUSH:
-        pty_flush(pty, control->argument != TCOFLUSH, control->argument != TCIFLUSH);
+        flush(pty, control->argument != TCOFLUSH, control->argument != TCIFLUSH);
         return 0;
     case DARWIN_PTY_FLOW:
         if (control->argument == TCOOFF || control->argument == TCOON) {
-            pty_set_stopped(pty, control->argument == TCOOFF);
+            line_set_stopped(&pty->line, control->argument == TCOOFF);
         } else {
-            uint8_t character = pty->termios.c_cc[control->argument == TCIOFF ? VSTOP : VSTART];
+            uint8_t character = pty->line.termios.c_cc[control->argument == TCIOFF ? VSTOP : VSTART];
             if (character != _POSIX_VDISABLE) {
-                output_push(&pty->output, &character, 1);
+                output_push(&pty->line.output, &character, 1);
             }
         }
         return 0;
     case DARWIN_PTY_TYPE:
-        line_input(broker, pty, &(uint8_t){(uint8_t)control->argument}, 1);
+        type(broker, pty, &(uint8_t){(uint8_t)control->argument}, 1);
         broker->dirty |= BROKER_DIRTY_WAITERS;
         return 0;
     case DARWIN_PTY_SIGNAL:
-        if (!(pty->termios.c_lflag & NOFLSH)) {
-            pty_flush(pty, true, true);
+        if (!(pty->line.termios.c_lflag & NOFLSH)) {
+            flush(pty, true, true);
         }
         if (pty->foreground) {
             group_signal(broker, pty->foreground, control->argument, 0);
@@ -873,11 +890,11 @@ static int control(darwin_broker *broker, pty *pty, process *process, const darw
         return 0;
     }
     case DARWIN_PTY_SET_EXTERNAL:
-        if (pty->packet && (control->argument || (pty->termios.c_lflag & EXTPROC))) {
-            pty->notices |= TIOCPKT_IOCTL;
+        if (pty->packet && (control->argument || (pty->line.termios.c_lflag & EXTPROC))) {
+            pty->line.notices |= TIOCPKT_IOCTL;
         }
-        pty->termios.c_lflag &= ~(tcflag_t)EXTPROC;
-        pty->termios.c_lflag |= control->argument ? EXTPROC : 0;
+        pty->line.termios.c_lflag &= ~(tcflag_t)EXTPROC;
+        pty->line.termios.c_lflag |= control->argument ? EXTPROC : 0;
         store_attributes(pty);
         return 0;
     case DARWIN_PTY_SET_DRAIN_WAIT:
@@ -935,7 +952,7 @@ static bool run_control(darwin_broker *broker, waiter *waiter) {
             action == DARWIN_PTY_DRAIN || (action == DARWIN_PTY_SET_TERMIOS && options->control.argument != TCSANOW);
         if (options->endpoint.master && action == DARWIN_PTY_SET_TERMIOS) {
             // Nobody else reads what it would wait for.
-            pty->output.head = pty->output.tail = 0;
+            pty->line.output.head = pty->line.output.tail = 0;
         }
         if (!error && drains && output_size(pty) > 0 && !pty->master_closed) {
             uint64_t limit = atomic_load_explicit(&pty->page->drain_wait, memory_order_relaxed) * NSEC_PER_SEC;
@@ -962,7 +979,7 @@ static bool run_write(darwin_broker *broker, waiter *waiter) {
     int error = 0;
     if (!pty || pty->master_closed || !find_endpoint(broker, pty, waiter->control.endpoint.endpoint)) {
         error = EIO;
-    } else if (pty->termios.c_lflag & TOSTOP) {
+    } else if (pty->line.termios.c_lflag & TOSTOP) {
         switch (check_job(broker, pty, waiter, SIGTTOU, waiter->control.blocked)) {
         case JOB_ALLOWED:
             break;
@@ -1091,6 +1108,18 @@ bool pty_message(darwin_broker *broker, process *process, broker_message *messag
         waiter->control.blocked = options->blocked;
         return true;
     }
+    case BROKER_PTY_AVAILABLE: {
+        const darwin_pty_endpoint *options = message->data;
+        pty *pty = pty_find(broker, options->pty);
+        uint32_t size = 0;
+        if (pty && find_endpoint(broker, pty, options->endpoint)) {
+            settle(broker, pty);
+            publish(pty);
+            size = (uint32_t)line_available(&pty->line);
+        }
+        broker_reply(&request, 0, &size, sizeof(size));
+        return true;
+    }
     case BROKER_PTY_REARM_MARKER: {
         const darwin_pty_endpoint *options = message->data;
         pty *pty = pty_find(broker, options->pty);
@@ -1188,20 +1217,20 @@ ssize_t darwin_pty_read(darwin_broker *broker, uint32_t id, void *buffer, size_t
     if (!pty) {
         return 0;
     }
-    if (!pty->stopped && output_size(pty) == 0) {
+    if (!pty->line.stopped && output_size(pty) == 0) {
         endpoint *item, *next;
         TAILQ_FOREACH_SAFE(item, &pty->slaves, entry, next) {
             pty_event(broker, item->id, false);
         }
     }
     ssize_t result = pty->master_eof ? 0 : -EAGAIN;
-    size_t available = pty->stopped ? 0 : output_size(pty);
+    size_t available = pty->line.stopped ? 0 : output_size(pty);
     if (available > 0) {
         size = MIN(size, available);
-        memcpy(buffer, pty->output.bytes + pty->output.head, size);
-        pty->output.head += size;
-        if (pty->output.head == pty->output.tail) {
-            pty->output.head = pty->output.tail = 0;
+        memcpy(buffer, pty->line.output.bytes + pty->line.output.head, size);
+        pty->line.output.head += size;
+        if (pty->line.output.head == pty->line.output.tail) {
+            pty->line.output.head = pty->line.output.tail = 0;
         }
         result = (ssize_t)size;
     }
@@ -1215,9 +1244,9 @@ ssize_t darwin_pty_write(darwin_broker *broker, uint32_t id, const void *buffer,
         return -EIO;
     }
     size_t accepted = 0;
-    while (accepted < size && line_has_room(pty)) {
+    while (accepted < size && line_has_room(&pty->line)) {
         size_t count = MIN(size - accepted, (size_t)256);
-        line_input(broker, pty, (const uint8_t *)buffer + accepted, count);
+        type(broker, pty, (const uint8_t *)buffer + accepted, count);
         accepted += count;
     }
     pty->write_blocked = accepted < size;
@@ -1240,7 +1269,7 @@ int darwin_pty_get_termios(darwin_broker *broker, uint32_t id, struct termios *t
     if (!pty) {
         return ENXIO;
     }
-    *termios = pty->termios;
+    *termios = pty->line.termios;
     unlock_pty(broker, pty);
     return 0;
 }
@@ -1251,7 +1280,7 @@ int darwin_pty_set_termios(darwin_broker *broker, uint32_t id, const struct term
         return ENXIO;
     }
     collect(pty, false);
-    set_termios(broker, pty, termios);
+    set_termios(pty, termios, false);
     unlock_pty(broker, pty);
     return 0;
 }

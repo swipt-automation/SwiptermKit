@@ -3,6 +3,7 @@
 
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
+#include "shared/region.h"
 #include "worker/layout.h"
 
 #include <dlfcn.h>
@@ -61,20 +62,16 @@ __attribute__((constructor)) static void reserve_arena(void) {
 }
 
 // The kernel may map code that it does not trust without the permission to execute it.
-static int check_executable(vm_address_t address, const char *name, char **error_message) {
-    vm_size_t size;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t object;
-    kern_return_t result = vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
-                                        (vm_region_info_t)&info, &count, &object);
+static int check_executable(uintptr_t address, const char *name, char **error_message) {
+    darwin_region region;
+    kern_return_t result = darwin_region_at(address, &region);
     if (result != KERN_SUCCESS) {
         darwin_set_error(error_message, "inspect %s: %s (%d)", name, mach_error_string(result), result);
         return EFAULT;
     }
-    if (!(info.protection & VM_PROT_EXECUTE)) {
-        darwin_set_error(error_message, "map %s: not executable (protection %d of %d)", name, info.protection,
-                         info.max_protection);
+    if (!(region.info.protection & VM_PROT_EXECUTE)) {
+        darwin_set_error(error_message, "map %s: not executable (protection %d of %d)", name, region.info.protection,
+                         region.info.max_protection);
         return EPERM;
     }
     return 0;
@@ -96,7 +93,7 @@ static int map_segment(const struct segment_command_64 *segment, int fd, char **
                                              MAP_PRIVATE | MAP_FIXED | MAP_ANON, -1, 0) == MAP_FAILED)) {
         return darwin_error(error_message, "map", name, errno);
     }
-    return executable ? check_executable((vm_address_t)address, name, error_message) : 0;
+    return executable ? check_executable((uintptr_t)address, name, error_message) : 0;
 }
 
 static void apply_chain(uint64_t *pointer, void *const *imports) {

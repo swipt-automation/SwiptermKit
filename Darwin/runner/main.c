@@ -7,6 +7,7 @@
 #include "runner/loader/macho.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
+#include "runner/process/threads.h"
 #include "runner/runtime.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/services/command.h"
@@ -14,15 +15,16 @@
 #include "runner/system/environment.h"
 #include "runner/system/locale.h"
 #include "runner/system/ports.h"
+#include "shared/allocation.h"
 #include "shared/directory.h"
 #include "shared/fs_client.h"
-#include "shared/hold.h"
 #include "shared/log.h"
 
 #include <crt_externs.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,11 +32,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-darwin_container darwin_runtime;
-darwin_slot *darwin_self;
-darwin_program darwin_guest;
-char **darwin_host_env;
-char darwin_host_temporary[PATH_MAX];
+DARWIN_ALLOCATOR_SYSTEM(guest)
 
 static bool self_test(void) {
     void *page = mmap(nullptr, DARWIN_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -85,7 +83,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
             }
         }
     }
-    fs_clients_init(darwin_runtime.run_path, nullptr);
+    fs_clients_init(darwin_runtime.run_path);
     if ((code = darwin_fd_init()) || (code = darwin_mounts_attach(error_message))) {
         return code;
     }
@@ -106,6 +104,7 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     if (darwin_guest.proxy) {
         darwin_command_proxy();
     }
+    darwin_streams_init();
     code = darwin_fd_enter() ?: darwin_process_apply(&darwin_guest.attributes);
     darwin_mapping_prepare = darwin_control_prepare_mapping;
     darwin_ports_start();
@@ -125,7 +124,7 @@ int main(int argc, char **argv) {
         pthread_sigmask(SIG_SETMASK, &mask, nullptr);
     }
     char *message = nullptr;
-    int code = darwin_hold_init() ?: start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10), &message);
+    int code = darwin_threads_init() ?: start(argv[1], (unsigned)strtoul(argv[2], nullptr, 10), &message);
     if (code) {
         darwin_log("%s: %s\n", darwin_guest.path ?: argv[0], message ?: strerror(code));
         return code == ENOENT ? 127 : 126;
@@ -138,7 +137,7 @@ int main(int argc, char **argv) {
     while (darwin_guest.envp[variables]) {
         ++variables;
     }
-    if (asprintf(&darwin_guest.envp[variables + 1], "executable_path=%s", darwin_guest.exec_path) < 0) {
+    if (runtime_asprintf(&darwin_guest.envp[variables + 1], "executable_path=%s", darwin_guest.exec_path) < 0) {
         return 126;
     }
     // macOS dyld's getMainUnrealPath strips a single leading "./" and preserves symlinks and internal components.

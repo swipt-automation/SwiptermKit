@@ -31,6 +31,9 @@ typedef struct {
 
 static_assert(sizeof(fork_context) == FORK_CONTEXT_SIZE);
 
+// Copies the process to another worker, whose fork_restore continues with the context. What is above the kernel layer
+// must be consistent already. Returns an errno value.
+int fork_copy(const fork_context *context, uint32_t loader_depth, pid_t *process);
 // Copies the parent into the arena and continues it. Returns an errno value on failure.
 int fork_restore(darwin_assignment *assignment, char **error_message);
 

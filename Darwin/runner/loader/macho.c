@@ -6,6 +6,7 @@
 #include "runner/loader/signature.h"
 #include "runner/shim.h"
 #include "runner/state.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 #include "shared/universal.h"
 
@@ -323,10 +324,10 @@ bool darwin_image_parse(darwin_image *image, char **error_message) {
         darwin_set_error(error_message, "%s: unsupported Mach-O file type %u", image->path, header->filetype);
         return false;
     }
-    image->sections = calloc(image->section_count, sizeof(*image->sections));
+    image->sections = runtime_calloc(image->section_count, sizeof(*image->sections));
     uint32_t section_count = 0;
-    image->deps = calloc(header->ncmds, sizeof(darwin_dep));
-    image->rpaths = calloc(header->ncmds, sizeof(char *));
+    image->deps = runtime_calloc(header->ncmds, sizeof(darwin_dep));
+    image->rpaths = runtime_calloc(header->ncmds, sizeof(char *));
     for (darwin_commands commands = darwin_image_commands(header); darwin_next_command(&commands);) {
         const struct load_command *command = commands.command;
         switch (command->cmd) {

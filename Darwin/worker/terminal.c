@@ -6,15 +6,17 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/system/usb.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
+#include "shared/wait.h"
 #include "worker/control.h"
-#include "worker/shim.h"
 #include "worker/process.h"
 #include "worker/program.h"
+#include "worker/shim.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <paths.h>
-#include <readpassphrase.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +93,7 @@ static void reclaim_retired(void) {
     while (list) {
         terminal *next = list->next;
         darwin_client_pty_release(&list->handle);
-        free(list);
+        process_free(list);
         list = next;
     }
 }
@@ -155,7 +157,7 @@ static bool enter(int fd, darwin_pty_handle *handle) {
         }
         found = &not_terminal;
         if (!error) {
-            found = malloc(sizeof(*found));
+            found = process_malloc(sizeof(*found));
             *found = (terminal){.refs = 1, .handle = identified};
         }
         terminal *expected = nullptr;
@@ -163,7 +165,7 @@ static bool enter(int fd, darwin_pty_handle *handle) {
                                                      memory_order_acquire)) {
             if (found != &not_terminal) {
                 darwin_client_pty_release(&found->handle);
-                free(found);
+                process_free(found);
             }
             found = expected;
         } else {
@@ -258,6 +260,7 @@ void terminals_reset(void) {
     }
     reclaim_retired();
 }
+DARWIN_ENTRY(terminals_reset)
 
 static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
     int adopted = darwin_fd_imported_with(fd, ^bool(int number) {
@@ -265,7 +268,7 @@ static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
             return false;
         }
         fcntl(number, F_SETFD, flags & O_CLOEXEC ? FD_CLOEXEC : 0);
-        terminal *item = malloc(sizeof(*item));
+        terminal *item = process_malloc(sizeof(*item));
         *item = (terminal){.refs = 1, .handle = *handle};
         terminal *previous = atomic_exchange_explicit(&terminals[number], item, memory_order_release);
         record_high_fd(number);
@@ -283,8 +286,10 @@ static int adopt(int fd, const darwin_pty_handle *handle, int flags) {
     return adopted;
 }
 
-static bool interrupted(int error, uint64_t before) {
-    return error == EINTR && before != signals_interruptions();
+// The broker fails with EINTR as well, once it stopped the process.
+static bool interrupted(void) {
+    const darwin_gate *gate = darwin_gate_current();
+    return gate->signaled || gate->kicked;
 }
 
 // MARK: - Names
@@ -339,6 +344,7 @@ bool terminal_open(const char *path, int flags, int *fd_out) {
     }
     return false;
 }
+DARWIN_ENTRY(terminal_open)
 
 static void describe(struct stat *info, ino_t inode, dev_t device, mode_t permissions) {
     *info = (struct stat){
@@ -416,34 +422,10 @@ bool terminal_path(int fd, char path[TERMINAL_NAME_SIZE]) {
     }
     return true;
 }
+DARWIN_ENTRY(terminal_path)
 
-static int shim_ttyname_r(int fd, char *buffer, size_t size) {
-    if (darwin_vfd_is_virtual(fd)) {
-        return ENOTTY;
-    }
-    char name[TERMINAL_NAME_SIZE];
-    if (!terminal_path(fd, name)) {
-        return isatty(fd) ? ttyname_r(fd, buffer, size) : errno;
-    }
-    return strlcpy(buffer, name, size) < size ? 0 : ERANGE;
-}
-WORKER_SHIM(ttyname_r)
-
-static char *shim_ttyname(int fd) {
-    int error = shim_ttyname_r(fd, worker_control->libc.terminal, sizeof(worker_control->libc.terminal));
-    if (error) {
-        errno = error;
-        return nullptr;
-    }
-    return worker_control->libc.terminal;
-}
-WORKER_SHIM(ttyname)
-
-int shim_ptsname_r(int fd, char *buffer, size_t size) {
+int terminal_slave_name(int fd, char name[TERMINAL_NAME_SIZE]) {
     darwin_pty_handle handle;
-    if (!buffer) {
-        return shim_fail(EINVAL);
-    }
     if (darwin_vfd_is_virtual(fd)) {
         return shim_fail(ENOTTY);
     }
@@ -454,34 +436,19 @@ int shim_ptsname_r(int fd, char *buffer, size_t size) {
     if (!handle.endpoint.master) {
         return shim_fail(ENOTTY);
     }
-    char name[TERMINAL_NAME_SIZE];
     slave_name(handle.endpoint.pty, name);
-    return strlcpy(buffer, name, size) < size ? 0 : shim_fail(ERANGE);
+    return 0;
 }
-WORKER_SHIM(ptsname_r)
+DARWIN_ENTRY(terminal_slave_name)
 
-static char *shim_ptsname(int fd) {
-    char *name = worker_control->libc.terminal;
-    return shim_ptsname_r(fd, name, sizeof(worker_control->libc.terminal)) == 0 ? name : nullptr;
-}
-WORKER_SHIM(ptsname)
-
-// devname(3) searches the device directory of the host, which the sandbox hides.
-static char *shim_devname_r(dev_t device, mode_t type, char *buffer, int size) {
-    if (type != S_IFCHR || major(device) != SLAVE_MAJOR) {
-        return devname_r(device, type, buffer, size);
+bool terminal_device_name(dev_t device, char name[TERMINAL_NAME_SIZE]) {
+    if (major(device) != SLAVE_MAJOR) {
+        return false;
     }
-    char name[TERMINAL_NAME_SIZE];
     slave_name(minor(device), name);
-    const char *leaf = name + sizeof(_PATH_DEV) - 1;
-    return strlcpy(buffer, leaf, (size_t)size) < (size_t)size ? buffer : nullptr;
+    return true;
 }
-WORKER_SHIM(devname_r)
-
-static char *shim_devname(dev_t device, mode_t type) {
-    return shim_devname_r(device, type, worker_control->libc.terminal, sizeof(worker_control->libc.terminal));
-}
-WORKER_SHIM(devname)
+DARWIN_ENTRY(terminal_device_name)
 
 static int check_master(int fd) {
     if (darwin_vfd_is_virtual(fd)) {
@@ -494,7 +461,8 @@ static int check_master(int fd) {
     terminal_leave();
     return handle.endpoint.master ? 0 : shim_fail(EINVAL);
 }
-WORKER_SHIM_AS(unlockpt, check_master)
+DARWIN_ENTRY(check_master)
+WORKER_CALL_AS(unlockpt, check_master)
 
 static void issue_extension(uint32_t pty) {
     char name[TERMINAL_NAME_SIZE];
@@ -510,36 +478,36 @@ static int shim_grantpt(int fd) {
     }
     return guest_ioctl(fd, TIOCPTYGRANT, nullptr);
 }
-WORKER_SHIM(grantpt)
+WORKER_CALL(grantpt)
 
 static int shim_posix_openpt(int flags) {
     darwin_pty_handle handle;
     return open_master(flags, nullptr, nullptr, &handle);
 }
-WORKER_SHIM(posix_openpt)
+WORKER_CALL(posix_openpt)
 
-int guest_openpty(int *master, int *slave, char *name, const struct termios *termios, const struct winsize *size) {
+int guest_openpty(int *master, int *slave, const struct termios *termios, const struct winsize *size) {
     darwin_pty_handle handle;
-    int primary = open_master(0, termios, size, &handle);
+    struct termios attributes;
+    struct winsize window;
+    // openpty(3) does not look at the result of the calls that take these.
+    bool has_attributes = termios && copyin(termios, &attributes, sizeof(attributes));
+    bool has_window = size && copyin(size, &window, sizeof(window));
+    int primary = open_master(0, has_attributes ? &attributes : nullptr, has_window ? &window : nullptr, &handle);
     if (primary < 0) {
         return -1;
     }
     int secondary = open_slave(handle.endpoint.pty, O_NOCTTY);
     if (secondary < 0) {
-        int saved = errno;
-        shim_close(primary);
-        errno = saved;
+        darwin_close_keep_errno(primary);
         return -1;
     }
-    issue_extension(handle.endpoint.pty);
     *master = primary;
     *slave = secondary;
-    if (name) {
-        slave_name(handle.endpoint.pty, name);
-    }
+    issue_extension(handle.endpoint.pty);
     return 0;
 }
-WORKER_SHIM_AS(openpty, guest_openpty)
+DARWIN_ENTRY(guest_openpty)
 
 int guest_login_tty(int fd) {
     guest_setsid();
@@ -554,7 +522,8 @@ int guest_login_tty(int fd) {
     }
     return 0;
 }
-WORKER_SHIM_AS(login_tty, guest_login_tty)
+DARWIN_ENTRY(guest_login_tty)
+WORKER_CALL_AS(login_tty, guest_login_tty)
 
 // MARK: - Input and output
 
@@ -564,15 +533,17 @@ static ssize_t read_terminal(const darwin_pty_handle *handle, int fd, void *buff
         return -1;
     }
     for (;;) {
-        uint64_t before = signals_interruptions();
         size_t count = 0;
         int error = darwin_client_pty_read(worker_process.broker, handle, fd, buffer, size, (flags & O_NONBLOCK) != 0,
                                            signals_blocked(SIGTTIN), &count);
         if (!error) {
             return (ssize_t)count;
         }
-        if (error != EINTR || interrupted(error, before)) {
+        if (error != EINTR) {
             return shim_fail(error);
+        }
+        if (interrupted()) {
+            return wait_interrupted();
         }
     }
 }
@@ -583,22 +554,33 @@ ssize_t guest_read(int fd, void *buffer, size_t size) {
     }
     darwin_pty_handle handle;
     if (!enter(fd, &handle)) {
-        return read(fd, buffer, size);
+        return wait_read(fd, buffer, size);
     }
-    ssize_t result = read_terminal(&handle, fd, buffer, size);
+    ssize_t result = size > INT_MAX ? shim_fail(EINVAL) : read_terminal(&handle, fd, buffer, size);
     terminal_leave();
     return result;
 }
-WORKER_SHIM_AS(read, guest_read)
+DARWIN_ENTRY_CANCELABLE(guest_read)
+WORKER_CALL_CANCELABLE_AS(read, guest_read)
 
 // The bytes of a read in packet mode belong together, so one read fills all of the vectors.
-static ssize_t read_vectors(const darwin_pty_handle *handle, int fd, const struct iovec *vectors, int count) {
+static ssize_t read_vectors(const darwin_pty_handle *handle, int fd, const struct iovec *program, int count) {
+    if (count > IOV_MAX) {
+        return shim_fail(EINVAL);
+    }
+    struct iovec vectors[count];
+    if (!copyin(program, vectors, sizeof(vectors))) {
+        return -1;
+    }
     size_t size = 0;
     for (int index = 0; index < count; ++index) {
-        size += MIN(vectors[index].iov_len, (size_t)SSIZE_MAX - size);
+        if (vectors[index].iov_len > INT_MAX - size) {
+            return shim_fail(EINVAL);
+        }
+        size += vectors[index].iov_len;
     }
     size = MIN(size, (size_t)BROKER_READ_MAX);
-    uint8_t *bytes = malloc(size);
+    uint8_t *bytes = runtime_malloc(size);
     if (!bytes) {
         return shim_fail(ENOMEM);
     }
@@ -606,10 +588,14 @@ static ssize_t read_vectors(const darwin_pty_handle *handle, int fd, const struc
     size_t offset = 0;
     for (int index = 0; result > 0 && offset < (size_t)result; ++index) {
         size_t length = MIN(vectors[index].iov_len, (size_t)result - offset);
-        memcpy(vectors[index].iov_base, bytes + offset, length);
+        if (!copyout(bytes + offset, vectors[index].iov_base, length)) {
+            result = -1;
+        }
         offset += length;
     }
-    free(bytes);
+    int saved = errno;
+    runtime_free(bytes);
+    errno = saved;
     return result;
 }
 
@@ -619,13 +605,13 @@ static ssize_t shim_readv(int fd, const struct iovec *vectors, int count) {
     }
     darwin_pty_handle handle;
     if (count <= 0 || !enter(fd, &handle)) {
-        return readv(fd, vectors, count);
+        return wait_readv(fd, vectors, count);
     }
     ssize_t result = read_vectors(&handle, fd, vectors, count);
     terminal_leave();
     return result;
 }
-WORKER_SHIM(readv)
+WORKER_CALL_CANCELABLE(readv)
 
 static bool may_write(int fd) {
     darwin_pty_handle handle;
@@ -634,15 +620,16 @@ static bool may_write(int fd) {
     }
     int error = 0;
     while (!handle.endpoint.master) {
-        uint64_t before = signals_interruptions();
         error = darwin_client_pty_prepare_write(worker_process.broker, &handle, worker_process.group,
                                                 signals_blocked(SIGTTOU));
-        if (error != EINTR || interrupted(error, before)) {
+        if (error != EINTR || interrupted()) {
             break;
         }
     }
     terminal_leave();
-    if (error) {
+    if (error == EINTR) {
+        wait_interrupted();
+    } else if (error) {
         errno = error;
     }
     return !error;
@@ -659,37 +646,40 @@ ssize_t guest_write(int fd, const void *buffer, size_t size) {
     if (darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_write(fd, buffer, size);
     }
-    return may_write(fd) ? written(fd, write(fd, buffer, size)) : -1;
+    return may_write(fd) ? written(fd, wait_write(fd, buffer, size)) : -1;
 }
-WORKER_SHIM_AS(write, guest_write)
+DARWIN_ENTRY_CANCELABLE(guest_write)
+WORKER_CALL_CANCELABLE_AS(write, guest_write)
 
 static ssize_t shim_writev(int fd, const struct iovec *vectors, int count) {
     if (darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_writev(fd, vectors, count);
     }
-    return may_write(fd) ? written(fd, writev(fd, vectors, count)) : -1;
+    return may_write(fd) ? written(fd, wait_writev(fd, vectors, count)) : -1;
 }
-WORKER_SHIM(writev)
+WORKER_CALL_CANCELABLE(writev)
 
 static ssize_t shim_pwrite(int fd, const void *buffer, size_t size, off_t offset) {
     if (darwin_vfd_is_virtual(fd)) {
         return darwin_vfd_pwrite(fd, buffer, size, offset);
     }
-    return may_write(fd) ? pwrite(fd, buffer, size, offset) : -1;
+    return may_write(fd) ? wait_pwrite(fd, buffer, size, offset) : -1;
 }
-WORKER_SHIM(pwrite)
+WORKER_CALL_CANCELABLE(pwrite)
 
 // MARK: - Control
 
 static int control(const darwin_pty_handle *handle, const darwin_pty_control *request) {
     for (;;) {
-        uint64_t before = signals_interruptions();
         int error = darwin_client_pty_control(worker_process.broker, handle, request, signals_blocked(SIGTTOU));
         if (!error) {
             return 0;
         }
-        if (error != EINTR || interrupted(error, before)) {
+        if (error != EINTR) {
             return shim_fail(error);
+        }
+        if (interrupted()) {
+            return wait_interrupted();
         }
     }
 }
@@ -757,7 +747,7 @@ static int terminal_control(const darwin_pty_handle *handle, unsigned long reque
         options.action = DARWIN_PTY_DRAIN;
         return control(handle, &options);
     case TIOCFLUSH: {
-        int which = argument ? *(const int *)argument : 0;
+        int which = *(const int *)argument;
         options.action = DARWIN_PTY_FLUSH;
         options.argument = which == FREAD ? TCIFLUSH : which == FWRITE ? TCOFLUSH : TCIOFLUSH;
         return control(handle, &options);
@@ -773,7 +763,7 @@ static int terminal_control(const darwin_pty_handle *handle, unsigned long reque
         options.argument = request == TIOCIXOFF ? TCIOFF : TCION;
         return control(handle, &options);
     case FIONREAD:
-        *(int *)argument = (int)(handle->endpoint.master ? page->master_out_avail : page->slave_in_avail);
+        *(int *)argument = (int)darwin_client_pty_available(worker_process.broker, handle);
         return 0;
     case TIOCOUTQ:
         *(int *)argument = handle->endpoint.master ? 0 : (int)page->master_out_avail;
@@ -864,21 +854,22 @@ int guest_ioctl(int fd, unsigned long request, ...) {
     }
     darwin_pty_handle handle;
     if (request == FIONBIO || request == FIOASYNC || request == FIOCLEX || request == FIONCLEX || !enter(fd, &handle)) {
-        return ioctl(fd, request, argument);
+        return wait_ioctl(fd, request, (uintptr_t)argument);
     }
-    int result;
-    if (handle.endpoint.master || !darwin_serial_port(handle.endpoint.pty)) {
-        result = terminal_control(&handle, request, argument);
-    } else {
-        const darwin_pty_handle *port = &handle;
-        result = darwin_serial_ioctl(handle.endpoint.pty, request, argument, ^(unsigned long number, void *value) {
+    const darwin_pty_handle *port = &handle;
+    int result = copy_ioctl(request, argument, ^int(void *copy) {
+        if (port->endpoint.master || !darwin_serial_port(port->endpoint.pty)) {
+            return terminal_control(port, request, copy);
+        }
+        return darwin_serial_ioctl(port->endpoint.pty, request, copy, ^(unsigned long number, void *value) {
             return terminal_control(port, number, value);
         });
-    }
+    });
     terminal_leave();
     return result;
 }
-WORKER_SHIM_AS(ioctl, guest_ioctl)
+DARWIN_ENTRY(guest_ioctl)
+WORKER_CALL_AS(ioctl, guest_ioctl)
 
 int guest_isatty(int fd) {
     if (darwin_vfd_is_virtual(fd)) {
@@ -892,12 +883,14 @@ int guest_isatty(int fd) {
     }
     return isatty(fd);
 }
-WORKER_SHIM_AS(isatty, guest_isatty)
+DARWIN_ENTRY(guest_isatty)
+WORKER_CALL_AS(isatty, guest_isatty)
 
 int guest_tcgetattr(int fd, struct termios *termios) {
     return guest_ioctl(fd, TIOCGETA, termios);
 }
-WORKER_SHIM_AS(tcgetattr, guest_tcgetattr)
+DARWIN_ENTRY(guest_tcgetattr)
+WORKER_CALL_AS(tcgetattr, guest_tcgetattr)
 
 int guest_tcsetattr(int fd, int action, const struct termios *termios) {
     switch (action & ~TCSASOFT) {
@@ -911,40 +904,43 @@ int guest_tcsetattr(int fd, int action, const struct termios *termios) {
         return shim_fail(EINVAL);
     }
 }
-WORKER_SHIM_AS(tcsetattr, guest_tcsetattr)
+DARWIN_ENTRY(guest_tcsetattr)
+WORKER_CALL_AS(tcsetattr, guest_tcsetattr)
 
 pid_t guest_tcgetpgrp(int fd) {
     int group;
     return guest_ioctl(fd, TIOCGPGRP, &group) == 0 ? group : -1;
 }
-WORKER_SHIM_AS(tcgetpgrp, guest_tcgetpgrp)
+DARWIN_ENTRY(guest_tcgetpgrp)
+WORKER_CALL_AS(tcgetpgrp, guest_tcgetpgrp)
 
 int guest_tcsetpgrp(int fd, pid_t group) {
     int value = group;
     return guest_ioctl(fd, TIOCSPGRP, &value);
 }
-WORKER_SHIM_AS(tcsetpgrp, guest_tcsetpgrp)
+DARWIN_ENTRY(guest_tcsetpgrp)
+WORKER_CALL_AS(tcsetpgrp, guest_tcsetpgrp)
 
 static pid_t shim_tcgetsid(int fd) {
     int session;
     return guest_ioctl(fd, TIOCGSID, &session) == 0 ? session : -1;
 }
-WORKER_SHIM(tcgetsid)
+WORKER_CALL(tcgetsid)
 
 static int shim_tcgetwinsize(int fd, struct winsize *size) {
     return guest_ioctl(fd, TIOCGWINSZ, size);
 }
-WORKER_SHIM(tcgetwinsize)
+WORKER_CALL(tcgetwinsize)
 
 static int shim_tcsetwinsize(int fd, const struct winsize *size) {
     return guest_ioctl(fd, TIOCSWINSZ, size);
 }
-WORKER_SHIM(tcsetwinsize)
+WORKER_CALL(tcsetwinsize)
 
 static int shim_tcdrain(int fd) {
     return guest_ioctl(fd, TIOCDRAIN, nullptr);
 }
-WORKER_SHIM(tcdrain)
+WORKER_CALL_CANCELABLE(tcdrain)
 
 static int shim_tcflush(int fd, int queue) {
     if (queue != TCIFLUSH && queue != TCOFLUSH && queue != TCIOFLUSH) {
@@ -953,7 +949,7 @@ static int shim_tcflush(int fd, int queue) {
     int which = queue == TCIFLUSH ? FREAD : queue == TCOFLUSH ? FWRITE : FREAD | FWRITE;
     return guest_ioctl(fd, TIOCFLUSH, &which);
 }
-WORKER_SHIM(tcflush)
+WORKER_CALL(tcflush)
 
 static int shim_tcflow(int fd, int action) {
     switch (action) {
@@ -969,7 +965,7 @@ static int shim_tcflow(int fd, int action) {
         return shim_fail(EINVAL);
     }
 }
-WORKER_SHIM(tcflow)
+WORKER_CALL(tcflow)
 
 static int shim_tcsendbreak(int fd, int) {
     if (darwin_vfd_is_virtual(fd)) {
@@ -983,108 +979,4 @@ static int shim_tcsendbreak(int fd, int) {
     bool serial = !handle.endpoint.master && darwin_serial_port(handle.endpoint.pty);
     return serial ? darwin_serial_send_break(handle.endpoint.pty) : 0;
 }
-WORKER_SHIM(tcsendbreak)
-
-// MARK: - Passwords
-
-static volatile sig_atomic_t received[NSIG];
-
-static void remember_signal(int number) {
-    received[number] = 1;
-}
-
-static char *read_passphrase(const char *prompt, char *buffer, size_t size, int flags) {
-    static const int signals[] = {SIGALRM, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU};
-
-    enum { SIGNAL_COUNT = sizeof(signals) / sizeof(*signals) };
-
-    if (!size) {
-        errno = EINVAL;
-        return nullptr;
-    }
-    for (;;) {
-        struct sigaction previous[SIGNAL_COUNT], action = {.sa_handler = remember_signal};
-        int input = STDIN_FILENO, output = STDERR_FILENO, terminal = -1;
-        if (!(flags & RPP_STDIN)) {
-            if (!terminal_open(_PATH_TTY, O_RDWR | O_CLOEXEC, &terminal) || terminal < 0) {
-                if (flags & RPP_REQUIRE_TTY) {
-                    errno = ENOTTY;
-                    return nullptr;
-                }
-            } else {
-                input = output = terminal;
-            }
-        }
-        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
-            received[signals[index]] = 0;
-            guest_sigaction(signals[index], &action, &previous[index]);
-        }
-        struct termios original, silent;
-        bool changed = false;
-        if (guest_tcgetattr(input, &original) == 0) {
-            silent = original;
-            if (!(flags & RPP_ECHO_ON)) {
-                silent.c_lflag &= ~(tcflag_t)(ECHO | ECHONL);
-            }
-            silent.c_cc[VSTATUS] = _POSIX_VDISABLE;
-            changed = guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &silent) == 0;
-        }
-        if (!(flags & RPP_STDIN)) {
-            guest_write(output, prompt, strlen(prompt));
-        }
-        char character;
-        size_t length = 0;
-        ssize_t count;
-        while ((count = guest_read(input, &character, 1)) == 1 && character != '\n' && character != '\r') {
-            if (length + 1 < size) {
-                if (flags & RPP_SEVENBIT) {
-                    character &= 0x7F;
-                }
-                if (flags & RPP_FORCELOWER) {
-                    character = (char)tolower((unsigned char)character);
-                }
-                if (flags & RPP_FORCEUPPER) {
-                    character = (char)toupper((unsigned char)character);
-                }
-                buffer[length++] = character;
-            }
-        }
-        buffer[length] = '\0';
-        int saved = errno;
-        if (changed) {
-            if (!(silent.c_lflag & ECHO)) {
-                guest_write(output, "\n", 1);
-            }
-            while (guest_tcsetattr(input, TCSAFLUSH | TCSASOFT, &original) != 0 && errno == EINTR &&
-                   !received[SIGTTOU]) {}
-        }
-        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
-            guest_sigaction(signals[index], &previous[index], nullptr);
-        }
-        if (terminal >= 0) {
-            shim_close(terminal);
-        }
-        bool restart = false;
-        for (size_t index = 0; index < SIGNAL_COUNT; ++index) {
-            int number = signals[index];
-            if (received[number]) {
-                guest_kill(worker_process.id, number);
-                restart |= number == SIGTSTP || number == SIGTTIN || number == SIGTTOU;
-            }
-        }
-        if (!restart) {
-            errno = saved;
-            return count < 0 ? nullptr : buffer;
-        }
-    }
-}
-WORKER_SHIM_AS(readpassphrase, read_passphrase)
-
-static char *shim_getpass(const char *prompt) {
-    char *buffer = worker_control->libc.password;
-    if (!read_passphrase(prompt, buffer, sizeof(worker_control->libc.password), RPP_ECHO_OFF)) {
-        *buffer = '\0';
-    }
-    return buffer;
-}
-WORKER_SHIM(getpass)
+WORKER_CALL(tcsendbreak)

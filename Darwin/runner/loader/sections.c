@@ -1,5 +1,7 @@
 #include "runner/loader/sections.h"
 
+#include "shared/allocation.h"
+
 #include <dlfcn.h>
 #include <objc/runtime.h>
 #include <stdlib.h>
@@ -51,7 +53,7 @@ void *darwin_tlv_address(tlv_descriptor *descriptor) {
     uint8_t *block = pthread_getspecific(descriptor->key);
     if (block == nullptr) {
         darwin_image *image = darwin_image_containing((uintptr_t)descriptor);
-        block = calloc(1, image->tlv_size);
+        block = runtime_calloc(1, image->tlv_size);
         memcpy(block, (const void *)(image->base + image->tlv_start), image->tlv_init_size);
         pthread_setspecific(descriptor->key, block);
         for (uint32_t i = 0; i < image->section_count; ++i) {

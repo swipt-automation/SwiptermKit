@@ -3,10 +3,11 @@
 #include "runner/loader/classes.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "shared/identity.h"
 #include "shared/log.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,7 +46,7 @@ static bool missing_ensure(void) {
     if (range == MAP_FAILED) {
         return false;
     }
-    missing_symbol *table = calloc(SLOTS, sizeof(*table));
+    missing_symbol *table = runtime_calloc(SLOTS, sizeof(*table));
     if (table == nullptr) {
         munmap(range, SLOTS * SLOT_SIZE);
         return false;
@@ -59,9 +60,9 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
     if (darwin_is_class_symbol(name)) {
         return darwin_missing_class(library, name);
     }
-    darwin_mutex_lock(&darwin_locks.missing);
+    pthread_mutex_lock(&darwin_locks.missing);
     if (!missing_ensure()) {
-        darwin_mutex_unlock(&darwin_locks.missing);
+        pthread_mutex_unlock(&darwin_locks.missing);
         darwin_log("dyld: cannot allocate unresolved import table\n");
         abort();
     }
@@ -73,24 +74,25 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         }
     }
     if (index == SLOTS) {
-        darwin_mutex_unlock(&darwin_locks.missing);
+        pthread_mutex_unlock(&darwin_locks.missing);
         darwin_log("dyld: too many unresolved imports\n");
         abort();
     }
     if (index == count) {
         missing_symbol *slot = &missing[index];
-        slot->library = strdup(library);
-        slot->name = strdup(name);
+        slot->library = runtime_strdup(library);
+        slot->name = runtime_strdup(name);
         uint32_t provided = darwin_identity_current()->version;
         int length;
         if (minimum_version > provided) {
-            length = asprintf(&slot->message,
-                              "dyld: symbol not provided: %s (from %s, imported by an image built for macOS %u.%u, "
-                              "newer than the container's macOS %u.%u)\n",
-                              name, library, minimum_version >> 16, minimum_version >> 8 & 0xFF, provided >> 16,
-                              provided >> 8 & 0xFF);
+            length =
+                runtime_asprintf(&slot->message,
+                                 "dyld: symbol not provided: %s (from %s, imported by an image built for macOS %u.%u, "
+                                 "newer than the container's macOS %u.%u)\n",
+                                 name, library, minimum_version >> 16, minimum_version >> 8 & 0xFF, provided >> 16,
+                                 provided >> 8 & 0xFF);
         } else {
-            length = asprintf(&slot->message, "dyld: symbol not provided: %s (from %s)\n", name, library);
+            length = runtime_asprintf(&slot->message, "dyld: symbol not provided: %s (from %s)\n", name, library);
         }
         if (length > 0) {
             slot->length = (size_t)length;
@@ -98,7 +100,7 @@ uintptr_t darwin_missing_symbol(const char *library, const char *name, uint32_t 
         atomic_store_explicit(&missing_count, count + 1, memory_order_release);
     }
     uintptr_t range = atomic_load_explicit(&base, memory_order_relaxed);
-    darwin_mutex_unlock(&darwin_locks.missing);
+    pthread_mutex_unlock(&darwin_locks.missing);
     return range + index * SLOT_SIZE;
 }
 

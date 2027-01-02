@@ -1,8 +1,11 @@
 #include "runner/system/ports.h"
 
 #include "runner/filesystem/descriptors.h"
+#include "runner/kernel.h"
 #include "runner/runtime.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/ports.h"
 
 #include <errno.h>
@@ -16,7 +19,7 @@ static int handoff_connection = -1;
 
 void darwin_ports_update(void) {
     int saved = errno;
-    darwin_mutex_lock(&darwin_locks.ports);
+    os_unfair_lock_lock(&darwin_kernel_locks.ports);
     ipc_packet request = {.header.kind = IPC_LISTENERS};
     darwin_fd_info *files;
     int count = darwin_fd_list(&files);
@@ -29,7 +32,7 @@ void darwin_ports_update(void) {
             ipc_append(&request, &listener, sizeof(listener));
         }
     }
-    free(files);
+    runtime_free(files);
     if (request.header.size != 0 && connection < 0) {
         darwin_fd_unlimited_enter();
         connection = ipc_socket(&darwin_runtime, "control.sock", false);
@@ -47,8 +50,8 @@ void darwin_ports_update(void) {
             connection = -1;
         }
     }
-    free(request.data);
-    darwin_mutex_unlock(&darwin_locks.ports);
+    process_free(request.data);
+    os_unfair_lock_unlock(&darwin_kernel_locks.ports);
     errno = saved;
 }
 
@@ -57,7 +60,7 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
     (void)container;
     int result = -1;
     int error = ENOENT;
-    darwin_mutex_lock(&darwin_locks.handoff);
+    os_unfair_lock_lock(&darwin_kernel_locks.handoff);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (handoff_connection < 0) {
             darwin_fd_unlimited_enter();
@@ -100,7 +103,7 @@ int darwin_port_claim_handoff(const darwin_container *container, const uint8_t t
         ipc_dispose(&reply);
         break;
     }
-    darwin_mutex_unlock(&darwin_locks.handoff);
+    os_unfair_lock_unlock(&darwin_kernel_locks.handoff);
     if (result < 0) {
         errno = error;
     }
@@ -123,6 +126,7 @@ void darwin_ports_start(void) {
         darwin_ports_update();
     }
 }
+DARWIN_ENTRY(darwin_ports_start)
 
 void darwin_ports_forked(void) {
     if (handoff_connection >= 0) {
@@ -136,6 +140,7 @@ void darwin_ports_forked(void) {
         darwin_ports_update();
     }
 }
+DARWIN_ENTRY(darwin_ports_forked)
 
 void darwin_ports_reset(void) {
     if (handoff_connection >= 0) {
@@ -148,3 +153,4 @@ void darwin_ports_reset(void) {
     }
     memset((void *)tracked, 0, sizeof(tracked));
 }
+DARWIN_ENTRY(darwin_ports_reset)

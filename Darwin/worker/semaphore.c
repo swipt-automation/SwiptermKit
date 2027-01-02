@@ -3,8 +3,11 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
+#include "shared/allocation.h"
+#include "shared/copy.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
+#include "shared/lock.h"
+#include "shared/wait.h"
 #include "worker/shim.h"
 
 #include <errno.h>
@@ -12,6 +15,7 @@
 #include <limits.h>
 #include <semaphore.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -20,12 +24,8 @@
 
 enum : uint32_t {
     UL_COMPARE_AND_WAIT_SHARED = 3,
-    ULF_WAIT_CANCEL_POINT = 0x20000,
     ULF_NO_ERRNO = 0x1000000,
 };
-
-extern int __ulock_wait(uint32_t operation, void *address, uint64_t value, uint32_t timeout);
-extern int __ulock_wake(uint32_t operation, void *address, uint64_t value);
 
 enum : size_t { NAME_SIZE = 31 };
 
@@ -47,12 +47,12 @@ static semaphore *semaphores[DARWIN_MAX_FILES];
 // MARK: - Mappings
 
 static void release(semaphore *item) {
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
     bool last = --item->refs == 0;
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
     if (last) {
         munmap(item->shared, sizeof(*item->shared));
-        free(item);
+        process_free(item);
     }
 }
 
@@ -71,7 +71,7 @@ static semaphore *map(int fd) {
         errno = EBADF;
         return nullptr;
     }
-    semaphore *item = malloc(sizeof(*item));
+    semaphore *item = process_malloc(sizeof(*item));
     if (!item) {
         munmap(shared, sizeof(*shared));
         errno = ENOMEM;
@@ -82,10 +82,10 @@ static semaphore *map(int fd) {
 }
 
 static void forget(int fd) {
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
     semaphore *item = semaphores[fd];
     semaphores[fd] = nullptr;
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
     if (item) {
         release(item);
     }
@@ -96,12 +96,12 @@ static semaphore *acquire(int fd) {
         errno = EBADF;
         return nullptr;
     }
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
     semaphore *item = semaphores[fd];
     if (item) {
         ++item->refs;
     }
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
     if (item) {
         return item;
     }
@@ -109,14 +109,14 @@ static semaphore *acquire(int fd) {
     if (!mapped) {
         return nullptr;
     }
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
     item = semaphores[fd];
     if (!item) {
         item = semaphores[fd] = mapped;
         mapped = nullptr;
     }
     ++item->refs;
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
     if (mapped) {
         release(mapped);
     }
@@ -129,6 +129,7 @@ void semaphores_reset(void) {
         forget(fd);
     }
 }
+DARWIN_ENTRY(semaphores_reset)
 
 // MARK: - Names
 
@@ -154,8 +155,10 @@ static int create(const char *path, unsigned value) {
     if (mkdir(temporary, 0700) != 0 && errno != EEXIST) {
         return -1;
     }
-    strlcat(temporary, "/new.XXXXXX", sizeof(temporary));
-    int fd = mkstemp(temporary);
+    static _Atomic unsigned made_count;
+    size_t length = strlen(temporary);
+    snprintf(temporary + length, sizeof(temporary) - length, "/new.%d.%u", (getpid)(), ++made_count);
+    int fd = open(temporary, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0) {
         return -1;
     }
@@ -179,8 +182,11 @@ static sem_t *shim_sem_open(const char *name, int flags, ...) {
         value = va_arg(arguments, unsigned);
         va_end(arguments);
     }
-    char path[PATH_MAX];
-    int error = value > SEM_VALUE_MAX ? EINVAL : find(name, path);
+    char path[PATH_MAX], given[DARWIN_PATH_MAX];
+    if (!copyin_string(name, given, sizeof(given))) {
+        return SEM_FAILED;
+    }
+    int error = value > SEM_VALUE_MAX ? EINVAL : find(given, path);
     if (error) {
         errno = error;
         return SEM_FAILED;
@@ -203,18 +209,21 @@ static sem_t *shim_sem_open(const char *name, int flags, ...) {
     errno = saved;
     return (sem_t *)(intptr_t)fd;
 }
-WORKER_SHIM(sem_open)
+WORKER_CALL(sem_open)
 
 static int shim_sem_unlink(const char *name) {
-    char path[PATH_MAX];
-    int error = find(name, path);
+    char path[PATH_MAX], given[DARWIN_PATH_MAX];
+    if (!copyin_string(name, given, sizeof(given))) {
+        return -1;
+    }
+    int error = find(given, path);
     if (error) {
         errno = error;
         return -1;
     }
     return unlink(path);
 }
-WORKER_SHIM(sem_unlink)
+WORKER_CALL(sem_unlink)
 
 static int shim_sem_close(sem_t *handle) {
     int fd = (int)(intptr_t)handle;
@@ -226,7 +235,7 @@ static int shim_sem_close(sem_t *handle) {
     forget(fd);
     return shim_close(fd);
 }
-WORKER_SHIM(sem_close)
+WORKER_CALL(sem_close)
 
 // MARK: - Counting
 
@@ -247,7 +256,7 @@ static int take(sem_t *handle, bool wait) {
             error = EAGAIN;
             break;
         }
-        if (__ulock_wait(UL_COMPARE_AND_WAIT_SHARED | ULF_WAIT_CANCEL_POINT | ULF_NO_ERRNO, count, 0, 0) == -EINTR) {
+        if (DARWIN_WAIT(SYS_ulock_wait, UL_COMPARE_AND_WAIT_SHARED, count) == -1 && errno == EINTR) {
             error = EINTR;
             break;
         }
@@ -261,19 +270,14 @@ static int take(sem_t *handle, bool wait) {
 }
 
 static int shim_sem_wait(sem_t *handle) {
-    pthread_testcancel();
-    int result = take(handle, true);
-    if (result != 0 && errno == EINTR) {
-        pthread_testcancel();
-    }
-    return result;
+    return take(handle, true);
 }
-WORKER_SHIM(sem_wait)
+WORKER_CALL_CANCELABLE(sem_wait)
 
 static int shim_sem_trywait(sem_t *handle) {
     return take(handle, false);
 }
-WORKER_SHIM(sem_trywait)
+WORKER_CALL(sem_trywait)
 
 static int shim_sem_post(sem_t *handle) {
     semaphore *item = acquire((int)(intptr_t)handle);
@@ -285,4 +289,4 @@ static int shim_sem_post(sem_t *handle) {
     release(item);
     return 0;
 }
-WORKER_SHIM(sem_post)
+WORKER_CALL(sem_post)

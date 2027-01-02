@@ -154,8 +154,11 @@ static ssize_t volume_file_read(void *context, off_t offset, void *buffer, size_
 }
 
 int darwin_data_sign(const darwin_container *container, int source, dev_t device, ino_t inode, off_t offset,
-                     size_t size, darwin_sign_fn sign, void *context, int *fd_out, uint8_t digest[32],
-                     char **error_message) {
+                     size_t size, int *fd_out, uint8_t digest[32], char **error_message) {
+    if (container->callbacks.sign == nullptr) {
+        darwin_set_error(error_message, "the container has no signer");
+        return ENOTSUP;
+    }
     volume_file file = {.ino = inode};
     if (source < 0) {
         const darwin_data *data = darwin_data_of_device(container, device);
@@ -168,7 +171,7 @@ int darwin_data_sign(const darwin_container *container, int source, dev_t device
     if (file.volume != nullptr) {
         darwin_fs_volume_uuid(file.volume, code.volume_uuid);
     }
-    return sign(context, &code, offset, size, fd_out, digest, error_message);
+    return container->callbacks.sign(container->callbacks.context, &code, offset, size, fd_out, digest, error_message);
 }
 
 // MARK: - Files

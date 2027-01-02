@@ -377,8 +377,14 @@ static bool crashes(int number) {
     }
 }
 
+// The process whose report is made, by the first of its threads that crashed.
+static _Atomic pid_t reporting;
+
+void darwin_crash_report_reset(void) {
+    reporting = 0;
+}
+
 void darwin_crash_report(int number, const siginfo_t *info, const ucontext_t *context) {
-    static _Atomic pid_t reporting;
     pid_t process = getpid();
     if (!crashes(number) || !darwin_crash_reporting() || atomic_exchange(&reporting, process) == process) {
         return;

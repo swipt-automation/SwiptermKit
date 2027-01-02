@@ -4,6 +4,7 @@
 #include "runner/loader/macho.h"
 #include "runner/loader/missing.h"
 #include "runner/loader/symbols.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 
 #include <errno.h>
@@ -73,12 +74,12 @@ bool darwin_interpose(char **error_message) {
             continue;
         }
         if (!darwin_fixups_apply(image, error_message)) {
-            free(collected);
+            runtime_free(collected);
             return false;
         }
         const interposition *entries = (const void *)darwin_section_address(image, section);
         size_t added = section->size / sizeof(*entries);
-        collected = realloc(collected, (count + added) * sizeof(*collected));
+        collected = runtime_realloc(collected, (count + added) * sizeof(*collected));
         for (size_t entry = 0; entry < added; ++entry) {
             if (entries[entry].replacee != 0) {
                 collected[count++] =
@@ -160,7 +161,7 @@ static void bind_slot(darwin_image *image, uint64_t *slot, const bind_target *ta
                       const struct dyld_chained_ptr_arm64e_auth_rebase *signing) {
     uint64_t offset = (uint64_t)target->addend + (uint64_t)addend;
     if (target->library) {
-        darwin_class_fixup *fixup = malloc(sizeof(*fixup));
+        darwin_class_fixup *fixup = runtime_malloc(sizeof(*fixup));
         *fixup =
             (darwin_class_fixup){image->class_fixups, target->library, target->name, slot, offset, signing != nullptr};
         image->class_fixups = fixup;
@@ -286,7 +287,7 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
         return false;
     }
     uint32_t import_count = header->imports_count;
-    bind_target *targets = calloc(import_count, sizeof(*targets));
+    bind_target *targets = runtime_calloc(import_count, sizeof(*targets));
     for (uint32_t index = 0; index < import_count; ++index) {
         int64_t ordinal;
         bool weak;
@@ -294,7 +295,7 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
         if (name == nullptr) {
             darwin_set_error(error_message, "%s: unsupported chained import format %u", image->path,
                              header->imports_format);
-            free(targets);
+            runtime_free(targets);
             return false;
         }
         resolve_bind(image, ordinal, name, weak, &targets[index]);
@@ -315,7 +316,7 @@ static bool apply_chained_fixups(darwin_image *image, char **error_message) {
             }
         }
     }
-    free(targets);
+    runtime_free(targets);
     return ok;
 }
 
@@ -467,7 +468,7 @@ static int run_bind_opcodes(darwin_image *image, uint32_t off, uint32_t size, bi
                 uint64_t capacity = darwin_read_uleb(&cursor, end);
                 if (capacity <= UINT16_MAX) {
                     table->capacity = (uint32_t)capacity;
-                    table->items = calloc(capacity + 1, sizeof(*table->items));
+                    table->items = runtime_calloc(capacity + 1, sizeof(*table->items));
                     break;
                 }
             } else if (immediate == BIND_SUBOPCODE_THREADED_APPLY && table->items != nullptr) {
@@ -526,7 +527,7 @@ static int run_binds(darwin_image *image, char **error_message) {
     int error = run_bind_opcodes(image, info->bind_off, info->bind_size, BIND_REGULAR, &table, error_message);
     // The chains of a threaded image cover its weak binds, and dyld ignores the other opcodes.
     bool threaded = table.items != nullptr;
-    free(table.items);
+    runtime_free(table.items);
     if (threaded) {
         return error;
     }
@@ -556,7 +557,7 @@ bool darwin_fixups_apply(darwin_image *image, char **error_message) {
 static void free_class_fixup(darwin_image *image) {
     darwin_class_fixup *fixup = image->class_fixups;
     image->class_fixups = fixup->next;
-    free(fixup);
+    runtime_free(fixup);
 }
 
 void darwin_class_fixups_apply(darwin_image *image) {

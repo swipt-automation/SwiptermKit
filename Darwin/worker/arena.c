@@ -1,10 +1,14 @@
 #include "worker/arena.h"
 
 #include "runner/filesystem/vfd.h"
+#include "shared/allocation.h"
 #include "shared/descriptors.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/log.h"
 #include "shared/mach_vm_compat.h"
+#include "shared/region.h"
+#include "worker/code.h"
 #include "worker/control.h"
 
 #include <errno.h>
@@ -17,8 +21,11 @@ extern int fileport_makeport(int fd, mach_port_t *port);
 extern int fileport_makefd(mach_port_t port);
 
 uintptr_t arena_base;
+DARWIN_UNGATED(arena_base)
 size_t arena_size;
+DARWIN_UNGATED(arena_size)
 uintptr_t arena_data;
+DARWIN_UNGATED(arena_data)
 uintptr_t arena_files;
 
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -29,33 +36,19 @@ static_assert(((ARENA_SIZE - ARENA_DATA_OFFSET) / DARWIN_PAGE_SIZE) <= sizeof(wo
 static_assert(ARENA_DATA_OFFSET % HEAP_CHUNK_SIZE == 0);
 static_assert(ARENA_DATA_OFFSET_EXTENDED % HEAP_CHUNK_SIZE == 0);
 
-enum : size_t {
-    PERSISTENT_IMAGES_MAX = 1024,
-};
-
+// An image whose code this process has mapped, whether the program uses it or not.
 typedef struct {
     uint64_t image_id;
     uint64_t base;
     uint64_t size;
     bool has_source_key;
     arena_source_key source_key;
-    arena_exec_range exec_ranges[ARENA_IMAGE_EXEC_RANGES];
-    size_t exec_count;
-    off_t data_offset;
-    mach_port_t signed_fileport;
-} persistent_image;
-
-typedef struct {
-    uint64_t image_id;
     mach_port_t port;
-} overflow_port;
+} known_image;
 
-// Process-private cache outside __GUEST and worker_control; survives arena_reset() and fork_restore().
-static persistent_image persistent_images[PERSISTENT_IMAGES_MAX];
-static size_t persistent_image_count;
-static overflow_port *overflow_ports;
-static size_t overflow_port_count;
-static size_t overflow_port_capacity;
+static known_image *known_images;
+static size_t known_image_count;
+static size_t known_image_capacity;
 
 static int map_state(uint64_t address, size_t size) {
     return mmap((void *)address, DARWIN_PAGE_ROUND(size), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED,
@@ -87,13 +80,14 @@ int arena_init(uint64_t base, size_t size, uintptr_t file_base) {
     }
     return 0;
 }
+DARWIN_ENTRY(arena_init)
 
 void arena_lock(void) {
-    darwin_unfair_lock(&lock);
+    os_unfair_lock_lock(&lock);
 }
 
 void arena_unlock(void) {
-    darwin_unfair_unlock(&lock);
+    os_unfair_lock_unlock(&lock);
 }
 
 static bool clear_range(uintptr_t address, size_t size) {
@@ -101,13 +95,6 @@ static bool clear_range(uintptr_t address, size_t size) {
         return true;
     }
     return mmap((void *)address, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != MAP_FAILED;
-}
-
-static void clear_or_exit(uintptr_t address, size_t size) {
-    if (size && !clear_range(address, size)) {
-        worker_taint();
-        (_exit)(0);
-    }
 }
 
 static arena_page_map *map_for(uintptr_t address, size_t size) {
@@ -185,19 +172,6 @@ static uintptr_t allocate(arena_page_map *map, size_t size, size_t alignment) {
     return map->base + page * DARWIN_PAGE_SIZE;
 }
 
-static void forget_code(uintptr_t address, size_t size) {
-    worker_state *control = worker_control;
-    for (size_t index = 0; index < control->code_count;) {
-        code_mapping *mapping = &control->code[index];
-        if (mapping->address >= address && mapping->address + mapping->size <= address + size) {
-            mach_port_deallocate(mach_task_self(), mapping->port);
-            *mapping = control->code[--control->code_count];
-        } else {
-            ++index;
-        }
-    }
-}
-
 static bool source_key_equal(const arena_source_key *left, const arena_source_key *right) {
     return left->dev == right->dev && left->ino == right->ino && left->file_size == right->file_size &&
            left->mtime_sec == right->mtime_sec && left->mtime_nsec == right->mtime_nsec &&
@@ -205,49 +179,53 @@ static bool source_key_equal(const arena_source_key *left, const arena_source_ke
            left->slice_offset == right->slice_offset && left->slice_size == right->slice_size;
 }
 
-static persistent_image *find_persistent_by_id(uint64_t image_id) {
-    for (size_t index = 0; index < persistent_image_count; ++index) {
-        if (persistent_images[index].image_id == image_id) {
-            return &persistent_images[index];
+static known_image *find_known(uint64_t image_id) {
+    for (size_t index = 0; index < known_image_count; ++index) {
+        if (known_images[index].image_id == image_id) {
+            return &known_images[index];
         }
     }
     return nullptr;
 }
 
-static arena_active_image *find_active_by_id(uint64_t image_id) {
-    worker_state *control = worker_control;
-    for (size_t index = 0; index < control->active_image_count; ++index) {
-        if (control->active_images[index].image_id == image_id) {
-            return &control->active_images[index];
+// Takes over the port.
+static int add_known(known_image image) {
+    if (known_image_count == known_image_capacity) {
+        size_t capacity = known_image_capacity ? known_image_capacity * 2 : 64;
+        known_image *grown = process_realloc(known_images, capacity * sizeof(*grown));
+        if (!grown) {
+            mach_port_deallocate(mach_task_self(), image.port);
+            return ENOMEM;
         }
+        known_images = grown;
+        known_image_capacity = capacity;
     }
-    return nullptr;
+    known_images[known_image_count++] = image;
+    return 0;
 }
 
-static bool has_exec_range(const arena_exec_range *ranges, size_t count, uint64_t address, uint64_t size) {
-    for (size_t index = 0; index < count; ++index) {
-        if (ranges[index].address == address && ranges[index].size == size) {
-            return true;
+static bool is_original(uint64_t base, uint64_t size) {
+    const vm_prot_t code_protection = VM_PROT_READ | VM_PROT_EXECUTE;
+    for (const code_range *code = code_find(base); code < code_end() && code->address < base + size; ++code) {
+        if (code->kind != CODE_FILE || code->modified || (code_protection & ~code->max_protection)) {
+            return false;
         }
     }
-    return false;
+    return true;
 }
 
-static bool insert_exec_range(arena_exec_range *ranges, size_t *count, arena_exec_range range) {
-    if (has_exec_range(ranges, *count, range.address, range.size)) {
-        return true;
-    }
-    if (*count == ARENA_IMAGE_EXEC_RANGES) {
+static bool can_activate(uint64_t base, uint64_t size, bool known) {
+    const worker_state *control = worker_control;
+    if (control->active_image_count == ARENA_ACTIVE_IMAGES) {
         return false;
     }
-    size_t pos = *count;
-    while (pos > 0 && ranges[pos - 1].address > range.address) {
-        ranges[pos] = ranges[pos - 1];
-        --pos;
+    for (size_t index = 0; index < control->active_image_count; ++index) {
+        const arena_active_image *image = &control->active_images[index];
+        if (image->base < base + size && base < image->base + image->size) {
+            return false;
+        }
     }
-    ranges[pos] = range;
-    ++*count;
-    return true;
+    return known ? is_original(base, size) : !code_overlaps(base, size);
 }
 
 static int insert_active_image(const arena_active_image *image) {
@@ -265,149 +243,79 @@ static int insert_active_image(const arena_active_image *image) {
     return 0;
 }
 
-static void record_overflow_port(uint64_t image_id, mach_port_t *port_slot) {
-    for (size_t index = 0; index < overflow_port_count; ++index) {
-        if (overflow_ports[index].image_id == image_id) {
-            if (overflow_ports[index].port == MACH_PORT_NULL) {
-                overflow_ports[index].port = *port_slot;
-                *port_slot = MACH_PORT_NULL;
-            }
-            return;
+// The kernel keeps what the program gives back, but nothing may use it before the program gets it again.
+static bool take_back(uintptr_t address, size_t size) {
+    code_range *code = code_split(address, size);
+    for (; code < code_end() && code->address < address + size; ++code) {
+        if (!code->used) {
+            continue;
         }
-    }
-    if (overflow_port_count == overflow_port_capacity) {
-        size_t capacity = overflow_port_capacity ? overflow_port_capacity * 2 : 16;
-        overflow_port *grown = realloc(overflow_ports, capacity * sizeof(*grown));
-        if (!grown) {
-            return;
+        if (mach_vm_protect(mach_task_self(), code->address, code->size, false, VM_PROT_NONE) != KERN_SUCCESS) {
+            return false;
         }
-        overflow_ports = grown;
-        overflow_port_capacity = capacity;
+        code->protection = VM_PROT_NONE;
     }
-    overflow_ports[overflow_port_count++] = (overflow_port){.image_id = image_id, .port = *port_slot};
-    *port_slot = MACH_PORT_NULL;
+    code_release(address, size);
+    return true;
 }
 
-static void clear_except_exec(uintptr_t base, size_t size, const arena_exec_range *exec_ranges, size_t exec_count) {
-    uintptr_t cursor = base;
-    uintptr_t end = base + size;
-    for (size_t index = 0; index < exec_count; ++index) {
-        uintptr_t exec_start = (uintptr_t)exec_ranges[index].address;
-        uintptr_t exec_end = exec_start + (size_t)exec_ranges[index].size;
-        if (exec_start < base) {
-            exec_start = base;
-        }
-        if (exec_end > end) {
-            exec_end = end;
-        }
-        if (exec_start > cursor) {
-            clear_or_exit(cursor, exec_start - cursor);
-        }
-        if (exec_end > cursor) {
-            cursor = exec_end;
-        }
+// Clears what lies between code, which stays for its next use, and has allocate() find it again unless `map` is null.
+static bool release(arena_page_map *map, uintptr_t address, size_t size) {
+    if (!take_back(address, size)) {
+        return false;
     }
-    if (cursor < end) {
-        clear_or_exit(cursor, end - cursor);
+    uintptr_t end = address + size;
+    for (const code_range *code = code_find(address); address < end; ++code) {
+        bool found = code < code_end() && code->address < end;
+        uintptr_t limit = found ? code->address : end;
+        if (limit > address) {
+            if (!clear_range(address, limit - address)) {
+                return false;
+            }
+            if (map) {
+                mark(map, page_index(map, address), (limit - address) / DARWIN_PAGE_SIZE, false);
+            }
+        }
+        address = found ? code->address + code->size : end;
+    }
+    return true;
+}
+
+static void release_or_exit(arena_page_map *map, uintptr_t address, size_t size) {
+    if (!release(map, address, size)) {
+        worker_taint();
+        (_exit)(0);
     }
 }
 
 bool arena_find_cached_by_source(const arena_source_key *key, arena_cached_image *out) {
     arena_lock();
     bool found = false;
-    for (size_t index = 0; index < persistent_image_count; ++index) {
-        const persistent_image *item = &persistent_images[index];
-        if (item->has_source_key && source_key_equal(&item->source_key, key)) {
-            *out = (arena_cached_image){
-                .image_id = item->image_id, .base = item->base, .size = item->size, .data_offset = item->data_offset};
+    for (size_t index = 0; !found && index < known_image_count; ++index) {
+        const known_image *item = &known_images[index];
+        if (item->has_source_key && source_key_equal(&item->source_key, key) &&
+            can_activate(item->base, item->size, true)) {
+            *out = (arena_cached_image){.image_id = item->image_id, .base = item->base, .size = item->size};
             found = true;
-            break;
         }
     }
     arena_unlock();
     return found;
 }
+DARWIN_ENTRY(arena_find_cached_by_source)
 
-bool arena_find_cached_by_id(uint64_t image_id, arena_cached_image *out) {
+arena_slot_state arena_check_slot(uint64_t image_id, uintptr_t base, size_t size, const arena_source_key *key) {
     arena_lock();
-    const persistent_image *item = find_persistent_by_id(image_id);
-    bool found = item != nullptr;
-    if (found) {
-        *out = (arena_cached_image){
-            .image_id = item->image_id, .base = item->base, .size = item->size, .data_offset = item->data_offset};
-    }
-    arena_unlock();
-    return found;
-}
-
-void arena_cache_update_source(uint64_t image_id, const arena_source_key *key, off_t data_offset) {
-    arena_lock();
-    persistent_image *item = find_persistent_by_id(image_id);
-    if (item) {
+    known_image *item = find_known(image_id);
+    bool usable = (!item || (item->base == base && item->size == size)) && can_activate(base, size, item != nullptr);
+    if (usable && item) {
         item->source_key = *key;
         item->has_source_key = true;
-        item->data_offset = data_offset;
     }
     arena_unlock();
+    return !usable ? ARENA_SLOT_TAKEN : item ? ARENA_SLOT_KNOWN : ARENA_SLOT_NEW;
 }
-
-bool arena_can_cache_image(void) {
-    arena_lock();
-    bool room = persistent_image_count < PERSISTENT_IMAGES_MAX;
-    arena_unlock();
-    return room;
-}
-
-bool arena_can_activate_image(void) {
-    arena_lock();
-    bool room = worker_control->active_image_count < ARENA_ACTIVE_IMAGES;
-    arena_unlock();
-    return room;
-}
-
-bool arena_slot_active(uintptr_t base) {
-    arena_lock();
-    worker_state *control = worker_control;
-    bool active = false;
-    for (size_t index = 0; index < control->active_image_count; ++index) {
-        if (control->active_images[index].base == base) {
-            active = true;
-            break;
-        }
-    }
-    arena_unlock();
-    return active;
-}
-
-static bool ranges_overlap(uintptr_t address, uintptr_t end, const arena_exec_range *ranges, size_t count) {
-    for (size_t index = 0; index < count; ++index) {
-        uintptr_t start = (uintptr_t)ranges[index].address;
-        uintptr_t limit = start + (size_t)ranges[index].size;
-        if (address < limit && end > start) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool arena_image_overlaps_exec(uintptr_t address, size_t size) {
-    if (!size) {
-        return false;
-    }
-    uintptr_t end = size > UINTPTR_MAX - address ? UINTPTR_MAX : address + size;
-    arena_lock();
-    bool hit = false;
-    for (size_t index = 0; index < persistent_image_count && !hit; ++index) {
-        hit = ranges_overlap(address, end, persistent_images[index].exec_ranges, persistent_images[index].exec_count);
-    }
-    worker_state *control = worker_control;
-    for (size_t index = 0; index < control->active_image_count && !hit; ++index) {
-        hit = ranges_overlap(address, end, control->active_images[index].exec_ranges,
-                             control->active_images[index].exec_count);
-    }
-    arena_unlock();
-    return hit;
-}
+DARWIN_ENTRY(arena_check_slot)
 
 int arena_begin_image(uint64_t image_id, uintptr_t base, size_t size) {
     arena_active_image entry = {.image_id = image_id, .base = base, .size = size};
@@ -416,146 +324,147 @@ int arena_begin_image(uint64_t image_id, uintptr_t base, size_t size) {
     arena_unlock();
     return error;
 }
+DARWIN_ENTRY(arena_begin_image)
 
 int arena_activate_cached_image(uint64_t image_id) {
     arena_lock();
-    const persistent_image *cached = find_persistent_by_id(image_id);
-    int error = ENOENT;
-    if (cached) {
-        arena_active_image entry = {
-            .image_id = cached->image_id,
-            .base = cached->base,
-            .size = cached->size,
-            .exec_count = cached->exec_count,
-        };
-        memcpy(entry.exec_ranges, cached->exec_ranges, cached->exec_count * sizeof(*entry.exec_ranges));
-        error = insert_active_image(&entry);
+    const known_image *item = find_known(image_id);
+    int error =
+        insert_active_image(&(arena_active_image){.image_id = item->image_id, .base = item->base, .size = item->size});
+    code_range *code = code_find(item->base);
+    for (; !error && code < code_end() && code->address < item->base + item->size; ++code) {
+        const int protection = PROT_READ | PROT_EXEC;
+        if (code->protection != protection && mprotect((void *)code->address, code->size, protection) != 0) {
+            error = errno;
+            break;
+        }
+        code->protection = protection;
+        code->used = true;
     }
     arena_unlock();
     return error;
 }
+DARWIN_ENTRY(arena_activate_cached_image)
 
 int arena_map_image_data(void *address, size_t size, int protection, int fd, off_t offset) {
-    if (fd >= 0 && darwin_vfd_is_virtual(fd)) {
-        size_t rounded = DARWIN_PAGE_ROUND(size);
-        if (mmap(address, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
-            return errno;
-        }
-        size_t done = 0;
-        while (done < size) {
-            ssize_t n = darwin_vfd_pread(fd, (uint8_t *)address + done, size - done, offset + (off_t)done);
-            if (n <= 0) {
-                return n < 0 ? errno : EIO;
-            }
-            done += (size_t)n;
-        }
-        return protection != (PROT_READ | PROT_WRITE) && mprotect(address, rounded, protection) != 0 ? errno : 0;
+    return mmap(address, size, protection, MAP_PRIVATE | MAP_FIXED, fd, offset) == MAP_FAILED ? errno : 0;
+}
+DARWIN_ENTRY(arena_map_image_data)
+
+// Lowers what the kernel allows at most to `maximum`, which becomes less where it allows less already.
+static int limit_code(uint64_t address, uint64_t size, vm_prot_t *maximum) {
+    darwin_region region;
+    if (darwin_region_at(address, &region) != KERN_SUCCESS) {
+        return ENOMEM;
     }
-    int flags = MAP_PRIVATE | MAP_FIXED | (fd < 0 ? MAP_ANON : 0);
-    return mmap(address, size, protection, flags, fd, offset) == MAP_FAILED ? errno : 0;
+    vm_prot_t highest = region.info.max_protection & VM_PROT_ALL;
+    *maximum &= highest;
+    return *maximum == highest || mach_vm_protect(mach_task_self(), address, size, true, *maximum) == KERN_SUCCESS
+               ? 0
+               : EACCES;
 }
 
-int arena_map_image_code(uint64_t image_id, void *address, size_t size, int protection, int fd, off_t offset) {
+int arena_map_code(void *address, size_t size, int protection, vm_prot_t maximum, int fd, off_t offset) {
+    code_range code = {.address = (uintptr_t)address,
+                       .size = DARWIN_PAGE_ROUND(size),
+                       .kind = CODE_FILE,
+                       .used = true,
+                       .protection = (uint8_t)protection,
+                       .offset = offset};
+    if (fileport_makeport(fd, &code.port) != 0) {
+        return errno;
+    }
+    if (!arena_image_range(code.address, code.size)) {
+        worker_taint();
+    }
     arena_lock();
-    arena_active_image *active = find_active_by_id(image_id);
     int error = 0;
-    if (!active || active->exec_count == ARENA_IMAGE_EXEC_RANGES) {
+    if (code_overlaps(code.address, code.size)) {
         error = ENOMEM;
     } else if (mmap(address, size, protection, MAP_PRIVATE | MAP_FIXED, fd, offset) == MAP_FAILED) {
         error = errno;
     } else {
-        insert_exec_range(active->exec_ranges, &active->exec_count,
-                          (arena_exec_range){
-                              .address = (uintptr_t)address,
-                              .size = DARWIN_PAGE_ROUND(size),
-                              .offset = offset,
-                          });
+        error = limit_code(code.address, code.size, &maximum);
+        code.max_protection = (uint8_t)maximum;
+        code.protection &= code.max_protection;
+        code_add(code);
+        code.port = MACH_PORT_NULL;
+        if (arena_image_range(code.address, code.size) && !arena_active_image_at(code.address)) {
+            worker_control->custom_image_mappings = true;
+        }
     }
     arena_unlock();
+    if (code.port) {
+        mach_port_deallocate(mach_task_self(), code.port);
+    }
     return error;
 }
+DARWIN_ENTRY(arena_map_code)
 
-void arena_undo_image_code(uint64_t image_id, uintptr_t address) {
+kern_return_t arena_protect_code(uintptr_t address, size_t size, bool set_maximum, vm_prot_t protection) {
+    worker_taint();
     arena_lock();
-    arena_active_image *active = find_active_by_id(image_id);
-    if (active) {
-        for (size_t index = 0; index < active->exec_count; ++index) {
-            if (active->exec_ranges[index].address == address) {
-                memmove(&active->exec_ranges[index], &active->exec_ranges[index + 1],
-                        (active->exec_count - index - 1) * sizeof(*active->exec_ranges));
-                --active->exec_count;
-                break;
+    kern_return_t result = KERN_SUCCESS;
+    code_range part;
+    for (uintptr_t cursor = address; result == KERN_SUCCESS && code_part(&cursor, address + size, &part);) {
+        result = code_check(&part, set_maximum, protection);
+    }
+    if (result == KERN_SUCCESS) {
+        result = mach_vm_protect(mach_task_self(), address, size, set_maximum, protection);
+    }
+    if (result == KERN_SUCCESS) {
+        code_range *code = code_split(address, size);
+        for (; code < code_end() && code->address < address + size; ++code) {
+            if (set_maximum) {
+                code->max_protection = protection & VM_PROT_ALL;
+                code->protection &= code->max_protection;
+                continue;
+            }
+            code->protection = protection & VM_PROT_ALL;
+            code->modified |= (protection & VM_PROT_WRITE) != 0;
+            if (protection & VM_PROT_COPY) {
+                code->max_protection = VM_PROT_ALL;
             }
         }
+        code_join(address, size);
     }
+    arena_unlock();
+    return result;
+}
+
+void arena_copy_code(uintptr_t source, size_t size, uintptr_t target) {
+    uintptr_t start = source & ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
+    arena_lock();
+    code_copy(start, DARWIN_PAGE_ROUND(source + size - start), target & ~(uintptr_t)(DARWIN_PAGE_SIZE - 1));
     arena_unlock();
 }
 
-int arena_commit_persistent_image(uint64_t image_id, const arena_source_key *key, int code_fd, off_t data_offset) {
-    mach_port_t port = MACH_PORT_NULL;
-    if (fileport_makeport(code_fd, &port) != 0) {
+int arena_commit_image(uint64_t image_id, const arena_source_key *key, int fd) {
+    known_image image = {.image_id = image_id, .has_source_key = true, .source_key = *key};
+    if (fileport_makeport(fd, &image.port) != 0) {
         return errno;
     }
     arena_lock();
-    const arena_active_image *active = find_active_by_id(image_id);
-    persistent_image *existing = find_persistent_by_id(image_id);
-    int error = 0;
-    if (!active) {
-        error = ENOENT;
-    } else if (existing) {
-        existing->source_key = *key;
-        existing->has_source_key = true;
-        existing->data_offset = data_offset;
-        if (existing->signed_fileport == MACH_PORT_NULL) {
-            existing->signed_fileport = port;
-            port = MACH_PORT_NULL;
+    const worker_state *control = worker_control;
+    for (size_t index = 0; index < control->active_image_count; ++index) {
+        if (control->active_images[index].image_id == image_id) {
+            image.base = control->active_images[index].base;
+            image.size = control->active_images[index].size;
         }
-    } else if (persistent_image_count == PERSISTENT_IMAGES_MAX) {
-        worker_taint();
-        record_overflow_port(image_id, &port);
-    } else {
-        persistent_image *entry = &persistent_images[persistent_image_count++];
-        *entry = (persistent_image){
-            .image_id = active->image_id,
-            .base = active->base,
-            .size = active->size,
-            .has_source_key = true,
-            .source_key = *key,
-            .exec_count = active->exec_count,
-            .data_offset = data_offset,
-            .signed_fileport = port,
-        };
-        memcpy(entry->exec_ranges, active->exec_ranges, active->exec_count * sizeof(*entry->exec_ranges));
-        port = MACH_PORT_NULL;
     }
+    int error = add_known(image);
     arena_unlock();
-    if (MACH_PORT_VALID(port)) {
-        mach_port_deallocate(mach_task_self(), port);
-    }
     return error;
 }
-
-int arena_record_image_port(uint64_t image_id, int code_fd) {
-    mach_port_t port = MACH_PORT_NULL;
-    if (fileport_makeport(code_fd, &port) != 0) {
-        return errno;
-    }
-    arena_lock();
-    record_overflow_port(image_id, &port);
-    arena_unlock();
-    if (MACH_PORT_VALID(port)) {
-        mach_port_deallocate(mach_task_self(), port);
-    }
-    return 0;
-}
+DARWIN_ENTRY(arena_commit_image)
 
 int arena_dup_cached_fd(uint64_t image_id) {
     arena_lock();
-    mach_port_t port = arena_active_image_port(image_id);
-    int fd = MACH_PORT_VALID(port) ? fileport_makefd(port) : -1;
+    int fd = fileport_makefd(find_known(image_id)->port);
     arena_unlock();
-    return fd >= 0 ? darwin_fd_private(fd) : -1;
+    return darwin_fd_private(fd);
 }
+DARWIN_ENTRY(arena_dup_cached_fd)
 
 void arena_release_image(uintptr_t base, size_t size) {
     arena_lock();
@@ -566,184 +475,153 @@ void arena_release_image(uintptr_t base, size_t size) {
             memmove(&control->active_images[index], &control->active_images[index + 1],
                     (control->active_image_count - index - 1) * sizeof(*control->active_images));
             --control->active_image_count;
-            clear_except_exec((uintptr_t)image.base, (size_t)image.size, image.exec_ranges, image.exec_count);
+            release_or_exit(nullptr, image.base, image.size);
             arena_unlock();
             return;
         }
     }
-    size_t length = DARWIN_PAGE_ROUND(size);
-    if (size && length >= size && arena_data_range(base, length)) {
-        arena_exec_range exec_ranges[CONTROL_CODE_MAPPINGS];
-        size_t exec_count = 0;
-        for (size_t index = 0; index < control->code_count; ++index) {
-            const code_mapping *mapping = &control->code[index];
-            if (mapping->address >= base && mapping->address + mapping->size <= base + length) {
-                size_t pos = exec_count;
-                while (pos > 0 && exec_ranges[pos - 1].address > mapping->address) {
-                    exec_ranges[pos] = exec_ranges[pos - 1];
-                    --pos;
-                }
-                exec_ranges[pos] =
-                    (arena_exec_range){.address = mapping->address, .size = mapping->size, .offset = mapping->offset};
-                ++exec_count;
-            }
-        }
-        forget_code(base, length);
-        uintptr_t cursor = base;
-        uintptr_t end = base + length;
-        for (size_t index = 0; index < exec_count; ++index) {
-            uintptr_t exec_start = (uintptr_t)exec_ranges[index].address;
-            uintptr_t exec_end = exec_start + (size_t)exec_ranges[index].size;
-            if (exec_start > cursor) {
-                clear_or_exit(cursor, exec_start - cursor);
-                mark(&control->data, page_index(&control->data, cursor), (exec_start - cursor) / DARWIN_PAGE_SIZE,
-                     false);
-            }
-            if (exec_end > cursor) {
-                cursor = exec_end;
-            }
-        }
-        if (cursor < end) {
-            clear_or_exit(cursor, end - cursor);
-            mark(&control->data, page_index(&control->data, cursor), (end - cursor) / DARWIN_PAGE_SIZE, false);
-        }
-    }
     arena_unlock();
+    arena_munmap((void *)base, size);
 }
+DARWIN_ENTRY(arena_release_image)
 
-bool arena_is_active_code(uint64_t address) {
+const arena_active_image *arena_active_image_at(uint64_t address) {
     const worker_state *control = worker_control;
     for (size_t index = 0; index < control->active_image_count; ++index) {
         const arena_active_image *image = &control->active_images[index];
-        for (size_t seg = 0; seg < image->exec_count; ++seg) {
-            const arena_exec_range *range = &image->exec_ranges[seg];
-            if (address - range->address < range->size) {
-                return true;
-            }
+        if (address - image->base < image->size) {
+            return image;
         }
     }
-    for (size_t index = 0; index < control->code_count; ++index) {
-        const code_mapping *mapping = &control->code[index];
-        if (address - mapping->address < mapping->size) {
-            return true;
-        }
-    }
-    return false;
+    return nullptr;
 }
 
-mach_port_t arena_active_image_port(uint64_t image_id) {
-    const persistent_image *item = find_persistent_by_id(image_id);
-    if (item && MACH_PORT_VALID(item->signed_fileport)) {
-        return item->signed_fileport;
+bool arena_image_complete(const arena_active_image *image) {
+    if (!find_known(image->image_id) || !is_original(image->base, image->size)) {
+        return false;
     }
-    for (size_t index = 0; index < overflow_port_count; ++index) {
-        if (overflow_ports[index].image_id == image_id) {
-            return overflow_ports[index].port;
+    for (const code_range *code = code_find(image->base);
+         code < code_end() && code->address < image->base + image->size; ++code) {
+        if (!code->used) {
+            return false;
         }
     }
-    return MACH_PORT_NULL;
+    return true;
 }
 
-int arena_fork_restore_code(uint64_t image_id, uint64_t slot_base, uint64_t slot_size, uint64_t address, uint64_t size,
-                            off_t offset, int protection, mach_port_t *port_slot, char **error_message) {
+bool arena_has_code(uint64_t address, uint64_t size) {
     arena_lock();
-    persistent_image *cached = find_persistent_by_id(image_id);
-    if (cached && has_exec_range(cached->exec_ranges, cached->exec_count, address, size)) {
-        if (cached->signed_fileport == MACH_PORT_NULL && MACH_PORT_VALID(*port_slot)) {
-            cached->signed_fileport = *port_slot;
-            *port_slot = MACH_PORT_NULL;
-        }
-        arena_unlock();
-        return 0;
-    }
-    int fd = fileport_makefd(*port_slot);
-    if (fd < 0) {
-        int error = errno;
-        arena_unlock();
-        darwin_set_error(error_message, "fileport_makefd (code) at 0x%llx size 0x%llx (prot 0x%x): %s (%d)", address,
-                         size, (unsigned)protection, strerror(error), error);
-        return error;
-    }
-    void *result = mmap((void *)address, size, protection, MAP_PRIVATE | MAP_FIXED, fd, offset);
-    int error = result == MAP_FAILED ? errno : 0;
-    close(fd);
-    if (error) {
-        arena_unlock();
-        darwin_set_error(error_message, "mmap (code) at 0x%llx size 0x%llx offset 0x%llx (prot 0x%x): %s (%d)", address,
-                         size, (uint64_t)offset, (unsigned)protection, strerror(error), error);
-        return error;
-    }
-    if (cached) {
-        if (!insert_exec_range(cached->exec_ranges, &cached->exec_count,
-                               (arena_exec_range){.address = address, .size = size, .offset = offset})) {
-            worker_taint();
-        }
-        if (cached->signed_fileport == MACH_PORT_NULL && MACH_PORT_VALID(*port_slot)) {
-            cached->signed_fileport = *port_slot;
-            *port_slot = MACH_PORT_NULL;
-        }
-    } else if (persistent_image_count < PERSISTENT_IMAGES_MAX && slot_base != 0 &&
-               arena_image_range((uintptr_t)slot_base, (size_t)slot_size)) {
-        persistent_image *entry = &persistent_images[persistent_image_count++];
-        *entry = (persistent_image){
-            .image_id = image_id,
-            .base = slot_base,
-            .size = slot_size,
-            .has_source_key = false,
-            .exec_count = 1,
-            .data_offset = -1,
-            .signed_fileport = *port_slot,
-        };
-        entry->exec_ranges[0] = (arena_exec_range){.address = address, .size = size, .offset = offset};
-        *port_slot = MACH_PORT_NULL;
-    } else {
-        worker_taint();
-        record_overflow_port(image_id, port_slot);
-    }
+    bool found = code_overlaps(address, size);
     arena_unlock();
-    return 0;
+    return found;
 }
+DARWIN_ENTRY(arena_has_code)
 
-int arena_map_code(void *address, size_t size, int protection, int fd, off_t offset) {
-    worker_state *control = worker_control;
-    code_mapping mapping = {.address = (uintptr_t)address, .size = DARWIN_PAGE_ROUND(size), .offset = offset};
-    if (fileport_makeport(fd, &mapping.port) != 0) {
-        return errno;
-    }
-    worker_taint();
+static int restore_known(const fork_region *region) {
+    uint64_t end = region->address + region->size;
+    code_range *code = code_split(region->address, region->size);
+    uint64_t address = region->address;
     int error = 0;
-    arena_lock();
-    if (control->code_count == CONTROL_CODE_MAPPINGS) {
-        error = ENOMEM;
-    } else if (mmap(address, size, protection, MAP_PRIVATE | MAP_FIXED, fd, offset) == MAP_FAILED) {
-        error = errno;
-    } else {
-        control->code[control->code_count++] = mapping;
+    for (; !error && address < end; ++code) {
+        vm_prot_t maximum = region->max_protection;
+        if (code == code_end() || code->address != address || code->kind != CODE_FILE || code->modified ||
+            (region->protection & ~code->max_protection)) {
+            error = EEXIST;
+        } else if (code->protection != region->protection &&
+                   mprotect((void *)code->address, code->size, region->protection) != 0) {
+            error = errno;
+        } else if (code->max_protection != maximum && limit_code(code->address, code->size, &maximum) != 0) {
+            error = EACCES;
+        } else {
+            code->protection = (uint8_t)region->protection;
+            code->max_protection = (uint8_t)maximum;
+            code->used = true;
+            address += code->size;
+        }
     }
-    arena_unlock();
-    if (error) {
-        mach_port_deallocate(mach_task_self(), mapping.port);
-    }
+    code_join(region->address, region->size);
     return error;
 }
 
-static void release(arena_page_map *map, uintptr_t address, size_t size) {
-    forget_code(address, size);
-    if (!clear_range(address, size)) {
-        worker_taint();
-        return;
+static int restore_new(const fork_region *region, mach_port_t port) {
+    int fd = fileport_makefd(port);
+    if (fd < 0) {
+        return errno;
     }
-    mark(map, page_index(map, address), size / DARWIN_PAGE_SIZE, false);
+    int error = 0;
+    vm_prot_t maximum = region->max_protection;
+    if (mmap((void *)region->address, region->size, region->protection, MAP_PRIVATE | MAP_FIXED, fd,
+             (off_t)region->offset) == MAP_FAILED) {
+        error = errno;
+    } else if (mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS) {
+        error = EAGAIN;
+    } else {
+        error = limit_code(region->address, region->size, &maximum);
+        code_add((code_range){.address = region->address,
+                              .size = region->size,
+                              .kind = CODE_FILE,
+                              .used = true,
+                              .protection = (uint8_t)region->protection,
+                              .max_protection = (uint8_t)maximum,
+                              .port = port,
+                              .offset = (int64_t)region->offset});
+    }
+    close(fd);
+    return error;
 }
+
+int arena_restore_code(const fork_region *region, mach_port_t port, char **error_message) {
+    arena_lock();
+    const known_image *known = region->image_id ? find_known(region->image_id) : nullptr;
+    int error = !code_overlaps(region->address, region->size) ? restore_new(region, port)
+                : known                                       ? restore_known(region)
+                                                              : EEXIST;
+    if (!error && region->complete && !known) {
+        error =
+            mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS
+                ? add_known((known_image){
+                      .image_id = region->image_id, .base = region->slot_base, .size = region->slot_size, .port = port})
+                : EAGAIN;
+    }
+    arena_unlock();
+    if (error) {
+        char description[DARWIN_ERROR_MAX];
+        strerror_r(error, description, sizeof(description));
+        darwin_set_error(error_message, "map code at 0x%llx size 0x%llx offset 0x%llx (prot 0x%x): %s (%d)",
+                         region->address, region->size, region->offset, (unsigned)region->protection, description,
+                         error);
+    }
+    return error;
+}
+DARWIN_ENTRY(arena_restore_code)
+
+int arena_restore_jit(const fork_region *region) {
+    arena_lock();
+    int error = code_overlaps(region->address, region->size) ? EEXIST : 0;
+    if (!error) {
+        code_add((code_range){.address = region->address,
+                              .size = region->size,
+                              .kind = CODE_JIT,
+                              .used = true,
+                              .protection = (uint8_t)region->protection,
+                              .max_protection = region->max_protection,
+                              .start = region->start,
+                              .map_jit = region->map_jit});
+    }
+    arena_unlock();
+    return error;
+}
+DARWIN_ENTRY(arena_restore_jit)
 
 static void reset_map(arena_page_map *map) {
     if (map->high_water) {
-        size_t size = map->high_water * DARWIN_PAGE_SIZE;
-        forget_code(map->base, size);
-        clear_or_exit(map->base, size);
-        memset(map->pages, 0, ((map->high_water + 63) / 64) * sizeof(*map->pages));
+        uintptr_t end = map->base + map->high_water * DARWIN_PAGE_SIZE;
+        release_or_exit(map, map->base, end - map->base);
         map->cursor = 0;
         map->high_water = 0;
+        for (const code_range *code = code_find(map->base); code < code_end() && code->address < end; ++code) {
+            map->high_water = page_index(map, code->address + code->size);
+        }
     }
 }
 
@@ -751,12 +629,14 @@ void arena_reset(void) {
     worker_state *control = worker_control;
     for (size_t index = 0; index < control->active_image_count; ++index) {
         const arena_active_image *image = &control->active_images[index];
-        clear_except_exec((uintptr_t)image->base, (size_t)image->size, image->exec_ranges, image->exec_count);
+        release_or_exit(nullptr, image->base, image->size);
     }
     control->active_image_count = 0;
+    control->custom_image_mappings = false;
     reset_map(&control->data);
     reset_map(&control->files);
 }
+DARWIN_ENTRY(arena_reset)
 
 bool arena_claim(uintptr_t address, size_t size) {
     if (!size) {
@@ -770,6 +650,9 @@ bool arena_claim(uintptr_t address, size_t size) {
     }
     if (arena_image_overlaps(start, length)) {
         worker_taint();
+        arena_lock();
+        worker_control->custom_image_mappings = true;
+        arena_unlock();
         return false;
     }
     arena_page_map *map = map_for(start, length);
@@ -794,21 +677,27 @@ void *arena_mmap_host(void *hint, size_t size, int protection, int flags, int fd
         address &= ~(uintptr_t)(DARWIN_PAGE_SIZE - 1);
     } else if (arena_image_overlaps(address, length)) {
         worker_taint();
-        if (arena_image_range(address, length)) {
-            return mmap((void *)address, size, protection, flags, fd, offset);
-        }
+        void *result = MAP_FAILED;
         errno = ENOMEM;
-        return MAP_FAILED;
+        arena_lock();
+        if (arena_image_range(address, length) && !code_overlaps(address, length)) {
+            worker_control->custom_image_mappings = true;
+            result = mmap((void *)address, size, protection, flags, fd, offset);
+        }
+        arena_unlock();
+        return result;
     }
     arena_page_map *map = map_for(address, length);
     if (fixed && !map) {
         errno = ENOMEM;
         return MAP_FAILED;
     }
-    if ((protection & PROT_EXEC) != 0) {
-        worker_taint();
-    }
     arena_lock();
+    if (fixed && code_overlaps(address, length)) {
+        arena_unlock();
+        errno = ENOMEM;
+        return MAP_FAILED;
+    }
     size_t count = length / DARWIN_PAGE_SIZE;
     size_t page = map ? page_index(map, address) : 0;
     if (map && (fixed || next_page(map, page, page + count, true) == page + count)) {
@@ -845,12 +734,10 @@ void *arena_mmap(void *hint, size_t size, int protection, int flags, int fd, off
     }
     return arena_mmap_host(hint, size, protection, flags, fd, offset);
 }
+DARWIN_ENTRY(arena_mmap)
 
 void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flags) {
     size_t length = DARWIN_PAGE_ROUND(size);
-    if ((protection & PROT_EXEC) != 0) {
-        worker_taint();
-    }
     arena_lock();
     arena_page_map *map = &worker_control->data;
     uintptr_t address = length >= size && length ? allocate(map, length, alignment) : 0;
@@ -867,6 +754,7 @@ void *arena_mmap_aligned(size_t size, size_t alignment, int protection, int flag
     }
     return result;
 }
+DARWIN_ENTRY(arena_mmap_aligned)
 
 int arena_munmap(void *start, size_t size) {
     uintptr_t address = (uintptr_t)start;
@@ -882,7 +770,10 @@ int arena_munmap(void *start, size_t size) {
     if (arena_image_overlaps(address, length)) {
         worker_taint();
         if (arena_image_range(address, length)) {
-            return clear_range(address, length) ? 0 : -1;
+            arena_lock();
+            bool released = release(nullptr, address, length);
+            arena_unlock();
+            return released ? 0 : -1;
         }
         errno = EINVAL;
         return -1;
@@ -893,10 +784,11 @@ int arena_munmap(void *start, size_t size) {
         return -1;
     }
     arena_lock();
-    release(map, address, length);
+    bool released = release(map, address, length);
     arena_unlock();
-    return 0;
+    return released ? 0 : -1;
 }
+DARWIN_ENTRY(arena_munmap)
 
 static bool region_empty(mach_vm_address_t address) {
     mach_vm_size_t size;
@@ -946,9 +838,13 @@ static void enumerate_map(const arena_page_map *map, void (^visit)(const arena_r
 void arena_enumerate(void (^visit)(const arena_region *region)) {
     enumerate(ARENA_VARIABLES, ARENA_PROGRAM, visit);
     const worker_state *control = worker_control;
-    for (size_t index = 0; index < control->active_image_count; ++index) {
-        const arena_active_image *image = &control->active_images[index];
-        enumerate(image->base, image->base + image->size, visit);
+    if (control->custom_image_mappings) {
+        enumerate(ARENA_PROGRAM, arena_data, visit);
+    } else {
+        for (size_t index = 0; index < control->active_image_count; ++index) {
+            const arena_active_image *image = &control->active_images[index];
+            enumerate(image->base, image->base + image->size, visit);
+        }
     }
     enumerate_map(&control->data, visit);
     enumerate_map(&control->files, visit);

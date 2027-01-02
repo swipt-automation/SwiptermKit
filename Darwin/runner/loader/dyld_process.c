@@ -6,6 +6,7 @@
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/namespace.h"
 
 #include <Block.h>
@@ -118,7 +119,7 @@ static kern_return_t read_directory(task_read_t task, const darwin_slot *slot, u
         return KERN_SUCCESS;
     }
     size_t size = list_size(state.count);
-    image_list *copy = malloc(size);
+    image_list *copy = runtime_malloc(size);
     if (!copy) {
         return KERN_RESOURCE_SHORTAGE;
     }
@@ -132,7 +133,7 @@ static kern_return_t read_directory(task_read_t task, const darwin_slot *slot, u
             return KERN_SUCCESS;
         }
     }
-    free(copy);
+    runtime_free(copy);
     return error == KERN_SUCCESS || address != slot->dyld_info ? KERN_ABORTED : error;
 }
 
@@ -145,7 +146,7 @@ static image_list *shim__dyld_process_info_create(task_read_t task, uint64_t tim
             darwin_loader_lock();
             if (timestamp != published->state.timestamp) {
                 size_t size = list_size(published->state.count);
-                copy = malloc(size);
+                copy = runtime_malloc(size);
                 if (copy) {
                     memcpy(copy, published, size);
                 } else {
@@ -174,7 +175,7 @@ DARWIN_SHIM(_dyld_process_info_retain)
 
 static void shim__dyld_process_info_release(image_list *info) {
     if (!--info->references) {
-        free(info);
+        runtime_free(info);
     }
 }
 DARWIN_SHIM(_dyld_process_info_release)
@@ -237,7 +238,7 @@ static process *shim_dyld_process_create_for_task(task_read_t task, kern_return_
     kern_return_t error = task_slot(task, &slot);
     process *result = nullptr;
     if (error == KERN_SUCCESS) {
-        result = malloc(sizeof(*result));
+        result = runtime_malloc(sizeof(*result));
         if (!result) {
             error = KERN_RESOURCE_SHORTAGE;
         } else {
@@ -245,7 +246,7 @@ static process *shim_dyld_process_create_for_task(task_read_t task, kern_return_
             if (error == KERN_SUCCESS) {
                 result->task = task;
             } else {
-                free(result);
+                runtime_free(result);
                 result = nullptr;
             }
         }
@@ -301,7 +302,7 @@ typedef struct {
 } image_view;
 
 static image_view *image_create(const image_info *record) {
-    image_view *image = calloc(1, sizeof(*image));
+    image_view *image = runtime_calloc(1, sizeof(*image));
     image->references = 1;
     image->record = *record;
     return image;
@@ -312,7 +313,7 @@ static void image_release(image_view *image) {
         if (image->backing.file) {
             darwin_fd_unmap(image->backing.file, image->backing.file_size);
         }
-        free(image);
+        runtime_free(image);
     }
 }
 
@@ -474,7 +475,7 @@ static bool image_content(image_view *image, const char *segment, const char *se
         const void *start = bytes ? image->backing.slice + s->fileoff + offset : nullptr;
         void *buffer = nullptr;
         if (bytes < size) {
-            buffer = calloc(1, size);
+            buffer = runtime_calloc(1, size);
             if (!buffer) {
                 return false;
             }
@@ -484,7 +485,7 @@ static bool image_content(image_view *image, const char *segment, const char *se
             start = buffer;
         }
         callback(start, s->vmaddr + slide + offset, size);
-        free(buffer);
+        runtime_free(buffer);
         found = true;
         return false;
     });
@@ -681,7 +682,7 @@ static void subscription_free(subscription *sub) {
     Block_release(sub->image);
     Block_release(sub->ended);
     Block_release(sub->notify);
-    free(sub);
+    runtime_free(sub);
 }
 
 // Handles the next event of another process. Returns false once that has ended.
@@ -743,7 +744,7 @@ static subscription *subscribe(process *owner, task_read_t task, dispatch_queue_
     kern_return_t error = task_slot(task, &slot);
     subscription *sub = nullptr;
     if (error == KERN_SUCCESS) {
-        sub = calloc(1, sizeof(*sub));
+        sub = runtime_calloc(1, sizeof(*sub));
         error = !sub ? KERN_RESOURCE_SHORTAGE : slot == darwin_self ? KERN_SUCCESS : watch(sub, task);
         if (error == KERN_SUCCESS) {
             dispatch_retain(queue);
@@ -755,7 +756,7 @@ static subscription *subscribe(process *owner, task_read_t task, dispatch_queue_
             sub->next = subscriptions;
             subscriptions = sub;
         } else {
-            free(sub);
+            runtime_free(sub);
             sub = nullptr;
         }
     }
@@ -765,54 +766,74 @@ static subscription *subscribe(process *owner, task_read_t task, dispatch_queue_
     return sub;
 }
 
-static void unsubscribe(process *owner, uint32_t handle) {
-    subscription **link = &subscriptions;
+// The caller cancels what this returns once it no longer holds the lock.
+static subscription *unsubscribe(process *owner, uint32_t handle) {
+    subscription **link = &subscriptions, *removed = nullptr;
     while (*link) {
         subscription *sub = *link;
         if (sub->owner == owner && (!handle || sub->handle == handle)) {
             *link = sub->next;
-            if (sub->source) {
-                dispatch_source_cancel(sub->source);
-            } else {
-                subscription_free(sub);
-            }
+            sub->next = removed;
+            removed = sub;
         } else {
             link = &sub->next;
+        }
+    }
+    return removed;
+}
+
+static void cancel(subscription *removed) {
+    while (removed) {
+        subscription *sub = removed;
+        removed = sub->next;
+        if (sub->source) {
+            dispatch_source_cancel(sub->source);
+        } else {
+            subscription_free(sub);
         }
     }
 }
 
 static void shim_dyld_process_dispose(process *p) {
     darwin_loader_lock();
-    unsubscribe(p, 0);
+    subscription *removed = unsubscribe(p, 0);
     darwin_loader_unlock();
+    cancel(removed);
     mach_port_deallocate(mach_task_self(), p->task);
-    free(p);
+    runtime_free(p);
 }
 DARWIN_SHIM(dyld_process_dispose)
 
 static subscription *shim__dyld_process_info_notify(task_read_t task, dispatch_queue_t queue,
                                                     legacy_notification notify, dispatch_block_t ended,
                                                     kern_return_t *kr) {
+    notify = Block_copy(notify);
+    ended = ended ? Block_copy(ended) : nullptr;
     darwin_loader_lock();
     subscription *sub = subscribe(nullptr, task, queue, kr);
     if (sub) {
-        sub->legacy = Block_copy(notify);
-        sub->ended = ended ? Block_copy(ended) : nullptr;
+        sub->legacy = notify;
+        sub->ended = ended;
         if (sub->port) {
             listen_events(sub);
         }
     }
     darwin_loader_unlock();
+    if (!sub) {
+        Block_release(notify);
+        Block_release(ended);
+    }
     return sub;
 }
 DARWIN_SHIM(_dyld_process_info_notify)
 
 static void shim__dyld_process_info_notify_main(subscription *sub, dispatch_block_t callback) {
+    callback = Block_copy(callback);
     darwin_loader_lock();
-    Block_release(sub->notify);
-    sub->notify = Block_copy(callback);
+    dispatch_block_t previous = sub->notify;
+    sub->notify = callback;
     darwin_loader_unlock();
+    Block_release(previous);
 }
 DARWIN_SHIM(_dyld_process_info_notify_main)
 
@@ -825,10 +846,9 @@ DARWIN_SHIM(_dyld_process_info_notify_retain)
 
 static void shim__dyld_process_info_notify_release(subscription *sub) {
     darwin_loader_lock();
-    if (!--sub->references) {
-        unsubscribe(nullptr, sub->handle);
-    }
+    subscription *removed = --sub->references ? nullptr : unsubscribe(nullptr, sub->handle);
     darwin_loader_unlock();
+    cancel(removed);
 }
 DARWIN_SHIM(_dyld_process_info_notify_release)
 
@@ -864,11 +884,12 @@ static kern_return_t replay(subscription *sub, image_notification notify) {
 
 static uint32_t shim_dyld_process_register_for_image_notifications(process *p, kern_return_t *kr,
                                                                    dispatch_queue_t queue, image_notification notify) {
+    image_notification copy = Block_copy(notify);
     darwin_loader_lock();
-    subscription *sub = subscribe(p, p->task, queue, kr);
+    subscription *sub = subscribe(p, p->task, queue, kr), *removed = nullptr;
     uint32_t handle = 0;
     if (sub) {
-        sub->image = Block_copy(notify);
+        sub->image = copy;
         handle = sub->handle;
         bool other = sub->port != MACH_PORT_NULL;
         if (other) {
@@ -879,7 +900,7 @@ static uint32_t shim_dyld_process_register_for_image_notifications(process *p, k
             darwin_loader_lock();
         }
         if (error != KERN_SUCCESS) {
-            unsubscribe(p, handle);
+            removed = unsubscribe(p, handle);
             handle = 0;
         } else if (other) {
             listen_events(sub);
@@ -889,32 +910,41 @@ static uint32_t shim_dyld_process_register_for_image_notifications(process *p, k
         }
     }
     darwin_loader_unlock();
+    cancel(removed);
+    if (!sub) {
+        Block_release(copy);
+    }
     return handle;
 }
 DARWIN_SHIM(dyld_process_register_for_image_notifications)
 
 static uint32_t shim_dyld_process_register_for_event_notification(process *p, kern_return_t *kr, uint32_t event,
                                                                   dispatch_queue_t queue, dispatch_block_t notify) {
+    notify = Block_copy(notify);
     darwin_loader_lock();
     subscription *sub = subscribe(p, p->task, queue, kr);
     uint32_t handle = 0;
     if (sub) {
         sub->event = event;
-        sub->notify = Block_copy(notify);
+        sub->notify = notify;
         handle = sub->handle;
         if (sub->port) {
             listen_events(sub);
         }
     }
     darwin_loader_unlock();
+    if (!sub) {
+        Block_release(notify);
+    }
     return handle;
 }
 DARWIN_SHIM(dyld_process_register_for_event_notification)
 
 static void shim_dyld_process_unregister_for_notification(process *p, uint32_t handle) {
     darwin_loader_lock();
-    unsubscribe(p, handle);
+    subscription *removed = unsubscribe(p, handle);
     darwin_loader_unlock();
+    cancel(removed);
 }
 DARWIN_SHIM(dyld_process_unregister_for_notification)
 
@@ -944,7 +974,7 @@ void darwin_dyld_added(darwin_image *const *images, size_t count, bool initial) 
     size_t start = published ? published->state.count : 0;
     if (start + count > capacity) {
         capacity = MAX(capacity * 2, start + count);
-        published = realloc(published, list_size(capacity));
+        published = runtime_realloc(published, list_size(capacity));
     }
     if (initial) {
         published->references = 0;
@@ -969,7 +999,7 @@ void darwin_dyld_removed(darwin_image *const *images, size_t count) {
     }
     darwin_self->dyld_info = LIST_CHANGES;
     uint64_t timestamp = mach_absolute_time();
-    image_info *gone = malloc(count * sizeof(*gone));
+    image_info *gone = runtime_malloc(count * sizeof(*gone));
     size_t removed = 0;
     for (size_t i = 0; i < published->state.count; ++i) {
         image_info *record = &published->images[i];
@@ -988,7 +1018,7 @@ void darwin_dyld_removed(darwin_image *const *images, size_t count) {
     darwin_self->dyld_info = (uintptr_t)published;
     if (gone) {
         broadcast_images(gone, removed, false, timestamp);
-        free(gone);
+        runtime_free(gone);
     }
 }
 

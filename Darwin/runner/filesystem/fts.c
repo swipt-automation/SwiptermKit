@@ -75,6 +75,7 @@
 #include "runner/filesystem/filesystem.h"
 #include "runner/loader/image.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 
 #include <Block.h>
 #include <errno.h>
@@ -133,7 +134,7 @@ static FTSENT *entry_alloc(FTS *sp, const char *name, size_t length) {
     if (!ISSET(FTS_NOSTAT)) {
         size += sizeof(struct stat) + ALIGNBYTES;
     }
-    FTSENT *p = calloc(1, size);
+    FTSENT *p = runtime_calloc(1, size);
     if (p == nullptr) {
         return nullptr;
     }
@@ -152,7 +153,7 @@ static void entry_free(FTSENT *p) {
     if (p->fts_symfd >= 0) {
         darwin_close_keep_errno(p->fts_symfd);
     }
-    free(p);
+    runtime_free(p);
 }
 
 static void list_free(FTSENT *head) {
@@ -167,14 +168,14 @@ static void list_free(FTSENT *head) {
 static bool path_grow(FTS *sp, size_t more) {
     size_t length = (size_t)sp->fts_pathlen + more + 256;
     if (length >= USHRT_MAX) {
-        free(sp->fts_path);
+        runtime_free(sp->fts_path);
         sp->fts_path = nullptr;
         errno = ENAMETOOLONG;
         return false;
     }
-    char *grown = realloc(sp->fts_path, length);
+    char *grown = runtime_realloc(sp->fts_path, length);
     if (grown == nullptr) {
-        free(sp->fts_path);
+        runtime_free(sp->fts_path);
         sp->fts_path = nullptr;
         return false;
     }
@@ -206,9 +207,9 @@ static void path_adjust(FTS *sp, FTSENT *head) {
 static FTSENT *entry_sort(FTS *sp, FTSENT *head, int count) {
     if (count > sp->fts_nitems) {
         int capacity = count + 40;
-        FTSENT **grown = realloc(sp->fts_array, (size_t)capacity * sizeof(FTSENT *));
+        FTSENT **grown = runtime_realloc(sp->fts_array, (size_t)capacity * sizeof(FTSENT *));
         if (grown == nullptr) {
-            free(sp->fts_array);
+            runtime_free(sp->fts_array);
             sp->fts_array = nullptr;
             sp->fts_nitems = 0;
             return head;
@@ -608,12 +609,12 @@ fail_roots:
     list_free(root);
     entry_free(parent);
 fail_path:
-    free(sp->fts_path);
+    runtime_free(sp->fts_path);
 fail_stream:
     if (ISSET(FTS_BLOCK_COMPAR)) {
         Block_release(sp->fts_compar_b);
     }
-    free(sp);
+    runtime_free(sp);
     return nullptr;
 }
 
@@ -625,7 +626,7 @@ FTS *shim_fts_open(char *const *argv, int options, entry_compare compare) {
     if ((options & FTS_NOSTAT_TYPE) != 0) {
         options |= FTS_NOSTAT;
     }
-    FTS *sp = calloc(1, sizeof(FTS));
+    FTS *sp = runtime_calloc(1, sizeof(FTS));
     if (sp == nullptr) {
         return nullptr;
     }
@@ -643,7 +644,7 @@ FTS *shim_fts_open_b(char *const *argv, int options, entry_compare_block compare
     if ((options & FTS_NOSTAT_TYPE) != 0) {
         options |= FTS_NOSTAT;
     }
-    FTS *sp = calloc(1, sizeof(FTS));
+    FTS *sp = runtime_calloc(1, sizeof(FTS));
     if (sp == nullptr) {
         return nullptr;
     }
@@ -681,8 +682,8 @@ int shim_fts_close(FTS *sp) {
     if (sp->fts_child != nullptr) {
         list_free(sp->fts_child);
     }
-    free(sp->fts_array);
-    free(sp->fts_path);
+    runtime_free(sp->fts_array);
+    runtime_free(sp->fts_path);
     if (ISSET(FTS_BLOCK_COMPAR)) {
         Block_release(sp->fts_compar_b);
     }
@@ -699,7 +700,7 @@ int shim_fts_close(FTS *sp) {
         }
         errno = saved;
     }
-    free(sp);
+    runtime_free(sp);
     return result;
 }
 DARWIN_SHIM(fts_close)
@@ -978,7 +979,7 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
             goto done;
         }
         if (cwd >= 0) {
-            char *directory = strdup(cur->fts_path);
+            char *directory = runtime_strdup(cur->fts_path);
             if (directory == nullptr) {
                 result = -1;
                 goto done;
@@ -987,7 +988,7 @@ static int walk(const char *path, int (*old_function)(const char *, const struct
                 directory[cur->fts_pathlen - cur->fts_namelen] = '\0';
             }
             int changed = shim_chdir(directory);
-            free(directory);
+            runtime_free(directory);
             if (changed < 0) {
                 if (cur->fts_pathlen == cur->fts_namelen && kind == FTW_DNR) {
                     errno = EMFILE;

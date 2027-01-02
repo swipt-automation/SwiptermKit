@@ -4,6 +4,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/sandbox/sandbox.h"
 #include "runner/shim.h"
+#include "shared/copy.h"
 #include "shared/fs_client.h"
 #include "shared/volume.h"
 
@@ -14,6 +15,7 @@
 #include <sys/acl.h>
 #include <sys/kauth.h>
 #include <sys/xattr.h>
+#include <unistd.h>
 
 static bool xattr_resolve(const char *path, int options, bool changing, darwin_node *node) {
     darwin_access access = changing ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ;
@@ -28,37 +30,41 @@ static bool xattr_resolve(const char *path, int options, bool changing, darwin_n
                         darwin_node_access(node, R_OK, true) == 0);
 }
 
-ssize_t shim_getxattr(const char *path, const char *name, void *value, size_t size, uint32_t position, int options) {
+ssize_t shim_getxattr(const char *path, const char *given, void *value, size_t size, uint32_t position, int options) {
     DARWIN_NODE(node);
-    return xattr_resolve(path, options, false, &node)
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && xattr_resolve(path, options, false, &node)
                ? darwin_node_ops(&node)->getxattr(&node, -1, name, value, size, position, options)
                : -1;
 }
-DARWIN_SHIM(getxattr)
+DARWIN_CALL(getxattr)
 
-ssize_t shim_fgetxattr(int fd, const char *name, void *value, size_t size, uint32_t position, int options) {
+ssize_t shim_fgetxattr(int fd, const char *given, void *value, size_t size, uint32_t position, int options) {
     DARWIN_NODE(node);
-    return darwin_fd_find(fd, &node, false)
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && darwin_fd_find(fd, &node, false)
                ? darwin_node_ops(&node)->getxattr(&node, fd, name, value, size, position, options)
                : -1;
 }
-DARWIN_SHIM(fgetxattr)
+DARWIN_CALL(fgetxattr)
 
-int shim_setxattr(const char *path, const char *name, const void *value, size_t size, uint32_t position, int options) {
+int shim_setxattr(const char *path, const char *given, const void *value, size_t size, uint32_t position, int options) {
     DARWIN_NODE(node);
-    return xattr_resolve(path, options, true, &node)
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && xattr_resolve(path, options, true, &node)
                ? darwin_node_ops(&node)->setxattr(&node, -1, name, value, size, position, options)
                : -1;
 }
-DARWIN_SHIM(setxattr)
+DARWIN_CALL(setxattr)
 
-int shim_fsetxattr(int fd, const char *name, const void *value, size_t size, uint32_t position, int options) {
+int shim_fsetxattr(int fd, const char *given, const void *value, size_t size, uint32_t position, int options) {
     DARWIN_NODE(node);
-    return darwin_fd_writable(fd, "file-write-xattr", &node)
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && darwin_fd_writable(fd, "file-write-xattr", &node)
                ? darwin_node_ops(&node)->setxattr(&node, fd, name, value, size, position, options)
                : -1;
 }
-DARWIN_SHIM(fsetxattr)
+DARWIN_CALL(fsetxattr)
 
 ssize_t shim_listxattr(const char *path, char *names, size_t size, int options) {
     DARWIN_NODE(node);
@@ -66,28 +72,31 @@ ssize_t shim_listxattr(const char *path, char *names, size_t size, int options) 
                ? darwin_node_ops(&node)->listxattr(&node, -1, names, size, options)
                : -1;
 }
-DARWIN_SHIM(listxattr)
+DARWIN_CALL(listxattr)
 
 ssize_t shim_flistxattr(int fd, char *names, size_t size, int options) {
     DARWIN_NODE(node);
     return darwin_fd_find(fd, &node, false) ? darwin_node_ops(&node)->listxattr(&node, fd, names, size, options) : -1;
 }
-DARWIN_SHIM(flistxattr)
+DARWIN_CALL(flistxattr)
 
-int shim_removexattr(const char *path, const char *name, int options) {
+int shim_removexattr(const char *path, const char *given, int options) {
     DARWIN_NODE(node);
-    return xattr_resolve(path, options, true, &node) ? darwin_node_ops(&node)->removexattr(&node, -1, name, options)
-                                                     : -1;
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && xattr_resolve(path, options, true, &node)
+               ? darwin_node_ops(&node)->removexattr(&node, -1, name, options)
+               : -1;
 }
-DARWIN_SHIM(removexattr)
+DARWIN_CALL(removexattr)
 
-int shim_fremovexattr(int fd, const char *name, int options) {
+int shim_fremovexattr(int fd, const char *given, int options) {
     DARWIN_NODE(node);
-    return darwin_fd_writable(fd, "file-write-xattr", &node)
+    char name[XATTR_MAXNAMELEN + 1];
+    return copyin_string(given, name, sizeof(name)) && darwin_fd_writable(fd, "file-write-xattr", &node)
                ? darwin_node_ops(&node)->removexattr(&node, fd, name, options)
                : -1;
 }
-DARWIN_SHIM(fremovexattr)
+DARWIN_CALL(fremovexattr)
 
 // MARK: - Access control lists
 
@@ -145,11 +154,9 @@ ssize_t darwin_image_get_filesec(const darwin_node *node, uint64_t ino, void *bu
         errno = EIO;
         return -1;
     }
-    if (buffer != nullptr && size >= (size_t)length) {
-        memcpy(buffer, raw, (size_t)length);
-    }
-    return length;
+    return buffer == nullptr || size < (size_t)length || copyout(raw, buffer, (size_t)length) ? length : -1;
 }
+DARWIN_ENTRY(darwin_image_get_filesec)
 
 int darwin_image_set_filesec(const darwin_node *node, const void *security, size_t size) {
     if ((node->mount->options.flags & MNT_RDONLY) != 0) {
@@ -169,7 +176,9 @@ int darwin_image_set_filesec(const darwin_node *node, const void *security, size
             errno = EINVAL;
             return -1;
         }
-        memcpy(raw, security, size);
+        if (!copyin(security, raw, size)) {
+            return -1;
+        }
         if (fsec->fsec_magic != KAUTH_FILESEC_MAGIC) {
             errno = EINVAL;
             return -1;
@@ -217,190 +226,4 @@ int darwin_image_set_filesec(const darwin_node *node, const void *security, size
     }
     return 0;
 }
-
-static acl_t image_acl_get(const darwin_node *node, acl_type_t type) {
-    if (type != ACL_TYPE_EXTENDED) {
-        errno = EINVAL;
-        return nullptr;
-    }
-    uint8_t raw[FILESEC_MAX_SIZE];
-    ssize_t length = darwin_image_get_filesec(node, 0, raw, sizeof(raw));
-    if (length < 0) {
-        return nullptr;
-    }
-    const struct kauth_filesec *fsec = (const struct kauth_filesec *)raw;
-    if (length == 0 || fsec->fsec_entrycount == 0 || fsec->fsec_entrycount == KAUTH_FILESEC_NOACL) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    return acl_copy_int_native(raw);
-}
-
-static int image_acl_set(const darwin_node *node, acl_type_t type, acl_t acl) {
-    if (type != ACL_TYPE_EXTENDED || acl == nullptr) {
-        errno = EINVAL;
-        return -1;
-    }
-    const darwin_cred *cred = darwin_cred_current();
-    if (cred->uid != 0 && cred->uid != node->host.st_uid) {
-        errno = EPERM;
-        return -1;
-    }
-    ssize_t size = acl_size(acl);
-    if (size < (ssize_t)KAUTH_FILESEC_SIZE(0) || size > (ssize_t)FILESEC_MAX_SIZE) {
-        errno = EINVAL;
-        return -1;
-    }
-    uint8_t raw[FILESEC_MAX_SIZE];
-    ssize_t copied = acl_copy_ext_native(raw, acl, size);
-    if (copied < (ssize_t)KAUTH_FILESEC_SIZE(0)) {
-        errno = EINVAL;
-        return -1;
-    }
-    return darwin_image_set_filesec(node, raw, (size_t)copied);
-}
-
-int darwin_node_copy_filesec(const darwin_node *from, int from_fd, const darwin_node *to, int to_fd) {
-    uint8_t raw[FILESEC_MAX_SIZE];
-    ssize_t length = 0;
-    if (!darwin_node_ops(from)->host_files) {
-        length = darwin_image_get_filesec(from, 0, raw, sizeof(raw));
-        if (length <= 0) {
-            return (int)length;
-        }
-    } else {
-        char host[PATH_MAX];
-        acl_t acl = from_fd >= 0                                        ? acl_get_fd_np(from_fd, ACL_TYPE_EXTENDED)
-                    : darwin_node_ops(from)->host_path(from, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
-                                                                        : nullptr;
-        if (acl == nullptr) {
-            return errno == ENOENT || errno == ENOTSUP ? 0 : -1;
-        }
-        ssize_t size = acl_size(acl);
-        length = size > 0 && size <= (ssize_t)FILESEC_MAX_SIZE ? acl_copy_ext_native(raw, acl, size) : -1;
-        acl_free(acl);
-        if (length < (ssize_t)KAUTH_FILESEC_SIZE(0)) {
-            errno = EINVAL;
-            return -1;
-        }
-    }
-    if (!darwin_node_ops(to)->host_files) {
-        return darwin_image_set_filesec(to, raw, (size_t)length);
-    }
-    const struct kauth_filesec *fsec = (const struct kauth_filesec *)raw;
-    if (fsec->fsec_entrycount == 0 || fsec->fsec_entrycount == KAUTH_FILESEC_NOACL) {
-        return 0;
-    }
-    acl_t acl = acl_copy_int_native(raw);
-    if (acl == nullptr) {
-        return -1;
-    }
-    char host[PATH_MAX];
-    int result = to_fd >= 0                                      ? acl_set_fd_np(to_fd, acl, ACL_TYPE_EXTENDED)
-                 : darwin_node_ops(to)->host_path(to, host) == 0 ? acl_set_link_np(host, ACL_TYPE_EXTENDED, acl)
-                                                                 : -1;
-    int saved = errno;
-    acl_free(acl);
-    errno = saved;
-    return result;
-}
-
-static acl_t acl_get(const char *path, bool follow, acl_type_t type) {
-    DARWIN_NODE(node);
-    if (!darwin_node_lookup(AT_FDCWD, path, follow, DARWIN_ACCESS_READ, &node)) {
-        return nullptr;
-    }
-    if (!node.exists) {
-        errno = ENOENT;
-        return nullptr;
-    }
-    if (!darwin_node_ops(&node)->host_files) {
-        return image_acl_get(&node, type);
-    }
-    char host[PATH_MAX];
-    if (darwin_node_ops(&node)->host_path(&node, host) != 0) {
-        errno = errno == ENOTSUP ? ENOENT : errno;
-        return nullptr;
-    }
-    return acl_get_link_np(host, type);
-}
-
-static int acl_set(const char *path, bool follow, acl_type_t type, acl_t acl) {
-    DARWIN_NODE(node);
-    if (!darwin_node_lookup(AT_FDCWD, path, follow, DARWIN_ACCESS_OWNER, &node)) {
-        return -1;
-    }
-    if (!darwin_node_ops(&node)->host_files) {
-        return image_acl_set(&node, type, acl);
-    }
-    char host[PATH_MAX];
-    return darwin_node_ops(&node)->host_path(&node, host) == 0 ? acl_set_link_np(host, type, acl) : -1;
-}
-
-acl_t shim_acl_get_file(const char *path, acl_type_t type) {
-    return acl_get(path, true, type);
-}
-DARWIN_SHIM(acl_get_file)
-
-acl_t shim_acl_get_link_np(const char *path, acl_type_t type) {
-    return acl_get(path, false, type);
-}
-DARWIN_SHIM(acl_get_link_np)
-
-static acl_t shim_acl_get_fd_np(int fd, acl_type_t type) {
-    DARWIN_NODE(node);
-    if (!darwin_fd_find(fd, &node, !darwin_vfd_is_virtual(fd))) {
-        return nullptr;
-    }
-    if (!darwin_node_ops(&node)->host_files) {
-        return image_acl_get(&node, type);
-    }
-    return acl_get_fd_np(fd, type);
-}
-DARWIN_SHIM(acl_get_fd_np)
-
-static acl_t shim_acl_get_fd(int fd) {
-    return shim_acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
-}
-DARWIN_SHIM(acl_get_fd)
-
-int shim_acl_set_fd_np(int fd, acl_t acl, acl_type_t type) {
-    DARWIN_NODE(node);
-    if (!darwin_fd_writable(fd, "file-write-xattr", &node)) {
-        return -1;
-    }
-    if (!darwin_node_ops(&node)->host_files) {
-        return image_acl_set(&node, type, acl);
-    }
-    return acl_set_fd_np(fd, acl, type);
-}
-DARWIN_SHIM(acl_set_fd_np)
-
-int shim_acl_set_fd(int fd, acl_t acl) {
-    return shim_acl_set_fd_np(fd, acl, ACL_TYPE_EXTENDED);
-}
-DARWIN_SHIM(acl_set_fd)
-
-int shim_acl_set_file(const char *path, acl_type_t type, acl_t acl) {
-    return acl_set(path, true, type, acl);
-}
-DARWIN_SHIM(acl_set_file)
-
-int shim_acl_set_link_np(const char *path, acl_type_t type, acl_t acl) {
-    return acl_set(path, false, type, acl);
-}
-DARWIN_SHIM(acl_set_link_np)
-
-int shim_acl_delete_def_file(const char *path) {
-    DARWIN_NODE(node);
-    if (!darwin_node_lookup(AT_FDCWD, path, true, DARWIN_ACCESS_OWNER, &node)) {
-        return -1;
-    }
-    if (!darwin_node_ops(&node)->host_files) {
-        errno = ENOTSUP;
-        return -1;
-    }
-    char host[PATH_MAX];
-    return darwin_node_ops(&node)->host_path(&node, host) == 0 ? acl_delete_def_file(host) : -1;
-}
-DARWIN_SHIM(acl_delete_def_file)
+DARWIN_ENTRY(darwin_image_set_filesec)

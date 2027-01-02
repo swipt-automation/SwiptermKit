@@ -108,6 +108,21 @@ ssize_t darwin_fs_read(darwin_fs_volume *volume, apfs_ino_t ino, void *buffer, s
 ssize_t darwin_fs_write(darwin_fs_volume *volume, apfs_ino_t ino, const void *buffer, size_t size, uint64_t offset,
                         uint64_t *file_size);
 int darwin_fs_truncate(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t size);
+
+// Whoever writes to a file in several parts, during which nobody else may change it.
+typedef struct darwin_fs_writer {
+    apfs_ino_t ino;
+    LIST_ENTRY(darwin_fs_writer) link;
+} darwin_fs_writer;
+
+// Both can be called again.
+void darwin_fs_writer_begin(darwin_fs_volume *volume, darwin_fs_writer *writer, apfs_ino_t ino);
+void darwin_fs_writer_end(darwin_fs_volume *volume, darwin_fs_writer *writer);
+// Whether another one than `writer`, which can be NULL, writes to the file.
+bool darwin_fs_writer_waits(const darwin_fs_volume *volume, const darwin_fs_writer *writer, apfs_ino_t ino);
+// Returns an error if the volume stops before nobody writes to the file.
+int darwin_fs_wait_writable(darwin_fs_volume *volume, apfs_ino_t ino);
+
 // Both ends have to be multiples of the block size.
 int darwin_fs_punch_hole(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end);
 int darwin_fs_seek(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t offset, bool hole, uint64_t *found);
@@ -157,9 +172,11 @@ void darwin_fs_unhold(darwin_fs_volume *volume, apfs_ino_t ino);
 // Lets clients read the extents of `ino` from the image.
 void darwin_fs_publish_extents(darwin_fs_volume *volume, apfs_ino_t ino);
 // Pins the parts between `start` and `end` that programs can map from the image. Leaves out what is not aligned to
-// pages in the image, or not committed.
+// pages in the image, or not committed, and returns how much data that is up to where it got.
 int darwin_fs_map_extents(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end, apfs_extent *extents,
-                          size_t capacity, size_t *count);
+                          size_t capacity, size_t *count, uint64_t *unmapped);
+// Moves what darwin_fs_map_extents would leave out in the image, and commits.
+int darwin_fs_align(darwin_fs_volume *volume, apfs_ino_t ino, uint64_t start, uint64_t end);
 int darwin_fs_pin_extent(darwin_fs_volume *volume, uint64_t block, uint64_t count);
 int darwin_fs_unpin_extent(darwin_fs_volume *volume, uint64_t block, uint64_t count);
 // Someone who watches files. Its socket `fd` gets a byte when there are events after there were none.

@@ -50,35 +50,6 @@ static inline uint64_t apfs_cache_bucket_index(uint64_t paddr, uint32_t bucket_c
     return (h ^ (h >> 31)) & (uint64_t)(bucket_count - 1u);
 }
 
-static inline bool apfs_cache_shm_read(const apfs_cache_shm_header *hdr, uint64_t paddr, uint32_t off, void *dst,
-                                       uint32_t len) {
-    const apfs_cache_slot_pub *slots = (const apfs_cache_slot_pub *)((const uint8_t *)hdr + hdr->meta_offset);
-    const uint8_t *pages = (const uint8_t *)hdr + hdr->pages_offset;
-    uint64_t base = apfs_cache_bucket_index(paddr, hdr->bucket_count) * APFS_CACHE_WAYS;
-    for (uint32_t w = 0; w < APFS_CACHE_WAYS; w++) {
-        uint64_t idx = base + w;
-        const apfs_cache_slot_pub *s = &slots[idx];
-        if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
-            continue;
-        }
-        for (int tries = 0; tries < 8; tries++) {
-            uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
-            if (s1 & 1u) {
-                continue;
-            }
-            if (atomic_load_explicit(&s->paddr, memory_order_relaxed) != paddr) {
-                break;
-            }
-            memcpy(dst, pages + idx * APFS_BLOCK_SIZE + off, len);
-            atomic_thread_fence(memory_order_acquire);
-            if (atomic_load_explicit(&s->seq, memory_order_relaxed) == s1) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
 enum {
     APFS_SETATTR_MODE = 1u << 0,
     APFS_SETATTR_UID = 1u << 1,
@@ -235,6 +206,8 @@ ssize_t apfs_pread(apfs_volume *vol, apfs_ino_t ino, void *buf, size_t count, ui
 ssize_t apfs_pwrite(apfs_volume *vol, apfs_ino_t ino, const void *buf, size_t count, uint64_t offset, apfs_stat *out);
 // Both ends have to be multiples of the block size. The size of the file stays.
 int apfs_punch_hole(apfs_volume *vol, apfs_ino_t ino, uint64_t start, uint64_t end);
+// Moves the pages of the file that the kernel cannot map from the image to where it can once they are committed.
+int apfs_align(apfs_volume *vol, apfs_ino_t ino, uint64_t *io_start, uint64_t end);
 // Clones a directory without what it contains.
 int apfs_clone(apfs_volume *vol, apfs_ino_t src_ino, apfs_ino_t dst_dir, const char *dst_name, size_t dst_len,
                const apfs_clone_options *opts, apfs_stat *out);

@@ -13,4 +13,3 @@ bool darwin_signature_cdhash(const darwin_image *image, uint8_t *hash);
 void darwin_signature_detach(darwin_image *image);
 // Reads what the signature at `offset` says about JIT.
 void darwin_signature_read_jit(int fd, off_t offset, size_t size, darwin_jit_traits *jit);
-bool darwin_signature_register(const darwin_image *image, int fd, off_t file_start);

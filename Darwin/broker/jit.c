@@ -109,7 +109,7 @@ bool jit_prefers(darwin_broker *broker, const darwin_jit_traits *traits) {
 
 bool jit_available(const darwin_broker *broker) {
     const darwin_broker_options *options = &broker->options;
-    if (__builtin_available(iOS 26, *)) {
+    if (__builtin_available(iOS 26, macOS 15, *)) {
         return options->callbacks.worker_debug && options->jit_available && options->jit_available(options->context);
     }
     return false;

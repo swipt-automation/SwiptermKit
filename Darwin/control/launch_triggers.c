@@ -1,4 +1,5 @@
 #include "control/launchd.h"
+#include "control/watch.h"
 #include "shared/container.h"
 #include "shared/volume.h"
 
@@ -116,9 +117,7 @@ struct launch_watch {
     char *path;
     watch_kind kind;
     bool exists;
-    // On the volume of `ops`.
     darwin_watch *files;
-    const darwin_volume_ops *ops;
     launch_watch *next;
 };
 
@@ -156,7 +155,7 @@ static void watch_event(launch_watch *watch, uint32_t events);
 
 static void watch_disarm(launch_watch *watch) {
     if (watch->files != nullptr) {
-        watch->ops->unwatch(watch->files);
+        darwin_watch_stop(watch->files);
         watch->files = nullptr;
     }
 }
@@ -173,9 +172,8 @@ static void watch_arm(launch_watch *watch) {
         DARWIN_NODE(node);
         if (darwin_namespace_resolve(server->container, path, true, &node) && node.exists) {
             watch->exists = first;
-            watch->ops = node.mount->ops;
             watch->files =
-                watch->ops->watch(&node, mask, server->queue, ^(uint32_t events) { watch_event(watch, events); });
+                darwin_watch_start(&node, mask, server->queue, ^(uint32_t events) { watch_event(watch, events); });
             if (watch->files != nullptr) {
                 return;
             }

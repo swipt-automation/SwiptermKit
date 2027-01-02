@@ -2,7 +2,6 @@
 
 #include "shared/namespace.h"
 
-#include <dispatch/dispatch.h>
 #include <sys/attr.h>
 #include <time.h>
 
@@ -26,8 +25,6 @@ typedef struct {
     int protection_class;
     int flags;
 } darwin_protection;
-
-typedef struct darwin_watch darwin_watch;
 
 // What the files of a mount are on. This is the only way to them, for programs and for the app alike. The operations
 // return -1 with errno on failure, and leave permissions, the sandbox and read-only mounts to the caller. `fd` is the
@@ -96,11 +93,6 @@ struct darwin_volume_ops {
     int (*endpoint)(const darwin_node *node, char host[PATH_MAX]);
     int (*path_of_inode)(const darwin_mounts *mounts, const darwin_mount *mount, uint64_t inode,
                          char guest[DARWIN_PATH_MAX]);
-    // Calls `changed` on the queue after any of `events`, which are NOTE_* flags. No call follows after `unwatch`,
-    // which has to run on the queue as well.
-    darwin_watch *(*watch)(const darwin_node *node, uint32_t events, dispatch_queue_t queue,
-                           void (^changed)(uint32_t events));
-    void (*unwatch)(darwin_watch *watch);
 };
 
 extern const darwin_volume_ops darwin_host_volume;
@@ -123,10 +115,29 @@ uint32_t darwin_image_times(const struct timespec times[2], apfs_stat *stat);
 uint32_t darwin_image_rename_flags(unsigned flags);
 
 static inline uint64_t darwin_image_time(struct timespec time) {
-    return time.tv_sec < 0 ? 0 : (uint64_t)time.tv_sec * NSEC_PER_SEC + (uint64_t)time.tv_nsec;
+    return time.tv_sec < 0 ? 0 : (uint64_t)time.tv_sec * 1000000000 + (uint64_t)time.tv_nsec;
 }
 
 // A file that is not in the container has no mount, and the host has it.
 static inline const darwin_volume_ops *darwin_node_ops(const darwin_node *node) {
     return node->mount == nullptr ? &darwin_host_volume : node->mount->ops;
 }
+
+// The operations for what is above the kernel layer, which `darwin_node_ops` does not serve.
+int darwin_node_fstat(const darwin_node *node, int fd, struct stat *info);
+int darwin_node_set_attr(const darwin_node *node, int fd, const darwin_attr *attr);
+int darwin_node_set_times(const darwin_node *node, int fd, const struct timespec times[2]);
+int darwin_node_set_flags(const darwin_node *node, int fd, uint32_t flags);
+ssize_t darwin_node_getxattr(const darwin_node *node, int fd, const char *name, void *value, size_t size);
+int darwin_node_setxattr(const darwin_node *node, int fd, const char *name, const void *value, size_t size);
+ssize_t darwin_node_listxattr(const darwin_node *node, int fd, char *names, size_t size);
+ssize_t darwin_node_read(const darwin_node *node, void *buffer, size_t size, off_t offset);
+ssize_t darwin_node_readlink(const darwin_node *node, char *target, size_t size);
+int darwin_node_make(darwin_node *node, const darwin_attr *attr);
+int darwin_node_open(const darwin_node *node, int flags);
+int darwin_node_host_path(const darwin_node *node, char host[PATH_MAX]);
+int darwin_node_materialize(const darwin_node *node, bool writable, char host[PATH_MAX]);
+void darwin_node_dematerialize(const darwin_node *node, bool writable);
+// Lists what a directory contains in the order of the names, until darwin_names_free. Returns an error code.
+int darwin_node_names(const darwin_node *directory, char ***names, size_t *count);
+void darwin_names_free(char **names, size_t count);

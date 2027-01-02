@@ -1,6 +1,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/files.h"
 #include "shared/ipc.h"
 
@@ -18,7 +19,7 @@
 static uint32_t shim_notify_post(const char *name) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_post(key);
-    free(key);
+    runtime_free(key);
     return result;
 }
 DARWIN_SHIM(notify_post)
@@ -26,7 +27,7 @@ DARWIN_SHIM(notify_post)
 static uint32_t shim_notify_register_check(const char *name, int *token) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_check(key, token);
-    free(key);
+    runtime_free(key);
     return result;
 }
 DARWIN_SHIM(notify_register_check)
@@ -40,7 +41,7 @@ static uint32_t shim_notify_register_dispatch(const char *name, int *token, disp
                                               notify_handler_t handler) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_dispatch(key, token, queue, handler);
-    free(key);
+    runtime_free(key);
     return result;
 }
 DARWIN_SHIM(notify_register_dispatch)
@@ -48,7 +49,7 @@ DARWIN_SHIM(notify_register_dispatch)
 static uint32_t shim_notify_register_signal(const char *name, int signal, int *token) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_signal(key, signal, token);
-    free(key);
+    runtime_free(key);
     return result;
 }
 DARWIN_SHIM(notify_register_signal)
@@ -56,7 +57,7 @@ DARWIN_SHIM(notify_register_signal)
 static uint32_t shim_notify_register_mach_port(const char *name, mach_port_t *port, int flags, int *token) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_mach_port(key, port, flags, token);
-    free(key);
+    runtime_free(key);
     return result;
 }
 DARWIN_SHIM(notify_register_mach_port)
@@ -64,7 +65,7 @@ DARWIN_SHIM(notify_register_mach_port)
 static uint32_t shim_notify_register_file_descriptor(const char *name, int *fd, int flags, int *token) {
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_file_descriptor(key, fd, flags, token);
-    free(key);
+    runtime_free(key);
     if (result == NOTIFY_STATUS_OK && (flags & NOTIFY_REUSE) == 0) {
         darwin_fd_created_at(*fd);
     }
@@ -94,7 +95,7 @@ static int distributed_socket(const char *name, bool listening) {
 
 static void *distributed_main(void *context) {
     distributed_listener listener = *(distributed_listener *)context;
-    free(context);
+    process_free(context);
     for (;;) {
         int client = ipc_accept(listener.server);
         if (client < 0) {
@@ -105,11 +106,11 @@ static void *distributed_main(void *context) {
         }
         size_t capacity = 4096;
         size_t length = 0;
-        uint8_t *data = malloc(capacity);
+        uint8_t *data = process_malloc(capacity);
         while (data != nullptr) {
             if (length == capacity) {
                 capacity *= 2;
-                data = reallocf(data, capacity);
+                data = process_reallocf(data, capacity);
                 continue;
             }
             ssize_t count = read(client, data + length, capacity - length);
@@ -125,7 +126,7 @@ static void *distributed_main(void *context) {
         if (data != nullptr && length > 0) {
             listener.handler(data, length);
         }
-        free(data);
+        process_free(data);
     }
     close(listener.server);
     return nullptr;
@@ -149,13 +150,13 @@ static void distributed_listen(distributed_handler handler) {
     if (server < 0) {
         return;
     }
-    distributed_listener *listener = malloc(sizeof(*listener));
+    distributed_listener *listener = process_malloc(sizeof(*listener));
     *listener = (distributed_listener){.server = server, .handler = handler};
     pthread_t thread;
     if (pthread_create(&thread, nullptr, distributed_main, listener) == 0) {
         pthread_detach(thread);
     } else {
-        free(listener);
+        process_free(listener);
         close(server);
     }
 }

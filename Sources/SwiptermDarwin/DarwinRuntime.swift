@@ -8,14 +8,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let data: URL
         let run: URL
         let hostname: String
+        let signer: DarwinSigner
         let workers: DarwinWorkers?
-        let signer: DarwinSigner?
         let systemImage: URL?
         let listenersHandler: @Sendable ([DarwinListener]) -> Void
         let failureHandler: @Sendable (any Error) -> Void
 
         public init(
-            data: URL, run: URL, hostname: String, workers: DarwinWorkers? = nil, signer: DarwinSigner? = nil,
+            data: URL, run: URL, hostname: String, signer: DarwinSigner, workers: DarwinWorkers? = nil,
             systemImage: URL? = nil,
             listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in },
             failureHandler: @escaping @Sendable (any Error) -> Void
@@ -23,8 +23,8 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             self.data = data
             self.run = run
             self.hostname = hostname
-            self.workers = workers
             self.signer = signer
+            self.workers = workers
             self.systemImage = systemImage
             self.listenersHandler = listenersHandler
             self.failureHandler = failureHandler
@@ -85,8 +85,8 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
                 Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue()
                     .fail(darwinError(code, message: message))
             },
-            sign: configuration.signer == nil ? nil : { context, source, offset, size, signed, digest, message in
-                Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue().signer!
+            sign: { context, source, offset, size, signed, digest, message in
+                Unmanaged<ContainerCallbacks>.fromOpaque(context!).takeUnretainedValue().signer
                     .sign(source, offset: offset, size: size, signed: signed, digest: digest, message: message)
             },
             context: Unmanaged.passUnretained(callbacks).toOpaque()
@@ -94,6 +94,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         guard let runner = configuration.workers == nil ? Self.runner?.path : "" else {
             throw POSIXError(.ENOENT)
         }
+        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         workers = configuration.workers.map { [container] in WorkerPool($0, container: container) }
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
@@ -101,17 +102,20 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             systemImage.withUnsafeFileSystemRepresentation { system in
                 configuration.data.withUnsafeFileSystemRepresentation { data in
                     configuration.run.withUnsafeFileSystemRepresentation { run in
-                        configuration.hostname.withCString { hostname in
-                            var options = swipterm_darwin_options(
-                                runner_path: runner,
-                                system_path: system,
-                                data_path: data,
-                                run_path: run,
-                                hostname: hostname,
-                                callbacks: callbacks
-                            )
-                            return workers?.create(&options, &handle, &message)
-                                ?? swipterm_darwin_create(&options, &handle, &message)
+                        caches.withUnsafeFileSystemRepresentation { caches in
+                            configuration.hostname.withCString { hostname in
+                                var options = swipterm_darwin_options(
+                                    runner_path: runner,
+                                    system_path: system,
+                                    data_path: data,
+                                    run_path: run,
+                                    cache_path: caches,
+                                    hostname: hostname,
+                                    callbacks: callbacks
+                                )
+                                return workers?.create(&options, &handle, &message)
+                                    ?? swipterm_darwin_create(&options, &handle, &message)
+                            }
                         }
                     }
                 }
@@ -351,7 +355,7 @@ public struct DarwinListener: Sendable {
 
 private final class ContainerCallbacks: @unchecked Sendable {
     let listenersHandler: @Sendable ([DarwinListener]) -> Void
-    let signer: DarwinSigner?
+    let signer: DarwinSigner
     private let lock = NSLock()
     private let failureHandler: @Sendable (any Error) -> Void
     private var reportedFailure: (any Error)?

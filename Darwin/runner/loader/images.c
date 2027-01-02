@@ -7,8 +7,9 @@
 #include "runner/loader/signature.h"
 #include "runner/runtime.h"
 #include "runner/state.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -46,34 +47,34 @@ void darwin_image_list_add(darwin_image_list *list, darwin_image *image) {
     }
     if (list->count == list->capacity) {
         list->capacity = list->capacity == 0 ? 8 : list->capacity * 2;
-        list->items = realloc(list->items, list->capacity * sizeof(darwin_image *));
+        list->items = runtime_realloc(list->items, list->capacity * sizeof(darwin_image *));
     }
     list->items[list->count++] = image;
 }
 
 size_t darwin_image_count(void) {
-    darwin_mutex_lock(&darwin_locks.images);
+    pthread_mutex_lock(&darwin_locks.images);
     size_t count = darwin_images_published;
-    darwin_mutex_unlock(&darwin_locks.images);
+    pthread_mutex_unlock(&darwin_locks.images);
     return count;
 }
 
 darwin_image *darwin_image_at(size_t index) {
-    darwin_mutex_lock(&darwin_locks.images);
+    pthread_mutex_lock(&darwin_locks.images);
     darwin_image *result = index < darwin_images_published ? darwin_images.items[index] : nullptr;
-    darwin_mutex_unlock(&darwin_locks.images);
+    pthread_mutex_unlock(&darwin_locks.images);
     return result;
 }
 
 static darwin_image *find_published(bool (^matches)(const darwin_image *)) {
-    darwin_mutex_lock(&darwin_locks.images);
+    pthread_mutex_lock(&darwin_locks.images);
     darwin_image *result = nullptr;
     for (size_t i = 0; i < darwin_images_published && result == nullptr; ++i) {
         if (matches(darwin_images.items[i])) {
             result = darwin_images.items[i];
         }
     }
-    darwin_mutex_unlock(&darwin_locks.images);
+    pthread_mutex_unlock(&darwin_locks.images);
     return result;
 }
 
@@ -133,7 +134,7 @@ void darwin_image_detach_file(darwin_image *image) {
         size_t header_size = sizeof(*old_header) + old_header->sizeofcmds;
         const uint8_t *new_header = darwin_image_mapped(image, 0, header_size);
         if (new_header == nullptr) {
-            uint8_t *copy = malloc(header_size);
+            uint8_t *copy = runtime_malloc(header_size);
             if (copy != nullptr) {
                 memcpy(copy, old_slice, header_size);
                 new_header = copy;
@@ -171,7 +172,7 @@ void darwin_image_detach_file(darwin_image *image) {
             if (mapped != nullptr) {
                 image->exports = mapped;
             } else if (export_offset <= image->slice_size && image->exports_size <= image->slice_size - export_offset) {
-                uint8_t *copy = malloc(image->exports_size);
+                uint8_t *copy = runtime_malloc(image->exports_size);
                 if (copy != nullptr) {
                     memcpy(copy, image->exports, image->exports_size);
                     image->exports = copy;
@@ -198,15 +199,15 @@ void darwin_image_detach_file(darwin_image *image) {
 void darwin_image_discard(darwin_image *image) {
     darwin_class_fixups_discard(image);
     if (image->header_owned) {
-        free((void *)(uintptr_t)image->header);
+        runtime_free((void *)(uintptr_t)image->header);
     }
     if (image->exports_owned) {
-        free((void *)(uintptr_t)image->exports);
+        runtime_free((void *)(uintptr_t)image->exports);
     }
-    free(image->xml_entitlements);
-    free(image->der_entitlements);
-    free(image->identifier);
-    free(image->team_identifier);
+    runtime_free(image->xml_entitlements);
+    runtime_free(image->der_entitlements);
+    runtime_free(image->identifier);
+    runtime_free(image->team_identifier);
     if (image->base != 0) {
         darwin_image_unmap(image);
     }
@@ -221,11 +222,11 @@ void darwin_image_discard(darwin_image *image) {
             darwin_host_library_unmap(image->deps[i].host);
         }
     }
-    free(image->sections);
-    free(image->deps);
-    free(image->rpaths);
-    free(image->path);
-    free(image->host_path);
-    free(image->real_path);
-    free(image);
+    runtime_free(image->sections);
+    runtime_free(image->deps);
+    runtime_free(image->rpaths);
+    runtime_free(image->path);
+    runtime_free(image->host_path);
+    runtime_free(image->real_path);
+    runtime_free(image);
 }

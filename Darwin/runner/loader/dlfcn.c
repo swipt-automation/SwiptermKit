@@ -1,17 +1,18 @@
-#include "runner/loader/host.h"
 #include "runner/loader/dyld_process.h"
 #include "runner/loader/fixups.h"
+#include "runner/loader/host.h"
 #include "runner/loader/link.h"
 #include "runner/loader/load.h"
 #include "runner/loader/symbols.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 #include "shared/log.h"
 #ifdef DARWIN_WORKER
 #include "worker/shim.h"
 #include <mach-o/ldsyms.h>
+#include <pthread.h>
 #endif
 
 #include <dlfcn.h>
@@ -130,7 +131,7 @@ static void *open_library(const char *path, darwin_image *caller, int mode, char
                 }
             } else {
                 darwin_loader_unlock();
-                host = darwin_host_library_open(file.path);
+                darwin_host_library_open(file.path, &host, error_message);
                 darwin_loader_lock();
             }
             if (host && !internal) {
@@ -186,7 +187,7 @@ static void unload_unreachable(void) {
         }
     }
     darwin_image_list unloaded = {};
-    darwin_mutex_lock(&darwin_locks.images);
+    pthread_mutex_lock(&darwin_locks.images);
     size_t kept = 0;
     for (size_t i = 0; i < darwin_images.count; ++i) {
         darwin_image *item = darwin_images.items[i];
@@ -197,7 +198,7 @@ static void unload_unreachable(void) {
         }
     }
     darwin_images_published = darwin_images.count = kept;
-    darwin_mutex_unlock(&darwin_locks.images);
+    pthread_mutex_unlock(&darwin_locks.images);
     darwin_dyld_removed(unloaded.items, unloaded.count);
     for (size_t i = 0; i < unloaded.count; ++i) {
         darwin_image *item = unloaded.items[i];
@@ -205,7 +206,7 @@ static void unload_unreachable(void) {
         darwin_notify_removed(item);
         darwin_image_discard(item);
     }
-    free(unloaded.items);
+    runtime_free(unloaded.items);
 }
 
 static bool close_library(void *handle) {
@@ -246,7 +247,7 @@ static void *shim_dlopen(const char *path, int mode) {
     if (handle == nullptr) {
         lookup_error(error != nullptr ? error : "image not found");
     }
-    free(error);
+    process_free(error);
     return handle;
 }
 DARWIN_SHIM(dlopen)

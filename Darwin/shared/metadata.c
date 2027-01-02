@@ -1,6 +1,9 @@
 #include "shared/metadata.h"
 
-#include "shared/hold.h"
+#include "shared/allocation.h"
+#include "shared/files.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,7 +31,7 @@ typedef struct {
 
 static uid_t host_uid;
 static gid_t host_gid;
-static pthread_once_t host_once = PTHREAD_ONCE_INIT;
+static darwin_once host_once;
 
 static void host_ids_load(void) {
     host_uid = getuid();
@@ -49,7 +52,7 @@ static bool host_path(const darwin_mount *mount, const char *rel, char path[PATH
 }
 
 static void default_attr(const darwin_mount *mount, const struct stat *info, darwin_attr *attr) {
-    darwin_once(&host_once, host_ids_load);
+    darwin_run_once(&host_once, host_ids_load);
     *attr = (darwin_attr){
         .uid = info->st_uid == host_uid ? mount->options.owner : info->st_uid,
         .gid = info->st_gid == host_gid ? mount->options.group : info->st_gid,
@@ -78,41 +81,23 @@ typedef struct {
 } metadata_entry;
 
 struct darwin_meta_cache {
-    pthread_mutex_t lock;
+    os_unfair_lock lock;
     metadata_entry directories[METADATA_BUCKETS];
     metadata_entry files[METADATA_BUCKETS];
 };
 
 struct darwin_meta_cache *darwin_meta_cache_create(void) {
-    struct darwin_meta_cache *cache = calloc(1, sizeof(*cache));
+    struct darwin_meta_cache *cache = process_calloc(1, sizeof(*cache));
     if (cache) {
-        pthread_mutex_init(&cache->lock, nullptr);
+        cache->lock = OS_UNFAIR_LOCK_INIT;
     }
     return cache;
 }
 
 void darwin_meta_cache_free(struct darwin_meta_cache *cache) {
     if (cache) {
-        pthread_mutex_destroy(&cache->lock);
-        free(cache);
+        process_free(cache);
     }
-}
-
-void darwin_meta_cache_lock(struct darwin_meta_cache *cache) {
-    darwin_mutex_lock(&cache->lock);
-}
-
-void darwin_meta_cache_unlock(struct darwin_meta_cache *cache) {
-    darwin_mutex_unlock(&cache->lock);
-}
-
-void darwin_meta_cache_reset(struct darwin_meta_cache *cache) {
-    if (darwin_mutex_trylock(&cache->lock)) {
-        darwin_mutex_unlock(&cache->lock);
-        return;
-    }
-    memset(cache, 0, sizeof(*cache));
-    pthread_mutex_init(&cache->lock, nullptr);
 }
 
 static metadata_entry *cache_entry(const darwin_mount *mount, const struct stat *info) {
@@ -139,10 +124,10 @@ static metadata_key record_key(const struct stat *info) {
 static void record_invalidate(const darwin_mount *mount, const struct stat *info) {
     metadata_entry *entry = cache_entry(mount, info);
     if (entry != nullptr) {
-        darwin_mutex_lock(&mount->metadata_cache->lock);
+        os_unfair_lock_lock(&mount->metadata_cache->lock);
         entry->valid = false;
         entry->revision++;
-        darwin_mutex_unlock(&mount->metadata_cache->lock);
+        os_unfair_lock_unlock(&mount->metadata_cache->lock);
     }
 }
 
@@ -152,15 +137,15 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
     metadata_key key = record_key(info);
     uint32_t revision = 0;
     if (entry != nullptr) {
-        darwin_mutex_lock(&mount->metadata_cache->lock);
+        os_unfair_lock_lock(&mount->metadata_cache->lock);
         if (entry->valid && memcmp(&key, &entry->key, sizeof(key)) == 0) {
             *record = entry->record;
             bool present = entry->present;
-            darwin_mutex_unlock(&mount->metadata_cache->lock);
+            os_unfair_lock_unlock(&mount->metadata_cache->lock);
             return present;
         }
         revision = entry->revision;
-        darwin_mutex_unlock(&mount->metadata_cache->lock);
+        os_unfair_lock_unlock(&mount->metadata_cache->lock);
     }
     if (fd < 0 && mount->directory && strcmp(rel, ".") == 0) {
         fd = mount->fd;
@@ -174,14 +159,14 @@ static bool read_record(const darwin_mount *mount, int fd, const char *rel, cons
     }
     bool present = length == (ssize_t)sizeof(*record);
     if (entry != nullptr) {
-        darwin_mutex_lock(&mount->metadata_cache->lock);
+        os_unfair_lock_lock(&mount->metadata_cache->lock);
         if (entry->revision == revision) {
             entry->key = key;
             entry->record = *record;
             entry->present = present;
             entry->valid = true;
         }
-        darwin_mutex_unlock(&mount->metadata_cache->lock);
+        os_unfair_lock_unlock(&mount->metadata_cache->lock);
     }
     return present;
 }
@@ -215,7 +200,7 @@ void darwin_meta_get(const darwin_mount *mount, int fd, const char *rel, const s
 }
 
 void darwin_meta_read(int fd, const char *path, uid_t owner, gid_t group, const struct stat *info, darwin_attr *attr) {
-    darwin_once(&host_once, host_ids_load);
+    darwin_run_once(&host_once, host_ids_load);
     *attr = (darwin_attr){
         .uid = info->st_uid == host_uid ? owner : info->st_uid,
         .gid = info->st_gid == host_gid ? group : info->st_gid,
@@ -249,7 +234,7 @@ static int host_chflags(const darwin_mount *mount, int fd, const char *rel, uint
         return fchflags(fd, flags);
     }
     char path[PATH_MAX];
-    return host_path(mount, rel, path) ? lchflags(path, flags) : -1;
+    return host_path(mount, rel, path) ? darwin_host_lchflags(path, flags) : -1;
 }
 
 static int record_write(const darwin_mount *mount, int fd, const char *rel, const metadata_record *record) {
@@ -332,3 +317,4 @@ bool darwin_meta_hidden(const char *name) {
 uint32_t darwin_meta_hidden_flags(void) {
     return METADATA_MARKER;
 }
+DARWIN_ENTRY(darwin_meta_hidden_flags)

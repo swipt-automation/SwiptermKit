@@ -3,16 +3,18 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
+#include "shared/copy.h"
 #include "shared/descriptors.h"
 #include "shared/fs_protocol.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <errno.h>
 #include <fcntl.h>
 
-static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin_node *node) {
-    if (path == nullptr) {
-        errno = EFAULT;
+static bool resolve_at(int dirfd, const char *given, darwin_lookup lookup, darwin_node *node) {
+    char path[DARWIN_PATH_MAX];
+    if (!copyin_string(given, path, sizeof(path))) {
         return false;
     }
     if (path[0] != '/' && dirfd != AT_FDCWD && !darwin_fd_visible(dirfd)) {
@@ -38,6 +40,7 @@ static bool resolve_at(int dirfd, const char *path, darwin_lookup lookup, darwin
 bool darwin_node_resolve_at(int dirfd, const char *path, bool follow, darwin_node *node) {
     return resolve_at(dirfd, path, follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
 }
+DARWIN_ENTRY(darwin_node_resolve_at)
 
 bool darwin_node_resolve_at_flags(int dirfd, const char *path, int flags, darwin_node *node) {
     if ((flags & AT_SYMLINK_NOFOLLOW_ANY) != 0) {
@@ -67,13 +70,15 @@ static const char *leaf_name(const char *path) {
     return *name == '\0' || strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ? nullptr : name;
 }
 
-bool darwin_node_resolve_pair(int fromfd, const char *from, int tofd, const char *to, bool follow, darwin_node *source,
-                              darwin_node *target) {
-    if (!darwin_node_resolve_at(fromfd, from, follow, source)) {
+bool darwin_node_resolve_pair(int fromfd, const char *old_path, int tofd, const char *new_path, bool follow,
+                              darwin_node *source, darwin_node *target) {
+    char from[DARWIN_PATH_MAX], to[DARWIN_PATH_MAX];
+    if (!copyin_string(old_path, from, sizeof(from)) || !darwin_node_resolve_at(fromfd, from, follow, source) ||
+        !copyin_string(new_path, to, sizeof(to))) {
         return false;
     }
     const char *old_name = leaf_name(from);
-    const char *new_name = to != nullptr && strnlen(to, DARWIN_PATH_MAX) < DARWIN_PATH_MAX ? leaf_name(to) : nullptr;
+    const char *new_name = leaf_name(to);
     if (follow || old_name == nullptr || new_name == nullptr || old_name - from != new_name - to ||
         memcmp(from, to, (size_t)(old_name - from)) != 0 ||
         (from[0] == '/' ? strcmp(from, source->guest) != 0 : fromfd != tofd) || !source->has_parent ||
@@ -134,6 +139,7 @@ bool darwin_fd_find(int fd, darwin_node *node, bool need_path) {
     errno = saved;
     return true;
 }
+DARWIN_ENTRY(darwin_fd_find)
 
 bool darwin_node_occupied(const darwin_node *node) {
     DARWIN_NODE(current);

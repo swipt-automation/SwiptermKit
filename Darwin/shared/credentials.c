@@ -1,5 +1,7 @@
 #include "shared/credentials.h"
 
+#include "shared/gate.h"
+
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -11,6 +13,7 @@ bool darwin_cred_member(const darwin_cred *cred, gid_t gid) {
     }
     return false;
 }
+DARWIN_ENTRY(darwin_cred_member)
 
 bool darwin_cred_permits(const darwin_cred *cred, const darwin_attr *attr, int mode, bool effective) {
     uid_t uid = effective ? cred->uid : cred->ruid;
@@ -29,6 +32,7 @@ bool darwin_cred_permits(const darwin_cred *cred, const darwin_attr *attr, int m
     }
     return (mode & ~(int)(granted & 07)) == 0;
 }
+DARWIN_ENTRY(darwin_cred_permits)
 
 bool darwin_cred_can_signal(const darwin_cred *sender, const darwin_cred *target) {
     return sender->uid == 0 || sender->ruid == target->ruid || sender->ruid == target->svuid ||
@@ -43,3 +47,4 @@ void darwin_cred_exec(darwin_cred *cred, const darwin_attr *attr) {
     cred->groups[0] = cred->svgid = gid;
     cred->sugid = sugid;
 }
+DARWIN_ENTRY(darwin_cred_exec)

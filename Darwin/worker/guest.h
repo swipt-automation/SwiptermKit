@@ -1,10 +1,9 @@
 #pragma once
 
-// Included ahead of the sources whose variables and allocations belong to the program that a worker runs. A forked
+// Included ahead of the sources whose variables belong to the program that a worker runs. A forked
 // child gets a copy of them.
 
 #include "worker/arena.h"
-#include "worker/heap.h"
 #include "worker/libc.h"
 #include "worker/names.h"
 #include "worker/stdio.h"
@@ -15,18 +14,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-
-#define malloc guest_malloc
-#define calloc guest_calloc
-#define realloc guest_realloc
-#define reallocf guest_reallocf
-#define free guest_free
-#undef strdup
-#define strdup guest_strdup
-#undef strndup
-#define strndup guest_strndup
-#define asprintf guest_asprintf
-#define vasprintf guest_vasprintf
 
 #define mmap arena_mmap
 #define munmap arena_munmap

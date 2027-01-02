@@ -61,9 +61,8 @@ static bool copy_category(const darwin_node *node, const char *dst) {
     uint8_t buffer[16384];
     off_t offset = 0;
     bool ok = true;
-    const darwin_volume_ops *ops = darwin_node_ops(node);
     for (;;) {
-        ssize_t count = ops->read_at(node, buffer, sizeof(buffer), offset);
+        ssize_t count = darwin_node_read(node, buffer, sizeof(buffer), offset);
         if (count == 0) {
             break;
         }
@@ -242,7 +241,7 @@ void darwin_locale_init(void) {
     // opens those files through direct calls into libsystem_kernel that bypass GOT hooking.
     if (darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
         S_ISDIR(node.host.st_mode)) {
-        if (darwin_node_ops(&node)->host_path(&node, resolved) == 0) {
+        if (darwin_node_host_path(&node, resolved) == 0) {
             valid = strlen(resolved) + 64 < sizeof(resolved);
         } else if (errno == ENOTSUP && node.mount != nullptr) {
             int length = snprintf(resolved, sizeof(resolved), "%s/locale/%x-%llx", darwin_runtime.run_path,

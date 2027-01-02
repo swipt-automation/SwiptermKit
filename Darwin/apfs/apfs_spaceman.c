@@ -398,59 +398,43 @@ void apfs_sm_destroy(apfs_volume *vol) {
     memset(sm, 0, sizeof(*sm));
 }
 
+// Finds free blocks in a row, up to `wanted` of them. For APFS_ANYWHERE that is what comes first. Otherwise they start
+// at `place` in a page and do not leave a part of a page to others, unless that is all that is wanted.
 static bool find_run_in_chunk(const uint8_t *bm, uint32_t blk_count, uint32_t start_bit, uint64_t wanted,
-                              bool align_16k, uint32_t *out_bit, uint64_t *out_len) {
-    uint32_t step = align_16k ? 4u : 1u;
-    uint32_t b = align_16k ? ((start_bit + 3u) & ~3u) : start_bit;
-
-    while (b < blk_count) {
-        if ((b & 63u) == 0 && b + 64u <= blk_count) {
-            uint64_t word = 0;
-            memcpy(&word, bm + (b >> 3), sizeof(word));
-            if (word == UINT64_MAX) {
-                b += 64u;
-                continue;
-            }
-            if (!align_16k) {
-                b += (uint32_t)__builtin_ctzll(~word);
-            } else {
-                uint32_t found = 64u;
-                for (uint32_t off = 0; off < 64u; off += 4u) {
-                    if (((word >> off) & 0xFULL) == 0) {
-                        found = off;
-                        break;
-                    }
-                }
-                if (found == 64u) {
-                    b += 64u;
-                    continue;
-                }
-                b += found;
-            }
-        } else {
-            if (align_16k) {
-                if (b + 4u > blk_count) {
-                    return false;
-                }
-                if (((bm[b >> 3] >> (b & 4u)) & 0xFu) != 0) {
-                    b += step;
-                    continue;
-                }
-            } else if (bit_get(bm, b)) {
-                b++;
-                continue;
-            }
+                              apfs_block_place place, uint32_t *out_bit, uint64_t *out_len) {
+    uint64_t starts_mask = UINT64_MAX;
+    uint32_t needed = 1;
+    if (place != APFS_ANYWHERE) {
+        starts_mask = 0x1111111111111111ULL << place;
+        needed = APFS_PAGE_BLOCKS - place;
+        if (wanted < needed) {
+            needed = (uint32_t)wanted;
         }
-
-        uint32_t run_start = b;
-        uint64_t run = 0;
-        while (b < blk_count && run < wanted) {
-            if ((b & 63u) == 0 && b + 64u <= blk_count && wanted - run >= 64u) {
+    }
+    for (uint32_t base = start_bit & ~63u; base < blk_count; base += 64u) {
+        uint64_t used = 0;
+        memcpy(&used, bm + (base >> 3), sizeof(used));
+        uint64_t starts = starts_mask;
+        for (uint32_t i = 0; i < needed; i++) {
+            starts &= ~(used >> i);
+        }
+        if (start_bit > base) {
+            starts &= UINT64_MAX << (start_bit - base);
+        }
+        if (starts == 0) {
+            continue;
+        }
+        const uint32_t start = base + (uint32_t)__builtin_ctzll(starts);
+        if (start + needed > blk_count) {
+            return false;
+        }
+        uint32_t b = start + needed;
+        while (b < blk_count && b - start < wanted) {
+            if ((b & 63u) == 0 && b + 64u <= blk_count && wanted - (b - start) >= 64u) {
                 uint64_t word = 0;
                 memcpy(&word, bm + (b >> 3), sizeof(word));
                 if (word == 0) {
                     b += 64u;
-                    run += 64u;
                     continue;
                 }
             }
@@ -458,17 +442,12 @@ static bool find_run_in_chunk(const uint8_t *bm, uint32_t blk_count, uint32_t st
                 break;
             }
             b++;
-            run++;
         }
-        if (align_16k && run < 4u) {
-            b = (b + 3u) & ~3u;
-            continue;
+        if (place != APFS_ANYWHERE && b - start < wanted) {
+            b &= ~(APFS_PAGE_BLOCKS - 1u);
         }
-        if (align_16k && wanted >= 4u && (run & 3u) != 0) {
-            run &= ~3ULL;
-        }
-        *out_bit = run_start;
-        *out_len = run;
+        *out_bit = start;
+        *out_len = b - start;
         return true;
     }
     return false;
@@ -483,32 +462,15 @@ static void punch_later(apfs_spaceman_state *sm, uint32_t c, uint32_t bit, uint3
     }
 }
 
-static int alloc_from_chunk(apfs_volume *vol, uint32_t c, uint32_t start_bit, uint64_t wanted, bool align_16k,
-                            bool is_data, uint64_t *out_paddr, uint64_t *out_count) {
+static int take_run(apfs_volume *vol, uint32_t c, uint32_t bit, uint64_t len, bool is_data) {
     apfs_spaceman_state *sm = &vol->sm;
-    if (sm->chunks[c].ci_free_count == 0 || (align_16k && sm->chunks[c].ci_free_count < 4u)) {
-        return -ENOSPC;
-    }
-    int err = ensure_chunk_bitmap(vol, c);
-    if (err != 0) {
-        return err;
-    }
-    uint32_t bit = 0;
-    uint64_t len = 0;
-    if (!find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, start_bit, wanted, align_16k, &bit,
-                           &len)) {
-        if (start_bit == 0 ||
-            !find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, 0, wanted, align_16k, &bit, &len)) {
-            return -ENOSPC;
-        }
-    }
     if (is_data && !sm->chunk_tx_data[c]) {
         sm->chunk_tx_data[c] = calloc(1u, APFS_BLOCK_SIZE);
         if (!sm->chunk_tx_data[c]) {
             return -ENOMEM;
         }
     }
-    err = apfs_op_add_alloc(vol, sm->chunks[c].ci_addr + bit, len);
+    int err = apfs_op_add_alloc(vol, sm->chunks[c].ci_addr + bit, len);
     if (err != 0) {
         return err;
     }
@@ -522,6 +484,36 @@ static int alloc_from_chunk(apfs_volume *vol, uint32_t c, uint32_t start_bit, ui
     sm->chunk_bm_dirty[c] = true;
     sm->cib_dirty[c / APFS_CHUNKS_PER_CIB] = true;
     sm->free_blocks -= len;
+    if (is_data) {
+        const uint32_t next_bit = bit + (uint32_t)len;
+        sm->data_cursor_chunk = c;
+        sm->data_cursor_bit = next_bit < sm->chunks[c].ci_block_count ? next_bit : 0u;
+    }
+    return 0;
+}
+
+static int alloc_from_chunk(apfs_volume *vol, uint32_t c, uint32_t start_bit, uint64_t wanted, apfs_block_place place,
+                            bool is_data, uint64_t *out_paddr, uint64_t *out_count) {
+    apfs_spaceman_state *sm = &vol->sm;
+    if (sm->chunks[c].ci_free_count == 0) {
+        return -ENOSPC;
+    }
+    int err = ensure_chunk_bitmap(vol, c);
+    if (err != 0) {
+        return err;
+    }
+    uint32_t bit = 0;
+    uint64_t len = 0;
+    if (!find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, start_bit, wanted, place, &bit, &len)) {
+        if (start_bit == 0 ||
+            !find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, 0, wanted, place, &bit, &len)) {
+            return -ENOSPC;
+        }
+    }
+    err = take_run(vol, c, bit, len, is_data);
+    if (err != 0) {
+        return err;
+    }
     *out_paddr = sm->chunks[c].ci_addr + bit;
     *out_count = len;
     return 0;
@@ -534,7 +526,7 @@ int apfs_sm_alloc_meta(apfs_volume *vol, uint64_t *out_paddr) {
             uint32_t c = (sm->meta_cursor_chunk + pass) % sm->chunk_count;
             uint32_t start_bit = (pass == 0) ? sm->meta_cursor_bit : 0u;
             uint64_t count = 0;
-            int err = alloc_from_chunk(vol, c, start_bit, 1u, false, false, out_paddr, &count);
+            int err = alloc_from_chunk(vol, c, start_bit, 1u, APFS_ANYWHERE, false, out_paddr, &count);
             if (err == 0) {
                 sm->meta_cursor_chunk = c;
                 uint32_t next_bit = (uint32_t)(*out_paddr - sm->chunks[c].ci_addr + 1u);
@@ -569,41 +561,70 @@ static bool host_has_space(apfs_volume *vol, uint64_t blocks) {
     return true;
 }
 
-int apfs_sm_alloc_data(apfs_volume *vol, uint64_t wanted_blocks, bool align_16k, uint64_t *out_paddr,
-                       uint64_t *out_count) {
-    apfs_spaceman_state *sm = &vol->sm;
-    uint64_t floor = vol->op.uses_reserve ? 0u : sm->reserve;
-    if (sm->free_blocks <= floor) {
-        vol->op.shortage = APFS_SHORTAGE_IMAGE;
-        return -ENOSPC;
+static int limit_data(apfs_volume *vol, uint64_t *io_wanted) {
+    const apfs_spaceman_state *sm = &vol->sm;
+    const uint64_t floor = vol->op.uses_reserve ? 0u : sm->reserve;
+    const uint64_t available = sm->free_blocks > floor ? sm->free_blocks - floor : 0u;
+    if (*io_wanted > available) {
+        if (available < APFS_PAGE_BLOCKS) {
+            vol->op.shortage = APFS_SHORTAGE_IMAGE;
+            return -ENOSPC;
+        }
+        *io_wanted = available;
     }
-    if (wanted_blocks > sm->free_blocks - floor) {
-        wanted_blocks = sm->free_blocks - floor;
-    }
-    if (!vol->op.uses_reserve && !host_has_space(vol, wanted_blocks)) {
+    if (!vol->op.uses_reserve && !host_has_space(vol, *io_wanted)) {
         vol->op.shortage = APFS_SHORTAGE_HOST;
         return -ENOSPC;
     }
+    return 0;
+}
+
+int apfs_sm_alloc_data(apfs_volume *vol, uint64_t wanted_blocks, apfs_block_place place, uint64_t *out_paddr,
+                       uint64_t *out_count) {
+    apfs_spaceman_state *sm = &vol->sm;
+    int err = limit_data(vol, &wanted_blocks);
+    if (err != 0) {
+        return err;
+    }
     uint32_t first_data = sm->chunk_count > 1u ? 1u : 0u;
-    for (int aligned_pass = align_16k ? 1 : 0; aligned_pass >= 0; aligned_pass--) {
-        bool need_align = aligned_pass != 0;
-        for (uint32_t i = 0; i <= sm->chunk_count; i++) {
-            uint32_t c = i == 0 ? sm->data_cursor_chunk : (first_data + i - 1u) % sm->chunk_count;
-            uint32_t start_bit = i == 0 ? sm->data_cursor_bit : 0u;
-            int err = alloc_from_chunk(vol, c, start_bit, wanted_blocks, need_align, true, out_paddr, out_count);
-            if (err == 0) {
-                uint32_t next_bit = (uint32_t)(*out_paddr - sm->chunks[c].ci_addr + *out_count);
-                sm->data_cursor_chunk = c;
-                sm->data_cursor_bit = next_bit < sm->chunks[c].ci_block_count ? next_bit : 0u;
-                return 0;
-            }
-            if (err != -ENOSPC) {
-                return err;
-            }
+    for (uint32_t i = 0; i <= sm->chunk_count; i++) {
+        uint32_t c = i == 0 ? sm->data_cursor_chunk : (first_data + i - 1u) % sm->chunk_count;
+        uint32_t start_bit = i == 0 ? sm->data_cursor_bit : 0u;
+        err = alloc_from_chunk(vol, c, start_bit, wanted_blocks, place, true, out_paddr, out_count);
+        if (err != -ENOSPC) {
+            return err;
         }
     }
     vol->op.shortage = APFS_SHORTAGE_IMAGE;
     return -ENOSPC;
+}
+
+int apfs_sm_extend_data(apfs_volume *vol, uint64_t paddr, uint64_t wanted_blocks, uint64_t *out_count) {
+    *out_count = 0;
+    apfs_spaceman_state *sm = &vol->sm;
+    if (paddr >= sm->total_blocks) {
+        return 0;
+    }
+    int err = limit_data(vol, &wanted_blocks);
+    if (err != 0) {
+        return err;
+    }
+    const uint32_t c = (uint32_t)(paddr / APFS_BLOCKS_PER_CHUNK);
+    const uint32_t start = (uint32_t)(paddr % APFS_BLOCKS_PER_CHUNK);
+    err = ensure_chunk_bitmap(vol, c);
+    uint32_t bit = 0;
+    uint64_t len = 0;
+    if (err != 0 || bit_get(sm->chunk_bitmaps[c], start) ||
+        !find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, start, wanted_blocks,
+                           (apfs_block_place)(start % APFS_PAGE_BLOCKS), &bit, &len) ||
+        bit != start) {
+        return err;
+    }
+    err = take_run(vol, c, bit, len, true);
+    if (err == 0) {
+        *out_count = len;
+    }
+    return err;
 }
 
 void apfs_sm_undo_alloc(apfs_volume *vol, uint64_t paddr, uint64_t count) {
@@ -699,8 +720,8 @@ static int find_contiguous(apfs_volume *vol, uint32_t count, uint32_t *out_chunk
         }
         uint32_t bit = 0;
         uint64_t len = 0;
-        for (uint32_t start = 0;
-             find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, start, count, false, &bit, &len);
+        for (uint32_t start = 0; find_run_in_chunk(sm->chunk_bitmaps[c], sm->chunks[c].ci_block_count, start, count,
+                                                   APFS_ANYWHERE, &bit, &len);
              start = bit + (uint32_t)len) {
             if (len == count) {
                 *out_chunk = c;

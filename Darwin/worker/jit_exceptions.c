@@ -1,12 +1,15 @@
 #include "worker/jit.h"
 
-#include "shared/hold.h"
+#include "shared/gate.h"
 #include "shared/log.h"
 #include "worker/control.h"
 #include "worker/signals.h"
 
+#include <dispatch/dispatch.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 // mach_exception_raise_state_identity_protected, osfmk/mach/mach_exc.defs. The iOS SDK only ships exc.h, whose codes
@@ -35,23 +38,22 @@ typedef struct {
 
 static mach_port_t faults;
 
+static void report(const char *op, const char *message) {
+    darwin_log("JIT: %s: %s\n", op, message);
+}
+
+// A fault that nobody receives would never end.
+[[noreturn]] static void fail(const char *op, const char *message) {
+    report(op, message);
+    abort();
+}
+
 static bool handle(fault_request *request) {
     uintptr_t address = request->code[1];
     if (!jit_contains(address, 1)) {
         return false;
     }
-    threads_state *threads = &worker_control->threads;
-    thread_t thread = MACH_PORT_NULL;
-    sigset_t mask;
-    signals_block_async(&mask);
-    darwin_unfair_lock(&threads->lock);
-    for (const guest_thread *it = threads->first; it && !thread; it = it->next) {
-        if (it->id == request->thread && !it->exiting) {
-            thread = it->port;
-        }
-    }
-    darwin_unfair_unlock(&threads->lock);
-    signals_unblock_async(&mask);
+    thread_t thread = threads_find(request->thread);
     arm_exception_state64_t exception;
     mach_msg_type_number_t count = ARM_EXCEPTION_STATE64_COUNT;
     if (!thread ||
@@ -62,23 +64,21 @@ static bool handle(fault_request *request) {
 }
 
 static void *receive_faults(void *) {
-    signals_thread_started(true);
     pthread_setname_np("JIT");
+    darwin_gate_serve();
     for (;;) {
         fault_request request;
         mach_msg_header_t *header = &request.header;
         mach_msg_return_t result =
             mach_msg(header, MACH_RCV_MSG, 0, sizeof(request), faults, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL);
         if (result != MACH_MSG_SUCCESS) {
-            darwin_log("JIT: mach_msg: %s\n", mach_error_string(result));
-            return nullptr;
+            fail("mach_msg", mach_error_string(result));
         }
         if (header->msgh_id != 2410 || header->msgh_size != offsetof(fault_request, trailer) ||
             MACH_MSGH_BITS_REMOTE(header->msgh_bits) != MACH_MSG_TYPE_PORT_SEND_ONCE ||
             request.exception != EXC_BAD_ACCESS || request.code_count != 2 || request.flavor != ARM_THREAD_STATE64 ||
             request.count != ARM_THREAD_STATE64_COUNT) {
-            mach_msg_destroy(header);
-            continue;
+            fail("mach_msg", "not the fault of a thread");
         }
         bool handled = handle(&request);
         mach_port_deallocate(mach_task_self(), request.task.name);
@@ -106,32 +106,54 @@ static void *receive_faults(void *) {
 
 // A debugger takes the exceptions of the task that it does not ignore, and every signal. Access faults reach neither
 // while the task takes them itself (LLVM 559e74e, lldb/tools/debugserver/source/MacOSX/MachTask.mm:656-669).
-bool jit_listen(void) {
-    if (faults) {
-        return true;
-    }
+static bool take_faults(void) {
     mach_port_options_t options = {.flags = MPO_INSERT_SEND_RIGHT};
-    mach_port_t port;
-    kern_return_t result = mach_port_construct(mach_task_self(), &options, 0, &port);
-    if (result == KERN_SUCCESS) {
-        result =
-            task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS, port,
-                                     EXCEPTION_STATE_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES, ARM_THREAD_STATE64);
+    kern_return_t result = mach_port_construct(mach_task_self(), &options, 0, &faults);
+    if (result != KERN_SUCCESS) {
+        report("mach_port_construct", mach_error_string(result));
+        return false;
+    }
+    result = task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS, faults,
+                                      EXCEPTION_STATE_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES, ARM_THREAD_STATE64);
+    if (result != KERN_SUCCESS) {
+        report("task_set_exception_ports", mach_error_string(result));
+    } else {
         sigset_t previous;
         signals_block(&previous);
         pthread_t listener;
-        faults = port;
-        if (result == KERN_SUCCESS && pthread_create(&listener, nullptr, receive_faults, nullptr) == 0) {
-            pthread_detach(listener);
-        } else {
-            task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS, MACH_PORT_NULL, EXCEPTION_DEFAULT, 0);
-            mach_port_destruct(mach_task_self(), port, -1, 0);
-            faults = MACH_PORT_NULL;
-        }
+        int error = pthread_create(&listener, nullptr, receive_faults, nullptr);
         pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+        if (!error) {
+            pthread_detach(listener);
+            return true;
+        }
+        report("pthread_create", strerror(error));
+        task_set_exception_ports(mach_task_self(), EXC_MASK_BAD_ACCESS, MACH_PORT_NULL, EXCEPTION_DEFAULT,
+                                 THREAD_STATE_NONE);
     }
-    if (!faults) {
-        darwin_log("JIT: set exception port: %s\n", mach_error_string(result));
+    mach_port_destruct(mach_task_self(), faults, -1, 0);
+    faults = MACH_PORT_NULL;
+    return false;
+}
+
+bool jit_listen(void) {
+    static _Atomic bool started, listening;
+    if (!jit_is_reserved() || atomic_exchange(&started, true)) {
+        return listening;
     }
-    return faults != MACH_PORT_NULL;
+    if (!take_faults()) {
+        jit_disable();
+        return false;
+    }
+    listening = true;
+    dispatch_source_t pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                                        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
+                                                            DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(pressure, ^{
+        jit_pressure = (dispatch_source_get_data(pressure) &
+                        (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) != 0;
+    });
+    dispatch_activate(pressure);
+    return true;
 }

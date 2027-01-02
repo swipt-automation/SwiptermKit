@@ -11,6 +11,7 @@
 
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/event.h>

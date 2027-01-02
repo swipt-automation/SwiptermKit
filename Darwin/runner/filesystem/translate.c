@@ -2,13 +2,12 @@
 
 #include "runner/filesystem/nodes.h"
 #include "runner/filesystem/root.h"
-#include "runner/filesystem/sqlite.h"
 #include "runner/filesystem/vfd.h"
-#include "runner/loader/host.h"
 #include "runner/runtime.h"
-#include "runner/shim.h"
+#include "shared/allocation.h"
 #include "shared/fs_client.h"
-#include "shared/hold.h"
+#include "shared/gate.h"
+#include "shared/lock.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -21,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Host code reaches the files of images below this directory of the run directory, through darwin_host_calls_install.
+// Host code reaches the files of images below this directory of the run directory, through darwin_host_calls_prepare.
 static const char aliases[] = "/files";
 static const char published_prefix[] = "/published";
 
@@ -42,6 +41,7 @@ const char *darwin_host_path_alias(const char *host) {
     const char *guest = host + length + sizeof(aliases) - 1;
     return *guest == '\0' ? "/" : guest;
 }
+DARWIN_ENTRY(darwin_host_path_alias)
 
 bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]) {
     const char *path = strcmp(guest, "/") == 0 ? "" : guest;
@@ -53,6 +53,7 @@ bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]) {
     }
     return true;
 }
+DARWIN_ENTRY(darwin_guest_path_alias)
 
 bool darwin_node_translate(const darwin_node *node, const char *rest, char host[PATH_MAX]) {
     char path[DARWIN_PATH_MAX];
@@ -76,6 +77,7 @@ bool darwin_node_translate(const darwin_node *node, const char *rest, char host[
     }
     return darwin_guest_path_alias(path, host);
 }
+DARWIN_ENTRY(darwin_node_translate)
 
 // MARK: - Other processes
 
@@ -92,16 +94,16 @@ static size_t lease_count;
 
 static bool lease_add(const lease *added) {
     bool found = false;
-    darwin_unfair_lock(&leases_lock);
+    os_unfair_lock_lock(&leases_lock);
     for (size_t i = 0; i < lease_count && !found; ++i) {
         found =
             leases[i].device == added->device && leases[i].ino == added->ino && leases[i].writable == added->writable;
     }
     if (!found) {
-        leases = reallocf(leases, (lease_count + 1) * sizeof(*leases));
+        leases = runtime_reallocf(leases, (lease_count + 1) * sizeof(*leases));
         leases[lease_count++] = *added;
     }
-    darwin_unfair_unlock(&leases_lock);
+    os_unfair_lock_unlock(&leases_lock);
     return !found;
 }
 
@@ -140,30 +142,19 @@ bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
     errno = saved;
     return ok;
 }
+DARWIN_ENTRY(darwin_host_path_publish)
 
 void darwin_host_paths_reset(void) {
-    darwin_unfair_lock(&leases_lock);
+    os_unfair_lock_lock(&leases_lock);
     lease *released = leases;
     size_t count = lease_count;
     leases = nullptr;
     lease_count = 0;
-    darwin_unfair_unlock(&leases_lock);
+    os_unfair_lock_unlock(&leases_lock);
     for (size_t i = 0; i < count; ++i) {
         fs_client_lease_release(fs_client_of(released[i].device), released[i].ino, released[i].writable);
     }
-    free(released);
-}
-
-void darwin_host_paths_lock(void) {
-    darwin_unfair_lock(&leases_lock);
-}
-
-void darwin_host_paths_unlock(void) {
-    darwin_unfair_unlock(&leases_lock);
-}
-
-void darwin_host_paths_fork_child(void) {
-    leases_lock = OS_UNFAIR_LOCK_INIT;
+    runtime_free(released);
 }
 
 bool darwin_temporary_path(const char *name, char host[PATH_MAX]) {
@@ -176,18 +167,11 @@ bool darwin_temporary_path(const char *name, char host[PATH_MAX]) {
     }
     return true;
 }
+DARWIN_ENTRY(darwin_temporary_path)
 
 // MARK: - Translation
 
-static bool resolve_path(const char *path, bool follow, darwin_node *node) {
-    return darwin_node_resolve(&darwin_runtime, nullptr, darwin_root(), AT_FDCWD, path,
-                               follow ? LOOKUP_FOLLOW : LOOKUP_NOFOLLOW, node);
-}
-
-bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
-    if (darwin_sqlite_path_to_guest(host, guest)) {
-        return true;
-    }
+bool darwin_host_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     const char *alias = darwin_host_path_alias(host);
     if (alias != nullptr) {
         strlcpy(guest, alias, DARWIN_PATH_MAX);
@@ -211,78 +195,4 @@ bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     strlcpy(guest, host, DARWIN_PATH_MAX);
     return false;
 }
-
-// Whether `path` is a file of a host framework that the guest uses, which the container does not have.
-static bool host_resource(const char *path) {
-    static const char extension[] = ".framework/";
-    const char *end = strstr(path, extension);
-    if (end == nullptr) {
-        return false;
-    }
-    const char *name = end;
-    while (name > path && name[-1] != '/') {
-        --name;
-    }
-    char executable[DARWIN_PATH_MAX];
-    int directory = (int)(end + strlen(extension) - path);
-    int length = snprintf(executable, sizeof(executable), "%.*s%.*s", directory, path, (int)(end - name), name);
-    return length < (int)sizeof(executable) && darwin_host_library_is_mapped(executable) && access(path, F_OK) == 0;
-}
-
-bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow) {
-    DARWIN_NODE(node);
-    bool resolved = resolve_path(path, follow, &node);
-    int error = resolved ? 0 : errno;
-    if ((resolved ? !node.exists : error == ENOENT) && host_resource(path)) {
-        return strlcpy(host, path, PATH_MAX) < PATH_MAX;
-    }
-    errno = error;
-    if (resolved) {
-        return darwin_node_translate(&node, "", host);
-    }
-    if (errno != ENOENT) {
-        return false;
-    }
-    // Host code that tail-calls a routed method passes a host path with the return address of the guest.
-    char guest[DARWIN_PATH_MAX];
-    if (darwin_path_to_guest(path, guest) && strcmp(guest, path) != 0) {
-        return darwin_path_to_host(guest, host, follow);
-    }
-    char prefix[DARWIN_PATH_MAX];
-    if (strlcpy(prefix, path, sizeof(prefix)) >= sizeof(prefix)) {
-        errno = ENAMETOOLONG;
-        return false;
-    }
-    size_t end = strlen(prefix);
-    while (end > 1 && prefix[end - 1] == '/') {
-        prefix[--end] = '\0';
-    }
-    for (char *slash = strrchr(prefix, '/'); slash != nullptr && slash != prefix; slash = strrchr(prefix, '/')) {
-        char *tail = slash;
-        while (slash > prefix && slash[-1] == '/') {
-            --slash;
-        }
-        if (slash == prefix) {
-            break;
-        }
-        *slash = '\0';
-        if (!resolve_path(prefix, true, &node)) {
-            if (errno == ENOENT) {
-                continue;
-            }
-            return false;
-        }
-        if (node.exists && !S_ISDIR(node.host.st_mode)) {
-            errno = ENOTDIR;
-            return false;
-        }
-        char rest[DARWIN_PATH_MAX];
-        size_t start = (size_t)(tail - prefix);
-        snprintf(rest, sizeof(rest), "%.*s", (int)(end - start), path + start);
-        return darwin_node_translate(&node, rest, host);
-    }
-    return false;
-}
-
-DARWIN_SHIM_AS(swipterm_path_to_host, darwin_path_to_host)
-DARWIN_SHIM_AS(swipterm_path_to_guest, darwin_path_to_guest)
+DARWIN_ENTRY(darwin_host_path_to_guest)

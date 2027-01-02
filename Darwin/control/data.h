@@ -54,12 +54,8 @@ void darwin_data_stop(darwin_data *data);
 // The volume of the container that `image_device` of a mount identifies, or NULL.
 darwin_data *darwin_data_of_device(const darwin_container *container, dev_t device);
 
-typedef int (*darwin_sign_fn)(void *context, const darwin_code_source *source, off_t slice_offset, size_t slice_size,
-                              int *fd_out, uint8_t digest_out[32], char **error_message);
-
 int darwin_data_sign(const darwin_container *container, int source, dev_t device, ino_t inode, off_t offset,
-                     size_t size, darwin_sign_fn sign, void *context, int *fd_out, uint8_t digest[32],
-                     char **error_message);
+                     size_t size, int *fd_out, uint8_t digest[32], char **error_message);
 
 // Tells the app how far an operation on a volume is.
 typedef struct {

@@ -1,5 +1,7 @@
 #include "shared/plist.h"
 
+#include "shared/allocation.h"
+
 #include <errno.h>
 #include <stdlib.h>
 
@@ -12,7 +14,7 @@ xpc_object_t darwin_plist_load(const darwin_node *node) {
         return nullptr;
     }
     xpc_object_t result = size > 0 ? xpc_create_from_plist(content, size) : nullptr;
-    free(content);
+    process_free(content);
     if (result != nullptr && xpc_get_type(result) != XPC_TYPE_DICTIONARY) {
         xpc_release(result);
         result = nullptr;

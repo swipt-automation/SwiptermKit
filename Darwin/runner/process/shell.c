@@ -4,10 +4,11 @@
 #include "runner/process/process.h"
 #include "runner/shim.h"
 #include "runner/system/environment.h"
-#include "shared/hold.h"
+#include "shared/allocation.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,7 @@ static int shell_wait(pid_t pid) {
 }
 
 static int shim_system(const char *command) {
+    pthread_testcancel();
     if (!command) {
         return 1;
     }
@@ -52,7 +54,7 @@ static int shim_system(const char *command) {
     pid_t pid;
     char **variables = darwin_environment_copy();
     int error = variables ? shim_posix_spawn(&pid, "/bin/sh", nullptr, &attributes, argv, variables) : ENOMEM;
-    free(variables);
+    runtime_free(variables);
     posix_spawnattr_destroy(&attributes);
     int status = error ? 127 << 8 : shell_wait(pid);
     sigaction(SIGINT, &interrupt, nullptr);
@@ -98,7 +100,7 @@ static int shell_pipe(char *const argv[], bool reading, bool duplex, bool quiet,
     if (!error) {
         char **variables = darwin_environment_copy();
         error = variables ? shim_posix_spawn(pid, "/bin/sh", &actions, nullptr, argv, variables) : ENOMEM;
-        free(variables);
+        runtime_free(variables);
     }
     if (actions) {
         shim_posix_spawn_file_actions_destroy(&actions);
@@ -119,14 +121,14 @@ static FILE *shim_popen(const char *command, const char *mode) {
         errno = EINVAL;
         return nullptr;
     }
-    shell_stream *entry = malloc(sizeof(*entry));
+    shell_stream *entry = runtime_malloc(sizeof(*entry));
     if (!entry) {
         return nullptr;
     }
     char *argv[] = {"sh", "-c", (char *)command, nullptr};
     int fd = shell_pipe(argv, reading, duplex, false, &entry->pid);
     if (fd < 0) {
-        free(entry);
+        runtime_free(entry);
         return nullptr;
     }
     entry->stream = fdopen(fd, duplex ? "r+" : reading ? "r" : "w");
@@ -134,20 +136,20 @@ static FILE *shim_popen(const char *command, const char *mode) {
         int error = errno;
         shim_close(fd);
         shell_wait(entry->pid);
-        free(entry);
+        runtime_free(entry);
         errno = error;
         return nullptr;
     }
-    darwin_mutex_lock(&darwin_locks.popen);
+    pthread_mutex_lock(&darwin_locks.popen);
     entry->next = shell_streams;
     shell_streams = entry;
-    darwin_mutex_unlock(&darwin_locks.popen);
+    pthread_mutex_unlock(&darwin_locks.popen);
     return entry->stream;
 }
 DARWIN_SHIM(popen)
 
 static int shim_pclose(FILE *stream) {
-    darwin_mutex_lock(&darwin_locks.popen);
+    pthread_mutex_lock(&darwin_locks.popen);
     shell_stream **link = &shell_streams;
     while (*link && (*link)->stream != stream) {
         link = &(*link)->next;
@@ -156,13 +158,13 @@ static int shim_pclose(FILE *stream) {
     if (entry) {
         *link = entry->next;
     }
-    darwin_mutex_unlock(&darwin_locks.popen);
+    pthread_mutex_unlock(&darwin_locks.popen);
     if (!entry) {
         errno = ECHILD;
         return -1;
     }
     pid_t pid = entry->pid;
-    free(entry);
+    runtime_free(entry);
     fclose(stream);
     return shell_wait(pid);
 }
@@ -263,7 +265,7 @@ static int shim_wordexp(const char *words, wordexp_t *result, int flags) {
     for (;;) {
         if (length == capacity) {
             capacity = capacity ? capacity * 2 : 512;
-            char *next = realloc(output, capacity);
+            char *next = runtime_realloc(output, capacity);
             if (!next) {
                 error = WRDE_NOSPACE;
                 break;
@@ -283,7 +285,7 @@ static int shim_wordexp(const char *words, wordexp_t *result, int flags) {
     shim_close(fd);
     int status = shell_wait(pid);
     if (error || !WIFEXITED(status) || WEXITSTATUS(status)) {
-        free(output);
+        runtime_free(output);
         return error ? error : (flags & WRDE_UNDEF) ? WRDE_BADVAL : WRDE_SYNTAX;
     }
     size_t offset = (flags & WRDE_DOOFFS) != 0 ? result->we_offs : 0;
@@ -297,9 +299,9 @@ static int shim_wordexp(const char *words, wordexp_t *result, int flags) {
         added += output[index] == '\0';
     }
     size_t slots = offset + kept + added + 1;
-    char **vector = malloc(slots * sizeof(char *) + kept_bytes + length);
+    char **vector = runtime_malloc(slots * sizeof(char *) + kept_bytes + length);
     if (vector == nullptr) {
-        free(output);
+        runtime_free(output);
         return WRDE_NOSPACE;
     }
     char *strings = (char *)(vector + slots);
@@ -311,14 +313,14 @@ static int shim_wordexp(const char *words, wordexp_t *result, int flags) {
         strings += size;
     }
     memcpy(strings, output, length);
-    free(output);
+    runtime_free(output);
     for (size_t index = 0; index < added; ++index) {
         vector[offset + kept + index] = strings;
         strings += strlen(strings) + 1;
     }
     vector[slots - 1] = nullptr;
     if ((flags & (WRDE_APPEND | WRDE_REUSE)) != 0) {
-        free(result->we_wordv);
+        runtime_free(result->we_wordv);
     }
     result->we_wordv = vector;
     result->we_wordc = kept + added;
@@ -330,7 +332,7 @@ static void shim_wordfree(wordexp_t *result) {
     if (result == nullptr) {
         return;
     }
-    free(result->we_wordv);
+    runtime_free(result->we_wordv);
     result->we_wordv = nullptr;
     result->we_wordc = 0;
 }

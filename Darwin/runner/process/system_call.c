@@ -1,25 +1,21 @@
 #include "runner/process/process.h"
 
-#include "runner/loader/symbols.h"
 #include "runner/shim.h"
 #include "shared/common.h"
+#include "shared/copy.h"
+#include "shared/gate.h"
 #include "shared/system_call.h"
 
 #include <errno.h>
 #include <signal.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/param.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 enum : size_t { ARGUMENTS = 8 };
-
-typedef struct {
-    uintptr_t values[2];
-    int error;
-} result;
 
 typedef struct {
     const char *name;
@@ -27,11 +23,14 @@ typedef struct {
     uint8_t fixed;
     // Whether it returns more than an int.
     bool wide;
+    // Whether the call is no cancellation point, unlike the function.
+    bool plain;
 } function;
 
 #define CALL(number, ...) [SYS_##number] = {.name = #number, __VA_ARGS__}
 #define CALL_AS(number, name_, ...) [SYS_##number] = {.name = name_, __VA_ARGS__}
-#define CANCELABLE(number, ...) CALL(number, __VA_ARGS__), CALL_AS(number##_nocancel, #number, __VA_ARGS__)
+#define CANCELABLE(number, ...)                                                                                        \
+    CALL(number, __VA_ARGS__), CALL_AS(number##_nocancel, #number, .plain = true, __VA_ARGS__)
 
 // The functions that take what the system calls do.
 static const function functions[] = {
@@ -39,9 +38,10 @@ static const function functions[] = {
     CANCELABLE(read, .wide = true),
     CANCELABLE(write, .wide = true),
     CALL_AS(open, "__open"),
-    CALL_AS(open_nocancel, "__open"),
+    CALL_AS(open_nocancel, "__open", .plain = true),
     CANCELABLE(close),
-    CANCELABLE(wait4),
+    CALL_AS(wait4, "__wait4"),
+    CALL_AS(wait4_nocancel, "__wait4", .plain = true),
     CALL(link),
     CALL(unlink),
     CALL(chdir),
@@ -69,8 +69,9 @@ static const function functions[] = {
     CALL_AS(vfork, "fork"),
     CALL(pipe),
     CALL(sigaction),
-    CANCELABLE(sigsuspend),
-    CALL_AS(getlogin, "getlogin_r"),
+    CALL_AS(sigsuspend, "__sigsuspend"),
+    CALL_AS(sigsuspend_nocancel, "__sigsuspend", .plain = true),
+    CALL_AS(getlogin, "__getlogin"),
     CALL(getppid),
     CALL(dup),
     CALL(getegid),
@@ -78,7 +79,7 @@ static const function functions[] = {
     CALL(sigprocmask),
     CALL_AS(__pthread_sigmask, "sigprocmask"),
     CALL(setlogin),
-    CALL(sigaltstack),
+    CALL_AS(sigaltstack, "__sigaltstack"),
     CALL(ioctl, .fixed = 2),
     CALL(symlink),
     CALL(readlink, .wide = true),
@@ -99,7 +100,7 @@ static const function functions[] = {
     CALL(getdtablesize),
     CALL(dup2),
     CALL_AS(fcntl, "__fcntl"),
-    CALL_AS(fcntl_nocancel, "__fcntl"),
+    CALL_AS(fcntl_nocancel, "__fcntl", .plain = true),
     CANCELABLE(select),
     CANCELABLE(pselect),
     CANCELABLE(poll),
@@ -155,8 +156,8 @@ static const function functions[] = {
     CALL(lseek, .wide = true),
     CALL(truncate),
     CALL(ftruncate),
-    CALL(sysctl),
-    CALL(sysctlbyname),
+    CALL_AS(sysctl, "__sysctl"),
+    CALL_AS(sysctlbyname, "__sysctlbyname"),
     CALL(fchflagsat),
     CALL(open_dprotected_np, .fixed = 4),
     CALL(openat_dprotected_np, .fixed = 5),
@@ -227,7 +228,7 @@ static const function functions[] = {
     CALL(clonefileat),
     CALL(fclonefileat),
     CALL_AS(openat, "__openat"),
-    CALL_AS(openat_nocancel, "__openat"),
+    CALL_AS(openat_nocancel, "__openat", .plain = true),
     CALL(renameat),
     CALL(renameatx_np),
     CALL(faccessat),
@@ -245,28 +246,7 @@ static const function functions[] = {
     CALL(sendmsg_x, .wide = true),
 };
 
-static result call_kernel(int number, const uintptr_t arguments[static ARGUMENTS]) {
-    register uintptr_t x0 __asm__("x0") = arguments[0];
-    register uintptr_t x1 __asm__("x1") = arguments[1];
-    register uintptr_t x2 __asm__("x2") = arguments[2];
-    register uintptr_t x3 __asm__("x3") = arguments[3];
-    register uintptr_t x4 __asm__("x4") = arguments[4];
-    register uintptr_t x5 __asm__("x5") = arguments[5];
-    register uintptr_t x6 __asm__("x6") = arguments[6];
-    register uintptr_t x7 __asm__("x7") = arguments[7];
-    register intptr_t x16 __asm__("x16") = number;
-    uint32_t failed;
-    // Mach traps leave the carry flag alone.
-    __asm__ volatile("cmn xzr, xzr\n"
-                     "svc #0x80\n"
-                     "cset %w0, cs"
-                     : "=r"(failed), "+r"(x0), "+r"(x1)
-                     : "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x6), "r"(x7), "r"(x16)
-                     : "x17", "cc", "memory");
-    return failed ? (result){.error = (int)x0} : (result){.values = {x0, x1}};
-}
-
-static result invoke(uintptr_t address, function kind, const uintptr_t arguments[static ARGUMENTS]) {
+static void invoke(darwin_system_call *call, uintptr_t address, function kind, const uintptr_t *arguments) {
     uintptr_t (*target)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                         uintptr_t, uintptr_t) = (void *)address;
     errno = 0;
@@ -275,103 +255,112 @@ static result invoke(uintptr_t address, function kind, const uintptr_t arguments
     if (!kind.wide) {
         value = (uint32_t)value;
     }
-    if (value == (kind.wide ? UINTPTR_MAX : UINT32_MAX) && errno) {
-        return (result){.error = errno};
-    }
-    return (result){.values = {value}};
+    call->error = value == (kind.wide ? UINTPTR_MAX : UINT32_MAX) ? errno : 0;
+    call->values[0] = value;
 }
 
-static result call(int number, const uintptr_t arguments[static ARGUMENTS]);
+static const char *name_of(int number) {
+#ifdef DARWIN_WORKER
+    // osfmk/kern/syscall_sw.c, mach_trap_table
+    switch (number) {
+    case -10:
+        return "_kernelrpc_mach_vm_allocate_trap";
+    case -12:
+        return "_kernelrpc_mach_vm_deallocate_trap";
+    case -14:
+        return "_kernelrpc_mach_vm_protect_trap";
+    case -15:
+        return "_kernelrpc_mach_vm_map_trap";
+    default:
+        break;
+    }
+#endif
+    return number > 0 && (size_t)number < sizeof(functions) / sizeof(*functions) ? functions[number].name : nullptr;
+}
+
+static bool find_function(int number, darwin_shim *shim) {
+    const char *name = name_of(number);
+    return name && darwin_shim_lookup(name, shim);
+}
+
+// Copies the action of sigaction(2), which its function takes in another form.
+static bool adapt_action(darwin_system_call *call) {
+    struct __sigaction raw;
+    if (call->number != SYS_sigaction || !call->arguments[1]) {
+        return true;
+    }
+    if (!copyin((const void *)call->arguments[1], &raw, sizeof(raw))) {
+        call->error = EFAULT;
+        return false;
+    }
+    call->action =
+        (struct sigaction){.__sigaction_u = raw.__sigaction_u, .sa_mask = raw.sa_mask, .sa_flags = raw.sa_flags};
+    return true;
+}
+
+void darwin_system_call_prepare(darwin_system_call *call) {
+    darwin_shim shim;
+    if (find_function(call->number, &shim)) {
+        call->target = call->number > 0 && functions[call->number].plain && shim.plain ? shim.plain : shim.address;
+        adapt_action(call);
+    }
+}
+DARWIN_ENTRY(darwin_system_call_prepare)
 
 // Some take their arguments in another form than the functions, or return more.
-static result call_function(int number, uintptr_t address, const uintptr_t arguments[static ARGUMENTS]) {
-    uintptr_t adapted[ARGUMENTS] = {arguments[0], arguments[1], arguments[2]};
-    switch (number) {
+void darwin_system_call_invoke(darwin_system_call *call) {
+    uintptr_t address = (uintptr_t)call->target;
+    uintptr_t adapted[ARGUMENTS] = {call->arguments[0], call->arguments[1], call->arguments[2]};
+    switch (call->number) {
     case SYS_fork:
-    case SYS_vfork: {
-        result out = invoke(address, (function){}, arguments);
-        // The child gets its own identifier.
-        return out.error || out.values[0] ? out : (result){.values = {call(SYS_getpid, arguments).values[0], true}};
-    }
+    case SYS_vfork:
+        invoke(call, address, (function){}, call->arguments);
+        if (!call->error && !call->values[0]) {
+            // The child gets its own identifier.
+            call->values[0] = (uintptr_t)getpid();
+            call->values[1] = true;
+        }
+        break;
     case SYS_pipe: {
         int fds[2];
         adapted[0] = (uintptr_t)fds;
-        result out = invoke(address, (function){}, adapted);
-        return out.error ? out : (result){.values = {(uint32_t)fds[0], (uint32_t)fds[1]}};
-    }
-    case SYS_sigaction: {
-        const struct __sigaction *raw = (const void *)arguments[1];
-        struct sigaction action;
-        if (raw) {
-            action = (struct sigaction){
-                .__sigaction_u = raw->__sigaction_u, .sa_mask = raw->sa_mask, .sa_flags = raw->sa_flags};
-            adapted[1] = (uintptr_t)&action;
+        invoke(call, address, (function){}, adapted);
+        if (!call->error) {
+            call->values[0] = (uint32_t)fds[0];
+            call->values[1] = (uint32_t)fds[1];
         }
-        return invoke(address, (function){}, adapted);
+        break;
     }
-    case SYS_sigsuspend:
-    case SYS_sigsuspend_nocancel: {
-        sigset_t mask = (sigset_t)arguments[0];
-        adapted[0] = (uintptr_t)&mask;
-        return invoke(address, (function){}, adapted);
-    }
-    case SYS_getlogin:
-        return (result){.error = (int)invoke(address, (function){}, arguments).values[0]};
-    case SYS_sysctlbyname: {
-        char name[MAXPATHLEN];
-        if (arguments[1] >= sizeof(name)) {
-            return (result){.error = ENAMETOOLONG};
-        }
-        memcpy(name, (const void *)arguments[0], arguments[1]);
-        name[arguments[1]] = '\0';
-        adapted[0] = (uintptr_t)name;
-        memcpy(&adapted[1], &arguments[2], 4 * sizeof(*adapted));
-        return invoke(address, (function){}, adapted);
-    }
+    case SYS_sigaction:
+        adapted[1] = call->arguments[1] ? (uintptr_t)&call->action : 0;
+        invoke(call, address, (function){}, adapted);
+        break;
     default:
-        return invoke(address, functions[number], arguments);
+        invoke(call, address, call->number > 0 ? functions[call->number] : (function){}, call->arguments);
+        if (call->number < 0) {
+            // A Mach trap returns its error.
+            call->error = 0;
+        }
+        break;
     }
 }
+DARWIN_UNGATED(darwin_system_call_invoke)
 
-static result call(int number, const uintptr_t arguments[static ARGUMENTS]) {
-    if (number == SYS_syscall) {
-        uintptr_t shifted[ARGUMENTS] = {};
-        memcpy(shifted, &arguments[1], (ARGUMENTS - 1) * sizeof(*shifted));
-        return (int)arguments[0] > 0 ? call((int)arguments[0], shifted) : (result){.error = ENOSYS};
-    }
-    const char *name =
-        number > 0 && (size_t)number < sizeof(functions) / sizeof(*functions) ? functions[number].name : nullptr;
-    int saved = errno;
-    uintptr_t address;
-    result out = name && darwin_shim_lookup(name, &address) ? call_function(number, address, arguments)
-                                                            : call_kernel(number, arguments);
-    errno = saved;
-    return out;
-}
-
-static intptr_t shim_syscall(int number, ...) {
-    uintptr_t arguments[ARGUMENTS];
-    va_list list;
-    va_start(list, number);
-    for (size_t index = 0; index < ARGUMENTS; ++index) {
-        arguments[index] = va_arg(list, uintptr_t);
-    }
-    va_end(list);
-    result out = call(number, arguments);
-    return out.error ? shim_fail(out.error) : (intptr_t)out.values[0];
-}
-DARWIN_SHIM(syscall)
+DARWIN_ENTRY(gate_wait)
 
 // MARK: - Traps
 
 // Lies at the top of the stack that the function runs on, because a goroutine or an alternate signal stack may be too
 // small for it.
 typedef struct {
-    int number;
-    result result;
+    darwin_system_call call;
+    // Whether the thread is in the kernel layer meanwhile.
+    bool gated;
     _STRUCT_ARM_THREAD_STATE64 state;
     _STRUCT_ARM_NEON_STATE64 neon;
 } frame;
+
+static_assert(offsetof(frame, call) == 0);
 
 enum : size_t {
     STACK_SIZE = 512 << 10,
@@ -409,57 +398,93 @@ static void give_stack(uintptr_t stack) {
 extern void system_call_enter(void);
 extern void system_call_leave(void);
 
-void system_call_run(frame *frame);
-
-__attribute__((used)) void system_call_run(frame *frame) {
-    frame->result = call(frame->number, (const uintptr_t *)frame->state.__x);
+static void run(darwin_system_call *call) {
+    int saved = errno;
+    const uintptr_t *arguments = call->arguments;
+    if (!call->target) {
+        errno = 0;
+        intptr_t value = gate_wait(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5],
+                                   arguments[6], arguments[7], call->number);
+        call->error = call->number >= 0 && value == -1 ? errno : 0;
+        call->values[0] = (uintptr_t)value;
+    } else if (adapt_action(call)) {
+        darwin_system_call_invoke(call);
+    }
+    errno = saved;
 }
 
 __asm__(".text\n"
         ".p2align 2\n"
         "_system_call_enter:\n"
         "    mov x0, sp\n"
-        "    bl _system_call_run\n"
+        "    blr x16\n"
         "_system_call_leave:\n"
         "    udf #0\n");
 
-static void finish(_STRUCT_ARM_THREAD_STATE64 *state, int number, result out) {
+static void finish(_STRUCT_ARM_THREAD_STATE64 *state, const darwin_system_call *call) {
     enum : uint32_t { CARRY = 1 << 29 };
 
-    state->__x[0] = out.error ? (uintptr_t)out.error : out.values[0];
-    state->__x[1] = out.values[1];
+    state->__x[0] = call->error ? (uintptr_t)call->error : call->values[0];
+    state->__x[1] = call->error ? 0 : call->values[1];
     // Mach traps leave the flags alone.
-    if (number >= 0) {
-        state->__cpsr = (state->__cpsr & ~CARRY) | (out.error ? CARRY : 0);
+    if (call->number >= 0) {
+        state->__cpsr = (state->__cpsr & ~CARRY) | (call->error ? CARRY : 0);
     }
     state->__pc += sizeof(uint32_t);
 }
 
-bool darwin_system_call_trap(ucontext_t *context) {
+bool darwin_system_call_trap(uint32_t instruction, ucontext_t *context) {
     _STRUCT_ARM_THREAD_STATE64 *state = &context->uc_mcontext->__ss;
     if (state->__pc == (uintptr_t)system_call_leave) {
         uintptr_t end = state->__sp + sizeof(frame);
         const frame *done = (const void *)state->__sp;
         *state = done->state;
         context->uc_mcontext->__ns = done->neon;
-        finish(state, done->number, done->result);
+        if (!done->gated || !darwin_gate_return(context, done->call.error)) {
+            finish(state, &done->call);
+        }
         give_stack(end - STACK_SIZE);
         return true;
     }
-    if (*(const uint32_t *)state->__pc != DARWIN_SYSTEM_CALL_TRAP) {
+    if (darwin_gate_inside() || instruction != DARWIN_SYSTEM_CALL_TRAP) {
         return false;
     }
     int number = (int)state->__x[16];
+    const uint64_t *arguments = state->__x;
+    if (number == SYS_syscall) {
+        number = (int)*arguments++;
+        if (number <= 0 || number == SYS_syscall) {
+            finish(state, &(darwin_system_call){.number = SYS_syscall, .error = ENOSYS});
+            return true;
+        }
+    }
+    darwin_gate_enter();
     uintptr_t stack = take_stack();
     if (!stack) {
-        finish(state, number, (result){.error = ENOMEM});
+        darwin_gate_leave();
+        finish(state, &(darwin_system_call){.number = number, .error = ENOMEM});
         return true;
     }
     frame *next = (frame *)(stack + STACK_SIZE) - 1;
-    next->number = number;
+    darwin_shim shim = {};
+    find_function(number, &shim);
+    *next = (frame){.call = {.number = number, .target = shim.kernel}, .gated = shim.kernel || !shim.address};
+    memcpy(next->call.arguments, arguments, sizeof(next->call.arguments));
+    if (next->gated && number > 0 && shim.plain && shim.address != shim.plain && !functions[number].plain) {
+        darwin_gate *gate = darwin_gate_current();
+        gate->cancelable = true;
+        atomic_signal_fence(memory_order_seq_cst);
+        if (gate->cancel_pending && !gate->cancel_disabled) {
+            gate->kicked = true;
+        }
+    }
     next->state = *state;
     next->neon = context->uc_mcontext->__ns;
     state->__sp = (uintptr_t)next;
+    state->__x[16] = (uintptr_t)(next->gated ? run : darwin_hooks.system_call);
     state->__pc = (uintptr_t)system_call_enter;
+    if (!next->gated) {
+        darwin_gate_leave();
+    }
     return true;
 }

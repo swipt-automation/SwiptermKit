@@ -1,6 +1,7 @@
 #include "control/backend.h"
 #include "control/data.h"
 #include "control/files.h"
+#include "control/host_table.h"
 #include "control/launchd.h"
 #include "control/mount.h"
 #include "control/server.h"
@@ -161,13 +162,17 @@ static int start(darwin_container *container, const swipterm_darwin_options *opt
         return darwin_error(error_message, "create a guard in", options->run_path, errno);
     }
     close(files_guard);
+    int code = darwin_host_table_prepare(options->cache_path, container->run_path, error_message);
+    if (code != 0) {
+        return code;
+    }
     darwin_data_options data = {
         .run_path = container->run_path,
         .workers = container->backend != nullptr,
         .failed = data_failed,
         .context = container,
     };
-    int code = darwin_data_open(options->data_path, &data, &container->data, error_message);
+    code = darwin_data_open(options->data_path, &data, &container->data, error_message);
     if (code != 0) {
         return code;
     }
