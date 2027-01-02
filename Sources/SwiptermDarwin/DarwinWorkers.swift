@@ -53,6 +53,15 @@ public protocol DarwinJITDebugger: Sendable {
     func serveJIT(
         for process: pid_t, reason: DarwinDebugReason, attached: @escaping @Sendable () -> Void
     ) async throws
+
+    /// Touches every page in `ranges` of `process` once via a debugger and detaches immediately.
+    func preparePages(in process: pid_t, ranges: [Range<UInt64>]) async throws
+}
+
+public extension DarwinJITDebugger {
+    func preparePages(in process: pid_t, ranges: [Range<UInt64>]) async throws {
+        throw POSIXError(.ENOTSUP)
+    }
 }
 
 /// Signs the code of containers. Containers may share it.
@@ -198,6 +207,14 @@ final class WorkerPool: @unchecked Sendable {
                 let debugReason: DarwinDebugReason = reason == SWIPTERM_DARWIN_DEBUG_REQUIRED ? .required : .ahead
                 WorkerPool.from(context).debug(id, process: process, reason: debugReason)
             },
+            worker_prepare_pages: self.options.jit == nil ? nil : { context, id, process, pages, count in
+                let ranges: [Range<UInt64>] = if let pages, count > 0 {
+                    UnsafeBufferPointer(start: pages, count: count).map { $0..<($0 + 0x4000) }
+                } else {
+                    []
+                }
+                WorkerPool.from(context).preparePages(id, process: process, ranges: ranges)
+            },
             jit_history: history.map { UnsafePointer($0!) },
             context: Unmanaged.passRetained(self).toOpaque()
         )
@@ -275,6 +292,25 @@ final class WorkerPool: @unchecked Sendable {
                 message = error.localizedDescription
             }
             try? container.use { swipterm_darwin_worker_debugged($0, id, false, message) }
+        }
+        lock.withLock { debuggers[id] = task }
+    }
+
+    private func preparePages(_ id: UInt64, process: pid_t, ranges: [Range<UInt64>]) {
+        let debugger = options.jit!
+        let task = Task { [container] in
+            var code: Int32 = 0
+            var message: String?
+            do {
+                try await debugger.preparePages(in: process, ranges: ranges)
+            } catch let error as POSIXError {
+                code = error.code.rawValue
+                message = error.localizedDescription
+            } catch {
+                code = EIO
+                message = error.localizedDescription
+            }
+            try? container.use { swipterm_darwin_worker_pages_prepared($0, id, code, message) }
         }
         lock.withLock { debuggers[id] = task }
     }

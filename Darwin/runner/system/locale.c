@@ -5,6 +5,7 @@
 #include "runner/filesystem/root.h"
 #include "runner/process/credentials.h"
 #include "runner/runtime.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -193,6 +194,7 @@ void darwin_locale_prepare(const char *locale) {
     if (!staged || locale == nullptr) {
         return;
     }
+    DARWIN_HOST_BYPASS;
     int saved = errno;
     if (locale[0] != '\0') {
         stage_spec(locale);
@@ -213,6 +215,7 @@ void darwin_locale_prepare(const char *locale) {
 }
 
 void darwin_locale_init(void) {
+    DARWIN_HOST_BYPASS;
     int saved = errno;
     const char *guest = darwin_cred_current()->sugid ? nullptr : getenv("PATH_LOCALE");
     bool use_default = guest == nullptr || *guest == '\0';
@@ -237,8 +240,7 @@ void darwin_locale_init(void) {
     char canonical_guest[DARWIN_PATH_MAX] = "";
     bool valid = false;
     bool is_staged = false;
-    // Libc appends the encoding and category names to _PathLocale in a buffer of PATH_MAX, and on iOS libsystem_c
-    // opens those files through direct calls into libsystem_kernel that bypass GOT hooking.
+    // Libc appends the encoding and category names to _PathLocale in a buffer of PATH_MAX.
     if (darwin_node_resolve_at(AT_FDCWD, use_default ? _PATH_LOCALE : guest, true, &node) && node.exists &&
         S_ISDIR(node.host.st_mode)) {
         if (darwin_node_host_path(&node, resolved) == 0) {

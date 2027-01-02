@@ -16,11 +16,13 @@ void darwin_signal_arrives(int sig, siginfo_t *info, void *context) {
         darwin_missing_symbol_check((uintptr_t)info->si_addr);
     }
     if (verdict == DARWIN_SIGNAL_RUNS) {
+        uint32_t bypass = darwin_host_bypass_suspend();
         if (action.sa_flags & SA_SIGINFO) {
             action.sa_sigaction(sig, info, context);
         } else {
             action.sa_handler(sig);
         }
+        darwin_host_bypass_leave(bypass);
         return;
     }
     if (verdict == DARWIN_SIGNAL_CRASHES && !darwin_gate_inside()) {

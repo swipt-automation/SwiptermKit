@@ -25,6 +25,11 @@ bool darwin_endpoint_find(const darwin_mounts *mounts, const char *host, struct 
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
 bool darwin_host_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]);
 bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow);
+// Whether an absolute path that host code has is one of the host itself, and not one in the container.
+bool darwin_host_path_is_private(const char *path);
+// Whether `path` is one of the files of the system that host code needs and that the container can lack. Host code may
+// only read them.
+bool darwin_host_path_is_system_resource(const char *path);
 
 static inline const char *darwin_volume_relative_path(const darwin_node *node) {
     const darwin_mount *volume = node->mount->volume;
@@ -41,7 +46,8 @@ bool darwin_node_translate(const darwin_node *node, const char *rest, char host[
 const char *darwin_host_path_alias(const char *host);
 // The path that host code can use for `guest`, whatever volume has it.
 bool darwin_guest_path_alias(const char *guest, char host[PATH_MAX]);
-// Puts the file of such a path where another process finds it as well, until the program ends.
+// Puts the file of such a path, or of one in the container, where another process finds it as well, until the program
+// ends. Returns false for a path that the host has already.
 bool darwin_host_path_publish(const char *host, char published[PATH_MAX]);
 void darwin_host_paths_reset(void);
 // A path in the run directory for a file that no one has made yet.

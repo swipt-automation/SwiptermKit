@@ -22,7 +22,6 @@ extern struct darwin_locks {
 #ifndef DARWIN_WORKER
     pthread_mutex_t sign;
 #endif
-    pthread_mutex_t databases;
     pthread_mutex_t copies;
     pthread_mutex_t removals;
     pthread_mutex_t utmpx;

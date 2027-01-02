@@ -1,3 +1,5 @@
+#include "runner/filesystem/resolve.h"
+#include "runner/filesystem/root.h"
 #include "runner/loader/dyld_process.h"
 #include "runner/loader/fixups.h"
 #include "runner/loader/host.h"
@@ -117,8 +119,9 @@ static void *open_library(const char *path, darwin_image *caller, int mode, char
         DARWIN_LIBRARY_FILE_SCOPED(file);
         darwin_library_location location = darwin_library_find(&chain, path, &file);
         // Host frameworks hand guests the host paths of mounted images in bundle URLs.
-        if (location == DARWIN_LIBRARY_NONE && path[0] == '/' &&
-            darwin_guest_path_from_host(&darwin_runtime, path, file.path)) {
+        char guest[DARWIN_PATH_MAX];
+        if (location == DARWIN_LIBRARY_NONE && path[0] == '/' && darwin_path_to_guest(path, guest) &&
+            snprintf(file.path, sizeof(file.path), "%s%s", darwin_root(), guest) < (int)sizeof(file.path)) {
             location = darwin_library_locate(&file);
         }
         if (location == DARWIN_LIBRARY_HOST) {

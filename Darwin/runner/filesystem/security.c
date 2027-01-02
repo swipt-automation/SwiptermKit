@@ -3,6 +3,7 @@
 #include "runner/filesystem/descriptors.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <errno.h>
@@ -80,6 +81,7 @@ static int apply_filesec_security(const darwin_node *node, int fd, bool has_owne
         }
         return darwin_image_set_filesec(node, raw, (size_t)length);
     }
+    DARWIN_HOST_BYPASS;
     filesec_t host_sec = filesec_init();
     if (host_sec == nullptr) {
         return -1;
@@ -212,6 +214,7 @@ static int fill_filesec(const darwin_node *node, int fd, const struct stat *info
         errno = entry_errno;
         return 0;
     }
+    DARWIN_HOST_BYPASS;
     struct stat host_sb;
     char host[PATH_MAX];
     int rc = fd >= 0                                  ? fstatx_np(fd, &host_sb, security)
@@ -356,6 +359,7 @@ static int image_acl_set(const darwin_node *node, acl_type_t type, acl_t acl) {
 }
 
 int darwin_node_copy_filesec(const darwin_node *from, int from_fd, const darwin_node *to, int to_fd) {
+    DARWIN_HOST_BYPASS;
     uint8_t raw[FILESEC_MAX_SIZE];
     ssize_t length = 0;
     if (!darwin_node_ops(from)->host_files) {
@@ -417,6 +421,7 @@ static acl_t acl_get(const char *path, bool follow, acl_type_t type) {
         errno = errno == ENOTSUP ? ENOENT : errno;
         return nullptr;
     }
+    DARWIN_HOST_BYPASS;
     return acl_get_link_np(host, type);
 }
 
@@ -428,6 +433,7 @@ static int acl_set(const char *path, bool follow, acl_type_t type, acl_t acl) {
     if (!darwin_node_ops(&node)->host_files) {
         return image_acl_set(&node, type, acl);
     }
+    DARWIN_HOST_BYPASS;
     char host[PATH_MAX];
     return darwin_node_host_path(&node, host) == 0 ? acl_set_link_np(host, type, acl) : -1;
 }
@@ -450,6 +456,7 @@ static acl_t shim_acl_get_fd_np(int fd, acl_type_t type) {
     if (!darwin_node_ops(&node)->host_files) {
         return image_acl_get(&node, type);
     }
+    DARWIN_HOST_BYPASS;
     return acl_get_fd_np(fd, type);
 }
 DARWIN_SHIM(acl_get_fd_np)
@@ -467,6 +474,7 @@ int shim_acl_set_fd_np(int fd, acl_t acl, acl_type_t type) {
     if (!darwin_node_ops(&node)->host_files) {
         return image_acl_set(&node, type, acl);
     }
+    DARWIN_HOST_BYPASS;
     return acl_set_fd_np(fd, acl, type);
 }
 DARWIN_SHIM(acl_set_fd_np)
@@ -495,6 +503,7 @@ int shim_acl_delete_def_file(const char *path) {
         errno = ENOTSUP;
         return -1;
     }
+    DARWIN_HOST_BYPASS;
     char host[PATH_MAX];
     return darwin_node_host_path(&node, host) == 0 ? acl_delete_def_file(host) : -1;
 }

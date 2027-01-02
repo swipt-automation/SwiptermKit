@@ -43,10 +43,17 @@ void darwin_gate_init(uintptr_t key, const darwin_gate_hooks *hooks) {
 }
 DARWIN_UNGATED(darwin_gate_init)
 
+// For what the thread calls while it has no gate of its own. All signals are blocked.
+static void stand_in(darwin_gate *gate) {
+    ((darwin_gate **)darwin_thread_storage())[darwin_gate_key] = gate;
+}
+
 darwin_gate *gate_create(void) {
     sigset_t previous;
     __pthread_sigmask(SIG_SETMASK, &all_signals, &previous);
     int saved = errno;
+    darwin_gate substitute = {.host_bypass = 1};
+    stand_in(&substitute);
     darwin_gate *gate = process_calloc(1, sizeof(*gate));
     if (!gate) {
         __builtin_trap();
@@ -55,11 +62,13 @@ darwin_gate *gate_create(void) {
     mach_port_deallocate(mach_task_self(), gate->port);
     // It may have been before the gate was there.
     gate->canceled = true;
+    gate->host_bypass = 1;
     os_unfair_lock_lock(&gates_lock);
     gate->next = gates;
     gates = gate;
     os_unfair_lock_unlock(&gates_lock);
     darwin_hooks.store(gate);
+    gate->host_bypass = 0;
     errno = saved;
     __pthread_sigmask(SIG_SETMASK, &previous, nullptr);
     return gate;
@@ -68,6 +77,8 @@ darwin_gate *gate_create(void) {
 void darwin_gate_destroy(darwin_gate *gate) {
     sigset_t previous;
     __pthread_sigmask(SIG_SETMASK, &all_signals, &previous);
+    darwin_gate substitute = {.host_bypass = 1};
+    stand_in(&substitute);
     os_unfair_lock_lock(&gates_lock);
     for (darwin_gate **link = &gates; *link; link = &(*link)->next) {
         if (*link == gate) {
@@ -81,9 +92,40 @@ void darwin_gate_destroy(darwin_gate *gate) {
     }
     process_free(gate->state);
     process_free(gate);
+    stand_in(nullptr);
     __pthread_sigmask(SIG_SETMASK, &previous, nullptr);
 }
 DARWIN_UNGATED(darwin_gate_destroy)
+
+uint32_t darwin_host_bypass_enter(void) {
+    darwin_gate *gate = darwin_gate_current() ?: (darwin_gate_key ? gate_create() : nullptr);
+    if (!gate) {
+        return 0;
+    }
+    uint32_t previous = gate->host_bypass;
+    gate->host_bypass = previous + 1;
+    return previous;
+}
+DARWIN_UNGATED(darwin_host_bypass_enter)
+
+void darwin_host_bypass_leave(uint32_t previous) {
+    darwin_gate *gate = darwin_gate_current();
+    if (gate) {
+        gate->host_bypass = previous;
+    }
+}
+DARWIN_UNGATED(darwin_host_bypass_leave)
+
+uint32_t darwin_host_bypass_suspend(void) {
+    darwin_gate *gate = darwin_gate_current();
+    if (!gate) {
+        return 0;
+    }
+    uint32_t previous = gate->host_bypass;
+    gate->host_bypass = 0;
+    return previous;
+}
+DARWIN_UNGATED(darwin_host_bypass_suspend)
 
 void gate_test_cancel(darwin_gate *gate) {
     gate->canceled = false;
@@ -201,6 +243,7 @@ bool gate_finish(darwin_gate *gate, intptr_t result) {
     }
     if (gate->follows) {
         gate->follows = false;
+        DARWIN_HOST_BYPASS;
         darwin_hooks.follow_up();
     }
     errno = saved;
@@ -294,6 +337,7 @@ void darwin_gate_abandon(void) {
         gate->number = gate->reporting = 0;
         gate->faults = gate->mask = gate->waiting = gate->earlier = 0;
         gate->suspect = gate->returns = 0;
+        gate->host_bypass = 0;
     }
 }
 DARWIN_UNGATED(darwin_gate_abandon)

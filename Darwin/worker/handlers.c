@@ -82,7 +82,11 @@ bool signal_enter(int number, siginfo_t *info, void *context, signal_frame *fram
     if (verdict == SIGNAL_CRASHES || verdict == SIGNAL_TERMINATES) {
         process_crash(number);
     }
-    return verdict == SIGNAL_RUNS;
+    if (verdict != SIGNAL_RUNS) {
+        return false;
+    }
+    frame->host_bypass = darwin_host_bypass_suspend();
+    return true;
 }
 
 void signals_abort(void) {

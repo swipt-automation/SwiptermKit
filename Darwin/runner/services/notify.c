@@ -3,6 +3,7 @@
 #include "runner/shim.h"
 #include "shared/allocation.h"
 #include "shared/files.h"
+#include "shared/gate.h"
 #include "shared/ipc.h"
 
 #include <dirent.h>
@@ -17,6 +18,7 @@
 #include <unistd.h>
 
 static uint32_t shim_notify_post(const char *name) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_post(key);
     runtime_free(key);
@@ -25,6 +27,7 @@ static uint32_t shim_notify_post(const char *name) {
 DARWIN_SHIM(notify_post)
 
 static uint32_t shim_notify_register_check(const char *name, int *token) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_check(key, token);
     runtime_free(key);
@@ -33,12 +36,14 @@ static uint32_t shim_notify_register_check(const char *name, int *token) {
 DARWIN_SHIM(notify_register_check)
 
 static uint32_t register_host_check(const char *name, int *token) {
+    DARWIN_HOST_BYPASS;
     return notify_register_check(name, token);
 }
 DARWIN_SHIM_AS(swipterm_notify_register_host_check, register_host_check)
 
 static uint32_t shim_notify_register_dispatch(const char *name, int *token, dispatch_queue_t queue,
                                               notify_handler_t handler) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_dispatch(key, token, queue, handler);
     runtime_free(key);
@@ -47,6 +52,7 @@ static uint32_t shim_notify_register_dispatch(const char *name, int *token, disp
 DARWIN_SHIM(notify_register_dispatch)
 
 static uint32_t shim_notify_register_signal(const char *name, int signal, int *token) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_signal(key, signal, token);
     runtime_free(key);
@@ -55,6 +61,7 @@ static uint32_t shim_notify_register_signal(const char *name, int signal, int *t
 DARWIN_SHIM(notify_register_signal)
 
 static uint32_t shim_notify_register_mach_port(const char *name, mach_port_t *port, int flags, int *token) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_mach_port(key, port, flags, token);
     runtime_free(key);
@@ -63,6 +70,7 @@ static uint32_t shim_notify_register_mach_port(const char *name, mach_port_t *po
 DARWIN_SHIM(notify_register_mach_port)
 
 static uint32_t shim_notify_register_file_descriptor(const char *name, int *fd, int flags, int *token) {
+    DARWIN_HOST_BYPASS;
     char *key = darwin_notify_name(&darwin_runtime, name);
     uint32_t result = notify_register_file_descriptor(key, fd, flags, token);
     runtime_free(key);
@@ -133,6 +141,7 @@ static void *distributed_main(void *context) {
 }
 
 static void distributed_listen(distributed_handler handler) {
+    DARWIN_HOST_BYPASS;
     static _Atomic pid_t listening_pid;
     pid_t self = getpid();
     if (atomic_exchange(&listening_pid, self) == self) {
@@ -163,6 +172,7 @@ static void distributed_listen(distributed_handler handler) {
 DARWIN_SHIM_AS(swipterm_distributed_listen, distributed_listen)
 
 static void distributed_post(const void *bytes, size_t length) {
+    DARWIN_HOST_BYPASS;
     char path[PATH_MAX];
     if (bytes == nullptr || length == 0 || !distributed_path("", path)) {
         return;

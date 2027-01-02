@@ -5,6 +5,7 @@
 #include "runner/shim.h"
 #include "shared/allocation.h"
 #include "shared/descriptors.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <copyfile.h>
@@ -126,6 +127,7 @@ DARWIN_SHIM(copyfile_state_get)
 
 int shim_copyfile_state_free(copyfile_state_t state) {
     record_remove(state);
+    DARWIN_HOST_BYPASS;
     return copyfile_state_free(state);
 }
 DARWIN_SHIM(copyfile_state_free)
@@ -495,11 +497,17 @@ static int copy_between(copy_end *from, copy_end *to, const copy_job *job) {
 
 // An empty file of the host.
 static bool open_temporary(char path[PATH_MAX], bool link, copy_end *end) {
+    DARWIN_HOST_BYPASS;
     if (!darwin_temporary_path("copy", path) || (link && (symlink)("copy", path) != 0)) {
         return false;
     }
     end->fd = darwin_fd_private((open)(path, link ? O_RDONLY | O_SYMLINK : O_RDWR | O_CREAT | O_EXCL, 0600));
     return end->fd >= 0;
+}
+
+static int convert_packed(const char *from, const char *to, copyfile_flags_t flags) {
+    DARWIN_HOST_BYPASS;
+    return copyfile(from, to, nullptr, flags);
 }
 
 // Lets host code turn extended attributes into an AppleDouble file or back.
@@ -518,13 +526,14 @@ static int copy_packed(copy_end *from, copy_end *to, const copy_job *job) {
     int result = -1;
     if (open_temporary(stub_path, S_ISLNK(info.st_mode), &stub) && open_temporary(packed_path, false, &packed)) {
         if (pack) {
-            result = copy_xattrs(from, &stub, job) ?: copyfile(stub_path, packed_path, nullptr, flags)
+            result = copy_xattrs(from, &stub, job) ?: convert_packed(stub_path, packed_path, flags)
                 ?: copy_regular(&packed, to, 0644, job);
         } else {
-            result = copy_regular(from, &packed, 0600, job) ?: copyfile(packed_path, stub_path, nullptr, flags)
+            result = copy_regular(from, &packed, 0600, job) ?: convert_packed(packed_path, stub_path, flags)
                 ?: copy_xattrs(&stub, to, job);
         }
     }
+    DARWIN_HOST_BYPASS;
     int saved = errno;
     if (stub.fd >= 0) {
         (close)(stub.fd);
@@ -563,8 +572,32 @@ static int host_copy_report(int what, int stage, copyfile_state_t state, const c
     const host_copy *copy = context;
     char source[DARWIN_PATH_MAX];
     char target[DARWIN_PATH_MAX];
-    return copy->callback(what, stage, state, given_path(from, copy->from, copy->host_from_length, source),
-                          given_path(to, copy->to, copy->host_to_length, target), copy->context);
+    darwin_host_bypass_leave(0);
+    int answer = copy->callback(what, stage, state, given_path(from, copy->from, copy->host_from_length, source),
+                                given_path(to, copy->to, copy->host_to_length, target), copy->context);
+    darwin_host_bypass_enter();
+    return answer;
+}
+
+static int run_on_host(host_copy copy, copyfile_state_t state, int (^run)(void)) {
+    DARWIN_HOST_BYPASS;
+    if (state != nullptr) {
+        record_remove(state);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &copy.callback);
+        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &copy.context);
+    }
+    if (copy.callback != nullptr) {
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, &host_copy_report);
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &copy);
+    }
+    int result = run();
+    if (copy.callback != nullptr) {
+        int saved = errno;
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, copy.callback);
+        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, copy.context);
+        errno = saved;
+    }
+    return result;
 }
 
 static int copy_on_host(const char *from, const char *host_from, const char *to, const char *host_to,
@@ -575,23 +608,9 @@ static int copy_on_host(const char *from, const char *host_from, const char *to,
         .host_from_length = from == nullptr ? 0 : strlen(host_from),
         .host_to_length = to == nullptr ? 0 : strlen(host_to),
     };
-    if (state != nullptr) {
-        record_remove(state);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &copy.callback);
-        copyfile_state_get(state, COPYFILE_STATE_STATUS_CTX, &copy.context);
-    }
-    if (copy.callback != nullptr) {
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, &host_copy_report);
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, &copy);
-    }
-    int result = copyfile(from == nullptr ? nullptr : host_from, to == nullptr ? nullptr : host_to, state, flags);
-    if (copy.callback != nullptr) {
-        int saved = errno;
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, copy.callback);
-        copyfile_state_set(state, COPYFILE_STATE_STATUS_CTX, copy.context);
-        errno = saved;
-    }
-    return result;
+    return run_on_host(copy, state, ^{
+        return copyfile(from == nullptr ? nullptr : host_from, to == nullptr ? nullptr : host_to, state, flags);
+    });
 }
 
 // MARK: - copyfile
@@ -613,6 +632,7 @@ static int copy_check(const copy_end *from, copyfile_state_t state, copyfile_fla
         }
         return result;
     }
+    DARWIN_HOST_BYPASS;
     char host[PATH_MAX];
     if (from->fd >= 0 ? fcntl(from->fd, F_GETPATH, host) != 0 : darwin_node_host_path(&from->node, host) != 0) {
         return -1;
@@ -721,8 +741,7 @@ int shim_fcopyfile(int from, int to, copyfile_state_t state, copyfile_flags_t fl
         return (flags & (COPYFILE_PACK | COPYFILE_UNPACK)) != 0 ? copy_packed(&source, &target, &job)
                                                                 : copy_between(&source, &target, &job);
     }
-    record_remove(state);
-    if (fcopyfile(from, to, state, flags) != 0) {
+    if (run_on_host((host_copy){}, state, ^{ return fcopyfile(from, to, state, flags); }) != 0) {
         return -1;
     }
     darwin_attr attr = darwin_attr_from(&info);
@@ -894,6 +913,7 @@ int shim_removefile(const char *path, removefile_state_t state, removefile_flags
         return -1;
     }
     if (darwin_node_ops(&node)->host_files && state == nullptr) {
+        DARWIN_HOST_BYPASS;
         char host[PATH_MAX];
         return darwin_node_host_path(&node, host) == 0 ? removefile(host, state, flags) : -1;
     }

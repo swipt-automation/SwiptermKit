@@ -98,6 +98,7 @@ callback *broker_callback(darwin_broker *broker, callback_kind kind, uint64_t id
 
 static void callback_free(callback *item) {
     free(item->message);
+    free(item->pages);
     free(item);
 }
 
@@ -254,6 +255,9 @@ static void run_callback(darwin_broker *broker, callback *item) {
         break;
     case CALLBACK_DEBUG:
         callbacks->worker_debug(context, item->id, item->pid, (darwin_debug_reason)item->value);
+        break;
+    case CALLBACK_PREPARE_PAGES:
+        callbacks->worker_prepare_pages(context, item->id, item->pid, item->pages, item->page_count);
         break;
     }
 }

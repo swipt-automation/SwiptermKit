@@ -1,4 +1,3 @@
-#include "runner/filesystem/host_calls.h"
 #include "runner/loader/routes.h"
 
 .text
@@ -111,6 +110,5 @@ Lcommon_\name:
 .endm
 
 stubs _darwin_route_stubs, DARWIN_ROUTES, _darwin_route_target
-stubs _darwin_host_call_stubs, DARWIN_HOST_CALLS, _darwin_host_call_target
 
 .subsections_via_symbols

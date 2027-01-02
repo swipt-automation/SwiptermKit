@@ -199,6 +199,7 @@ void worker_ended(darwin_broker *broker, worker *worker, const char *reason) {
     broker_port_destroy(&worker->channel);
     broker_right_release(&worker->control);
     broker_right_release(&worker->task);
+    broker_right_release(&worker->prepare_request.reply);
     if (worker->fs_attached) {
         broker_callback(broker, CALLBACK_FS_WORKER_ENDED, worker->id, 0);
     }
@@ -234,6 +235,14 @@ void worker_message(darwin_broker *broker, worker *worker, broker_message *messa
                                               .port_count = MACH_PORT_VALID(broker->service_port) ? 1 : 0},
                              MACH_MSG_TYPE_COPY_SEND);
         broker_watch_death(broker, worker->control);
+    } else if (message->kind == BROKER_WORKER_PREPARE_PAGES && launching && worker->control) {
+        request request = {message->reply, message->request};
+        message->reply = MACH_PORT_NULL;
+        if (message->size == 0 || message->size % sizeof(uint64_t) != 0) {
+            broker_reply(&request, EINVAL, nullptr, 0);
+        } else {
+            jit_prepare_pages(broker, worker, message->data, message->size / sizeof(uint64_t), request);
+        }
     } else if (message->kind == BROKER_WORKER_IDLE && launching && worker->control) {
         if (message->size >= sizeof(uint64_t)) {
             memcpy(&worker->identity.host_fd_mask, message->data, sizeof(uint64_t));

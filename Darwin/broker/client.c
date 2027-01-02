@@ -126,6 +126,24 @@ int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *ide
 }
 DARWIN_ENTRY(darwin_client_hello)
 
+int darwin_client_prepare_pages(mach_port_t bootstrap, const uintptr_t *pages, size_t page_count, char *message,
+                                size_t capacity) {
+    static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
+    broker_message request = {.kind = BROKER_WORKER_PREPARE_PAGES, .data = pages, .size = page_count * sizeof(*pages)};
+    broker_packet packet;
+    int error = call_message(bootstrap, &request, false, &packet);
+    if (message && capacity) {
+        size_t size = MIN(packet.message.size, capacity - 1);
+        if (size) {
+            memcpy(message, packet.message.data, size);
+        }
+        message[size] = '\0';
+    }
+    broker_packet_dispose(&packet);
+    return error;
+}
+DARWIN_ENTRY(darwin_client_prepare_pages)
+
 int darwin_client_idle(mach_port_t bootstrap) {
     broker_message message = {.kind = BROKER_WORKER_IDLE};
     return notify(bootstrap, &message);

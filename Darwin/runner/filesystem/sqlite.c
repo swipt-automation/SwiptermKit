@@ -14,6 +14,7 @@
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/allocation.h"
+#include "shared/gate.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -128,13 +129,27 @@ typedef enum : uint8_t {
 
 static sqlite3_syscall_ptr originals[CALL_COUNT];
 DARWIN_THREAD_STATE(int, last_opened)
-#define ORIGINAL(call_, type, ...) ((type)originals[call_])(__VA_ARGS__)
+#define ORIGINAL(call_, type, ...)                                                                                     \
+    ({                                                                                                                 \
+        DARWIN_HOST_BYPASS;                                                                                            \
+        ((type)originals[call_])(__VA_ARGS__);                                                                         \
+    })
+
+static bool denies_write(const char *path) {
+    if (!darwin_host_path_is_system_resource(path)) {
+        return false;
+    }
+    errno = EROFS;
+    return true;
+}
 
 static int call_open(const char *path, int flags, int mode) {
     char guest[DARWIN_PATH_MAX];
     int fd;
     if (darwin_sqlite_path_to_guest(path, guest)) {
         fd = note_opened(shim_open(guest, flags, mode), true);
+    } else if ((flags & (O_ACCMODE | O_CREAT | O_TRUNC)) != O_RDONLY && denies_write(path)) {
+        return -1;
     } else {
         fd = note_opened(ORIGINAL(CALL_OPEN, int (*)(const char *, int, int), path, flags, mode), false);
     }
@@ -222,8 +237,10 @@ static int call_fchown(int fd, uid_t owner, gid_t group) {
 
 static int call_unlink(const char *path) {
     char guest[DARWIN_PATH_MAX];
-    return darwin_sqlite_path_to_guest(path, guest) ? shim_unlink(guest)
-                                                    : ORIGINAL(CALL_UNLINK, int (*)(const char *), path);
+    if (darwin_sqlite_path_to_guest(path, guest)) {
+        return shim_unlink(guest);
+    }
+    return denies_write(path) ? -1 : ORIGINAL(CALL_UNLINK, int (*)(const char *), path);
 }
 
 // The directory gets a descriptor for the sake of fsync, which SQLite calls directly.
@@ -372,6 +389,10 @@ static int vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int 
             file->pMethods = nullptr;
             return result;
         }
+    } else if (name != nullptr && (flags & (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)) != 0 &&
+               darwin_host_path_is_system_resource(name)) {
+        file->pMethods = nullptr;
+        return SQLITE_READONLY;
     }
     int *last_opened = last_opened_state();
     *last_opened = -1;
@@ -416,7 +437,8 @@ static int vfs_access(sqlite3_vfs *vfs, const char *name, int flags, int *result
 static int vfs_full_path(sqlite3_vfs *vfs, const char *name, int size, char *path) {
     const volume_vfs *volume = (volume_vfs *)vfs;
     char guest[DARWIN_PATH_MAX];
-    if (!darwin_path_to_guest(name, guest) && !volume->guest) {
+    bool host_name = !darwin_path_to_guest(name, guest) && !volume->guest;
+    if (host_name && darwin_host_path_is_private(name)) {
         return volume->base->xFullPathname(volume->base, name, size, path);
     }
     if (strnlen(name, sizeof(guest)) == sizeof(guest)) {
@@ -426,7 +448,14 @@ static int vfs_full_path(sqlite3_vfs *vfs, const char *name, int size, char *pat
     struct stat info;
     bool link = shim_lstat(guest, &info) == 0 && S_ISLNK(info.st_mode);
     DARWIN_NODE(node);
-    if (darwin_node_resolve_at(AT_FDCWD, guest, true, &node)) {
+    bool resolved = darwin_node_resolve_at(AT_FDCWD, guest, true, &node);
+    if (host_name && (resolved ? !node.exists : errno == ENOENT || errno == ENOTDIR) &&
+        darwin_host_path_is_system_resource(name)) {
+        int result = volume->base->xFullPathname(volume->base, name, size, path);
+        // vfs_open knows by the name that the file is not to be written.
+        return (result & 0xff) != SQLITE_OK || darwin_host_path_is_system_resource(path) ? result : SQLITE_CANTOPEN;
+    }
+    if (resolved) {
         strlcpy(guest, node.guest, sizeof(guest));
         darwin_root_strip(guest);
     }
@@ -459,6 +488,7 @@ static volume_vfs *make_vfs(sqlite3_vfs *base, bool guest) {
 }
 
 static void prepare(sqlite3_vfs *unix) {
+    DARWIN_HOST_BYPASS;
     root_length = (size_t)snprintf(root, sizeof(root), "%s/sqlite", darwin_runtime.run_path);
     (mkdir)(root, 0700);
     strlcat(root, "/", sizeof(root));

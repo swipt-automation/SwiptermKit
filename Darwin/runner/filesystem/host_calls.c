@@ -1,30 +1,26 @@
 // The kernel has no path for a file of an image, and nothing but /dev/null for its descriptor. Host libraries get a
-// path below `files` in the run directory, which darwin_path_to_host makes, and descriptors as they are. Their calls to
-// the kernel go to the functions of the program when they are about such a file, and to the kernel otherwise.
+// path below `files` in the run directory, which darwin_path_to_host makes, and descriptors as they are. Their paths
+// are those of the container, with or without this directory in front, and the calls go to the functions of the
+// program. The kernel gets those about descriptors that it knows and about the files that darwin_host_path_is_private
+// names.
 #include "runner/filesystem/host_calls.h"
 
 #include "runner/filesystem/filesystem.h"
 #include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
-#include "runner/loader/slots.h"
-#include "runner/runtime.h"
 #include "runner/shim.h"
-#include "runner/state.h"
-#include "shared/allocation.h"
+#include "runner/system/environment.h"
 #include "shared/files.h"
-#include "shared/log.h"
+#include "shared/gate.h"
+#include "shared/host_calls.h"
 #include "shared/volume.h"
 
-#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
-#include <mach/mach.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/acl.h>
 #include <sys/attr.h>
@@ -33,9 +29,6 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <unistd.h>
-#if __has_feature(ptrauth_calls)
-#include <ptrauth.h>
-#endif
 
 int shim_fgetattrlist(int fd, void *list, void *buffer, size_t size, unsigned int options);
 int shim_getattrlistat(int dirfd, const char *path, void *list, void *buffer, size_t size, unsigned long options);
@@ -46,19 +39,11 @@ int shim_fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int fla
 int shim_linkat(int fromfd, const char *from, int tofd, const char *to, int flags);
 int shim_renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags);
 ssize_t shim_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object);
-ssize_t shim___getdirentries64(int fd, char *buffer, size_t size, off_t *base);
 
-extern const void *_dyld_get_shared_cache_range(size_t *size);
 extern ssize_t fsgetpath(char *, size_t, fsid_t *, uint64_t);
 extern char *sandbox_extension_issue_file(const char *, const char *, uint32_t);
 extern char *sandbox_extension_issue_file_to_process(const char *, const char *, uint32_t, const audit_token_t *);
 extern char *sandbox_extension_issue_file_to_process_by_pid(const char *, const char *, uint32_t, pid_t);
-
-typedef struct {
-    bool pending;
-    char message[PATH_MAX + 128];
-} library_failure;
-DARWIN_THREAD_STATE(library_failure, host_failure)
 
 typedef enum : uint8_t {
     // Not in this kind of process.
@@ -69,6 +54,8 @@ typedef enum : uint8_t {
     ON_FILES,
     // One that the kernel has to know.
     ON_HOST_FILE,
+    // One of a directory to enter.
+    ON_DIRECTORY,
     ON_PATH,
     // A directory and a path that can start there.
     ON_PATH_AT,
@@ -78,8 +65,6 @@ typedef enum : uint8_t {
     ON_PATHS_AT,
     // The function decides by itself.
     ALWAYS,
-    // A library that the function is about to load.
-    ON_LIBRARY,
 } call_kind;
 
 typedef struct {
@@ -92,31 +77,42 @@ typedef struct {
 
 // MARK: - Paths
 
-// Where the path of a file for host code continues with that in the container.
-static const char *path_in_container(const char *path) {
-    const char *guest = path == nullptr ? nullptr : darwin_host_path_alias(path);
-    return guest == nullptr ? path : guest;
+// Whether the working directory may be one of the host.
+static _Atomic bool host_cwd_used;
+
+// The caller has DARWIN_HOST_BYPASS.
+static bool is_host_directory(int fd) {
+    char path[PATH_MAX], guest[DARWIN_PATH_MAX];
+    return !darwin_vfd_is_virtual(fd) && fcntl(fd, F_GETPATH, path) == 0 && !darwin_host_path_to_guest(path, guest);
 }
 
-static bool is_ours(const char *path) {
-    return path != nullptr && darwin_host_path_alias(path) != nullptr;
+static bool is_host_cwd(void) {
+    char path[PATH_MAX], guest[DARWIN_PATH_MAX];
+    return atomic_load_explicit(&host_cwd_used, memory_order_relaxed) && !darwin_vfd_get_cwd(&(darwin_vfd_file){}) &&
+           darwin_host_directory(path) == 0 && !darwin_host_path_to_guest(path, guest);
 }
 
-static bool is_ours_at(int dirfd, const char *path) {
-    if (path == nullptr || *path == '/') {
-        return is_ours(path);
+// With null, the function of the host fails as that of the program does.
+static bool is_host_at(int dirfd, const char *path) {
+    if (path == nullptr) {
+        return true;
     }
-    darwin_vfd_file directory;
-    return dirfd == AT_FDCWD ? darwin_vfd_get_cwd(&directory) : darwin_vfd_is_virtual(dirfd);
+    if (*path == '/') {
+        return darwin_host_path_is_private(path);
+    }
+    return dirfd == AT_FDCWD ? is_host_cwd() : is_host_directory(dirfd);
 }
 
-// The path in the container of any path that host code has.
+// The path in the container of any path that host code has, which is `path` itself unless it has another form.
 static const char *convert(const char *path, char guest[DARWIN_PATH_MAX]) {
     if (path == nullptr || *path != '/') {
         return path;
     }
-    darwin_path_to_guest(path, guest);
-    return guest;
+    const char *alias = darwin_host_path_alias(path);
+    if (alias != nullptr) {
+        return alias;
+    }
+    return darwin_path_to_guest(path, guest) ? guest : path;
 }
 
 static void to_host(char *path, size_t size) {
@@ -126,12 +122,57 @@ static void to_host(char *path, size_t size) {
     }
 }
 
-// The paths are after the descriptors.
-static int host_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t uid) {
-    if (size < sizeof(*list) || size > ACCESSX_MAX_TABLESIZE || !is_ours((const char *)list + list[0].ad_name_offset)) {
-        return accessx_np(list, size, results, uid);
+// Returns the error that access(2) has for the path, with the same rules as dispatch.
+static int access_error(const char *path, int mode) {
+    bool host;
+    {
+        DARWIN_HOST_BYPASS;
+        host = is_host_at(AT_FDCWD, path);
     }
-    return darwin_accessx(list, size, results, true);
+    if (!host) {
+        char guest[DARWIN_PATH_MAX];
+        const char *target = convert(path, guest);
+        if (shim_faccessat(AT_FDCWD, target, mode, AT_EACCESS) == 0) {
+            return 0;
+        }
+        int error = errno;
+        if ((error != ENOENT && error != ENOTDIR) || target != path || !darwin_host_path_is_system_resource(path)) {
+            return error;
+        }
+    }
+    DARWIN_HOST_BYPASS;
+    return faccessat(AT_FDCWD, path, mode, AT_EACCESS) == 0 ? 0 : errno;
+}
+
+// The paths are after the descriptors. One without a path has that of the one before.
+static int host_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t) {
+    if (size > ACCESSX_MAX_TABLESIZE) {
+        return shim_fail(ENOMEM);
+    }
+    if (size < sizeof(*list)) {
+        return shim_fail(EINVAL);
+    }
+    size_t count = MIN(size, list[0].ad_name_offset) / sizeof(*list);
+    if (count > ACCESSX_MAX_DESCRIPTORS) {
+        return shim_fail(ENOMEM);
+    }
+    int saved = errno;
+    int errors[ACCESSX_MAX_DESCRIPTORS];
+    const char *path = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        size_t offset = list[i].ad_name_offset;
+        if (offset != 0) {
+            if (offset >= size || offset < sizeof(*list)) {
+                return shim_fail(EINVAL);
+            }
+            count = MIN(count, offset / sizeof(*list));
+            path = (const char *)list + offset;
+        }
+        errors[i] = access_error(path, list[i].ad_flags);
+    }
+    memcpy(results, errors, count * sizeof(*errors));
+    errno = saved;
+    return 0;
 }
 
 // MARK: - Calls about two files
@@ -172,7 +213,11 @@ static int host_clonefile(const char *from, const char *to, uint32_t flags) {
 }
 
 static int host_fclonefileat(int fd, int dirfd, const char *path, uint32_t flags) {
-    if (!darwin_vfd_is_virtual(fd) && !is_ours_at(dirfd, path)) {
+    DARWIN_HOST_BYPASS;
+    int saved = errno;
+    bool host = !darwin_vfd_is_virtual(fd) && is_host_at(dirfd, path);
+    errno = saved;
+    if (host) {
         return fclonefileat(fd, dirfd, path, flags);
     }
     char target[DARWIN_PATH_MAX];
@@ -260,6 +305,7 @@ static int host_fstatfs_ext(int fd, struct statfs *info, int flags) {
 }
 
 static int host_getfsstat(struct statfs *buffer, int size, int mode) {
+    DARWIN_HOST_BYPASS;
     int count = getfsstat(buffer, size, mode);
     if (count < 0) {
         return count;
@@ -277,6 +323,7 @@ static int host_getfsstat(struct statfs *buffer, int size, int mode) {
 }
 
 static ssize_t host_fsgetpath(char *buffer, size_t size, fsid_t *fsid, uint64_t object) {
+    DARWIN_HOST_BYPASS;
     ssize_t length = fsgetpath(buffer, size, fsid, object);
     if (length >= 0) {
         return length;
@@ -318,6 +365,7 @@ static int apply_extended_security(const darwin_node *node, int fd, void *list) 
         }
         return darwin_image_set_filesec(node, fsec, KAUTH_FILESEC_COPYSIZE(fsec));
     }
+    DARWIN_HOST_BYPASS;
     filesec_t host_sec = filesec_init();
     if (host_sec == nullptr) {
         return -1;
@@ -425,6 +473,7 @@ static int fill_extended_security(const darwin_node *node, int fd, void *list, s
             return -1;
         }
     } else {
+        DARWIN_HOST_BYPASS;
         char host[PATH_MAX];
         acl_t acl = fd >= 0                                  ? acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
                     : darwin_node_host_path(node, host) == 0 ? acl_get_link_np(host, ACL_TYPE_EXTENDED)
@@ -585,125 +634,11 @@ static int host_change_fdguard_np(int fd, const void *guard, unsigned int flags,
     return 0;
 }
 
-#if TARGET_OS_IOS
-// MARK: - Calls that the C library completes
-
-// The shared cache of a device has slots for only some functions. The C library and many others reach the rest of them
-// directly, so they need descriptors that the kernel knows.
-
-static int host_open(const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if ((flags & O_CREAT) != 0) {
-        va_list arguments;
-        va_start(arguments, flags);
-        mode = (mode_t)va_arg(arguments, int);
-        va_end(arguments);
-    }
-    int fd = shim_open(path, flags, mode);
-    struct stat info;
-    if (darwin_vfd_is_virtual(fd) && darwin_vfd_fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
-        darwin_vfd_use_host(fd);
-    }
-    return fd;
-}
-
-static int host_openat(int dirfd, const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if ((flags & O_CREAT) != 0) {
-        va_list arguments;
-        va_start(arguments, flags);
-        mode = (mode_t)va_arg(arguments, int);
-        va_end(arguments);
-    }
-    int fd = darwin_open_at(dirfd, path, flags, mode);
-    struct stat info;
-    if (darwin_vfd_is_virtual(fd) && darwin_vfd_fstat(fd, &info) == 0 && S_ISREG(info.st_mode)) {
-        darwin_vfd_use_host(fd);
-    }
-    return fd;
-}
-
-static FILE *host_fopen(const char *path, const char *mode) {
-    int fd = darwin_stream_open(path, mode);
-    if (fd < 0) {
-        return nullptr;
-    }
-    darwin_vfd_use_host(fd);
-    FILE *stream = fdopen(fd, mode);
-    if (stream == nullptr) {
-        darwin_close_keep_errno(fd);
-    }
-    return stream;
-}
-
-static char *directory_entries(const char *path, size_t *size) {
-    enum : size_t { BLOCK = 32 << 10 };
-
-    int fd = darwin_open_at(AT_FDCWD, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        return nullptr;
-    }
-    char *entries = nullptr;
-    ssize_t count = 1;
-    for (*size = 0; count > 0; *size += (size_t)MAX(count, 0)) {
-        entries = guest_reallocf(entries, *size + BLOCK);
-        off_t base;
-        count = entries == nullptr ? -1 : shim___getdirentries64(fd, entries + *size, BLOCK, &base);
-    }
-    darwin_close_keep_errno(fd);
-    if (count < 0) {
-        guest_free(entries);
-        return nullptr;
-    }
-    return entries;
-}
-
-static DIR *host_opendir(const char *path) {
-    size_t size;
-    char *entries = directory_entries(path, &size);
-    if (entries == nullptr) {
-        return nullptr;
-    }
-    // The C library closes the descriptor without a slot. Other direct calls have to fail instead of using the
-    // directory that this one stands in for.
-    DIR *directory = opendir(darwin_runtime.run_path);
-    if (directory == nullptr) {
-        guest_free(entries);
-        return nullptr;
-    }
-    (close)(directory->__dd_fd);
-    directory->__dd_fd = (open)("/dev/null", O_RDONLY | O_CLOEXEC);
-    guest_free(directory->__dd_buf);
-    directory->__dd_buf = entries;
-    directory->__dd_loc = 0;
-    directory->__dd_len = (int)size;
-    directory->__dd_size = size;
-    directory->__dd_flags |= __DTF_READALL;
-    return directory;
-}
-
-static char *host_getcwd(char *buffer, size_t size) {
-    darwin_vfd_file directory;
-    if (!darwin_vfd_get_cwd(&directory)) {
-        return getcwd(buffer, size);
-    }
-    char guest[DARWIN_PATH_MAX], host[PATH_MAX];
-    if (shim_getcwd(guest, sizeof(guest)) == nullptr || !darwin_guest_path_alias(guest, host)) {
-        return nullptr;
-    }
-    size_t length = strlen(host) + 1;
-    if (buffer != nullptr && size < length) {
-        errno = size == 0 ? EINVAL : ERANGE;
-        return nullptr;
-    }
-    return buffer == nullptr ? guest_strdup(host) : memcpy(buffer, host, length);
-}
-#endif
-
 // MARK: - Extensions
 
 // A process that gets an extension opens the file by itself.
 static char *host_sandbox_extension_issue_file(const char *extension, const char *path, uint32_t flags) {
+    DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
     const char *target = darwin_host_path_publish(path, published) ? published : path;
     return sandbox_extension_issue_file(extension, target, flags);
@@ -711,6 +646,7 @@ static char *host_sandbox_extension_issue_file(const char *extension, const char
 
 static char *host_sandbox_extension_issue_file_to_process(const char *extension, const char *path, uint32_t flags,
                                                           const audit_token_t *process) {
+    DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
     const char *target = darwin_host_path_publish(path, published) ? published : path;
     return sandbox_extension_issue_file_to_process(extension, target, flags, process);
@@ -718,6 +654,7 @@ static char *host_sandbox_extension_issue_file_to_process(const char *extension,
 
 static char *host_sandbox_extension_issue_file_to_process_by_pid(const char *extension, const char *path,
                                                                  uint32_t flags, pid_t pid) {
+    DARWIN_HOST_BYPASS;
     char published[PATH_MAX];
     const char *target = darwin_host_path_publish(path, published) ? published : path;
     return sandbox_extension_issue_file_to_process_by_pid(extension, target, flags, pid);
@@ -725,48 +662,11 @@ static char *host_sandbox_extension_issue_file_to_process_by_pid(const char *ext
 
 // MARK: - Table
 
-// MARK: - Libraries that cannot be loaded
-
-static void *host_dlopen_failed(const char *path, int mode) {
-    (void)path;
-    (void)mode;
-    return nullptr;
-}
-
-static char *host_dlerror(void) {
-    library_failure *failure = host_failure_state();
-    if (!failure->pending) {
-        return dlerror();
-    }
-    failure->pending = false;
-    return failure->message;
-}
-
-static bool prepare_library(const char *path) {
-    char *message = nullptr;
-    library_failure *failure = host_failure_state();
-    failure->pending = darwin_host_calls_prepare(path, &message) != 0;
-    if (failure->pending) {
-        strlcpy(failure->message, message ?: path, sizeof(failure->message));
-    }
-    process_free(message);
-    return !failure->pending;
-}
-
 #define CALL(name) DARWIN_HOST_CALL_##name
 
-static const host_call calls[] = {
-#if TARGET_OS_IOS
-    [CALL(open)] = {ON_PATH, 0, host_open},
-    [CALL(openat)] = {ON_PATH_AT, 0, host_openat},
-    [CALL(fopen)] = {ON_PATH, 0, host_fopen},
-    [CALL(fdopen)] = {ON_HOST_FILE, 0, nullptr},
-    [CALL(opendir)] = {ON_PATH, 0, host_opendir},
-    [CALL(getcwd)] = {ALWAYS, 0, host_getcwd},
-#else
+static const host_call calls[DARWIN_HOST_CALL_COUNT] = {
     [CALL(open)] = {ON_PATH, 0, nullptr},
     [CALL(openat)] = {ON_PATH_AT, 0, nullptr},
-#endif
     [CALL(open_dprotected_np)] = {ON_PATH, 0, nullptr},
     [CALL(__open_extended)] = {ON_PATH, 0, host_open_extended},
     [CALL(guarded_open_np)] = {ON_PATH, 0, host_guarded_open_np},
@@ -883,187 +783,251 @@ static const host_call calls[] = {
     [CALL(clonefileat)] = {ON_PATHS_AT, 0, host_clonefileat},
     [CALL(fclonefileat)] = {ALWAYS, 0, host_fclonefileat},
     [CALL(chdir)] = {ON_PATH, 0, nullptr},
-    [CALL(fchdir)] = {ON_FILE, 0, nullptr},
+    [CALL(fchdir)] = {ON_DIRECTORY, 0, nullptr},
     [CALL(__pthread_chdir)] = {ON_PATH, 0, nullptr},
-    [CALL(__pthread_fchdir)] = {ON_FILE, 0, nullptr},
+    [CALL(__pthread_fchdir)] = {ON_DIRECTORY, 0, nullptr},
     [CALL(__getdirentries64)] = {ON_FILE, 0, nullptr},
     [CALL(sandbox_extension_issue_file)] = {ALWAYS, 0, host_sandbox_extension_issue_file},
     [CALL(sandbox_extension_issue_file_to_process)] = {ALWAYS, 0, host_sandbox_extension_issue_file_to_process},
     [CALL(sandbox_extension_issue_file_to_process_by_pid)] = {ALWAYS, 0,
                                                               host_sandbox_extension_issue_file_to_process_by_pid},
-    [CALL(dlopen)] = {ON_LIBRARY, 0, host_dlopen_failed},
-    [CALL(dlerror)] = {ALWAYS, 0, host_dlerror},
 };
 
-static_assert(sizeof(calls) == DARWIN_HOST_CALL_COUNT * sizeof(*calls));
-static_assert(DARWIN_HOST_FUNCTIONS <= DARWIN_HOST_CALLS);
+// The forms that libsystem_kernel has of a call. The second of each two is no cancellation point.
+typedef enum : uint8_t {
+    LIBRARY,
+    LIBRARY_PLAIN,
+    SYSTEM_CALL,
+    SYSTEM_CALL_PLAIN,
+    FORM_COUNT,
+} call_form;
 
-static const darwin_host_table *table;
-// The second one is no cancellation point.
-static uintptr_t replacements[DARWIN_HOST_CALL_COUNT][2];
-extern const uint32_t darwin_host_call_stubs[DARWIN_HOST_CALLS][2];
+// In the order of darwin_host_call_variants.
+static const call_form forms[DARWIN_HOST_CALL_VARIANTS] = {
+    LIBRARY, LIBRARY_PLAIN, SYSTEM_CALL, SYSTEM_CALL_PLAIN, LIBRARY, LIBRARY,
+};
 
-static bool concerns(const host_call *call, const uint64_t *arguments) {
-    const uint64_t *argument = &arguments[call->argument];
+// The last argument is the first one on the stack.
+enum { ARGUMENTS = 9 };
+
+typedef uintptr_t (*host_function)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                   uintptr_t, uintptr_t);
+
+static host_function originals[DARWIN_HOST_CALL_COUNT][FORM_COUNT];
+static host_function replacements[DARWIN_HOST_CALL_COUNT][2];
+
+static bool concerns(const host_call *call, const uintptr_t *arguments) {
+    const uintptr_t *argument = &arguments[call->argument];
     switch (call->kind) {
     case UNUSED:
-    case ON_LIBRARY:
+    case ON_HOST_FILE:
         return false;
     case ON_FILE:
         return darwin_vfd_is_virtual((int)argument[0]);
     case ON_FILES:
         return darwin_vfd_is_virtual((int)argument[0]) || darwin_vfd_is_virtual((int)argument[1]);
-    case ON_HOST_FILE:
-        return false;
+    case ON_DIRECTORY:
+        return !is_host_directory((int)argument[0]);
     case ON_PATH:
-        return is_ours_at(AT_FDCWD, (const char *)argument[0]);
+        return !is_host_at(AT_FDCWD, (const char *)argument[0]);
     case ON_PATH_AT:
-        return is_ours_at((int)argument[0], (const char *)argument[1]);
+        return !is_host_at((int)argument[0], (const char *)argument[1]);
     case ON_PATHS:
-        return is_ours_at(AT_FDCWD, (const char *)argument[0]) || is_ours_at(AT_FDCWD, (const char *)argument[1]);
+        return !is_host_at(AT_FDCWD, (const char *)argument[0]) || !is_host_at(AT_FDCWD, (const char *)argument[1]);
     case ON_PATHS_AT:
-        return is_ours_at((int)argument[0], (const char *)argument[1]) ||
-               is_ours_at((int)argument[2], (const char *)argument[3]);
+        return !is_host_at((int)argument[0], (const char *)argument[1]) ||
+               !is_host_at((int)argument[2], (const char *)argument[3]);
     case ALWAYS:
         return true;
     }
 }
 
-static uintptr_t original(uint32_t index) {
-    size_t size;
-    const uint8_t *function = (const uint8_t *)_dyld_get_shared_cache_range(&size) + table->functions[index];
-#if __has_feature(ptrauth_calls)
-    function = ptrauth_sign_unauthenticated(function, ptrauth_key_asia, 0);
-#endif
-    return (uintptr_t)function;
+// The register that has the last argument of a system call whose function takes it from the stack, or 0.
+static uint8_t stacked_argument(uint16_t index) {
+    switch (index) {
+    case CALL(open):
+    case CALL(fcntl):
+    case CALL(ioctl):
+        return 2;
+    case CALL(openat):
+        return 3;
+    case CALL(open_dprotected_np):
+    case CALL(guarded_open_np):
+        return 4;
+    case CALL(guarded_open_dprotected_np):
+        return 6;
+    default:
+        return 0;
+    }
 }
 
-uintptr_t darwin_host_call_target(uint32_t index, uintptr_t caller, uint64_t *arguments);
-
-uintptr_t darwin_host_call_target(uint32_t index, uintptr_t caller, uint64_t *arguments) {
-    (void)caller;
-    // The kernel layer uses the C library as well.
-    if (darwin_gate_inside()) {
-        return original(index);
+static bool only_reads(uint16_t index, const uintptr_t *arguments) {
+    size_t flags;
+    switch (index) {
+    case CALL(open):
+    case CALL(open_dprotected_np):
+    case CALL(__open_extended):
+        flags = 1;
+        break;
+    case CALL(openat):
+        flags = 2;
+        break;
+    case CALL(guarded_open_np):
+    case CALL(guarded_open_dprotected_np):
+        flags = 3;
+        break;
+    case CALL(stat):
+    case CALL(lstat):
+    case CALL(fstatat):
+    case CALL(__stat64_extended):
+    case CALL(__lstat64_extended):
+    case CALL(access):
+    case CALL(faccessat):
+    case CALL(readlink):
+    case CALL(readlinkat):
+    case CALL(getattrlist):
+    case CALL(getattrlistat):
+    case CALL(statfs):
+    case CALL(statfs_ext):
+    case CALL(pathconf):
+    case CALL(getxattr):
+    case CALL(listxattr):
+        return true;
+    default:
+        return false;
     }
-    const host_call *call = &calls[index / DARWIN_HOST_CALL_VARIANTS];
+    return (arguments[flags] & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_EXCL)) == 0;
+}
+
+// After the host entered a directory of its own.
+static void leave_container_directory(uint16_t index) {
+    switch (index) {
+    case CALL(chdir):
+    case CALL(fchdir):
+        darwin_vfd_clear_cwd(false);
+        break;
+    case CALL(__pthread_chdir):
+    case CALL(__pthread_fchdir):
+        darwin_vfd_clear_cwd(true);
+        break;
+    default:
+        return;
+    }
+    atomic_store_explicit(&host_cwd_used, true, memory_order_relaxed);
+}
+
+static uintptr_t invoke(host_function function, const uintptr_t arguments[ARGUMENTS]) {
+    return function(arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5], arguments[6],
+                    arguments[7], arguments[8]);
+}
+
+static uintptr_t dispatch(uint16_t index, call_form form, uintptr_t arguments[ARGUMENTS]) {
+    const host_call *call = &calls[index];
+    {
+        DARWIN_HOST_BYPASS;
+        int saved = errno;
+        bool concerned = concerns(call, arguments);
+        if (call->kind == ON_HOST_FILE) {
+            darwin_vfd_use_host((int)arguments[call->argument]);
+        }
+        errno = saved;
+        if (!concerned) {
+            uintptr_t result = invoke(originals[index][form], arguments);
+            if ((int)result == 0) {
+                leave_container_directory(index);
+            }
+            return result;
+        }
+    }
+    char guest[DARWIN_PATH_MAX];
+    bool falls_back = false;
+    if (call->kind == ON_PATH || call->kind == ON_PATH_AT) {
+        uintptr_t *argument = &arguments[call->argument + (call->kind == ON_PATH_AT)];
+        const char *given = (const char *)*argument, *path = convert(given, guest);
+        falls_back = path != nullptr && path == given && darwin_host_path_is_system_resource(path) &&
+                     only_reads(index, arguments);
+        *argument = (uintptr_t)path;
+    }
+    uint8_t stacked = form == SYSTEM_CALL || form == SYSTEM_CALL_PLAIN ? stacked_argument(index) : 0;
+    if (stacked != 0) {
+        arguments[ARGUMENTS - 1] = arguments[stacked];
+    }
+    host_function replacement = replacements[index][form == LIBRARY_PLAIN || form == SYSTEM_CALL_PLAIN];
+    if (!falls_back) {
+        return invoke(replacement, arguments);
+    }
+    // pathconf(2) also returns -1 without an error.
     int saved = errno;
-    bool concerned = concerns(call, arguments);
-    if (concerned && call->kind == ON_PATH) {
-        uint64_t *path = &arguments[call->argument];
-        *path = (uint64_t)path_in_container((const char *)*path);
-    } else if (concerned && call->kind == ON_PATH_AT) {
-        uint64_t *path = &arguments[call->argument + 1];
-        *path = (uint64_t)path_in_container((const char *)*path);
-    } else if (call->kind == ON_HOST_FILE) {
-        darwin_vfd_use_host((int)arguments[call->argument]);
-    } else if (call->kind == ON_LIBRARY) {
-        concerned = !prepare_library((const char *)arguments[call->argument]);
+    errno = 0;
+    uintptr_t result = invoke(replacement, arguments);
+    int error = (int)result == -1 ? errno : 0;
+    if (error != ENOENT && error != ENOTDIR) {
+        errno = error ?: saved;
+        return result;
     }
+    DARWIN_HOST_BYPASS;
     errno = saved;
-    bool plain = strcasestr(darwin_host_call_variants[index % DARWIN_HOST_CALL_VARIANTS], "nocancel");
-    return concerned ? replacements[index / DARWIN_HOST_CALL_VARIANTS][plain] : original(index);
+    return invoke(originals[index][form], arguments);
 }
 
-// MARK: - Libraries
-
-static bool shared_prepared;
-// Those that have what they call replaced already, or are about to.
-static bool *prepared;
-static uint16_t *pending;
-static size_t pending_count;
-static uintptr_t stubs[DARWIN_HOST_FUNCTIONS];
-
-static void add_image(int image) {
-    if (image >= 0 && !prepared[image]) {
-        prepared[image] = true;
-        pending[pending_count++] = (uint16_t)image;
+#define HANDLER(name, form)                                                                                            \
+    static uintptr_t handle_##form##_##name(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,      \
+                                            uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) {                  \
+        return dispatch(DARWIN_HOST_CALL_##name, form, (uintptr_t[ARGUMENTS]){a0, a1, a2, a3, a4, a5, a6, a7, a8});    \
     }
+#define HANDLERS(name)                                                                                                 \
+    HANDLER(name, LIBRARY)                                                                                             \
+    HANDLER(name, LIBRARY_PLAIN)                                                                                       \
+    HANDLER(name, SYSTEM_CALL)                                                                                         \
+    HANDLER(name, SYSTEM_CALL_PLAIN)
+DARWIN_HOST_CALL_LIST(HANDLERS)
+
+static const host_function handlers[DARWIN_HOST_CALL_COUNT][FORM_COUNT] = {
+#define ENTRIES(name)                                                                                                  \
+    {handle_LIBRARY_##name, handle_LIBRARY_PLAIN_##name, handle_SYSTEM_CALL_##name, handle_SYSTEM_CALL_PLAIN_##name},
+    DARWIN_HOST_CALL_LIST(ENTRIES)
+#undef ENTRIES
+};
+
+static void *prepare_handler(uint16_t index, call_form form, const char *name) {
+    darwin_shim shim = {.address = calls[index].function};
+    void *original = dlsym(RTLD_DEFAULT, name);
+    if (calls[index].kind == UNUSED || original == nullptr ||
+        (shim.address == nullptr && !darwin_shim_lookup(darwin_host_call_names[index], &shim))) {
+        return nullptr;
+    }
+    originals[index][form] = (host_function)original;
+    replacements[index][0] = (host_function)shim.address;
+    replacements[index][1] = (host_function)(shim.plain ?: shim.address);
+    return (void *)handlers[index][form];
 }
 
-// Leaves all of them unprepared after an error, because what loads one of them again loads the others as well.
-static int prepare_pending(char **error_message) {
-    const darwin_host_image *images = darwin_host_table_images(table);
-    const uint16_t *dependencies = darwin_host_table_dependencies(table);
-    int error = shared_prepared ? 0 : darwin_slots_change(table, 0, images[0].first_page, stubs, error_message);
-    shared_prepared = error == 0;
-    for (size_t i = 0; i < pending_count && error == 0; ++i) {
-        const darwin_host_image *image = &images[pending[i]];
-        error = darwin_slots_change(table, image[0].first_page, image[1].first_page, stubs, error_message);
-        for (uint32_t j = image[0].first_dependency; j < image[1].first_dependency; ++j) {
-            add_image(dependencies[j]);
-        }
-    }
-    for (size_t i = 0; i < pending_count && error != 0; ++i) {
-        prepared[pending[i]] = false;
-    }
-    pending_count = 0;
-    return error;
-}
-
-static int open_table(char **error_message) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", darwin_runtime.run_path, DARWIN_HOST_TABLE_NAME);
-    void *data;
-    size_t size;
-    int error = darwin_map_file(path, &data, &size);
-    if (error != 0) {
-        return darwin_error(error_message, "map", path, error);
-    }
-    for (size_t i = 0; i < DARWIN_HOST_CALL_COUNT; ++i) {
-        darwin_shim shim = {.address = calls[i].function};
-        if (calls[i].kind == UNUSED || (!shim.address && !darwin_shim_lookup(darwin_host_call_names[i], &shim))) {
-            continue;
-        }
-        replacements[i][0] = (uintptr_t)shim.address;
-        replacements[i][1] = (uintptr_t)(shim.plain ?: shim.address);
-        for (size_t j = i * DARWIN_HOST_CALL_VARIANTS; j < (i + 1) * DARWIN_HOST_CALL_VARIANTS; ++j) {
-            stubs[j] = (uintptr_t)darwin_host_call_stubs[j];
-        }
-    }
-    table = data;
-    prepared = process_calloc(table->image_count, sizeof(*prepared));
-    pending = process_malloc(table->image_count * sizeof(*pending));
-    return 0;
-}
-
-int darwin_host_calls_prepare(const char *library, char **error_message) {
-    static _Atomic bool installed;
-    const char **loaded = nullptr;
-    uint32_t count = 0;
-    // dyld runs initializers, which can load libraries, with the lock that these functions take.
-    if (!atomic_load_explicit(&installed, memory_order_acquire)) {
-        count = _dyld_image_count();
-        loaded = process_malloc(count * sizeof(*loaded));
-        for (uint32_t i = 0; i < count; ++i) {
-            loaded[i] = _dyld_get_image_name(i) ?: "";
-        }
-    }
-    char *cause = nullptr;
-    pthread_mutex_lock(&darwin_locks.host_library);
-    int error = table != nullptr ? 0 : open_table(&cause);
-    if (error == 0) {
-        for (uint32_t i = 0; i < count; ++i) {
-            add_image(darwin_host_table_find(table, loaded[i]));
-        }
-        int image = library == nullptr ? -1 : darwin_host_table_find(table, library);
-        add_image(image);
-        if (library != nullptr && image < 0 && (access)(library, F_OK) == 0) {
-            // What a library outside of the cache needs is unknown.
-            for (uint32_t i = 0; i < table->image_count; ++i) {
-                add_image((int)i);
+void *darwin_host_call_handler(const char *name) {
+    DARWIN_HOST_BYPASS;
+    for (uint16_t index = 0; index < DARWIN_HOST_CALL_COUNT; ++index) {
+        for (size_t variant = 0; variant < DARWIN_HOST_CALL_VARIANTS; ++variant) {
+            char candidate[64];
+            snprintf(candidate, sizeof(candidate), darwin_host_call_variants[variant], darwin_host_call_names[index]);
+            if (strcmp(candidate, name) == 0) {
+                return prepare_handler(index, forms[variant], name);
             }
         }
-        error = prepare_pending(&cause);
     }
-    if (error == 0) {
-        atomic_store_explicit(&installed, true, memory_order_release);
+    return nullptr;
+}
+
+void darwin_host_calls_init(void) {
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) {
+        return;
     }
-    pthread_mutex_unlock(&darwin_locks.host_library);
-    process_free(loaded);
-    if (error != 0) {
-        darwin_set_error(error_message, "%s: %s", library ?: "dlopen", cause ?: strerror(error));
+    for (char *slash; (slash = strrchr(path, '/')) != nullptr && slash != path;) {
+        *slash = '\0';
+        const char *extension = strrchr(path, '.');
+        if (extension != nullptr && (strcmp(extension, ".app") == 0 || strcmp(extension, ".appex") == 0)) {
+            strlcpy(darwin_host_bundle, path, PATH_MAX);
+            return;
+        }
     }
-    process_free(cause);
-    return error;
 }

@@ -703,6 +703,7 @@ signal_verdict signals_deliver(int number, const siginfo_t *info, ucontext_t *in
 DARWIN_UNGATED(signals_deliver)
 
 void signal_leave(signal_frame *frame) {
+    darwin_host_bypass_leave(frame->host_bypass);
     guest_thread *thread = thread_self();
     // The handler may have changed it.
     const ucontext_t *interrupted = (const ucontext_t *)frame->arguments[2];

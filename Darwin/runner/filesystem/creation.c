@@ -7,6 +7,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/shim.h"
 #include "shared/allocation.h"
+#include "shared/gate.h"
 #include "shared/metadata.h"
 #include "shared/volume.h"
 
@@ -43,6 +44,7 @@ void *darwin_creation_begin(const char *host) {
     if (host == nullptr || *host != '/' || strnlen(host, PATH_MAX) == PATH_MAX || darwin_host_path_alias(host)) {
         return nullptr;
     }
+    DARWIN_HOST_BYPASS;
     int saved = errno;
     creation created = {};
     strlcpy(created.path, host, sizeof(created.path));
@@ -107,6 +109,7 @@ void darwin_creation_end(void *token) {
     if (created == nullptr) {
         return;
     }
+    DARWIN_HOST_BYPASS;
     int saved = errno;
     struct stat info;
     if (lstat(created->path, &info) == 0 && (info.st_dev != created->device || info.st_ino != created->inode)) {

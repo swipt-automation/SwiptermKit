@@ -4,12 +4,14 @@
 #include "runner/filesystem/root.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/runtime.h"
+#include "runner/system/environment.h"
 #include "shared/allocation.h"
 #include "shared/fs_client.h"
 #include "shared/gate.h"
 #include "shared/lock.h"
 #include "shared/volume.h"
 
+#include <TargetConditionals.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <os/lock.h>
@@ -20,7 +22,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-// Host code reaches the files of images below this directory of the run directory, through darwin_host_calls_prepare.
+// Host code reaches the files of images below this directory of the run directory, through darwin_host_call_handler.
 static const char aliases[] = "/files";
 static const char published_prefix[] = "/published";
 
@@ -109,6 +111,11 @@ static bool lease_add(const lease *added) {
 
 bool darwin_host_path_publish(const char *host, char published[PATH_MAX]) {
     const char *guest = host == nullptr ? nullptr : darwin_host_path_alias(host);
+    char backing[DARWIN_PATH_MAX];
+    if (guest == nullptr && host != nullptr && *host == '/' && !darwin_host_path_to_guest(host, backing) &&
+        !darwin_host_path_is_private(host)) {
+        guest = host;
+    }
     DARWIN_NODE(node);
     if (guest == nullptr || !darwin_node_resolve_at(AT_FDCWD, guest, true, &node) || !node.exists) {
         return false;
@@ -196,3 +203,35 @@ bool darwin_host_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     return false;
 }
 DARWIN_ENTRY(darwin_host_path_to_guest)
+
+// MARK: - Paths of the host
+
+static const char *without_private(const char *path) {
+    static const char private[] = "/private/";
+    return strncmp(path, private, sizeof(private) - 1) == 0 ? path + sizeof(private) - 2 : path;
+}
+
+static bool within_directory(const char *path, const char *directory) {
+    directory = without_private(directory);
+    size_t length = strlen(directory);
+    while (length > 0 && directory[length - 1] == '/') {
+        --length;
+    }
+    return length > 0 && path_within(path, directory, length);
+}
+
+bool darwin_host_path_is_private(const char *path) {
+    const char *standard = without_private(path);
+    if (!within_directory(standard, darwin_runtime.run_path) && !within_directory(standard, darwin_host_bundle) &&
+        !within_directory(standard, darwin_host_temporary)
+#if TARGET_OS_IPHONE
+        && !within_directory(standard, "/var/containers/Bundle") &&
+        !within_directory(standard, "/var/mobile/Containers")
+#endif
+    ) {
+        return false;
+    }
+    char guest[DARWIN_PATH_MAX];
+    return !darwin_host_path_to_guest(path, guest);
+}
+DARWIN_ENTRY(darwin_host_path_is_private)

@@ -20,5 +20,7 @@ char **darwin_host_env;
 DARWIN_UNGATED(darwin_host_env)
 char darwin_host_temporary[PATH_MAX];
 DARWIN_UNGATED(darwin_host_temporary)
+char darwin_host_bundle[PATH_MAX];
+DARWIN_UNGATED(darwin_host_bundle)
 
 struct darwin_kernel_locks darwin_kernel_locks;

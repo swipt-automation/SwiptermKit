@@ -29,8 +29,6 @@ void darwin_quarantine_created(int fd);
 int darwin_stream_open(const char *path, const char *mode);
 FILE *darwin_fdopen(int fd, const char *mode);
 int darwin_fileno(FILE *stream);
-// Forgets the databases of the process that forked, which lie on the heap of its host.
-void darwin_databases_restored(void);
 DIR *darwin_fdopendir(int fd);
 #ifndef DARWIN_WORKER
 // Lets the standard streams use descriptors that only this process knows.
@@ -66,9 +64,6 @@ int shim_getfsstat(struct statfs *buffer, int size, int mode);
 int shim_clonefileat(int fromfd, const char *from, int tofd, const char *to, uint32_t flags);
 int shim_access(const char *path, int mode);
 int shim_faccessat(int dirfd, const char *path, int mode, int flags);
-struct accessx_descriptor;
-// With `aliases`, the paths are those that host code has.
-int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *results, bool aliases);
 int shim_unlink(const char *path);
 int shim_symlinkat(const char *target, int dirfd, const char *path);
 int shim_rmdir(const char *path);

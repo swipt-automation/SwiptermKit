@@ -1,14 +1,15 @@
 #include "runner/loader/host.h"
 
 #include "runner/filesystem/foundation.h"
-#include "runner/filesystem/host_calls.h"
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/macho.h"
 #include "runner/loader/symbols.h"
+#include "runner/loader/syscall_hooks.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/allocation.h"
+#include "shared/gate.h"
 #include "shared/log.h"
 
 #include <TargetConditionals.h>
@@ -81,6 +82,7 @@ uint32_t darwin_host_library_version(const char *name) {
     char buffer[DARWIN_PATH_MAX];
     darwin_host_library_path(name, buffer, sizeof(buffer));
     const char *path = buffer;
+    DARWIN_HOST_BYPASS;
     size_t size;
     const char *cache = _dyld_get_shared_cache_range(&size);
     uuid_t uuid;
@@ -129,7 +131,8 @@ bool darwin_host_library_is_mapped(const char *host_executable) {
 DARWIN_SHIM_AS(swipterm_host_library_is_mapped, darwin_host_library_is_mapped)
 
 static int load(const char *path, int mode, void **handle, char **error_message) {
-    int error = strcmp(path, "/usr/lib/libSystem.B.dylib") == 0 ? 0 : darwin_host_calls_prepare(path, error_message);
+    int error = strcmp(path, "/usr/lib/libSystem.B.dylib") == 0 ? 0 : darwin_syscall_hooks_ensure(error_message);
+    DARWIN_HOST_BYPASS;
     *handle = error == 0 ? dlopen(path, mode) : nullptr;
     return error;
 }

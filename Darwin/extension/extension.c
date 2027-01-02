@@ -211,6 +211,11 @@ static void worker_debug(void *context, uint64_t worker, pid_t pid, darwin_debug
     options->worker_debug(options->context, worker, pid, (swipterm_darwin_debug_reason)reason);
 }
 
+static void worker_prepare_pages(void *context, uint64_t worker, pid_t pid, const uint64_t *pages, size_t page_count) {
+    const swipterm_darwin_workers *options = &((workers *)context)->options;
+    options->worker_prepare_pages(options->context, worker, pid, pages, page_count);
+}
+
 static void process_used(void *context, const char *name, uint64_t cpu_ticks, uint64_t energy) {
     darwin_usage_add(((workers *)context)->container->registry, name, cpu_ticks, energy);
 }
@@ -455,7 +460,8 @@ int swipterm_darwin_create_with_workers(const swipterm_darwin_options *options,
                       .process_ended = process_ended,
                       .process_exited = process_exited,
                       .pty_changed = terminal_changed,
-                      .worker_debug = callbacks->worker_debug ? worker_debug : nullptr},
+                      .worker_debug = callbacks->worker_debug ? worker_debug : nullptr,
+                      .worker_prepare_pages = callbacks->worker_prepare_pages ? worker_prepare_pages : nullptr},
         .sign = sign,
         .fs_attach_worker = fs_attach_worker,
         .fs_worker_ended = fs_worker_ended,
@@ -486,6 +492,11 @@ void swipterm_darwin_worker_ended(darwin_container *container, uint64_t worker, 
 void swipterm_darwin_worker_debugged(darwin_container *container, uint64_t worker, bool attached,
                                      const char *error_message) {
     darwin_broker_worker_debugged(workers_of(container)->broker, worker, attached, error_message);
+}
+
+void swipterm_darwin_worker_pages_prepared(darwin_container *container, uint64_t worker, int error,
+                                           const char *error_message) {
+    darwin_broker_worker_pages_prepared(workers_of(container)->broker, worker, error, error_message);
 }
 
 void swipterm_darwin_trim_idle_workers(darwin_container *container, size_t keep) {

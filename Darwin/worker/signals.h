@@ -15,6 +15,7 @@ typedef struct signal_frame {
     void *handler;
     uintptr_t arguments[3];
     uint64_t generation;
+    uint32_t host_bypass;
     siginfo_t info;
     ucontext_t context;
     _STRUCT_MCONTEXT64 machine;

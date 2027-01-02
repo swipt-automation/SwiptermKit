@@ -5,6 +5,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/loader/loader.h"
 #include "runner/loader/macho.h"
+#include "runner/loader/syscall_hooks.h"
 #include "runner/process/credentials.h"
 #include "runner/process/process.h"
 #include "runner/process/threads.h"
@@ -91,6 +92,10 @@ static int start(const char *run_path, unsigned index, char **error_message) {
     if ((code = darwin_vfd_import(getpid(), darwin_guest.transfer))) {
         return code;
     }
+    if ((code = darwin_syscall_hooks_install(false, error_message))) {
+        return code;
+    }
+    darwin_syscall_hooks_set_active(true);
     darwin_users_init(&darwin_runtime);
     if (darwin_guest.root && (code = darwin_root_set(darwin_guest.root))) {
         return code;

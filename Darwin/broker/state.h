@@ -132,6 +132,8 @@ struct worker {
     bool jit_missed;
     // Waits until a debugger is attached.
     request jit_request;
+    // Waits until startup page preparation finishes during WORKER_LAUNCHING.
+    request prepare_request;
 };
 
 typedef enum {
@@ -246,6 +248,7 @@ typedef enum {
     CALLBACK_EXITED,
     CALLBACK_PTY,
     CALLBACK_DEBUG,
+    CALLBACK_PREPARE_PAGES,
 } callback_kind;
 
 typedef struct callback {
@@ -256,6 +259,8 @@ typedef struct callback {
     pid_t pid;
     mach_port_t port;
     char *message;
+    uint64_t *pages;
+    size_t page_count;
 } callback;
 
 struct endpoint {
@@ -414,6 +419,8 @@ bool jit_finds_better(darwin_broker *broker, const worker *current, const darwin
 // `traits` may be NULL.
 void jit_started(darwin_broker *broker, worker *worker, const darwin_jit_traits *traits);
 void jit_use(darwin_broker *broker, worker *worker, bool traced, request request);
+void jit_prepare_pages(darwin_broker *broker, worker *worker, const uint64_t *pages, size_t page_count,
+                       request request);
 void jit_ended(worker *worker);
 // Keeps a debugger attached to one of the idle workers.
 void jit_attach_idle(darwin_broker *broker);

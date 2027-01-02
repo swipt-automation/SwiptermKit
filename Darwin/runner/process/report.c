@@ -5,6 +5,7 @@
 #include "runner/process/process.h"
 #include "runner/runtime.h"
 #include "shared/crash.h"
+#include "shared/gate.h"
 #include "shared/ipc.h"
 
 #include <dlfcn.h>
@@ -385,6 +386,7 @@ void darwin_crash_report_reset(void) {
 }
 
 void darwin_crash_report(int number, const siginfo_t *info, const ucontext_t *context) {
+    DARWIN_HOST_BYPASS;
     pid_t process = getpid();
     if (!crashes(number) || !darwin_crash_reporting() || atomic_exchange(&reporting, process) == process) {
         return;

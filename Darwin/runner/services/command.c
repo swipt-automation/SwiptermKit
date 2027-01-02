@@ -106,6 +106,7 @@ static bool report_size(int fd, ipc_kind kind, int error) {
     struct termios saved;
     bool raw = false;
     for (int index = 0; index < 3; ++index) {
+        DARWIN_HOST_BYPASS;
         if (fcntl(index, F_GETFD) < 0 && open("/dev/null", index ? O_WRONLY : O_RDONLY) < 0) {
             goto done;
         }

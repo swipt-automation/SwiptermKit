@@ -80,10 +80,6 @@ endef
 $(foreach source,$(sort $(CONTROL) $(KERNEL) $(filter-out signer/certificate.c,$(HOST)) $(BOOTSTRAP)),\
 	$(eval $(call compile,$(source))))
 
-# A container keeps the table for as long as what makes it is the same.
-$(call object,control/host_table.c): CFLAGS += -DHOST_TABLE_VERSION='"$(shell \
-	cat control/host_table.c shared/host_calls.h shared/host_calls.c | shasum -a 256 | cut -c1-16)"'
-
 # Clang's CAS include tree omits #embed inputs.
 $(call object,signer/certificate.c): signer/certificate.c Makefile
 	@mkdir -p $(@D)

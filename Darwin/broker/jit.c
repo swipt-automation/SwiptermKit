@@ -115,6 +115,11 @@ bool jit_available(const darwin_broker *broker) {
     return false;
 }
 
+static bool prepare_pages_available(const darwin_broker *broker) {
+    const darwin_broker_options *options = &broker->options;
+    return options->callbacks.worker_prepare_pages != nullptr;
+}
+
 static void attach(darwin_broker *broker, worker *worker, darwin_debug_reason reason) {
     worker->debugger = DEBUGGER_ATTACHING;
     worker->debugger_reason = reason;
@@ -178,6 +183,41 @@ void darwin_broker_worker_debugged(darwin_broker *broker, uint64_t id, bool atta
     }
     broker->dirty |= BROKER_DIRTY_WORKERS;
     broker_wake(broker);
+    pthread_mutex_unlock(&broker->lock);
+}
+
+void jit_prepare_pages(darwin_broker *broker, worker *worker, const uint64_t *pages, size_t page_count,
+                       request request) {
+    if (!prepare_pages_available(broker)) {
+        broker_reply(&request, ENOTSUP, nullptr, 0);
+        return;
+    }
+    uint64_t *copy = malloc(page_count * sizeof(*copy));
+    if (!copy) {
+        broker_reply(&request, ENOMEM, nullptr, 0);
+        return;
+    }
+    memcpy(copy, pages, page_count * sizeof(*copy));
+    broker_right_release(&worker->prepare_request.reply);
+    worker->prepare_request = request;
+    callback *item = broker_callback(broker, CALLBACK_PREPARE_PAGES, worker->id, 0);
+    item->pid = worker->identity.pid;
+    item->pages = copy;
+    item->page_count = page_count;
+}
+
+void darwin_broker_worker_pages_prepared(darwin_broker *broker, uint64_t id, int error, const char *error_message) {
+    pthread_mutex_lock(&broker->lock);
+    worker *worker = worker_find(broker, id);
+    if (worker && worker->prepare_request.reply) {
+        if (error) {
+            broker_message answer = {.error = error};
+            broker_message_add_text(&answer, error_message);
+            broker_reply_message(&worker->prepare_request, answer, 0);
+        } else {
+            broker_reply(&worker->prepare_request, 0, nullptr, 0);
+        }
+    }
     pthread_mutex_unlock(&broker->lock);
 }
 

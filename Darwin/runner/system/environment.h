@@ -4,6 +4,8 @@
 
 // Where host libraries create temporary files, as _dirhelper of the host returns it.
 extern char darwin_host_temporary[];
+// The bundle of the app or extension that this process belongs to, or empty.
+extern char darwin_host_bundle[];
 
 // Makes host libraries use the temporary directory of the user. Only the first call in a process has an effect.
 void darwin_host_temporary_init(void);

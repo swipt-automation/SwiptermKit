@@ -23,6 +23,12 @@ public final class DebugServer: Sendable {
     public func attachJIT(to process: pid_t) async throws -> JITSession {
         try await JITSession(session: connection.attachJIT(process)!, server: self)
     }
+
+    /// Touches every page in `ranges` of `process` once via the debug server and detaches immediately.
+    public func preparePages(in process: pid_t, ranges: [Range<UInt64>]) async throws {
+        let memory = ranges.map { DebugMemoryRange(start: $0.lowerBound, end: $0.upperBound) }
+        try await connection.preparePages(process, memory)
+    }
 }
 
 public final class JITSession: Sendable {

@@ -44,6 +44,7 @@ int darwin_host_directory(char path[PATH_MAX]) {
     strlcpy(path, (const char *)&attributes.reference + attributes.reference.attr_dataoffset, PATH_MAX);
     return 0;
 }
+DARWIN_ENTRY(darwin_host_directory)
 
 int darwin_host_lchflags(const char *path, uint32_t flags) {
     struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FLAGS};

@@ -44,9 +44,32 @@ func ConnectDebugServer(ctx context.Context, deviceFD int32) (*DebugServerConnec
 	return &DebugServerConnection{device: device}, nil
 }
 
+type DebugMemoryRange struct {
+	Start uint64
+	End   uint64
+}
+
 type DebugSession struct {
 	ended <-chan struct{}
 	err   error
+}
+
+func (c *DebugServerConnection) PreparePages(ctx context.Context, process int32, ranges []DebugMemoryRange) error {
+	ctx, cancel := context.WithTimeout(ctx, debugServerTimeout)
+	defer cancel()
+	c.access.Lock()
+	if c.idle != nil {
+		c.idle.Stop()
+		c.idle = nil
+	}
+	c.sessions++
+	c.access.Unlock()
+	defer c.release()
+	memory := make([]debugserver.MemoryRange, len(ranges))
+	for i, r := range ranges {
+		memory[i] = debugserver.MemoryRange{Start: r.Start, End: r.End}
+	}
+	return debugserver.EnableJIT(ctx, c.device, uint64(process), memory)
 }
 
 func (c *DebugServerConnection) AttachJIT(ctx context.Context, process int32) (*DebugSession, error) {

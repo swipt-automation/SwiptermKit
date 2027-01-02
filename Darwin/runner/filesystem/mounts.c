@@ -11,7 +11,6 @@
 #include "shared/volume.h"
 
 #include <errno.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,7 +46,8 @@ static int mount_load(darwin_mounts *mounts, const darwin_mount_record *record, 
 
 static int load(uint64_t generation, char **error_message) {
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/mounts", darwin_runtime.run_path);
+    strlcpy(path, darwin_runtime.run_path, sizeof(path));
+    strlcat(path, "/mounts", sizeof(path));
     void *data;
     size_t size;
     int error = darwin_map_file(path, &data, &size);

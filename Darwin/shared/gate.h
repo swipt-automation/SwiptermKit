@@ -12,6 +12,8 @@
 #define GATE_FOLLOWS 94
 #define GATE_CLOSED 95
 #define GATE_CANCEL_DISABLED 97
+#define GATE_SERVES 101
+#define GATE_HOST_BYPASS 104
 
 #ifndef __ASSEMBLER__
 #include <errno.h>
@@ -58,6 +60,8 @@ typedef struct darwin_gate {
     bool suspended;
     // One of the runtime, which others wait for inside.
     bool serves;
+    // Unless it is 0, the hooks in libsystem_kernel leave the calls of the thread to the host outside of the layer too.
+    volatile uint32_t host_bypass;
 
     int number;
     siginfo_t info;
@@ -92,7 +96,8 @@ static_assert(offsetof(darwin_gate, inside) == GATE_INSIDE && offsetof(darwin_ga
               offsetof(darwin_gate, canceled) == GATE_CANCELED && offsetof(darwin_gate, signaled) == GATE_INTERRUPTED &&
               offsetof(darwin_gate, kicked) == GATE_INTERRUPTED + 1 && offsetof(darwin_gate, follows) == GATE_FOLLOWS &&
               offsetof(darwin_gate, closed) == GATE_CLOSED &&
-              offsetof(darwin_gate, cancel_disabled) == GATE_CANCEL_DISABLED);
+              offsetof(darwin_gate, cancel_disabled) == GATE_CANCEL_DISABLED &&
+              offsetof(darwin_gate, serves) == GATE_SERVES && offsetof(darwin_gate, host_bypass) == GATE_HOST_BYPASS);
 
 // The signals of faults, which a thread does not block in the kernel layer either.
 #define DARWIN_SYNCHRONOUS                                                                                             \
@@ -143,6 +148,23 @@ void darwin_gate_destroy(darwin_gate *gate);
 // For code of the runtime that is not a function with an entry.
 void darwin_gate_enter(void);
 void darwin_gate_leave(void);
+
+// Around calls of the runtime to the host outside of the layer. Code of the program must not run meanwhile. The leave
+// takes what the enter returned.
+uint32_t darwin_host_bypass_enter(void);
+void darwin_host_bypass_leave(uint32_t previous);
+// For a handler of the program, which may jump out of what the signal interrupted. Once it returns,
+// darwin_host_bypass_leave takes what this returned.
+uint32_t darwin_host_bypass_suspend(void);
+
+static inline void darwin_host_bypass_end(const uint32_t *previous) {
+    darwin_host_bypass_leave(*previous);
+}
+
+// Does so until the end of the scope.
+#define DARWIN_HOST_BYPASS                                                                                             \
+    [[maybe_unused]] const uint32_t host_bypass_before __attribute__((cleanup(darwin_host_bypass_end))) =              \
+        darwin_host_bypass_enter()
 
 // Waits until no other thread is inside but where it may stop, and keeps all of them from going on there. With
 // `suspend` they do not run at all, except for those that called darwin_gate_serve. The caller is inside.

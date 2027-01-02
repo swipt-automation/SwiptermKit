@@ -4,6 +4,7 @@
 #include "runner/shim.h"
 #include "runner/system/environment.h"
 #include "runner/system/users.h"
+#include "shared/gate.h"
 #include "shared/volume.h"
 
 #include <crt_externs.h>
@@ -76,8 +77,10 @@ static size_t shim_confstr(int name, char *buffer, size_t size) {
     case _CS_DARWIN_USER_CACHE_DIR:
         leaf = "C";
         break;
-    default:
+    default: {
+        DARWIN_HOST_BYPASS;
         return confstr(name, buffer, size);
+    }
     }
     const darwin_cred *cred = darwin_cred_current();
     char folder[DARWIN_PATH_MAX];
@@ -122,6 +125,9 @@ void darwin_host_temporary_init(void) {
     } else {
         *environment = darwin_host_env;
     }
-    confstr(_CS_DARWIN_USER_TEMP_DIR, darwin_host_temporary, PATH_MAX);
+    {
+        DARWIN_HOST_BYPASS;
+        confstr(_CS_DARWIN_USER_TEMP_DIR, darwin_host_temporary, PATH_MAX);
+    }
     *environment = previous;
 }

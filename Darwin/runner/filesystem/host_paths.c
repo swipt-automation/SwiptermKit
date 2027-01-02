@@ -5,6 +5,7 @@
 #include "runner/loader/host.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
+#include "shared/gate.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +16,37 @@
 
 bool darwin_path_to_guest(const char *host, char guest[DARWIN_PATH_MAX]) {
     return darwin_sqlite_path_to_guest(host, guest) || darwin_host_path_to_guest(host, guest);
+}
+
+static bool leaves_directory(const char *path) {
+    for (const char *slash = path; (slash = strstr(slash, "/..")) != nullptr; ++slash) {
+        if (slash[3] == '\0' || slash[3] == '/') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool darwin_host_path_is_system_resource(const char *path) {
+    static const char *const directories[] = {
+        "/System/Library", "/usr/share/icu", "/usr/share/i18n", "/var/db/timezone", "/private/var/db/timezone",
+    };
+    static const char *const files[] = {
+        "/Library/Preferences/com.apple.networkd.plist",
+        "/etc/services",
+        "/private/etc/services",
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(*files); ++i) {
+        if (strcmp(path, files[i]) == 0) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof(directories) / sizeof(*directories); ++i) {
+        if (path_within(path, directories[i], strlen(directories[i]))) {
+            return !leaves_directory(path);
+        }
+    }
+    return false;
 }
 
 static bool resolve_path(const char *path, bool follow, darwin_node *node) {
@@ -36,7 +68,11 @@ static bool host_resource(const char *path) {
     char executable[DARWIN_PATH_MAX];
     int directory = (int)(end + strlen(extension) - path);
     int length = snprintf(executable, sizeof(executable), "%.*s%.*s", directory, path, (int)(end - name), name);
-    return length < (int)sizeof(executable) && darwin_host_library_is_mapped(executable) && access(path, F_OK) == 0;
+    if (length >= (int)sizeof(executable) || !darwin_host_library_is_mapped(executable)) {
+        return false;
+    }
+    DARWIN_HOST_BYPASS;
+    return access(path, F_OK) == 0;
 }
 
 bool darwin_path_to_host(const char *path, char host[PATH_MAX], bool follow) {

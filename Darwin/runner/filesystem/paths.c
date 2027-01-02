@@ -133,7 +133,7 @@ int shim_access(const char *path, int mode) {
 }
 DARWIN_CALL(access)
 
-static int access_all(const struct accessx_descriptor *list, size_t size, int *out, bool aliases) {
+static int access_all(const struct accessx_descriptor *list, size_t size, int *out) {
     int results[ACCESSX_MAX_DESCRIPTORS];
     size_t count = size < sizeof(*list) ? 0 : MIN(size, list[0].ad_name_offset) / sizeof(*list);
     if (count > ACCESSX_MAX_DESCRIPTORS) {
@@ -150,15 +150,13 @@ static int access_all(const struct accessx_descriptor *list, size_t size, int *o
             }
             count = MIN(count, offset / sizeof(*list));
             path = (const char *)list + offset;
-            const char *guest = aliases ? darwin_host_path_alias(path) : nullptr;
-            path = guest != nullptr ? guest : path;
         }
         results[i] = shim_faccessat(AT_FDCWD, path, list[i].ad_flags, AT_EACCESS) == 0 ? 0 : errno;
     }
     return copyout(results, out, count * sizeof(*results)) ? 0 : -1;
 }
 
-int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *results, bool aliases) {
+static int shim_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t) {
     if (size > ACCESSX_MAX_TABLESIZE) {
         errno = ENOMEM;
         return -1;
@@ -167,16 +165,11 @@ int darwin_accessx(const struct accessx_descriptor *list, size_t size, int *resu
     if (copy == nullptr) {
         return -1;
     }
-    int result = access_all(copy, size, results, aliases);
+    int result = access_all(copy, size, results);
     int saved = errno;
     runtime_free(copy);
     errno = saved;
     return result;
-}
-DARWIN_ENTRY(darwin_accessx)
-
-static int shim_accessx_np(const struct accessx_descriptor *list, size_t size, int *results, uid_t) {
-    return darwin_accessx(list, size, results, false);
 }
 DARWIN_CALL(accessx_np)
 

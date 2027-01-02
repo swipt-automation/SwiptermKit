@@ -61,6 +61,9 @@ typedef struct {
     // Attaches a debugger that serves the JIT requests of the worker with the process identifier `pid`, and reports to
     // darwin_broker_worker_debugged. NULL without support for JIT.
     void (*worker_debug)(void *context, uint64_t worker, pid_t pid, darwin_debug_reason reason);
+    // Touches `page_count` 16 KiB executable pages of `pid` once via a debugger and detaches, reporting completion to
+    // darwin_broker_worker_pages_prepared. NULL when unavailable.
+    void (*worker_prepare_pages)(void *context, uint64_t worker, pid_t pid, const uint64_t *pages, size_t page_count);
 } darwin_broker_callbacks;
 
 // Connects a worker to an image volume that the host serves.
@@ -110,6 +113,8 @@ void darwin_broker_destroy(darwin_broker *broker);
 void darwin_broker_worker_ended(darwin_broker *broker, uint64_t worker, const char *reason);
 // Reports that a debugger attached, that it detached, or with an `error_message` that it could not attach or was lost.
 void darwin_broker_worker_debugged(darwin_broker *broker, uint64_t worker, bool attached, const char *error_message);
+// Reports the outcome of worker_prepare_pages.
+void darwin_broker_worker_pages_prepared(darwin_broker *broker, uint64_t worker, int error, const char *error_message);
 void darwin_broker_trim_idle(darwin_broker *broker, size_t keep);
 int darwin_broker_ended_slot(darwin_broker *broker);
 // Starts a session leader. `pty` becomes its controlling terminal unless it is 0.
@@ -202,6 +207,9 @@ typedef struct {
 // Copies the data that the host has for workers to `data`.
 int darwin_client_hello(mach_port_t bootstrap, const darwin_worker_identity *identity, mach_port_t *control_out,
                         void *data, size_t capacity);
+// Has the host touch `page_count` 16 KiB executable pages of this worker once via a debugger and detach.
+int darwin_client_prepare_pages(mach_port_t bootstrap, const uintptr_t *pages, size_t page_count, char *message,
+                                size_t capacity);
 // Reports that the worker is able to run a process, after its start and after each process that it returned from.
 int darwin_client_idle(mach_port_t bootstrap);
 int darwin_client_idle_fds(mach_port_t bootstrap, uint64_t host_fd_mask);

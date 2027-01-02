@@ -48,8 +48,8 @@ WORKER_SHIM_AS(forkpty, worker_forkpty)
 
 // What guards the variables of the guest above the kernel layer, in the order in which they are locked.
 static pthread_mutex_t *const guest_locks[] = {
-    &darwin_locks.popen,     &darwin_locks.host_library, &darwin_locks.missing,  &darwin_runtime.directory_lock,
-    &darwin_locks.databases, &darwin_locks.copies,       &darwin_locks.removals,
+    &darwin_locks.popen,  &darwin_locks.host_library, &darwin_locks.missing, &darwin_runtime.directory_lock,
+    &darwin_locks.copies, &darwin_locks.removals,
 };
 
 static int copy_process(const fork_context *context, pid_t *process) {
@@ -255,7 +255,6 @@ int fork_restore(darwin_assignment *assignment, char **error_message) {
     }
     stdio_restored();
     libc_restored();
-    darwin_databases_restored();
     threads_restored((guest_thread *)launch->thread);
     if (!inherit_jit(regions, launch->region_count)) {
         return darwin_error(error_message, "restore", "JIT memory", EAGAIN);

@@ -1,11 +1,13 @@
 #include "runner/filesystem/filesystem.h"
 
+#include "runner/filesystem/resolve.h"
 #include "runner/filesystem/vfd.h"
+#include "runner/loader/syscall_hooks.h"
 #include "runner/runtime.h"
 #include "runner/shim.h"
 #include "runner/state.h"
 #include "shared/allocation.h"
-#include "shared/volume.h"
+#include "shared/log.h"
 
 #include <ctype.h>
 #include <db.h>
@@ -15,7 +17,6 @@
 #include <nl_types.h>
 #include <os/lock.h>
 #include <paths.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -364,97 +365,43 @@ DARWIN_SHIM(freopen)
 
 // MARK: - Databases and catalogs
 
-// Host code works on the file as long as the database is open.
-typedef struct open_database {
-    struct open_database *next;
-    DB *database;
-    int (*close_database)(DB *database);
-    bool writable;
-    darwin_node node;
-} open_database;
-
-static open_database *databases;
-
-static void database_free(open_database *entry) {
-    int saved = errno;
-    darwin_node_release(&entry->node);
-    runtime_free(entry);
-    errno = saved;
-}
-
-static int database_close(DB *database) {
-    pthread_mutex_lock(&darwin_locks.databases);
-    open_database **link = &databases;
-    while ((*link)->database != database) {
-        link = &(*link)->next;
+// Makes the path that has host code reach what the program means by `path`.
+static bool host_file(const char *path, char host[PATH_MAX]) {
+    char *message = nullptr;
+    int error = darwin_syscall_hooks_ensure(&message);
+    if (error != 0) {
+        darwin_log("libsystem_kernel: %s\n", message ?: strerror(error));
+        process_free(message);
+        errno = error;
+        return false;
     }
-    open_database *entry = *link;
-    *link = entry->next;
-    pthread_mutex_unlock(&darwin_locks.databases);
-    int result = entry->close_database(database);
-    darwin_node_dematerialize(&entry->node, entry->writable);
-    database_free(entry);
-    return result;
+    if (*path == '/') {
+        return darwin_guest_path_alias(path, host);
+    }
+    char directory[DARWIN_PATH_MAX];
+    char absolute[PATH_MAX];
+    if (darwin_getcwd(directory) != 0) {
+        return false;
+    }
+    if (snprintf(absolute, sizeof(absolute), "%s/%s", directory, path) >= (int)sizeof(absolute)) {
+        errno = ENAMETOOLONG;
+        return false;
+    }
+    return darwin_guest_path_alias(absolute, host);
 }
 
 DB *shim_dbopen(const char *path, int flags, int mode, DBTYPE type, const void *information) {
-    if (path == nullptr) {
-        return dbopen(nullptr, flags, mode, type, information);
-    }
-    open_database *entry = runtime_calloc(1, sizeof(*entry));
-    if (entry == nullptr) {
-        return nullptr;
-    }
-    darwin_node *node = &entry->node;
-    if (!darwin_node_resolve_at(AT_FDCWD, path, true, node)) {
-        database_free(entry);
-        return nullptr;
-    }
-    bool creating = (flags & O_CREAT) != 0 && !node->exists;
-    entry->writable = (flags & O_ACCMODE) != O_RDONLY;
-    bool permitted = creating ? darwin_node_permits_create(node, S_IFREG)
-                              : darwin_node_permits(node, entry->writable ? DARWIN_ACCESS_WRITE : DARWIN_ACCESS_READ) &&
-                                    darwin_node_access(node, entry->writable ? R_OK | W_OK : R_OK, true) == 0;
-    if (permitted && creating) {
-        darwin_attr attr = darwin_node_new_attr(node, S_IFREG | ((mode_t)mode & ACCESSPERMS));
-        permitted = darwin_node_make(node, &attr) == 0;
-    }
     char host[PATH_MAX];
-    if (!permitted || darwin_node_materialize(node, entry->writable, host) != 0) {
-        database_free(entry);
+    if (path != nullptr && !host_file(path, host)) {
         return nullptr;
     }
-    DB *database = dbopen(host, flags & ~(O_CREAT | O_EXCL), 0, type, information);
-    if (database == nullptr) {
-        darwin_node_dematerialize(node, entry->writable);
-        database_free(entry);
-        return nullptr;
-    }
-    entry->database = database;
-    entry->close_database = database->close;
-    database->close = database_close;
-    pthread_mutex_lock(&darwin_locks.databases);
-    entry->next = databases;
-    databases = entry;
-    pthread_mutex_unlock(&darwin_locks.databases);
-    return database;
+    return dbopen(path == nullptr ? nullptr : host, flags, mode, type, information);
 }
 DARWIN_SHIM(dbopen)
 
-#ifdef DARWIN_WORKER
-void darwin_databases_restored(void) {
-    databases = nullptr;
-}
-#endif
-
 static DBM *shim_dbm_open(const char *name, int flags, mode_t mode) {
-    char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s" DBM_SUFFIX, name) >= (int)sizeof(path)) {
-        errno = ENAMETOOLONG;
-        return nullptr;
-    }
-    HASHINFO info = {.bsize = 4096, .ffactor = 40, .nelem = 1};
-    return (DBM *)shim_dbopen(path, flags, mode, DB_HASH, &info);
+    char host[PATH_MAX];
+    return host_file(name, host) ? dbm_open(host, flags, mode) : nullptr;
 }
 DARWIN_SHIM(dbm_open)
 
@@ -462,17 +409,7 @@ nl_catd shim_catopen(const char *name, int flags) {
     if (strchr(name, '/') == nullptr) {
         return catopen(name, flags);
     }
-    DARWIN_NODE(node);
-    if (!darwin_node_resolve_at(AT_FDCWD, name, true, &node) || !node.exists ||
-        darwin_node_access(&node, R_OK, true) != 0) {
-        return (nl_catd)-1;
-    }
     char host[PATH_MAX];
-    if (darwin_node_materialize(&node, false, host) != 0) {
-        return (nl_catd)-1;
-    }
-    nl_catd catalog = catopen(host, flags);
-    darwin_node_dematerialize(&node, false);
-    return catalog;
+    return host_file(name, host) ? catopen(host, flags) : (nl_catd)-1;
 }
 DARWIN_SHIM(catopen)

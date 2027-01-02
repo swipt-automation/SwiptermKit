@@ -3,6 +3,7 @@
 #include "runner/filesystem/vfd.h"
 #include "runner/kernel.h"
 #include "runner/loader/objc.h"
+#include "runner/loader/syscall_hooks.h"
 #include "runner/process/credentials.h"
 #include "runner/process/threads.h"
 #include "runner/runtime.h"
@@ -23,6 +24,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <mach/thread_switch.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdlib.h>
@@ -40,7 +42,6 @@ static const struct darwin_locks unlocked = {
     .bundles = PTHREAD_MUTEX_INITIALIZER,
     .command = PTHREAD_MUTEX_INITIALIZER,
     .popen = PTHREAD_MUTEX_INITIALIZER,
-    .databases = PTHREAD_MUTEX_INITIALIZER,
     .copies = PTHREAD_MUTEX_INITIALIZER,
     .removals = PTHREAD_MUTEX_INITIALIZER,
     .utmpx = PTHREAD_MUTEX_INITIALIZER,
@@ -65,6 +66,7 @@ static void perform(darwin_assignment *assignment) {
     switch ((loop_action)worker_save(loop)) {
     case LOOP_START: {
         signals_hold();
+        darwin_syscall_hooks_set_active(true);
         current = *assignment;
         process_attach(&current);
         char *message = nullptr;
@@ -93,6 +95,7 @@ static void perform(darwin_assignment *assignment) {
         signals_hold();
         break;
     }
+    darwin_syscall_hooks_set_active(false);
     program_discard();
     signals_discard();
     program_reset_limits();
@@ -164,6 +167,47 @@ static int open_container(char *path, char **error_message) {
     return darwin_registry_map(&darwin_runtime, false, error_message) ?: program_init(error_message);
 }
 
+#if TARGET_OS_IPHONE
+static bool is_traced(void) {
+    struct kinfo_proc process;
+    size_t size = sizeof(process);
+    return sysctl((int[]){CTL_KERN, KERN_PROC, KERN_PROC_PID, (getpid)()}, 4, &process, &size, nullptr, 0) == 0 &&
+           (process.kp_proc.p_flag & P_TRACED);
+}
+#endif
+
+static void install_syscall_hooks(mach_port_t bootstrap) {
+    char *message = nullptr;
+#if TARGET_OS_IPHONE
+    uintptr_t pages[64];
+    size_t count = 0;
+    int error = darwin_syscall_hooks_collect_pages(pages, sizeof(pages) / sizeof(*pages), &count);
+    if (error) {
+        darwin_log("darwin worker: collect syscall hook pages: %s\n", strerror(error));
+        return;
+    }
+    if (count > 0) {
+        char reason[256] = {};
+        error = darwin_client_prepare_pages(bootstrap, pages, count, reason, sizeof(reason));
+        if (error) {
+            darwin_log("darwin worker: prepare syscall hook pages: %s\n", *reason ? reason : strerror(error));
+            return;
+        }
+        while (is_traced()) {
+            thread_switch(MACH_PORT_NULL, SWITCH_OPTION_WAIT, 1);
+        }
+    }
+    error = darwin_syscall_hooks_install(true, &message);
+#else
+    (void)bootstrap;
+    int error = darwin_syscall_hooks_install(false, &message);
+#endif
+    if (error) {
+        darwin_log("darwin worker: install syscall hooks: %s\n", message ?: strerror(error));
+        process_free(message);
+    }
+}
+
 void worker_run(mach_port_t bootstrap, uint64_t base, size_t size) {
     static char run_path[PATH_MAX];
     darwin_worker_identity identity;
@@ -184,6 +228,7 @@ void worker_run(mach_port_t bootstrap, uint64_t base, size_t size) {
     program_record_files();
     // A program only has the descriptors that it is given.
     program_close_files(false);
+    install_syscall_hooks(bootstrap);
     for (;;) {
         if (darwin_client_idle_fds(bootstrap, program_idle_fd_mask()) != 0) {
             (_exit)(0);

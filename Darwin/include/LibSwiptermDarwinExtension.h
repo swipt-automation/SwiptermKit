@@ -41,6 +41,9 @@ typedef struct {
     // Attaches a debugger that serves the JIT requests of the extension with the process identifier `pid`, and reports
     // to swipterm_darwin_worker_debugged without waiting for it here. NULL without support for JIT.
     void (*worker_debug)(void *context, uint64_t worker, pid_t pid, swipterm_darwin_debug_reason reason);
+    // Touches `page_count` 16 KiB executable pages of `pid` once via a debugger and detaches, reporting completion to
+    // swipterm_darwin_worker_pages_prepared. NULL when unavailable.
+    void (*worker_prepare_pages)(void *context, uint64_t worker, pid_t pid, const uint64_t *pages, size_t page_count);
     // The file that remembers which programs generate code, which containers may share, or NULL.
     const char *jit_history;
     void *context;
@@ -55,6 +58,9 @@ void swipterm_darwin_worker_ended(swipterm_darwin_container *container, uint64_t
 // Reports that a debugger attached, that it detached, or with an `error_message` that it could not attach or was lost.
 void swipterm_darwin_worker_debugged(swipterm_darwin_container *container, uint64_t worker, bool attached,
                                      const char *error_message);
+// Reports the outcome of worker_prepare_pages.
+void swipterm_darwin_worker_pages_prepared(swipterm_darwin_container *container, uint64_t worker, int error,
+                                           const char *error_message);
 void swipterm_darwin_trim_idle_workers(swipterm_darwin_container *container, size_t keep);
 int swipterm_darwin_kill(swipterm_darwin_container *container, pid_t process, int signal);
 

@@ -24,7 +24,6 @@ struct darwin_locks darwin_locks = {
     .command = PTHREAD_MUTEX_INITIALIZER,
     .popen = PTHREAD_MUTEX_INITIALIZER,
     .sign = PTHREAD_MUTEX_INITIALIZER,
-    .databases = PTHREAD_MUTEX_INITIALIZER,
     .copies = PTHREAD_MUTEX_INITIALIZER,
     .removals = PTHREAD_MUTEX_INITIALIZER,
     .utmpx = PTHREAD_MUTEX_INITIALIZER,
@@ -32,11 +31,11 @@ struct darwin_locks darwin_locks = {
 };
 
 static pthread_mutex_t *const fork_locks[] = {
-    &darwin_locks.utmpx,     &darwin_locks.host_library, &darwin_locks.route,
-    &darwin_locks.missing,   &darwin_locks.popen,        &darwin_locks.command,
-    &darwin_locks.xpc,       &darwin_locks.bundles,      &darwin_runtime.directory_lock,
-    &darwin_locks.images,    &darwin_locks.sign,         &darwin_locks.environment,
-    &darwin_locks.databases, &darwin_locks.copies,       &darwin_locks.removals,
+    &darwin_locks.utmpx,   &darwin_locks.host_library, &darwin_locks.route,
+    &darwin_locks.missing, &darwin_locks.popen,        &darwin_locks.command,
+    &darwin_locks.xpc,     &darwin_locks.bundles,      &darwin_runtime.directory_lock,
+    &darwin_locks.images,  &darwin_locks.sign,         &darwin_locks.environment,
+    &darwin_locks.copies,  &darwin_locks.removals,
 };
 
 static sigset_t fork_mask;
