@@ -330,7 +330,8 @@ static int read_macho(int fd, macho_file *file) {
 }
 
 // Reserves the signature in the load commands and returns its offset as `code_limit`.
-static int prepare_commands(macho_file *file, size_t (^signature_size)(size_t code_limit), uint32_t *code_limit) {
+static int prepare_commands(macho_file *file, bool adhoc, size_t (^signature_size)(size_t code_limit),
+                            uint32_t *code_limit) {
     if (file->text == nullptr || file->linkedit == nullptr) {
         return ENOEXEC;
     }
@@ -365,6 +366,11 @@ static int prepare_commands(macho_file *file, size_t (^signature_size)(size_t co
     file->linkedit->vmsize = DARWIN_PAGE_ROUND(file->linkedit->filesize);
     if (file->header->filetype == MH_EXECUTE) {
         file->header->filetype = MH_BUNDLE;
+    }
+    if (adhoc && file->header->cputype == CPU_TYPE_ARM64 &&
+        (file->header->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) {
+        // libjailbreak skips arm64e bundles and dylibs unless their cpusubtype is 0x80000002.
+        file->header->cpusubtype = CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI;
     }
     file->file_size = end;
     *code_limit = (uint32_t)limit;
@@ -533,7 +539,7 @@ int darwin_macho_sign(int fd, const darwin_signer *signer, const char *identifie
         const char *team = signer != nullptr ? darwin_signer_team(signer) : nullptr;
         size_t cms_size = signer != nullptr ? darwin_signer_maximum_cms_size(signer) : 0;
         error = prepare_commands(
-            &file,
+            &file, signer == nullptr,
             ^size_t(size_t limit) {
                 return roundup(sizeof(super_blob) + directory_size(parsed, limit, identifier, team) +
                                    sizeof(blob_header) + cms_size,
