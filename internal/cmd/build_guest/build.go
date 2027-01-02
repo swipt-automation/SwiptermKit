@@ -27,7 +27,6 @@ import (
 const (
 	e2fsprogsVersion = "1.47.4"
 	e2fsprogsURL     = "https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v" + e2fsprogsVersion + "/e2fsprogs-" + e2fsprogsVersion + ".tar.xz"
-	sourceStamp      = ".swipterm-stamp"
 	downloadRetries  = 3
 	bpfPseudoMapFD   = 1
 )
@@ -80,11 +79,7 @@ type builder struct {
 }
 
 func newBuilder() *builder {
-	cache, err := os.UserCacheDir()
-	if err != nil {
-		cache = os.TempDir()
-	}
-	work := filepath.Join(cache, "swipterm-guest")
+	work := filepath.Join(os.TempDir(), "swipterm-guest")
 	b := &builder{
 		work:      work,
 		jobs:      strconv.Itoa(runtime.NumCPU()),
@@ -94,7 +89,7 @@ func newBuilder() *builder {
 	b.epoch, _ = strconv.ParseInt(os.Getenv("SOURCE_DATE_EPOCH"), 10, 64)
 	if len(b.compiler) == 0 {
 		b.compiler = []string{"gcc"}
-		if _, err = exec.LookPath("musl-gcc"); err == nil {
+		if _, err := exec.LookPath("musl-gcc"); err == nil {
 			b.compiler = []string{"musl-gcc"}
 		}
 	}
@@ -110,13 +105,7 @@ func (b *builder) build() error {
 		return err
 	}
 	var group errgroup.Group
-	group.Go(func() error {
-		err := b.prepareE2fsprogs()
-		if err != nil {
-			return err
-		}
-		return b.buildE2fsprogs()
-	})
+	group.Go(b.buildE2fsprogs)
 	group.Go(func() error {
 		err := b.buildBPF()
 		if err != nil {
@@ -132,39 +121,36 @@ func (b *builder) build() error {
 }
 
 func (b *builder) prepareE2fsprogs() error {
-	stamp, _ := os.ReadFile(filepath.Join(b.e2fsprogs, sourceStamp))
-	if strings.TrimSpace(string(stamp)) == e2fsprogsURL {
-		return nil
-	}
 	tarball := filepath.Join(b.work, filepath.Base(e2fsprogsURL))
-	if _, err := os.Stat(tarball); err != nil {
-		err = os.MkdirAll(b.work, 0o755)
-		if err != nil {
-			return err
-		}
-		os.Stderr.WriteString("download " + e2fsprogsURL + "\n")
-		for retry := 0; ; retry++ {
-			err = download(e2fsprogsURL, tarball)
-			if err == nil || retry == downloadRetries {
-				break
-			}
-			time.Sleep(time.Second << retry)
-		}
-		if err != nil {
-			return E.Cause(err, "download ", e2fsprogsURL)
-		}
-	}
-	err := os.RemoveAll(b.e2fsprogs)
-	if err == nil {
-		err = os.MkdirAll(b.e2fsprogs, 0o755)
-	}
-	if err == nil {
-		err = tool.Run(exec.Command("tar", "-xf", tarball, "-C", b.e2fsprogs, "--strip-components=1"))
-	}
+	err := os.MkdirAll(b.work, 0o755)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(b.e2fsprogs, sourceStamp), []byte(e2fsprogsURL+"\n"), 0o644)
+	extract := func() error {
+		err := os.RemoveAll(b.e2fsprogs)
+		if err == nil {
+			err = os.MkdirAll(b.e2fsprogs, 0o755)
+		}
+		if err != nil {
+			return err
+		}
+		return tool.Run(exec.Command("tar", "-xf", tarball, "-C", b.e2fsprogs, "--strip-components=1"))
+	}
+	if _, err := os.Stat(tarball); err == nil && extract() == nil {
+		return nil
+	}
+	os.Stderr.WriteString("download " + e2fsprogsURL + "\n")
+	for retry := 0; ; retry++ {
+		err = download(e2fsprogsURL, tarball)
+		if err == nil || retry == downloadRetries {
+			break
+		}
+		time.Sleep(time.Second << retry)
+	}
+	if err != nil {
+		return E.Cause(err, "download ", e2fsprogsURL)
+	}
+	return extract()
 }
 
 func (b *builder) buildE2fsprogs() error {
@@ -172,14 +158,18 @@ func (b *builder) buildE2fsprogs() error {
 	stampPath := filepath.Join(output, "configure")
 	stamp, _ := os.ReadFile(stampPath)
 	configuration := strings.Join(append([]string{e2fsprogsURL}, e2fsprogsConfigure...), "\n")
-	if string(stamp) == configuration {
+	if string(stamp) == configuration && common.All([]string{"e2fsck", "tune2fs"}, func(name string) bool {
+		info, err := os.Stat(filepath.Join(output, name))
+		return err == nil && info.Mode().IsRegular() && info.Size() > 0
+	}) {
 		return nil
 	}
-	directory := filepath.Join(b.e2fsprogs, "build")
-	err := os.RemoveAll(directory)
-	if err == nil {
-		err = os.MkdirAll(directory, 0o755)
+	err := b.prepareE2fsprogs()
+	if err != nil {
+		return err
 	}
+	directory := filepath.Join(b.e2fsprogs, "build")
+	err = os.MkdirAll(directory, 0o755)
 	if err != nil {
 		return err
 	}
@@ -203,6 +193,10 @@ func (b *builder) buildE2fsprogs() error {
 	})
 	err = toolsGroup.Wait()
 	if err != nil {
+		return err
+	}
+	err = os.Remove(stampPath)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for name, built := range map[string]string{

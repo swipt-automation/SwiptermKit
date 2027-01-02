@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field
 
 import passthrough
@@ -700,17 +701,12 @@ AARCHMRS_COMMIT = "a26a4bc45f66afb8e712dbe7f956d10c98c4afa7"
 
 
 def ensure_aarchmrs() -> pathlib.Path:
-    if sys.platform == "darwin":
-        cache_base = pathlib.Path.home() / "Library/Caches"
-    else:
-        cache_base = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
-    cache_dir = cache_base / "swipterm-aarchmrs" / AARCHMRS_COMMIT
+    cache_dir = pathlib.Path(tempfile.gettempdir()) / "swipterm-aarchmrs" / AARCHMRS_COMMIT
     files = ("Instructions.json", "Registers.json")
     if all((cache_dir / name).is_file() for name in files):
         return cache_dir
 
     import subprocess
-    import tempfile
 
     cache_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache_dir.parent) as tmp:

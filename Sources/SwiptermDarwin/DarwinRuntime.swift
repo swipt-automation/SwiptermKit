@@ -7,6 +7,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
     public struct Configuration: Sendable {
         let data: URL
         let run: URL
+        let cache: URL
         let hostname: String
         let signer: DarwinSigner
         let workers: DarwinWorkers?
@@ -15,13 +16,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let failureHandler: @Sendable (any Error) -> Void
 
         public init(
-            data: URL, run: URL, hostname: String, signer: DarwinSigner, workers: DarwinWorkers? = nil,
+            data: URL, run: URL, cache: URL, hostname: String, signer: DarwinSigner, workers: DarwinWorkers? = nil,
             systemImage: URL? = nil,
             listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in },
             failureHandler: @escaping @Sendable (any Error) -> Void
         ) {
             self.data = data
             self.run = run
+            self.cache = cache
             self.hostname = hostname
             self.signer = signer
             self.workers = workers
@@ -94,7 +96,6 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         guard let runner = configuration.workers == nil ? Self.runner?.path : "" else {
             throw POSIXError(.ENOENT)
         }
-        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         workers = configuration.workers.map { [container] in WorkerPool($0, container: container) }
         var handle: OpaquePointer?
         var message: UnsafeMutablePointer<CChar>?
@@ -102,14 +103,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             systemImage.withUnsafeFileSystemRepresentation { system in
                 configuration.data.withUnsafeFileSystemRepresentation { data in
                     configuration.run.withUnsafeFileSystemRepresentation { run in
-                        caches.withUnsafeFileSystemRepresentation { caches in
+                        configuration.cache.withUnsafeFileSystemRepresentation { cache in
                             configuration.hostname.withCString { hostname in
                                 var options = swipterm_darwin_options(
                                     runner_path: runner,
                                     system_path: system,
                                     data_path: data,
                                     run_path: run,
-                                    cache_path: caches,
+                                    cache_path: cache,
                                     hostname: hostname,
                                     callbacks: callbacks
                                 )

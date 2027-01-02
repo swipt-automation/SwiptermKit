@@ -1,10 +1,10 @@
 .PHONY: all resolve_release release_guest release_build release_upload release clean fmt lint
 
 all:
-	go run ./internal/cmd/build_libswipterm $(if $(SDK),-sdk=$(SDK))
+	go run -trimpath ./internal/cmd/build_libswipterm $(if $(SDK),-sdk=$(SDK))
 
 resolve_release:
-	@go run ./internal/cmd/release resolve "$$VERSION"
+	@go run -trimpath ./internal/cmd/release resolve "$$VERSION"
 
 release_guest release_build release_upload:
 	bash internal/cmd/release/publish.sh $@

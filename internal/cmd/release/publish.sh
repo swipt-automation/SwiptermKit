@@ -71,7 +71,7 @@ if [[ $1 == release_build && -f $plan && ! -f $stage/published && $prepared == "
 fi
 
 mkdir -p "$stage"
-go build -o "$tool" ./internal/cmd/release
+go build -trimpath -o "$tool" ./internal/cmd/release
 work=$(mktemp -d "$stage/build.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 if [[ $1 == release_build || -z ${GUEST_TAG:-} ]]; then
@@ -82,18 +82,7 @@ if [[ $1 == release_build || -z ${GUEST_TAG:-} ]]; then
 fi
 
 if [[ ${GUEST_EXISTS:-false} == false && ! -d $stage/$GUEST_TAG ]]; then
-  if [[ $(uname -s)-$(uname -m) == Linux-aarch64 ]]; then
-    go run ./internal/cmd/build_guest
-  else
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o build/build_guest ./internal/cmd/build_guest
-    docker run --rm --platform linux/arm64 -w /src \
-      -v "$PWD/Guest:/src/Guest" -v "$PWD/build:/src/build" \
-      -v swipterm-guest:/root/.cache/swipterm-guest ubuntu:24.04 bash -ec '
-        apt-get update -qq
-        apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev clang make xz-utils
-        ./build/build_guest
-      '
-  fi
+  bash internal/cmd/build_guest/build.sh
   mkdir "$work/guest"
   cp build/initramfs.cpio.gz "$work/guest"
   mv "$work/guest" "$stage/$GUEST_TAG"
@@ -110,7 +99,7 @@ if [[ $BINARY_EXISTS == false && ! -d $stage/$BINARY_TAG ]]; then
   else
     cp "$stage/$GUEST_TAG/initramfs.cpio.gz" build/
   fi
-  go run ./internal/cmd/build_libswipterm -archive
+  go run -trimpath ./internal/cmd/build_libswipterm -archive
   mkdir "$work/binary"
   cp "$bindings" build/CLibSwipterm.xcframework.zip build/LibSwiptermKernel.xcframework.zip \
     build/LibSwiptermDarwin.xcframework.zip build/LibSwiptermDarwinWorker.xcframework.zip "$work/binary"

@@ -46,7 +46,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/swipterm-guest
+            /tmp/swipterm-guest
             Guest/build/e2fsprogs
           key: guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('internal/cmd/build_guest/build.go') }}
           restore-keys: guest-e2fsprogs-${{ runner.os }}-${{ runner.arch }}-
