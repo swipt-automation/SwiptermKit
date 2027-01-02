@@ -171,7 +171,8 @@ public extension DarwinRuntime {
         _ installed: [DarwinXcode],
         manual: DarwinXcode? = nil,
         configured: String? = nil,
-        installedPackagesFor: String? = nil
+        installedPackagesFor: String? = nil,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)? = nil
     ) async throws {
         var configuredBuild = configured
         if let newest = installed.first, newest.build != installedPackagesFor {
@@ -182,7 +183,9 @@ public extension DarwinRuntime {
                     try await configureXcode(at: newest.developerDirectory)
                     configuredBuild = newest.build
                 }
-                try await installXcodePackages(at: newest.developerDirectory, state: state, force: incompatibleCandidates)
+                try await installXcodePackages(
+                    at: newest.developerDirectory, state: state, force: incompatibleCandidates, dependencyProgress: dependencyProgress
+                )
             } else {
                 let ddiState = await developerDiskImageUpdateState()
                 if ddiState != .current {
@@ -225,7 +228,8 @@ public extension DarwinRuntime {
     internal func updateXcodes(
         _ change: XcodeChange,
         configured: String? = nil,
-        installedPackagesFor: String? = nil
+        installedPackagesFor: String? = nil,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)? = nil
     ) async throws -> String {
         var installed = try await installedXcodes()
         let manual = try await usesAutomaticXcodeSelection() ? nil : installed.first(where: \.isSelected)
@@ -276,7 +280,8 @@ public extension DarwinRuntime {
                 installed,
                 manual: current,
                 configured: configured,
-                installedPackagesFor: installedPackagesFor
+                installedPackagesFor: installedPackagesFor,
+                dependencyProgress: dependencyProgress
             )
             return incoming?.path ?? changed.path
         } catch {

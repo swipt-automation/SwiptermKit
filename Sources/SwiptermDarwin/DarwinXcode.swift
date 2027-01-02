@@ -1,6 +1,21 @@
 import Foundation
 import SwiptermSupport
 
+public typealias DarwinXcodeDependencyHandler = @Sendable (DarwinRuntime, (any DarwinXcodeDependencyProgress)?) async throws -> Void
+
+@MainActor
+public protocol DarwinXcodeDependencyProgress: Sendable {
+    associatedtype Console: DarwinCommandConsole
+    var console: Console { get }
+    func step(_ title: String)
+}
+
+@MainActor
+public protocol DarwinCommandConsole {
+    func appendStep(_ title: String)
+    func run(_ command: String, in runtime: DarwinRuntime, spawn: @MainActor (Int32) async throws -> DarwinProcess) async throws
+}
+
 public enum DarwinXcodeInstallationProgress: Sendable {
     case extracting(Double)
     case installingPackages
@@ -13,9 +28,10 @@ public extension DarwinRuntime {
     func installXcode(
         from archive: FileHandle,
         as user: String,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)? = nil,
         progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void
     ) async throws -> String {
-        try await installXcode(as: user, progress: progress) { directory in
+        try await installXcode(as: user, dependencyProgress: dependencyProgress, progress: progress) { directory in
             try await self.expandXcode(archive, in: directory, as: user) { progress(.extracting($0)) }
         }
     }
@@ -23,9 +39,10 @@ public extension DarwinRuntime {
     func installXcode(
         fromGuestPath archivePath: String,
         as user: String,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)? = nil,
         progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void
     ) async throws -> String {
-        try await installXcode(as: user, progress: progress) { directory in
+        try await installXcode(as: user, dependencyProgress: dependencyProgress, progress: progress) { directory in
             _ = try await self.run(
                 "/usr/bin/xip",
                 arguments: ["--expand", archivePath],
@@ -38,6 +55,7 @@ public extension DarwinRuntime {
 
     private func installXcode(
         as user: String,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)?,
         progress: @escaping @Sendable (DarwinXcodeInstallationProgress) -> Void,
         expand: (String) async throws -> Void
     ) async throws -> String {
@@ -60,12 +78,13 @@ public extension DarwinRuntime {
                 let isNewest = !installed.contains { $0.build != xcode.build && DarwinXcode.newer($0, xcode) }
                 try await configureXcode(at: xcode.developerDirectory)
                 if isNewest {
-                    try await installXcodePackages(at: xcode.developerDirectory)
+                    try await installXcodePackages(at: xcode.developerDirectory, dependencyProgress: dependencyProgress)
                 }
                 result = try .success(await updateXcodes(
                     .install(xcode),
                     configured: xcode.build,
-                    installedPackagesFor: isNewest ? xcode.build : nil
+                    installedPackagesFor: isNewest ? xcode.build : nil,
+                    dependencyProgress: dependencyProgress
                 ))
             } catch {
                 result = .failure(error)
@@ -265,7 +284,8 @@ public extension DarwinRuntime {
     internal func installXcodePackages(
         at developer: String,
         state: XcodePackageReceiptState? = nil,
-        force: Bool = false
+        force: Bool = false,
+        dependencyProgress: (any DarwinXcodeDependencyProgress)? = nil
     ) async throws {
         let receiptState: XcodePackageReceiptState
         if let state {
@@ -291,6 +311,7 @@ public extension DarwinRuntime {
             // non-bundle files were downgraded, unless DVTAlwaysShowAllPackagesToInstall is enabled.
             arguments += ["-DVTAlwaysShowAllPackagesToInstall", "YES"]
         }
+        try await prepareXcodeDependencies(self, dependencyProgress)
         do {
             _ = try await run(xcodebuild, arguments: arguments, as: "root", environment: environment)
         } catch let error as DarwinCommandError {

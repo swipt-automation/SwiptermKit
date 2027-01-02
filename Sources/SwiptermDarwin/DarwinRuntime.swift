@@ -12,12 +12,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         let signer: DarwinSigner
         let workers: DarwinWorkers?
         let systemImage: URL?
+        let prepareXcodeDependencies: DarwinXcodeDependencyHandler
         let listenersHandler: @Sendable ([DarwinListener]) -> Void
         let failureHandler: @Sendable (any Error) -> Void
 
         public init(
             data: URL, run: URL, cache: URL, hostname: String, signer: DarwinSigner, workers: DarwinWorkers? = nil,
             systemImage: URL? = nil,
+            prepareXcodeDependencies: @escaping DarwinXcodeDependencyHandler,
             listenersHandler: @escaping @Sendable ([DarwinListener]) -> Void = { _ in },
             failureHandler: @escaping @Sendable (any Error) -> Void
         ) {
@@ -28,12 +30,14 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
             self.signer = signer
             self.workers = workers
             self.systemImage = systemImage
+            self.prepareXcodeDependencies = prepareXcodeDependencies
             self.listenersHandler = listenersHandler
             self.failureHandler = failureHandler
         }
     }
 
     let container = ContainerHandle()
+    let prepareXcodeDependencies: DarwinXcodeDependencyHandler
     private let workers: WorkerPool?
     private let callbacks: ContainerCallbacks
     private let state = NSLock()
@@ -68,6 +72,7 @@ public final class DarwinRuntime: HostCommandRegistry, @unchecked Sendable {
         try await DarwinDataVolume(url: configuration.data).prepare(systemImage: systemImage)
         await VolumeAccess.shared.begin()
         defer { VolumeAccess.shared.end() }
+        prepareXcodeDependencies = configuration.prepareXcodeDependencies
         callbacks = ContainerCallbacks(configuration)
         let callbacks = swipterm_darwin_callbacks(
             command_start: { context, invocation, argc, argv, envp, workingDirectory, input, output, error in

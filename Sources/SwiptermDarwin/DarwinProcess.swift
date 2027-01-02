@@ -127,7 +127,7 @@ public struct DarwinCommandError: LocalizedError {
     public let termination: ProcessTermination
     /// What the command wrote to its standard error, or its standard output when it wrote no errors.
     public let diagnostics: String
-    let executablePath: String
+    public let executablePath: String
 
     public var errorDescription: String? {
         if case .exited = termination, !diagnostics.isEmpty {
